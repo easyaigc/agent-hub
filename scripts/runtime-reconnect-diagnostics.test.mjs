@@ -27,6 +27,7 @@ import {
   appendRuntimeDiagnostic,
 } from '../packages/codex-adapter/dist/runtime-diagnostics.js';
 import { DesktopRuntime } from '../packages/codex-adapter/dist/desktop-ipc.js';
+import { DesktopSharedControl } from '../packages/codex-adapter/dist/desktop-shared-control.js';
 import { startRuntimeServer } from '../apps/host-agent/dist/runtime-server.js';
 import {
   makePrivateDirectorySync,
@@ -319,6 +320,109 @@ test(
     await assert.rejects(runtime.connect(), /closed/);
   },
 );
+
+test(
+  'an unavailable shared fallback allows the original local transport on the next attempt',
+  {
+    skip: process.platform !== 'darwin',
+  },
+  async (t) => {
+    const runtime = new DesktopRuntime(
+      { mode: 'desktop-runtime', sharedWebsocketUrl: 'ws://127.0.0.1:1' },
+      randomUUID(),
+      'fixture',
+    );
+    const native = runtime.ipc;
+    const original = DesktopSharedControl.prototype.connect;
+    const unavailable = new Error('Fixture shared owner unavailable');
+    let attempts = 0;
+    native.connect = async () => {
+      if (++attempts === 1)
+        throw Object.assign(new Error('Fixture socket missing'), { code: 'ENOENT' });
+      native.ready = true;
+    };
+    runtime.installation.resolve = async () => ({
+      executable: process.execPath,
+      generation: 'fixture',
+    });
+    runtime.reader.configureExecutable = async () => {};
+    runtime.reader.connect = async () => {};
+    DesktopSharedControl.prototype.connect = async () => {
+      throw unavailable;
+    };
+    t.after(() => {
+      DesktopSharedControl.prototype.connect = original;
+      runtime.close();
+    });
+    await assert.rejects(runtime.connect(), (error) => error === unavailable);
+    assert.strictEqual(runtime.ipc, native);
+    await runtime.connect();
+    assert.equal(attempts, 2);
+    assert.equal(native.ready, true);
+  },
+);
+
+test('desktop Host stays online before first owner connection and recovers in the same boot', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'desktop-cold-start-'));
+  const token = randomUUID();
+  const saved = { ...process.env };
+  const original = RuntimeSession.prototype.connect;
+  let online = false;
+  let ready = false;
+  let attempts = 0;
+  RuntimeSession.prototype.connect = function (options) {
+    this.reconnectDelay = 30;
+    Object.defineProperty(this.runtime, 'ready', { get: () => ready });
+    this.runtime.connect = async () => {
+      attempts++;
+      if (!online) {
+        this.runtime.onDisconnect();
+        throw Object.assign(new Error('Fixture owner unavailable'), { code: 'ECONNREFUSED' });
+      }
+      ready = true;
+    };
+    return original.call(this, options);
+  };
+  Object.assign(process.env, {
+    CODEX_RUNTIME_MODE: 'desktop-runtime',
+    HOST_AGENT_STATE_DIR: directory,
+    HOST_AGENT_ROOT: directory,
+    HOST_AGENT_TOKEN: token,
+    HOST_AGENT_PORT: '0',
+    HOST_AGENT_DISCOVERY: '0',
+  });
+  let service;
+  t.after(async () => {
+    RuntimeSession.prototype.connect = original;
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    service?.close();
+    await service?.diagnostics.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  service = await startRuntimeServer();
+  const endpoint = `http://127.0.0.1:${service.server.address().port}/healthz`;
+  const health = async () => {
+    const response = await fetch(endpoint, { headers: { Authorization: 'Bearer ' + token } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const first = await health();
+  assert.equal(first.status, 'degraded');
+  assert.equal(first.runtime.ready, false);
+  assert.deepEqual(service.session.capabilities, []);
+  assert.throws(() => service.session.requireReady(), { code: 'CODEX_RUNTIME_DISCONNECTED' });
+  await until(
+    () => attempts,
+    (count) => count >= 3,
+  );
+  assert.equal(service.session.reconnectRequiresReset, false);
+  online = true;
+  const recovered = await until(health, (value) => value?.runtime.ready);
+  assert.equal(recovered.diagnostics.bootId, first.diagnostics.bootId);
+  assert.equal(service.session.connectedOnce, true);
+  assert(service.session.capabilities.includes('reply'));
+});
 
 test('real HTTP distinguishes persistence, disconnected and owner 503; live 200 reports runtime false', async () => {
   const directory = join(tmpdir(), 'diagnostic-http-' + randomUUID());

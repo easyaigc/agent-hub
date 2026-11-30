@@ -1193,6 +1193,7 @@ export class DesktopRuntime {
   private subagentHistoryOffset = 0;
   private subagentsClosed = false;
   private parentSubagents = new WeakMap<WireObject, ParentSubagents>();
+  private readonly nativeIpc: DesktopIpc;
   ipc: DesktopIpc | DesktopSharedControl;
   readonly reader: CodexHistoryReader;
   version = '';
@@ -1213,12 +1214,13 @@ export class DesktopRuntime {
     private readonly hostId: string,
     name: string,
   ) {
-    this.ipc = new DesktopIpc(
+    this.nativeIpc = new DesktopIpc(
       options.socket ??
         (process.platform === 'win32'
           ? windowsDesktopPipe
           : join(homedir(), '.codex', 'ipc', 'ipc.sock')),
     );
+    this.ipc = this.nativeIpc;
     this.installation = new DesktopInstallation(options, hostId);
     this.reader = new CodexHistoryReader(hostId, name, options.executable);
     this.bindIpc();
@@ -1722,6 +1724,9 @@ export class DesktopRuntime {
       check();
     } catch (error) {
       this.ipc.close();
+      // A later desktop instance may publish the original local socket again.
+      // Retry the native transport before trying the verified shared fallback.
+      if (this.ipc instanceof DesktopSharedControl) this.ipc = this.nativeIpc;
       this.reader.close();
       throw error;
     }

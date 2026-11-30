@@ -766,7 +766,9 @@ export class RuntimeSession {
       this.emit(threadId, 'approval');
     };
     this.runtime.onDisconnect = () => {
-      if (this.closed) return;
+      // A failed initial handshake or a retry during the same outage does not
+      // invalidate another live generation.
+      if (this.closed || !this.connectedOnce || this.reconnectRequiresReset) return;
       this.reconnectRequiresReset = true;
       this.desktopSuggestionSources.clear();
       this.approvals.clear();
@@ -787,12 +789,16 @@ export class RuntimeSession {
           thread.permissionMode = undefined;
           thread.speed = undefined;
         }
-        for (const message of thread.messages)
-          if (message.status === 'inProgress') message.status = 'unknown';
-        this.emit(thread.id, 'disconnected');
+        let historyChanged = false;
+        for (const message of thread.messages) {
+          if (message.status !== 'inProgress') continue;
+          message.status = 'unknown';
+          historyChanged = true;
+        }
+        this.emit(thread.id, 'disconnected', true, historyChanged);
       }
       this.saveBackground();
-      if (this.connectedOnce && !this.closed && !this.reconnecting) this.scheduleReconnect();
+      if (!this.reconnecting) this.scheduleReconnect();
     };
     if (this.runtime instanceof DesktopRuntime) {
       this.runtime.onMetadataDisconnect = () => {
@@ -906,10 +912,19 @@ export class RuntimeSession {
         ]
       : [];
   }
-  async connect(): Promise<void> {
-    await this.runtime.connect();
-    await this.desktopCreationDriver?.refresh();
+  async connect({ retryDesktop = false } = {}): Promise<void> {
+    try {
+      await this.runtime.connect();
+    } catch (error) {
+      if (!retryDesktop || !(this.runtime instanceof DesktopRuntime)) throw error;
+      // The HTTP service can report degraded readiness while the original
+      // desktop starts. Recovery uses the same owner checks and never replays input.
+      runtimeFailure('runtime-reconnect', error);
+      this.scheduleReconnect();
+      return;
+    }
     this.connectedOnce = true;
+    await this.desktopCreationDriver?.refresh();
   }
   async desktopMetadataExecutable(): Promise<string> {
     if (!(this.runtime instanceof DesktopRuntime) || this.closed)
@@ -937,18 +952,22 @@ export class RuntimeSession {
       this.reconnecting = true;
       void this.runtime
         .connect()
-        .then(() => {
+        .then(async () => {
+          if (!this.connectedOnce && this.ready && !this.closed)
+            await this.desktopCreationDriver?.refresh();
           if (this.closed) {
             this.runtime.close();
             return;
           }
           if (!this.ready) return;
+          this.connectedOnce = true;
           diagnosticEvent({ scope: 'runtime-reconnect', stage: 'ready', ready: this.ready });
           this.reconnectDelay = 1000;
           if (this.reconnectRequiresReset) {
             this.reconnectRequiresReset = false;
             this.epoch = randomUUID();
-            for (const thread of this.state.threads) this.emit(thread.id, 'runtime-reconnected');
+            for (const thread of this.state.threads)
+              this.emit(thread.id, 'runtime-reconnected', true, false);
           } else {
             // Metadata-only recovery does not invalidate the event cursor or
             // dirty every cached transcript, which would amplify the stall.

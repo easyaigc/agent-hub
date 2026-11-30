@@ -4,12 +4,23 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { diagnosticEvent } from './diagnostic-events.js';
 import { CodexRuntime, object, list, string, type WireObject } from './runtime.js';
 import { DesktopCommandNotSubmitted } from './desktop-ipc.js';
 import type { DesktopLiveObservation } from './desktop-live-window.js';
 import type { WindowsDesktopIdentity } from './desktop-platform.js';
 
 const execute = promisify(execFile);
+
+export const DESKTOP_SHARED_LISTENER_TIMEOUT = 'DESKTOP_SHARED_LISTENER_TIMEOUT';
+
+function isListenerTimeout(error: unknown): boolean {
+  return (
+    error instanceof DesktopCommandNotSubmitted &&
+    'listenerProbeFailure' in error &&
+    error.listenerProbeFailure === DESKTOP_SHARED_LISTENER_TIMEOUT
+  );
+}
 
 function privatePath(path: string, directory = false): void {
   for (let cursor = path; cursor !== dirname(cursor); cursor = dirname(cursor)) {
@@ -120,12 +131,16 @@ export async function verifyDesktopSharedService(
     processIdentity(Number(owner.ownerPid)),
     processIdentity(Number(owner.electronPid)),
   ]);
+  const listenerDeadline = AbortSignal.timeout(2000);
   const [desktop, sockets] = await Promise.all([
     processIdentity(utility.parent),
     execute('/usr/sbin/lsof', ['-nP', '-a', '-iTCP:' + url.port, '-sTCP:LISTEN', '-Fp'], {
       encoding: 'utf8',
-      timeout: 2000,
+      signal: listenerDeadline,
       maxBuffer: 8192,
+    }).catch((error: NodeJS.ErrnoException) => {
+      if (listenerDeadline.aborted && error.code === 'ABORT_ERR') return undefined;
+      throw error;
     }),
   ]);
   if (
@@ -141,6 +156,10 @@ export async function verifyDesktopSharedService(
       )))
   )
     throw new Error('Original desktop launcher lineage unavailable');
+  if (!sockets)
+    throw Object.assign(new DesktopCommandNotSubmitted('原桌面监听进程校验超时，请稍后重试'), {
+      listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
+    });
   const listeners = sockets.stdout
     .trim()
     .split('\n')
@@ -226,7 +245,7 @@ export class DesktopSharedControl {
         Date.now() - (this.observed.get(id) ?? 0) < 30_000 &&
         Date.now() - (this.checked.get(id) ?? 0) >= 500
       )
-        void this.readOnce(id).catch(() => this.onUnavailable(id));
+        void this.readOnce(id).catch((error) => this.readFailed(id, error));
     };
     this.client.onRequest = (id, method, params) => {
       const threadId = string(params.threadId);
@@ -250,8 +269,20 @@ export class DesktopSharedControl {
         return current;
       } catch (error) {
         if (generation === this.generation) {
-          this.disconnected();
-          this.client.close();
+          if (this.ready && isListenerTimeout(error)) {
+            // Keep the established socket and the last verified snapshot.
+            // The caller still needs a successful check to publish or write.
+            diagnosticEvent({
+              scope: 'desktop-shared-owner',
+              stage: 'listener-timeout',
+              code: DESKTOP_SHARED_LISTENER_TIMEOUT,
+              ready: true,
+              bridge: true,
+            });
+          } else {
+            this.disconnected();
+            this.client.close();
+          }
         }
         throw error;
       }
@@ -275,7 +306,8 @@ export class DesktopSharedControl {
     this.ready = true;
     this.timer = setInterval(() => {
       const id = [...this.observed].findLast(([, at]) => Date.now() - at < 30_000)?.[0];
-      if (id && !this.pending.has(id)) void this.readOnce(id).catch(() => this.onUnavailable(id));
+      if (id && !this.pending.has(id))
+        void this.readOnce(id).catch((error) => this.readFailed(id, error));
     }, 1500);
     this.timer.unref();
   }
@@ -344,7 +376,10 @@ export class DesktopSharedControl {
     await this.follow(id);
   }
   refreshSnapshot(id: string, force = true): void {
-    void this.follow(id, 1500, force).catch(() => this.onUnavailable(id));
+    void this.follow(id, 1500, force).catch((error) => this.readFailed(id, error));
+  }
+  private readFailed(id: string, error: unknown): void {
+    if (!isListenerTimeout(error)) this.onUnavailable(id);
   }
   refreshUnarchivedThread(id: string): void {
     this.checked.delete(id);
@@ -582,7 +617,7 @@ export class DesktopSharedControl {
     beforeExecutionWrite?.();
     const result = await this.client.call(operation, request);
     this.checked.delete(id);
-    void this.follow(id, 1500, true).catch(() => this.onUnavailable(id));
+    void this.follow(id, 1500, true).catch((error) => this.readFailed(id, error));
     return method === 'thread-follower-interrupt-turn' ? result : { result };
   }
   private disconnected(): void {

@@ -38,7 +38,11 @@ Windows 辅助通道记录启动等待、准备、spawn gate、原生派发／�
 
 ## 重连与停止
 
+原桌面晚启动、共享 owner 已退出或登录时桌面先于共享环境启动时，Host 仍可监听并返回鉴权后的 `/healthz`，报告 `status=degraded` 与 `runtime.ready=false`。首次握手失败和后续断线共用进程内退避。共享回退失效后，下一轮重新检查原本地传输；两条路径仍分别校验原桌面身份。成功握手前不发布控制能力。配置、私有状态和端口初始化错误仍沿用原启动失败处理。
+
 RuntimeSession 只有一个重连定时器与一次在途恢复，失败按 1、2、4、8、15 秒基数退避，并添加 ±20% 抖动；成功重置。只读 reader 和 DesktopRuntime 合并并发 connect。reader 先确认前一子进程 exit 及 stdio close，Windows bridge 先确认前一辅助进程 close，未确认则拒绝替换。Windows 私有辅助通道仍以实际 `gone` 与退出屏障允许新代次，权限拒绝保留同一通道，不自动重放失败调用。
+
+首次握手失败和同一次断线期间的后续失败不生成新的全量断线事件。已连接的桌面断线时仍撤销控制、唤醒客户端并保存状态；仅有进行中消息实际变为未知的缓存加入写队列。恢复后的事件重置不改写历史文件。
 
 IPC close 立即撤销 ready、取消正在准备的桥接；初始化和 reader 返回时核对代次及实际对象。reader EOF、流错误或退出撤销就绪并走既有恢复。DesktopRuntime 显式 close 后不可再次连接，RuntimeSession close 清除定时器，迟到成功不能重新发布 ready 或模型输入。Windows bridge 在构造 Duplex 后立即消费取消／关闭产生的流错误，并只结束自己的辅助进程。
 

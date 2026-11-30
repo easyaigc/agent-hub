@@ -8,10 +8,12 @@ import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  DESKTOP_SHARED_LISTENER_TIMEOUT,
   DesktopSharedControl,
   verifyDesktopSharedLauncher,
   verifyDesktopSharedService,
 } from '../packages/codex-adapter/dist/desktop-shared-control.js';
+import { DesktopCommandNotSubmitted } from '../packages/codex-adapter/dist/desktop-ipc.js';
 
 const threadId = randomUUID();
 const turnId = randomUUID();
@@ -68,13 +70,20 @@ function fixture() {
   let identity = 'original-desktop-owner';
   let loaded = true;
   let inspections = 0;
+  let inspectionError;
+  let connections = 0;
+  let closes = 0;
   let readGate;
   const client = {
     onEvent() {},
     onRequest() {},
     onDisconnect() {},
-    async connect() {},
-    close() {},
+    async connect() {
+      connections++;
+    },
+    close() {
+      closes++;
+    },
     respond(id, result) {
       responses.push({ id, result });
     },
@@ -110,6 +119,7 @@ function fixture() {
     client,
     inspectService: async () => {
       inspections++;
+      if (inspectionError) throw inspectionError;
       return identity;
     },
   });
@@ -127,6 +137,11 @@ function fixture() {
     setReadGate: (value) => {
       readGate = value;
     },
+    setInspectionError: (value) => {
+      inspectionError = value;
+    },
+    connections: () => connections,
+    closes: () => closes,
     inspections: () => inspections,
   };
 }
@@ -160,6 +175,74 @@ test('shared desktop reads preserve the loaded owner and never resume or submit 
   } finally {
     f.transport.close();
   }
+});
+
+function listenerTimeout() {
+  return Object.assign(new DesktopCommandNotSubmitted('Listener probe timed out'), {
+    listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
+  });
+}
+
+test('a listener timeout keeps the verified connection and pauses work until verification succeeds', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const f = fixture();
+  t.after(() => f.transport.close());
+  let unavailable = 0;
+  let disconnects = 0;
+  f.transport.onUnavailable = () => unavailable++;
+  f.transport.onDisconnect = () => disconnects++;
+
+  await f.transport.connect();
+  const state = await f.transport.follow(threadId);
+  const timeout = listenerTimeout();
+  f.setInspectionError(timeout);
+  let committed = false;
+  await assert.rejects(
+    f.transport.command(threadId, 'thread-follower-start-turn', {}, () => {
+      committed = true;
+    }),
+    (error) => error === timeout,
+  );
+  assert.equal(committed, false);
+  assert.equal(
+    f.calls.some(({ method }) => ['thread/resume', 'turn/start'].includes(method)),
+    false,
+  );
+
+  t.mock.timers.tick(1100);
+  const previousCalls = f.calls.length;
+  f.transport.refreshSnapshot(threadId);
+  await assert.rejects(f.transport.follow(threadId, 1500, true), (error) => error === timeout);
+  assert.equal(f.calls.length, previousCalls);
+  assert.equal(f.transport.state(threadId).id, state.id);
+  assert.equal(f.transport.hasOwner(threadId), true);
+  assert.equal(f.transport.ready, true);
+  assert.equal(unavailable, 0);
+  assert.equal(disconnects, 0);
+  assert.equal(f.closes(), 0);
+
+  f.setInspectionError(undefined);
+  assert.equal((await f.transport.follow(threadId, 1500, true)).id, threadId);
+  assert.equal(f.connections(), 1);
+  assert.equal(f.closes(), 0);
+
+  f.setIdentity('replacement');
+  t.mock.timers.tick(1100);
+  await assert.rejects(f.transport.follow(threadId, 1500, true), /owner changed/);
+  assert.equal(f.transport.ready, false);
+  assert.equal(disconnects, 1);
+  assert.equal(f.closes(), 1);
+});
+
+test('a listener timeout cannot establish an unverified connection', async (t) => {
+  const f = fixture();
+  t.after(() => f.transport.close());
+  const timeout = listenerTimeout();
+  f.setInspectionError(timeout);
+  await assert.rejects(f.transport.connect(), (error) => error === timeout);
+  assert.equal(f.transport.ready, false);
+  assert.equal(f.connections(), 0);
+  assert.deepEqual(f.calls, []);
 });
 
 test('explicit commands use the same loaded service, retain speed defaults and fence the sole write', async () => {

@@ -196,7 +196,7 @@ export async function startRuntimeServer() {
     mode === 'desktop-runtime' ? process.env.CODEX_DESKTOP_DOM_BRIDGE_CONFIG : undefined,
   );
   try {
-    await session.connect();
+    await session.connect({ retryDesktop: true });
   } catch (error) {
     session.close();
     void diagnostics.close();

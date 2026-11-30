@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:net';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -207,6 +207,21 @@ test(
   async (t) => {
     const { session, runtime, peers } = await fixture(t);
     const epoch = session.epoch;
+    const [active, cached] = session.state.threads;
+    const message = {
+      id: 'message',
+      role: 'assistant',
+      kind: 'message',
+      text: 'fixture',
+      attachments: [],
+    };
+    active.messages.push({ ...message, status: 'inProgress' });
+    cached.messages.push({ ...message, status: 'completed' });
+    session.save();
+    await until(() => session.persistenceStatus.historyPending === 0, 'initial cache writes');
+    const activePath = session.persistence.historyFile(active.id);
+    const cachedPath = session.persistence.historyFile(cached.id);
+    const cachedBefore = await stat(cachedPath);
     let release,
       started = false;
     const connect = runtime.reader.connect.bind(runtime.reader);
@@ -221,7 +236,8 @@ test(
     await until(() => started, 'reader recovery starts');
     for (const peer of peers) peer.destroy();
     await until(() => !runtime.ipc.ready, 'real IPC disconnect');
-    assert.equal(session.state.threads[0].state, 'unknown');
+    assert.equal(active.state, 'unknown');
+    assert.equal(active.messages[0].status, 'unknown');
     release();
     await until(() => session.ready && !session.reconnecting, 'full reconnect');
     assert.notEqual(session.epoch, epoch);
@@ -231,6 +247,12 @@ test(
         (event) => event.kind === 'runtime-reconnected' && event.threadId === 'cached-thread',
       ),
     );
+    await until(() => session.persistenceStatus.historyPending === 0, 'changed history flushed');
+    const activeSaved = JSON.parse(await readFile(activePath, 'utf8'));
+    assert.equal(activeSaved.messages[0].status, 'unknown');
+    const cachedAfter = await stat(cachedPath);
+    assert.equal(cachedAfter.ino, cachedBefore.ino, 'stable transcript was not replaced');
+    assert.equal(cachedAfter.mtimeMs, cachedBefore.mtimeMs);
   },
 );
 

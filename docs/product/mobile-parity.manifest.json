@@ -26747,6 +26747,29 @@
         "apps/host-agent/src/file-transfers.ts": "e3f1d7cf797fa5779882997f9928e584f6b34b5d2941fa877a94e32e1b74f483",
         "scripts/file-transfers-private-state.test.mjs": "ff0c063c9de24eeb84223cc45f53ac26d4c39d91f0f1ad23a771293b0fddaf50"
       }
+    },
+    {
+      "id": "codex-host-desktop-cold-recovery-20261129",
+      "baseCommit": "8d64c12fc9a1be311de9eaf7d781b0801a826bc5",
+      "features": ["F05"],
+      "summary": "Keep the authenticated Host available while the desktop owner is missing at startup. Recover through the verified desktop transports with bounded backoff. Connection transitions persist only changed transcript messages and never replay commands. Native acceptance is tracked separately.",
+      "files": {
+        "apps/host-agent/src/runtime-server.ts": "ad5f9c4d6b5625a081375aad4789cf92b3e9c71ebc2ab54e790147a191bfbf40",
+        "packages/codex-adapter/src/desktop-ipc.ts": "6083f6cd8e5a7eab538fc3304e08a834e298eb8c6b6af276b63adbc169e178a3",
+        "packages/codex-adapter/src/runtime-session.ts": "b885b026eed5a591ca13f5e7629f76c029488b7765361753992b40c49c7adcb2",
+        "scripts/desktop-metadata-recovery.test.mjs": "46a29b9e7bf239a416db19a1729c566227f3107448ed4366627532e82c0773c8",
+        "scripts/runtime-reconnect-diagnostics.test.mjs": "d58b1a2105cd2972ba4ba70edb2b6892d9b0df558e484b79215491e9cecf6e4d"
+      }
+    },
+    {
+      "id": "desktop-shared-listener-timeout-20261130",
+      "baseCommit": "9a83298a676fac7a96a295887637f72f501cd397",
+      "features": ["F05"],
+      "summary": "Keep a verified macOS shared desktop connection when its listener probe reaches the deadline. Preserve the existing snapshot and retry validation on the next read. Fresh verification remains required before dispatch. Startup, definitive owner changes, and actual disconnect behavior remain strict. The fixture exercises transport retention and the command boundary. Live Host and native client results are recorded separately.",
+      "files": {
+        "packages/codex-adapter/src/desktop-shared-control.ts": "dac06cb69038fbebb46c967f2dabe28ba7f62c60b7d859ac8ad849eca9bad825",
+        "scripts/desktop-shared-control.test.mjs": "632109e60aae39121d1bf8c6d1d89ed744d01d723a710ad2c1e2a557bc462628"
+      }
     }
   ]
 }

@@ -26,7 +26,7 @@ TAILSCALE_BE_CLI=1 /Applications/Tailscale.app/Contents/MacOS/Tailscale serve st
 
 ## Serve HTTPS
 
-先检查当前 Serve/Funnel 路由。默认 HTTPS 443 空闲时代理本机 Host：
+先检查当前 Serve/Funnel 路由、`tailscale status --json` 中的实际 DNS 名称和证书域。自管控制面没有提供证书域时采用固定证书的 Tailscale 私网直连，记录实际 VPN 地址、端口和原 Host 身份。旧 MagicDNS 名称、私有 DNS 可解析和 VPN 在线都不足以证明支持 Serve HTTPS。有证书域且默认 HTTPS 443 空闲时可代理本机 Host：
 
 ```bash
 TAILSCALE_BE_CLI=1 /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8794

@@ -5,6 +5,10 @@ import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { get as httpsGet } from 'node:https';
+import { X509Certificate } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { createGunzip } from 'node:zlib';
 
 class ProbeError extends Error {
   constructor(code) {
@@ -55,8 +59,40 @@ async function privateFile(path) {
   return readFile(path, 'utf8');
 }
 
+async function directTransport(stateDirectory, certificate) {
+  const pem = await readFile(certificate ?? join(stateDirectory, 'direct-discovery', 'cert.pem'));
+  const pinned = new X509Certificate(pem).fingerprint256;
+  const transport = (url, options) =>
+    new Promise((resolve, reject) => {
+      httpsGet(
+        url,
+        {
+          ca: pem,
+          allowPartialTrustChain: true,
+          checkServerIdentity(_hostname, peer) {
+            if (peer.fingerprint256 !== pinned) return new ProbeError('WRONG_CERTIFICATE');
+          },
+          signal: options.signal,
+          headers: { ...options.headers, 'Accept-Encoding': 'gzip' },
+        },
+        (response) => {
+          const gzip = response.headers['content-encoding'] === 'gzip';
+          const body = gzip ? response.pipe(createGunzip()) : response;
+          if (gzip) response.on('error', (error) => body.destroy(error));
+          resolve(
+            new Response(Readable.toWeb(body), {
+              status: response.statusCode,
+              headers: response.headers,
+            }),
+          );
+        },
+      ).once('error', reject);
+    });
+  return { transport, fingerprint: pinned.replaceAll(':', '').toLowerCase() };
+}
+
 /** Read only our HTTP contracts. Never reads or modifies Codex history or wire state. */
-export async function probeHost({ endpoint, stateDirectory }) {
+export async function probeHost({ endpoint, stateDirectory, direct = false, certificate }) {
   let base;
   try {
     base = new URL(endpoint);
@@ -77,13 +113,33 @@ export async function probeHost({ endpoint, stateDirectory }) {
   requireValue(token.length >= 32 && !/\s/.test(token), 'INVALID_TOKEN_FILE');
   const state = JSON.parse(await privateFile(join(stateDirectory, 'runtime.json')));
   requireValue(object(state) && uuid(state.hostId), 'INVALID_LOCAL_HOST_ID');
+  requireValue(!direct || base.protocol === 'https:', 'DIRECT_HTTPS_REQUIRED');
+  requireValue(!certificate || direct, 'CERTIFICATE_REQUIRES_DIRECT');
+  const pinned = direct ? await directTransport(stateDirectory, certificate) : undefined;
+  const transport = pinned?.transport ?? fetch;
   const request = (path, authenticated) =>
-    fetch(new URL(path, base), {
+    transport(new URL(path, base), {
       method: 'GET',
       redirect: 'error',
       headers: authenticated ? { Authorization: 'Bearer ' + token } : {},
       signal: AbortSignal.timeout(15_000),
     });
+  let descriptor;
+  if (pinned) {
+    const description = await request('/host', false);
+    requireValue(description.status === 200, 'DIRECT_DESCRIPTION_UNAVAILABLE');
+    descriptor = await description.json();
+    requireValue(
+      descriptor.version === 1 &&
+        descriptor.agentId === 'codex' &&
+        descriptor.target?.agentId === 'codex' &&
+        descriptor.target.hostId === state.hostId &&
+        descriptor.target.workspaceId === state.hostId &&
+        descriptor.target.runtimeId === 'desktop-runtime' &&
+        descriptor.fingerprint?.toLowerCase() === pinned.fingerprint,
+      'WRONG_DIRECT_TARGET',
+    );
+  }
   const unauthenticated = await request('/healthz', false);
   await unauthenticated.body?.cancel();
   requireValue(unauthenticated.status === 401, 'AUTHENTICATION_NOT_ENFORCED');
@@ -101,6 +157,14 @@ export async function probeHost({ endpoint, stateDirectory }) {
   requireValue(workspaceResponse.status === 200, 'WORKSPACE_FAILED');
   const workspace = await workspaceResponse.json();
   requireValue(object(workspace) && workspace.hostId === state.hostId, 'WRONG_HOST');
+  if (descriptor)
+    requireValue(
+      workspace.readTarget?.agentId === descriptor.target.agentId &&
+        workspace.readTarget.hostId === descriptor.target.hostId &&
+        workspace.readTarget.workspaceId === descriptor.target.workspaceId &&
+        workspace.readTarget.runtimeId === descriptor.target.runtimeId,
+      'WRONG_WORKSPACE_TARGET',
+    );
   requireValue(workspace.connectionMode === 'desktop-runtime', 'ORIGINAL_DESKTOP_REQUIRED');
   requireValue(
     Array.isArray(workspace.projects) &&
@@ -116,6 +180,8 @@ export async function probeHost({ endpoint, stateDirectory }) {
     hostId: workspace.hostId,
     connectionMode: workspace.connectionMode,
     https: base.protocol === 'https:',
+    trust: pinned ? 'direct-certificate' : base.protocol === 'https:' ? 'system' : 'loopback',
+    workspaceContentEncoding: workspaceResponse.headers.get('content-encoding') ?? 'identity',
     authenticationEnforced: true,
     hostIdentityMatched: true,
     indexedProjects: workspace.projects.length,
@@ -135,6 +201,8 @@ async function main() {
   const { values } = parseArgs({
     options: {
       endpoint: { type: 'string', default: 'http://127.0.0.1:8794' },
+      direct: { type: 'boolean' },
+      certificate: { type: 'string' },
       'state-dir': { type: 'string' },
       report: { type: 'string' },
       help: { type: 'boolean' },
@@ -142,7 +210,7 @@ async function main() {
   });
   if (values.help) {
     console.log(
-      'Usage: node probe-host.mjs --state-dir /path/to/private/state [--endpoint https://host] [--report /path/to/new/private-report.json]',
+      'Usage: node probe-host.mjs --state-dir /path/to/private/state [--endpoint https://host] [--direct [--certificate /path/to/cert.pem]] [--report /path/to/new/private-report.json]',
     );
     return;
   }
@@ -150,6 +218,8 @@ async function main() {
   const report = await probeHost({
     endpoint: values.endpoint,
     stateDirectory: resolve(values['state-dir']),
+    direct: values.direct,
+    certificate: values.certificate,
   });
   const output = JSON.stringify(report, null, 2);
   // A new private file only; never overwrite a state file, token or verification record.

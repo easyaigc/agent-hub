@@ -98,7 +98,7 @@ node skills/codex-host-connect/scripts/probe-host.mjs \
 
 脚本会先检查无令牌的请求被拒绝，再用文件中的令牌读取 health/workspace；要求返回的是本机已保存的 Host ID 和 `desktop-runtime`。只说明接入/身份正常，不证明具体聊天有原 owner。
 
-原回环 Host 及已有 Tailscale Serve 继续保留；Tailscale 可选，没有安装时局域网独立工作。默认双通道按 [网络配置](network.md) 将实际 Serve 根地址持久保存到 `HOST_AGENT_HTTPS_ENDPOINTS`，供新版手机学习远程备用入口。`desktop-runtime` 默认另开私网 HTTPS 直连入口（8796，IPv4/IPv6 双栈），发布 `_codex-host._tcp`，每 15 秒刷新系统私网和 Tailscale 本机地址。Mac 使用系统 OpenSSL 生成并持久保存直连证书；Windows 默认寻找 Git for Windows 的 OpenSSL，也可通过 `HOST_AGENT_OPENSSL` 指定，或同时提供 `HOST_AGENT_DISCOVERY_TLS_CERT` / `HOST_AGENT_DISCOVERY_TLS_KEY`。缺少证书工具或端口冲突时保留原入口并明确报告自动发现不可用，不能冒充配置成功。
+原回环 Host 及已有 Tailscale Serve 继续保留，局域网独立工作。默认双通道按 [网络配置](network.md) 验证实际 LAN 和 VPN 入口。只有可鉴权的实际 Serve 根地址登记到 `HOST_AGENT_HTTPS_ENDPOINTS`，固定证书的 VPN 直连地址经私网描述发布。`desktop-runtime` 默认另开私网 HTTPS 直连入口（8796，IPv4/IPv6 双栈），发布 `_codex-host._tcp`，每 15 秒刷新系统私网和 Tailscale 本机地址。Mac 使用系统 OpenSSL 生成并持久保存直连证书；Windows 默认寻找 Git for Windows 的 OpenSSL，也可通过 `HOST_AGENT_OPENSSL` 指定，或同时提供 `HOST_AGENT_DISCOVERY_TLS_CERT` / `HOST_AGENT_DISCOVERY_TLS_KEY`。缺少证书工具或端口冲突时保留原入口并明确报告自动发现不可用。
 
 默认首次接入在手机“添加客户端 → Codex → 自动发现”中点选电脑。新版 `host-key` 会要求输入这台电脑的 Host Key；正确授权后只保存独立设备凭据并自动重连。发现列表继续包含旧 `automatic`，客户端按描述兼容其原连接协议，不向旧入口发送另一台电脑的密钥，不把新版授权失败降级为免密申请。授权卡片可以取消，电脑列表和连接方式仍可切换；发现刷新和后台 401 不重复弹出阻塞提示，重新授权须由用户主动选择。
 

@@ -3342,8 +3342,34 @@ private var userRequestedWorkspaceGeneration: UUID?
 
   func addCodexQR(_ text: String, name: String) async throws {
     let directoryObservation = captureWorkspacePublications()
-    let (offer, incoming, rawSnapshot) = try await CodexDiscoveryAPI.connect(text, name: name)
-    try saveCodexConnection(offer, incoming: incoming, rawSnapshot: rawSnapshot, name: name, observed: directoryObservation)
+    let scannedOffer = try CodexHostDescriptor.parse(text)
+    var offer = scannedOffer
+    var mayUseScannedCredential = false
+    if let previous = saved.clients.first(where: { $0.id == offer.target.hostId }) {
+      if let target = previous.codexDirect?.target ?? saved.workspaces[previous.id]?.readTarget,
+        target != offer.target { throw HostServiceError.wrongHost }
+      let token = try CredentialVault.existingToken(previous.id) ?? ""
+      if let direct = previous.codexDirect {
+        guard direct.fingerprint == offer.fingerprint.lowercased() else { throw HostServiceError.wrongHost }
+        if !token.isEmpty, offer.token != token {
+          offer.token = token
+          mayUseScannedCredential = true
+        }
+      } else {
+        // A legacy Serve record has no direct certificate pin. A QR must
+        // already carry its credential before it can update that record.
+        guard !token.isEmpty, offer.token == token else { throw HostServiceError.wrongHost }
+      }
+    }
+    let result: (CodexHostDescriptor, Client, WorkspaceSnapshot)
+    do {
+      result = try await CodexDiscoveryAPI.connect(offer, name: name)
+    } catch HostServiceError.rejected(401, _) where mayUseScannedCredential {
+      // This explicit scan already matched the saved certificate and machine.
+      result = try await CodexDiscoveryAPI.connect(scannedOffer, name: name)
+    }
+    let (verifiedOffer, incoming, rawSnapshot) = result
+    try saveCodexConnection(verifiedOffer, incoming: incoming, rawSnapshot: rawSnapshot, name: name, observed: directoryObservation)
   }
   func addCodexDiscovered(_ host: CodexHostDiscovery.Host, hostKey: String = "") async throws {
     let directoryObservation = captureWorkspacePublications()
@@ -3367,7 +3393,9 @@ private var userRequestedWorkspaceGeneration: UUID?
       direct.discoveryNetworks = direct.discoveryNetworks ?? old.codexDirect?.discoveryNetworks
       incoming.codexDirect = direct
     }
-    try CredentialVault.set(offer.token!, id: incoming.id)
+    if let token = offer.token, token != (try CredentialVault.existingToken(incoming.id)) {
+      try CredentialVault.set(token, id: incoming.id)
+    }
     var snapshot = rawSnapshot
     snapshot.capabilities = CodexAgentClient().normalizedCapabilities(snapshot.capabilities ?? [], connectionMode: snapshot.connectionMode)
     var client = incoming; client.online = true

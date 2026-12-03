@@ -40,6 +40,45 @@ function isLoopbackAddress(host: string): boolean {
   const family = isIP(host);
   return family !== 0 && loopbacks.check(host, family === 4 ? 'ipv4' : 'ipv6');
 }
+const linkLocalIPv4 = new BlockList();
+linkLocalIPv4.addSubnet('169.254.0.0', 16, 'ipv4');
+const endpointHost = (endpoint: string) => new URL(endpoint).hostname.replace(/^\[|\]$/g, '');
+const isLinkLocalIPv4 = (host: string) => isIP(host) === 4 && linkLocalIPv4.check(host, 'ipv4');
+const isLinkLocalIPv4Endpoint = (endpoint: string) => isLinkLocalIPv4(endpointHost(endpoint));
+const interfaceHost = (address: string) => address.toLowerCase().split('%')[0]!;
+
+/** Publish only addresses covered by the actual LAN listener, not every interface in the DNS library. */
+export function directBonjourAddresses(
+  endpoints: readonly DirectEndpoint[],
+  ipv6OnAllInterfaces = false,
+  interfaces = networkInterfaces(),
+): string[] {
+  const lan = new Set(
+    endpoints
+      .filter(({ networkKind }) => networkKind !== 'vpn')
+      .map(({ endpoint }) => endpointHost(endpoint))
+      .filter((host) => isLocalLanAddress(host) && !isLoopbackAddress(host)),
+  );
+  const hosts = new Set<string>();
+  for (const [name, entries] of Object.entries(interfaces)) {
+    // Apple peer-to-peer auxiliary interfaces are separate from the ordinary LAN.
+    if (/^(awdl|llw)\d+$/i.test(name)) continue;
+    const addresses = (entries ?? [])
+      .filter(({ internal, mac }) => !internal && mac !== '00:00:00:00:00:00')
+      .map(({ address }) => interfaceHost(address));
+    const directlyBound = addresses.filter((host) => lan.has(host));
+    if (!directlyBound.length) continue;
+    const preferred = directlyBound.filter((host) => !isLinkLocalIPv4(host));
+    // An APIPA-only interface may reach a different physical LAN.
+    for (const host of preferred.length ? preferred : directlyBound) hosts.add(host);
+    if (ipv6OnAllInterfaces) {
+      for (const host of addresses) {
+        if (/^fe[89ab]/i.test(host)) hosts.add(host);
+      }
+    }
+  }
+  return [...hosts];
+}
 
 export function isLocalLanAddress(address: string): boolean {
   // BlockList also classifies all equivalent IPv4-mapped IPv6 encodings.
@@ -265,7 +304,10 @@ export class DirectEndpointRegistry {
     return [...endpoints.values()]
       .sort(
         (a, b) =>
-          priority[a.networkKind] - priority[b.networkKind] || a.endpoint.localeCompare(b.endpoint),
+          priority[a.networkKind] - priority[b.networkKind] ||
+          Number(isLinkLocalIPv4Endpoint(a.endpoint)) -
+            Number(isLinkLocalIPv4Endpoint(b.endpoint)) ||
+          a.endpoint.localeCompare(b.endpoint),
       )
       .slice(0, 32);
   }

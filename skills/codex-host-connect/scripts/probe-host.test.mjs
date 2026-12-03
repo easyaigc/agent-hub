@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { createServer as createSecureServer } from 'node:https';
+import { X509Certificate } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { probeHost } from './probe-host.mjs';
@@ -114,6 +117,82 @@ test('does not follow an authenticated redirect or forward credentials', async (
   });
   await assert.rejects(probeHost(source));
   assert.equal(destination.requests.length, 0);
+});
+
+test('pinned direct probe verifies the public identity before using the key and reads a gzip workspace', async (t) => {
+  if (spawnSync('openssl', ['version'], { stdio: 'ignore' }).status !== 0) {
+    t.skip('OpenSSL required to create the isolated TLS identity');
+    return;
+  }
+  const { stateDirectory } = await fixture(t);
+  const key = join(stateDirectory, 'tls-key.pem');
+  const certificate = join(stateDirectory, 'tls-cert.pem');
+  const args = [
+    'req',
+    '-x509',
+    '-nodes',
+    '-newkey',
+    'rsa:2048',
+    '-subj',
+    '/CN=fixture.local',
+    '-days',
+    '1',
+  ];
+  const generate = (tlsKey, tlsCertificate) => {
+    assert.equal(
+      spawnSync('openssl', [...args, '-keyout', tlsKey, '-out', tlsCertificate], {
+        stdio: 'ignore',
+      }).status,
+      0,
+    );
+  };
+  generate(key, certificate);
+  const pem = await readFile(certificate);
+  const fingerprint = new X509Certificate(pem).fingerprint256.replaceAll(':', '').toLowerCase();
+  const target = { agentId: 'codex', hostId, workspaceId: hostId, runtimeId: 'desktop-runtime' };
+  let publicTarget = target;
+  const requests = [];
+  const server = createSecureServer(
+    { cert: pem, key: await readFile(key) },
+    (request, response) => {
+      requests.push(request.headers.authorization);
+      if (request.url === '/host') {
+        response.end(
+          JSON.stringify({ version: 1, agentId: 'codex', target: publicTarget, fingerprint }),
+        );
+      } else if (request.headers.authorization !== 'Bearer ' + token) {
+        response.writeHead(401).end('{}');
+      } else if (request.url === '/healthz') {
+        response.end(JSON.stringify(health));
+      } else {
+        response.writeHead(200, { 'Content-Encoding': 'gzip' });
+        response.end(gzipSync(JSON.stringify({ ...workspace, readTarget: target })));
+      }
+    },
+  );
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  t.after(() => new Promise((done) => server.close(done)));
+  const direct = {
+    stateDirectory,
+    direct: true,
+    certificate,
+    endpoint: `https://127.0.0.1:${server.address().port}`,
+  };
+  const unrelated = join(stateDirectory, 'unrelated.pem');
+  generate(join(stateDirectory, 'unrelated-key.pem'), unrelated);
+  await assert.rejects(probeHost({ ...direct, certificate: unrelated }));
+  assert.deepEqual(requests, [], 'the wrong certificate receives no HTTP request');
+  publicTarget = { ...target, hostId: '22222222-2222-4222-8222-222222222222' };
+  await assert.rejects(probeHost(direct), /WRONG_DIRECT_TARGET/);
+  assert.deepEqual(requests, [undefined], 'the public descriptor is checked before using the key');
+  publicTarget = { ...target, workspaceId: '22222222-2222-4222-8222-222222222222' };
+  await assert.rejects(probeHost(direct), /WRONG_DIRECT_TARGET/);
+  assert.deepEqual(requests, [undefined, undefined], 'a foreign workspace receives no key');
+  publicTarget = target;
+  const result = await probeHost(direct);
+  assert.equal(result.trust, 'direct-certificate');
+  assert.equal(result.workspaceContentEncoding, 'gzip');
+  assert.equal(result.indexedProjects, 1);
 });
 
 test('refuses a readable-by-others token before making any request', async (t) => {

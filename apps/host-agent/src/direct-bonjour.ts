@@ -11,11 +11,12 @@ export type DirectBonjourState = {
     | 'starting'
     | 'probing'
     | 'announced-local'
+    | 'waiting-addresses'
     | 'retry-wait'
     | 'closing'
     | 'closed'
     | 'stop-unconfirmed';
-  instanceName?: string;
+  instanceName?: string | undefined;
   checkedAt: number;
   retryAt?: number | undefined;
   lastFailureCode?: string;
@@ -23,7 +24,7 @@ export type DirectBonjourState = {
 };
 type PublisherWorker = Pick<Worker, 'on' | 'postMessage' | 'terminate' | 'unref'>;
 type PublicTarget = { name: string; hostId: string; port: number };
-type WorkerInput = PublicTarget & { instanceName: string; dnsHost: string };
+type WorkerInput = PublicTarget & { instanceName: string; dnsHost: string; addresses: string[] };
 
 const failureCodes = new Set([
   'EACCES',
@@ -75,6 +76,7 @@ export function directBonjourInstanceName(target: PublicTarget, nonce: string): 
 /** Owns only a DNS worker. A publication failure cannot retire HTTPS or the desktop runtime. */
 export class DirectBonjourPublisher {
   private worker: PublisherWorker | undefined;
+  private addresses: string[] = [];
   private retiring = false;
   private closed = false;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -107,6 +109,24 @@ export class DirectBonjourPublisher {
     return structuredClone(this.state);
   }
 
+  setAddresses(addresses: readonly string[]): void {
+    if (this.closed) return;
+    const next = [...new Set(addresses)].sort();
+    if (
+      next.length === this.addresses.length &&
+      next.every((address, i) => address === this.addresses[i])
+    )
+      return;
+    this.addresses = next;
+    if (this.worker) {
+      this.retire(this.worker);
+      return;
+    }
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.start();
+  }
+
   private update(change: Partial<DirectBonjourState>): void {
     this.state = { ...this.state, ...change, checkedAt: Date.now() };
     try {
@@ -118,11 +138,16 @@ export class DirectBonjourPublisher {
 
   start(): void {
     if (this.closed || this.worker || this.retryTimer) return;
+    const addresses = this.addresses;
+    if (!addresses.length) {
+      this.update({ phase: 'waiting-addresses', instanceName: undefined, retryAt: undefined });
+      return;
+    }
     const instanceName = directBonjourInstanceName(this.target, randomUUID().slice(0, 8));
     const host = /^[a-f0-9-]{36}$/i.test(this.target.hostId)
       ? this.target.hostId
       : createHash('sha256').update(this.target.hostId).digest('hex').slice(0, 32);
-    const input = { ...this.target, instanceName, dnsHost: `codex-${host}.local` };
+    const input = { ...this.target, instanceName, dnsHost: `codex-${host}.local`, addresses };
     this.retiring = false;
     this.update({
       generation: this.state.generation + 1,
@@ -173,6 +198,8 @@ export class DirectBonjourPublisher {
       if (this.closed) {
         this.update({ phase: 'closed', retryAt: undefined });
         for (const resolve of this.closeWaiters.splice(0)) resolve();
+      } else if (addresses !== this.addresses) {
+        this.start();
       } else {
         this.retry();
       }

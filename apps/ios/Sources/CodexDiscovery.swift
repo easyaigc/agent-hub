@@ -387,9 +387,9 @@ enum CodexDiscoveryAPI {
     host.token = token
     return (host, client, workspace)
   }
-  static func connect(_ text: String, name: String) async throws -> (CodexHostDescriptor, Client, WorkspaceSnapshot) {
-    let offer = try CodexHostDescriptor.parse(text)
+  static func connect(_ offer: CodexHostDescriptor, name: String) async throws -> (CodexHostDescriptor, Client, WorkspaceSnapshot) {
     var lastError: Error = HostServiceError.unavailable
+    var authorizationError: HostServiceError?
     for candidate in try offer.candidates() {
       do {
         let host = try await read(candidate.endpoint, fingerprint: offer.fingerprint, target: offer.target, token: offer.token!)
@@ -398,13 +398,22 @@ enum CodexDiscoveryAPI {
         let session = URLSession(configuration: .ephemeral, delegate: PairedHostTrust(endpoint: candidate.endpoint, fingerprint: offer.fingerprint), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: HostService.request(try HostService.baseURL(candidate.endpoint).appendingPathComponent("v1/workspace"), token: offer.token!))
+        if (response as? HTTPURLResponse)?.statusCode == 401 {
+          throw HostServiceError.rejected(401, L10n.tr("电脑拒绝了已有设备授权，请核对电脑端的授权状态。"))
+        }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw HostServiceError.unavailable }
         guard let wire = String(data: data, encoding: .utf8), CodexHttpContract.shared.validate(json: wire, definition: "workspace") == nil else { throw HostServiceError.invalidResponse }
         let workspace = try JSONDecoder().decode(WorkspaceSnapshot.self, from: data)
         guard workspace.hostId == host.target.hostId, workspace.readTarget == host.target, workspace.connectionMode == "desktop-runtime" else { throw HostServiceError.wrongHost }
         return (offer, client, workspace)
-      } catch { lastError = error }
+      } catch {
+        if case HostServiceError.rejected(401, _) = error, let failure = error as? HostServiceError {
+          authorizationError = failure
+        }
+        lastError = error
+      }
     }
+    if let authorizationError { throw authorizationError }
     throw lastError
   }
 }

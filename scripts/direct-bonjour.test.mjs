@@ -8,6 +8,7 @@ import {
   DirectBonjourPublisher,
   directBonjourInstanceName,
 } from '../apps/host-agent/dist/direct-bonjour.js';
+import { directBonjourAddresses } from '../apps/host-agent/dist/direct-endpoints.js';
 
 const target = {
   name: '测试电脑'.repeat(30),
@@ -66,7 +67,7 @@ test('inactive publication waits for worker exit, changes hint only, and fences 
       shutdownGraceMs: 1000,
     },
   );
-  publisher.start();
+  publisher.setAddresses(['192.168.8.10']);
   workers[0].emit('message', {
     instanceName: inputs[0].instanceName,
     phase: 'failed',
@@ -112,7 +113,7 @@ test('an unconfirmed worker termination never starts another publisher', async (
     retryDelayMs: 5,
     shutdownGraceMs: 5,
   });
-  publisher.start();
+  publisher.setAddresses(['192.168.8.10']);
   worker.emit('message', { instanceName: input.instanceName, phase: 'failed', code: 'EADDRINUSE' });
   await until(() => publisher.snapshot().phase === 'stop-unconfirmed');
   assert.equal(count, 1);
@@ -137,7 +138,7 @@ test('an actual DNS worker crash does not close the independently owned HTTP lis
     retryDelayMs: 1000,
   });
   try {
-    publisher.start();
+    publisher.setAddresses(['192.168.8.10']);
     await until(() => publisher.snapshot().phase === 'retry-wait');
     const response = await fetch(`http://127.0.0.1:${server.address().port}`);
     assert.equal(await response.text(), 'still available');
@@ -148,4 +149,65 @@ test('an actual DNS worker crash does not close the independently owned HTTP lis
     await publisher.close();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('DNS records exclude global IPv6, VPN and unrelated interfaces while keeping LAN and its scoped IPv6', () => {
+  const endpoint = (address, networkKind = 'lan') => ({
+    endpoint: `https://${address}:8796`,
+    networkKind,
+  });
+  const nic = (address) => ({ address, internal: false, mac: 'c4:d5:e6:f7:08:19' });
+  const lan = endpoint('192.168.8.10');
+  const sameInterfaceFallback = endpoint('169.254.1.20');
+  const separateLan = endpoint('169.254.3.20');
+  const auxiliary = endpoint('169.254.4.20', 'unknown');
+  assert.deepEqual(
+    directBonjourAddresses(
+      [
+        lan,
+        sameInterfaceFallback,
+        separateLan,
+        auxiliary,
+        endpoint('100.96.0.7', 'vpn'),
+        endpoint('[2001:db8::1]'),
+      ],
+      true,
+      {
+        en0: [nic('192.168.8.10'), nic('169.254.1.20'), nic('fe80::1'), nic('2001:db8::1')],
+        en1: [nic('169.254.3.20'), nic('fe80::3')],
+        awdl0: [nic('169.254.4.20'), nic('fe80::2')],
+        utun5: [nic('100.96.0.7'), nic('fe80::4')],
+      },
+    ),
+    ['192.168.8.10', 'fe80::1', '169.254.3.20', 'fe80::3'],
+  );
+  assert.deepEqual(
+    directBonjourAddresses([separateLan], false, { en1: [nic('169.254.3.20'), nic('fe80::3')] }),
+    ['169.254.3.20'],
+  );
+});
+
+test('an address renewal withdraws the old records before the same Host is announced again', async () => {
+  const inputs = [],
+    workers = [];
+  const publisher = new DirectBonjourPublisher(target, undefined, {
+    createWorker(input) {
+      inputs.push(input);
+      const worker = new ControlledWorker();
+      workers.push(worker);
+      return worker;
+    },
+  });
+  publisher.start();
+  assert.equal(publisher.snapshot().phase, 'waiting-addresses');
+  publisher.setAddresses(['192.168.8.10']);
+  publisher.setAddresses(['192.168.8.11']);
+  assert.deepEqual(workers[0].sent, [{ kind: 'close' }]);
+  assert.equal(inputs.length, 1);
+  workers[0].emit('exit', 0);
+  assert.deepEqual(inputs[1].addresses, ['192.168.8.11']);
+  assert.equal(inputs[1].hostId, inputs[0].hostId);
+  const closed = publisher.close();
+  workers[1].emit('exit', 0);
+  await closed;
 });

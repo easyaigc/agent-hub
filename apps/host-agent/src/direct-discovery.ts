@@ -12,6 +12,7 @@ import QRCode from 'qrcode';
 import type { VPNDiscoveryPeer, VPNDiscoverySnapshot } from '@codex-manage/protocol';
 import {
   DirectEndpointRegistry,
+  directBonjourAddresses,
   isLocalLanAddress,
   type DirectEndpoint,
 } from './direct-endpoints.js';
@@ -398,6 +399,7 @@ export async function startDirectDiscovery(options: {
         });
         if (closed) return;
         endpoints = next;
+        bonjour?.setAddresses(directBonjourAddresses(endpoints, bind === '::'));
         const offer = { ...descriptor(), token: options.token };
         const encode = () =>
           'codex-host://pair?descriptor=' +
@@ -453,6 +455,7 @@ export async function startDirectDiscovery(options: {
         { name: options.name, hostId: options.target().hostId, port: actual.port },
         saveBonjourState,
       );
+      bonjour.setAddresses(directBonjourAddresses(endpoints, bind === '::'));
       bonjour.start();
     }
     return {

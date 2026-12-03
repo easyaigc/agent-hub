@@ -26770,6 +26770,24 @@
         "packages/codex-adapter/src/desktop-shared-control.ts": "dac06cb69038fbebb46c967f2dabe28ba7f62c60b7d859ac8ad849eca9bad825",
         "scripts/desktop-shared-control.test.mjs": "632109e60aae39121d1bf8c6d1d89ed744d01d723a710ad2c1e2a557bc462628"
       }
+    },
+    {
+      "id": "codex-host-dual-network-recovery-20261203",
+      "baseCommit": "783e18e85bf9dcd9677ed83e9bd3362a460197a4",
+      "features": ["F03", "F12", "F57", "F63"],
+      "summary": "Publish LAN records from the bound Host listener and retain candidates for independent interfaces. Serve or pinned Tailscale paths keep the same target. iOS verifies saved trust before preserving a credential and supports explicit same-pin QR reauthorization after an authentication refusal. Return the complete read snapshot if optional gzip stalls, and compress gzip-only representations off the main thread.",
+      "files": {
+        "apps/host-agent/src/direct-bonjour-worker.ts": "067b25e6b495df602a07593b3c5088621133ae6fadb017c592045806fe918c86",
+        "apps/host-agent/src/direct-bonjour.ts": "234d108fcf51280ffc25d3b69035af349da943ab79120e8c8e77f1e49f09e6a0",
+        "apps/host-agent/src/direct-discovery.ts": "643fa31b69a4881238d451fe2e02c46a5463467e4e237b83bd5e07e22c00b98f",
+        "apps/host-agent/src/direct-endpoints.ts": "710c06dd17de7f81d977e7b4df71f8793c09a39b5aed72cff0ca9ca39cebbafd",
+        "apps/host-agent/src/read-json-gzip-worker.ts": "6c9dac8ed84a3979a554d3825ed6f1e27d4b639623e5bd7bdd8ceb8730a4a124",
+        "apps/host-agent/src/read-json.ts": "72bdda4fcaf65a371396624d2cb6fadff347ad2f809971d8f5a07d5171e5dd87",
+        "apps/ios/Sources/CodexDiscovery.swift": "cce00605b66997f78b4768338e2884dfad5af20018c04a5e9fb5350255ec41cb",
+        "apps/ios/Sources/SessionStore.swift": "205622247e45f0d98e00bfad9e15f1c2883e9c9ccbddae19acca2a58c06b4b79",
+        "scripts/direct-bonjour.test.mjs": "5eb226ca003479603fe6f40565f536d68e5a5fcbe8d839d3ddba546e9b41df31",
+        "scripts/read-json-smoke.mjs": "f741b1b62cf289efe7fb73b8abbc61940409dda84b1e93b56357544da9579a9c"
+      }
     }
   ]
 }

@@ -134,11 +134,16 @@ export async function verifyDesktopSharedService(
   const listenerDeadline = AbortSignal.timeout(2000);
   const [desktop, sockets] = await Promise.all([
     processIdentity(utility.parent),
-    execute('/usr/sbin/lsof', ['-nP', '-a', '-iTCP:' + url.port, '-sTCP:LISTEN', '-Fp'], {
-      encoding: 'utf8',
-      signal: listenerDeadline,
-      maxBuffer: 8192,
-    }).catch((error: NodeJS.ErrnoException) => {
+    // TCP ownership does not require stat/readlink on mounted file systems.
+    execute(
+      '/usr/sbin/lsof',
+      ['-b', '-w', '-nP', '-a', '-iTCP:' + url.port, '-sTCP:LISTEN', '-Fp'],
+      {
+        encoding: 'utf8',
+        signal: listenerDeadline,
+        maxBuffer: 8192,
+      },
+    ).catch((error: NodeJS.ErrnoException) => {
       if (listenerDeadline.aborted && error.code === 'ABORT_ERR') return undefined;
       throw error;
     }),
@@ -366,7 +371,12 @@ export class DesktopSharedControl {
     };
   }
   async refreshModelSettings(id: string): Promise<void> {
-    await this.follow(id);
+    try {
+      await this.follow(id);
+    } catch (error) {
+      // History and event reads can still use the last snapshot during a slow probe.
+      if (!this.ready || !isListenerTimeout(error)) throw error;
+    }
   }
   observation(_id: string): DesktopLiveObservation | undefined {
     return undefined;

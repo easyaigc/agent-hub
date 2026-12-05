@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -14,6 +15,7 @@ import {
   verifyDesktopSharedService,
 } from '../packages/codex-adapter/dist/desktop-shared-control.js';
 import { DesktopCommandNotSubmitted } from '../packages/codex-adapter/dist/desktop-ipc.js';
+import { CodexRuntime } from '../packages/codex-adapter/dist/runtime.js';
 
 const threadId = randomUUID();
 const turnId = randomUUID();
@@ -213,6 +215,8 @@ test('a listener timeout keeps the verified connection and pauses work until ver
   const previousCalls = f.calls.length;
   f.transport.refreshSnapshot(threadId);
   await assert.rejects(f.transport.follow(threadId, 1500, true), (error) => error === timeout);
+  // History and event reads refresh model settings opportunistically.
+  await f.transport.refreshModelSettings(threadId);
   assert.equal(f.calls.length, previousCalls);
   assert.equal(f.transport.state(threadId).id, state.id);
   assert.equal(f.transport.hasOwner(threadId), true);
@@ -228,10 +232,40 @@ test('a listener timeout keeps the verified connection and pauses work until ver
 
   f.setIdentity('replacement');
   t.mock.timers.tick(1100);
-  await assert.rejects(f.transport.follow(threadId, 1500, true), /owner changed/);
+  await assert.rejects(f.transport.refreshModelSettings(threadId), /owner changed/);
   assert.equal(f.transport.ready, false);
   assert.equal(disconnects, 1);
   assert.equal(f.closes(), 1);
+});
+
+test('a non-text shared WebSocket frame disconnects the adapter without crashing Node', async (t) => {
+  const { WebSocketServer } = createRequire(
+    new URL('../apps/host-agent/package.json', import.meta.url),
+  )('ws');
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(() => {
+    for (const socket of server.clients) socket.terminate();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  server.on('connection', (socket) => {
+    socket.on('message', (data) => {
+      const request = JSON.parse(data);
+      if (request.method === 'initialize')
+        socket.send(JSON.stringify({ id: request.id, result: { userAgent: 'fixture' } }));
+    });
+  });
+  await once(server, 'listening');
+  const runtime = new CodexRuntime({
+    mode: 'shared-runtime',
+    sharedWebsocketUrl: 'ws://127.0.0.1:' + server.address().port,
+  });
+  t.after(() => runtime.close());
+  await runtime.connect();
+  const socket = [...server.clients][0];
+  const closed = once(socket, 'close');
+  socket.send(Buffer.from([0]));
+  await closed;
+  assert.equal(runtime.ready, false);
 });
 
 test('a listener timeout cannot establish an unverified connection', async (t) => {

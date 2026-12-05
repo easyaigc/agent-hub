@@ -125,7 +125,8 @@ export class CodexRuntime {
       if (generation !== this.generation) return;
       if (typeof event.data !== 'string' || Buffer.byteLength(event.data) > 32 * 1024 * 1024) {
         this.fail();
-        websocket.close(1009);
+        // The WebSocket client API rejects protocol-reserved close codes.
+        websocket.close();
         return;
       }
       this.receive(event.data);

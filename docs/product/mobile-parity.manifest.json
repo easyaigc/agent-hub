@@ -26788,6 +26788,17 @@
         "scripts/direct-bonjour.test.mjs": "5eb226ca003479603fe6f40565f536d68e5a5fcbe8d839d3ddba546e9b41df31",
         "scripts/read-json-smoke.mjs": "f741b1b62cf289efe7fb73b8abbc61940409dda84b1e93b56357544da9579a9c"
       }
+    },
+    {
+      "id": "mac-host-shared-connection-resilience-20261205",
+      "baseCommit": "073e627e194f5ffe30a65303f3dfd34dd1f17b98",
+      "features": ["F05", "F18"],
+      "summary": "Keep the macOS shared service listener probe independent of filesystem lookups. An already verified connection can serve chat reads while refreshing model settings after a probe timeout. Writes still require fresh owner verification. Invalid shared WebSocket frames close the adapter connection without crashing the Host.",
+      "files": {
+        "packages/codex-adapter/src/desktop-shared-control.ts": "ad94481f73ea52e7b40b1c86708ab3be0e395c4deb1116927d27b2762346d037",
+        "packages/codex-adapter/src/runtime.ts": "9bc5287f7dbb68ee19137595d6ff6823be7687ec28b6a8bcb030efff41c3d14a",
+        "scripts/desktop-shared-control.test.mjs": "ead0b1f9c51c98662b18d9f07862cf817066bc8b04f7099be3248536ac8ac138"
+      }
     }
   ]
 }

@@ -19,10 +19,12 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   assertPrivateFile,
+  discoverWindowsDesktopCli,
   windowsPowerShellEnvironment,
   type WindowsDesktopIdentity,
 } from './desktop-platform.js';
 import { withWindowsProcessCreation } from './windows-process.js';
+import { resolveWindowsSharedToolExecutables } from './windows-shared-tools.js';
 
 const execute = promisify(execFile);
 
@@ -77,6 +79,7 @@ export interface InstalledWindowsCodexPackage {
   asarSha256: string;
   nodeReplExecutable?: string;
   mcpNodeExecutable?: string;
+  toolDiscoveryFailure?: 'WINDOWS_SHARED_TOOLS_UNAVAILABLE';
 }
 
 export function defaultWindowsSharedServiceDirectory(): string {
@@ -282,10 +285,14 @@ export function discoverInstalledWindowsCodex(
     }
   }
   const desktopExecutable = resolve(join(selectedDir, 'app', 'ChatGPT.exe'));
-  const cliExecutable = resolve(join(selectedDir, 'app', 'resources', 'codex.exe'));
+  const bundledCli = resolve(join(selectedDir, 'app', 'resources', 'codex.exe'));
   const archivePath = resolve(join(selectedDir, 'app', 'resources', 'app.asar'));
-  if (!existsSync(desktopExecutable) || !existsSync(cliExecutable) || !existsSync(archivePath))
+  if (!existsSync(desktopExecutable) || !existsSync(bundledCli) || !existsSync(archivePath))
     throw new Error('Installed OpenAI.Codex Windows package incomplete');
+  // WindowsApps payloads may be readable but not spawnable. Reuse the existing
+  // bounded resolver: a staged CLI is eligible only if it matches this package.
+  // The service owner record and its verifier must use this actual launch path.
+  const cliExecutable = discoverWindowsDesktopCli({ executable: desktopExecutable });
   const nodeReplCandidate = resolve(
     join(selectedDir, 'app', 'resources', 'cua_node', 'bin', 'node_repl.exe'),
   );
@@ -293,6 +300,20 @@ export function discoverInstalledWindowsCodex(
     join(selectedDir, 'app', 'resources', 'cua_node', 'bin', 'node.exe'),
   );
   const archive = inspectWindowsSharedArchive(archivePath);
+  let tools: Pick<
+    InstalledWindowsCodexPackage,
+    'nodeReplExecutable' | 'mcpNodeExecutable' | 'toolDiscoveryFailure'
+  >;
+  try {
+    tools = resolveWindowsSharedToolExecutables({
+      ...(existsSync(nodeReplCandidate) ? { nodeReplExecutable: nodeReplCandidate } : {}),
+      ...(existsSync(mcpNodeCandidate) ? { mcpNodeExecutable: mcpNodeCandidate } : {}),
+    });
+  } catch {
+    // Tool runtime discovery must not disable unrelated chat capabilities.
+    // Do not fall back to an unverified helper, or expose arbitrary error data.
+    tools = { toolDiscoveryFailure: 'WINDOWS_SHARED_TOOLS_UNAVAILABLE' };
+  }
   return {
     desktopExecutable,
     desktopSha256: hashFileSha256(desktopExecutable),
@@ -301,8 +322,7 @@ export function discoverInstalledWindowsCodex(
     archivePath,
     desktopVersion: archive.version,
     asarSha256: archive.asarSha256,
-    ...(existsSync(nodeReplCandidate) ? { nodeReplExecutable: nodeReplCandidate } : {}),
-    ...(existsSync(mcpNodeCandidate) ? { mcpNodeExecutable: mcpNodeCandidate } : {}),
+    ...tools,
   };
 }
 

@@ -26799,6 +26799,34 @@
         "packages/codex-adapter/src/runtime.ts": "9bc5287f7dbb68ee19137595d6ff6823be7687ec28b6a8bcb030efff41c3d14a",
         "scripts/desktop-shared-control.test.mjs": "ead0b1f9c51c98662b18d9f07862cf817066bc8b04f7099be3248536ac8ac138"
       }
+    },
+    {
+      "id": "windows-shared-upgrade-compatibility-20261206",
+      "baseCommit": "f91632a414b6c05bc4ccefce93eb82d8c0f9c896",
+      "features": ["F05"],
+      "summary": "Exact-payload Windows CLI and tool discovery; recoverable owned-environment migration; fresh tool startup context. Release only the Host idle shared-thread subscription so the desktop can renew its per-thread MCP authority after reconnect; preserve active turns, approvals, operation IDs, old-engine support and current production. Protocol/native-service evidence remains distinct from real desktop/browser/mobile upgrade acceptance.",
+      "files": {
+        "scripts/runtime-smoke.mjs": "92c8bb2404d9e17d7f950d28d090102582cee1e61c9ed40b0b232f8329565002",
+        "packages/codex-adapter/src/desktop-thread-preparer.ts": "ae9909720ecdfbf04313a1cfadb47804d6848cf80b6ca8f09d51e4d6081799e1",
+        "scripts/desktop-metadata-executable.test.mjs": "3a8ca5829867065186d522d35aa697953ce6e92e8a770ba58cd5e3f05fbf0ecd",
+        "scripts/desktop-metadata-recovery.test.mjs": "64d676a1d8e44e86c3299ea2a76f38a6c49e948aeabfdab26ed579c486b8311d",
+        "scripts/desktop-prepared-bridge-smoke.mjs": "733771bac71ce14b4e8ededc9fccab34f7ed6ba8f572c0bef984bf96ff999133",
+        "packages/codex-adapter/src/desktop-platform.ts": "a3472d213f0ee3aa181d78287f5859b6f4ff408f435cf27774128bf8957aeca2",
+        "packages/codex-adapter/src/windows-shared-service.ts": "347ae4a7e7fde08fc94e38aba6372f8d7656f140f82d75e4b7a263f1c19159bc",
+        "packages/codex-adapter/src/windows-shared-tools.ts": "a93f3a9eda4b55933fb5725d8c5220a93ae665c1daabdaf3a8346e2325b8f7d0",
+        "scripts/windows-shared-desktop-service.mjs": "f22906bf54191a12f000d7a72505a961383825d5a1a2cf2210c7527f750a6e42",
+        "scripts/windows-shared-desktop-environment.mjs": "891d9f4b91ebf475b53067ced44b5a1fe1733b1e157980d2856c999de9dfede1",
+        "scripts/windows-shared-desktop-migration.mjs": "cfdec11f83f48b7eaebed1310c7e3556ca909b37ee61b6712893931a94b95d3a",
+        "scripts/windows-shared-desktop-user-environment.ps1": "5e1e07be43083fca74ae7cb08f8bd806eba9ab33131ce457fce3993d98ee15c3",
+        "scripts/windows-shared-cli-resolution.test.mjs": "7af0f152681d0fb6bd213a95c50bc90fafc8d2f046c269c7b917842260b7598a",
+        "scripts/windows-shared-desktop-migration.test.mjs": "2283e70c553e8aebe2fec884605a43fa0a9a1a11c1f4eecd4475451f77ef8615",
+        "scripts/windows-shared-environment-install.test.mjs": "1271e60820b76e1c16aa02dd47c78e97b7d76ea47d61a9734cf96d155aeb6d47",
+        "scripts/windows-shared-tools.test.mjs": "638a9c67c3e43e34712aaf88da91b15d26f01a056c40c6e95e8ddff333c1d217",
+        "packages/codex-adapter/src/desktop-shared-control.ts": "8c3c0589f50ccdc230daccfec89f7d341fd417a4deb43a97338c03e1d6238caf",
+        "scripts/desktop-shared-attachment-lifecycle.test.mjs": "b5604476147b0b98866e7866962bc8272e1f32056014d13f3a8050249fdc21f6",
+        "scripts/windows-shared-tool-lifecycle.test.mjs": "4e6eaca89a0922dd1f337e1d40cc28c9116e7e028a091e31d3dc07d0ce35bc5c",
+        "scripts/windows-control-smoke.mjs": "a23ed8535175f87832a43ff8bebde53810f44d23fcca60b5c04dbf73e119b173"
+      }
     }
   ]
 }

@@ -988,7 +988,7 @@ const windowsInstallationFailure = (code: string) =>
 
 /** Bounded discovery, never PATH search, shell execution, or desktop restart. */
 export function discoverWindowsDesktopCli(
-  identity: WindowsDesktopIdentity,
+  identity: Pick<WindowsDesktopIdentity, 'executable'>,
   configured?: string,
   localData = process.env.LOCALAPPDATA,
 ) {

@@ -239,6 +239,10 @@ export class DesktopSharedControl {
     { resolve: () => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
   >();
   private attached = new Set<string>();
+  private uncertainAttachments = new Set<string>();
+  private commands = new Map<string, number>();
+  private releasing = new Map<string, Promise<void>>();
+  private releaseUnsupported = false;
   private timer: NodeJS.Timeout | undefined;
   constructor(
     url: string,
@@ -286,6 +290,26 @@ export class DesktopSharedControl {
       }
       if (method === 'thread/settings/updated' && id)
         this.settings.set(id, object(params.threadSettings));
+      if (method === 'thread/closed' && id) {
+        this.attached.delete(id);
+        this.uncertainAttachments.delete(id);
+        this.states.delete(id);
+        this.checked.delete(id);
+        this.loadedSnapshot = undefined;
+        this.onUnavailable(id);
+        return;
+      }
+      if (
+        id &&
+        this.attached.has(id) &&
+        ['turn/completed', 'thread/status/changed'].includes(method)
+      ) {
+        // Long-running tasks may outlive the visible-phone polling window.
+        // Reconcile their authoritative idle state before releasing our lease.
+        this.checked.delete(id);
+        void this.readOnce(id).catch((error) => this.readFailed(id, error));
+        return;
+      }
       if (
         id &&
         Date.now() - (this.observed.get(id) ?? 0) < 30_000 &&
@@ -296,7 +320,11 @@ export class DesktopSharedControl {
     this.client.onRequest = (id, method, params) => {
       const threadId = string(params.threadId);
       // No request from another service/thread can become an approval here.
-      if (!this.hasOwner(threadId) || !this.attached.has(threadId)) return;
+      // A command invalidates its cached snapshot before the next read. Requests
+      // from this verified socket must not be dropped in that refresh window or
+      // after a long-running turn outlives the visible-phone polling window.
+      // Responding still performs fresh service and exact-request verification.
+      if (!this.ready || !this.attached.has(threadId)) return;
       this.requests.set(id, { id, method, params, completed: false });
       this.publishRequests(threadId);
     };
@@ -565,7 +593,62 @@ export class DesktopSharedControl {
     this.states.set(id, state);
     this.checked.set(id, Date.now());
     this.onSnapshot(id, state);
+    void this.releaseIdleAttachment(id).catch(() => {
+      diagnosticEvent({
+        scope: 'desktop-shared-owner',
+        stage: 'idle-attachment-release-failed',
+        code: 'SHARED_ATTACHMENT_RELEASE_FAILED',
+        ready: this.ready,
+        bridge: true,
+      });
+    });
     return state;
+  }
+  private async releaseIdleAttachment(id: string): Promise<void> {
+    if (this.releaseUnsupported || this.releasing.has(id)) return;
+    const generation = this.generation;
+    const idle = () =>
+      generation === this.generation &&
+      this.hasOwner(id) &&
+      this.attached.has(id) &&
+      !this.commands.has(id) &&
+      object(this.state(id)?.threadRuntimeStatus).type === 'idle' &&
+      !list(this.state(id)?.turns).some((turn) => object(turn).status === 'inProgress') &&
+      this.threadRequests(id).length === 0;
+    if (!idle()) return;
+    const work = (async () => {
+      await this.verify(true);
+      if (!idle()) return;
+      try {
+        // This releases this transport's subscription only. Never stop a thread,
+        // replace its MCP configuration, or release an executing/pending command.
+        // A permanent idle subscription would pin the desktop's old tool pipes
+        // across its own unsubscribe/resume lifecycle after an app restart.
+        const result = await this.client.call('thread/unsubscribe', { threadId: id });
+        if (!['unsubscribed', 'notSubscribed', 'notLoaded'].includes(string(result.status)))
+          throw new Error('Unknown shared unsubscribe outcome');
+        if (generation === this.generation) {
+          this.attached.delete(id);
+          this.uncertainAttachments.delete(id);
+        }
+      } catch (error) {
+        if (error instanceof CodexRejection && error.code === -32601) {
+          // Older engines keep their existing behavior and other capabilities.
+          // Do not retry an unsupported optional lifecycle method every poll.
+          if (generation === this.generation) this.releaseUnsupported = true;
+        } else {
+          // The unsubscribe may have reached the engine before its reply was
+          // lost. Reattach before a later explicit command; idle reconciliation
+          // may safely retry only the same transport's idempotent unsubscribe.
+          if (generation === this.generation) this.uncertainAttachments.add(id);
+          throw error;
+        }
+      }
+    })().finally(() => {
+      if (this.releasing.get(id) === work) this.releasing.delete(id);
+    });
+    this.releasing.set(id, work);
+    await work;
   }
   private threadRequests(id: string) {
     return [...this.requests.values()].filter((r) => object(r.params).threadId === id);
@@ -583,6 +666,38 @@ export class DesktopSharedControl {
     params: WireObject,
     beforeExecutionWrite?: () => void,
   ): Promise<WireObject> {
+    const generation = this.generation;
+    this.commands.set(id, (this.commands.get(id) ?? 0) + 1);
+    try {
+      // Fence a release already on the wire before acquiring this thread again.
+      await this.releasing.get(id)?.catch(() => {});
+      if (generation !== this.generation || !this.ready)
+        throw new DesktopCommandNotSubmitted('Desktop connection changed before submission');
+      return await this.executeCommand(id, method, params, beforeExecutionWrite);
+    } finally {
+      if (generation === this.generation) {
+        const remaining = (this.commands.get(id) ?? 1) - 1;
+        if (remaining) this.commands.set(id, remaining);
+        else this.commands.delete(id);
+        if (this.ready && this.attached.has(id)) {
+          // Do not trust an idle snapshot taken before the command was sent.
+          const prior = this.pending.get(id);
+          void Promise.resolve(prior)
+            .catch(() => {})
+            .then(() => {
+              if (generation === this.generation && this.ready)
+                return this.readOnce(id).catch((error) => this.readFailed(id, error));
+            });
+        }
+      }
+    }
+  }
+  private async executeCommand(
+    id: string,
+    method: string,
+    params: WireObject,
+    beforeExecutionWrite?: () => void,
+  ): Promise<WireObject> {
     const state = await this.follow(id, 1500, true);
     if (!state || !this.hasOwner(id))
       throw new DesktopCommandNotSubmitted('原桌面尚未加载此对话', true);
@@ -594,7 +709,7 @@ export class DesktopSharedControl {
     if (!(await this.loaded(id, true)))
       throw new DesktopCommandNotSubmitted('原桌面尚未加载此对话', true);
     await this.verify(true);
-    if (!this.attached.has(id)) {
+    if (!this.attached.has(id) || this.uncertainAttachments.has(id)) {
       // Same already-loaded executor; no new service, no history replacement,
       // no settings/speed override and no model input during attachment.
       try {
@@ -606,6 +721,7 @@ export class DesktopSharedControl {
           throw new Error('Shared desktop attachment target mismatch');
         await this.verify(true);
         this.attached.add(id);
+        this.uncertainAttachments.delete(id);
       } catch (error) {
         // Brand-new zero-turn threads on current codex app-server are positively
         // loaded in memory (thread/loaded/list + thread/read) before Turn 1 writes
@@ -620,6 +736,7 @@ export class DesktopSharedControl {
         if (!zeroTurnNoRollout) throw error;
         await this.verify(true);
         this.attached.add(id);
+        this.uncertainAttachments.delete(id);
       }
     }
     let operation: string, request: WireObject;
@@ -736,6 +853,10 @@ export class DesktopSharedControl {
     this.checked.clear();
     this.requests.clear();
     this.attached.clear();
+    this.uncertainAttachments.clear();
+    this.commands.clear();
+    this.releasing.clear();
+    this.releaseUnsupported = false;
     for (const waiting of this.resolutions.values()) {
       clearTimeout(waiting.timer);
       waiting.reject(new Error('Desktop disconnected; approval outcome uncertain'));

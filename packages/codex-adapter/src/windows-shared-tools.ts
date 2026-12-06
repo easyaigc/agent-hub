@@ -96,14 +96,22 @@ export function windowsSharedDesktopToolLaunch(
 ): { args: string[]; environment: NodeJS.ProcessEnv } {
   if (!isAbsolute(codexHome)) throw new Error('Absolute Codex home required');
   const child = { ...environment };
-  for (const key of [
+  const desktopEnvironment = new Set([
     'CODEX_CLI_PATH',
     'CODEX_APP_SERVER_FORCE_CLI',
     'CODEX_APP_SERVER_WS_URL',
     'CODEX_APP_TOOLS_PIPE_PATH',
+    'CODEX_DESKTOP_MCP_BINDINGS',
+    'CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY',
+    'BROWSER_USE_ACCESS_PIPE_PATH',
+    'BROWSER_USE_ACCESS_EXECUTOR_ID',
+    'BROWSER_USE_ACCESS_VERIFYING_IDENTITY',
     'CODEX_MCP_NODE_PATH',
-  ])
-    delete child[key];
+  ]);
+  // Windows environment keys are case-insensitive. None of these values may
+  // bind a new executor to the previous desktop instance or its signing key.
+  for (const key of Object.keys(child))
+    if (desktopEnvironment.has(key.toUpperCase())) delete child[key];
   child.CODEX_HOME = codexHome;
   const args: string[] = [];
   if (tools.nodeReplExecutable) {

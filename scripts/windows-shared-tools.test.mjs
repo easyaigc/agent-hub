@@ -21,6 +21,14 @@ test('shared tool launch preserves local context without inheriting a stale desk
     CODEX_APP_SERVER_FORCE_CLI: '1',
     CODEX_APP_SERVER_WS_URL: 'ws://127.0.0.1:18794',
     CODEX_MCP_NODE_PATH: 'old-node',
+    CODEX_DESKTOP_MCP_BINDINGS: 'previous-native-bindings',
+    CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY: 'previous-workspace-key',
+    BROWSER_USE_ACCESS_PIPE_PATH: 'previous-browser-pipe',
+    BROWSER_USE_ACCESS_EXECUTOR_ID: 'previous-executor',
+    BROWSER_USE_ACCESS_VERIFYING_IDENTITY: 'previous-browser-key',
+    codex_app_tools_pipe_path: 'previous-lowercase-pipe',
+    Browser_Use_Access_Verifying_Identity: 'previous-mixed-case-key',
+    BROWSER_USE_SECURITY_MODE: 'preserve-policy',
     KEEP_LOCAL: 'preserve',
   };
   const launch = windowsSharedDesktopToolLaunch(tools, home, input);
@@ -28,6 +36,17 @@ test('shared tool launch preserves local context without inheriting a stale desk
   assert.equal(launch.environment.CODEX_CLI_PATH, undefined);
   assert.equal(launch.environment.CODEX_APP_SERVER_FORCE_CLI, undefined);
   assert.equal(launch.environment.CODEX_APP_SERVER_WS_URL, undefined);
+  for (const key of [
+    'CODEX_DESKTOP_MCP_BINDINGS',
+    'CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY',
+    'BROWSER_USE_ACCESS_PIPE_PATH',
+    'BROWSER_USE_ACCESS_EXECUTOR_ID',
+    'BROWSER_USE_ACCESS_VERIFYING_IDENTITY',
+    'codex_app_tools_pipe_path',
+    'Browser_Use_Access_Verifying_Identity',
+  ])
+    assert.equal(launch.environment[key], undefined);
+  assert.equal(launch.environment.BROWSER_USE_SECURITY_MODE, 'preserve-policy');
   assert.equal(launch.environment.KEEP_LOCAL, 'preserve');
   assert.equal(launch.environment.CODEX_MCP_NODE_PATH, tools.mcpNodeExecutable);
   assert.equal(launch.environment.CODEX_HOME, home);

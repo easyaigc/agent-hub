@@ -21,6 +21,7 @@ import {
   discoverInstalledWindowsCodex,
 } from '../packages/codex-adapter/dist/windows-shared-service.js';
 import { withWindowsProcessCreation } from '../packages/codex-adapter/dist/windows-process.js';
+import { windowsSharedDesktopToolLaunch } from '../packages/codex-adapter/dist/windows-shared-tools.js';
 import { applyProtectedHostEnvironment } from './windows-host-regular-layout.mjs';
 
 const execute = promisify(execFile);
@@ -391,15 +392,14 @@ export async function startWindowsSharedDesktopService({
   async function launchExecutor() {
     if (shuttingDown) return;
     installed = discoverInstalledWindowsCodex(packageRoot);
+    if (installed.toolDiscoveryFailure)
+      logEvent({ stage: 'desktop-tools-unavailable', reason: installed.toolDiscoveryFailure });
     // Rotate token on each executor boot for clean capability isolation.
     upstreamToken = randomBytes(32).toString('hex');
     writePrivateAtomic(tokenFile, upstreamToken + '\n');
 
-    const childEnv = { ...process.env };
-    delete childEnv.CODEX_APP_SERVER_WS_URL;
-    delete childEnv.CODEX_CLI_PATH;
-    delete childEnv.CODEX_APP_SERVER_FORCE_CLI;
-    childEnv.CODEX_HOME = effectiveCodexHome;
+    const tools = windowsSharedDesktopToolLaunch(installed, effectiveCodexHome, process.env);
+    const childEnv = tools.environment;
 
     // Never pass features.windows_sandbox_service=true for external non-MSIX codex.exe;
     // codex.exe uses standard CLI sandbox modes (elevated / unelevated) cleanly.
@@ -414,6 +414,7 @@ export async function startWindowsSharedDesktopService({
       '-c',
       'features.code_mode_host=true',
       '--analytics-default-enabled',
+      ...tools.args,
       ...extraCodexArgs,
     ];
 

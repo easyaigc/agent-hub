@@ -65,6 +65,7 @@
     "service:desktop": "node scripts/desktop-service.mjs",
     "service:windows": "node scripts/windows-desktop-service.mjs",
     "test:desktop:windows": "node scripts/windows-desktop-acceptance.mjs",
+    "check:windows-shared-desktop": "pnpm -r --filter @codex-manage/host-agent... build && node --test --test-concurrency=1 --test-timeout=90000 scripts/windows-shared-cli-resolution.test.mjs scripts/windows-shared-desktop-migration.test.mjs scripts/windows-shared-environment-install.test.mjs scripts/windows-shared-tools.test.mjs scripts/windows-shared-desktop.test.mjs",
     "test:desktop:controller:ios": "pnpm build && node scripts/desktop-controller-ios-acceptance.mjs",
     "check:agent-contract": "node scripts/check-agent-contract.mjs",
     "check:easywork-discovery": "node scripts/easywork-discovery-native-smoke.mjs",

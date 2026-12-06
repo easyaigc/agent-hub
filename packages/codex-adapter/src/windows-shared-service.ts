@@ -24,6 +24,7 @@ import {
   type WindowsDesktopIdentity,
 } from './desktop-platform.js';
 import { withWindowsProcessCreation } from './windows-process.js';
+import { resolveWindowsSharedToolExecutables } from './windows-shared-tools.js';
 
 const execute = promisify(execFile);
 
@@ -78,6 +79,7 @@ export interface InstalledWindowsCodexPackage {
   asarSha256: string;
   nodeReplExecutable?: string;
   mcpNodeExecutable?: string;
+  toolDiscoveryFailure?: 'WINDOWS_SHARED_TOOLS_UNAVAILABLE';
 }
 
 export function defaultWindowsSharedServiceDirectory(): string {
@@ -298,6 +300,20 @@ export function discoverInstalledWindowsCodex(
     join(selectedDir, 'app', 'resources', 'cua_node', 'bin', 'node.exe'),
   );
   const archive = inspectWindowsSharedArchive(archivePath);
+  let tools: Pick<
+    InstalledWindowsCodexPackage,
+    'nodeReplExecutable' | 'mcpNodeExecutable' | 'toolDiscoveryFailure'
+  >;
+  try {
+    tools = resolveWindowsSharedToolExecutables({
+      ...(existsSync(nodeReplCandidate) ? { nodeReplExecutable: nodeReplCandidate } : {}),
+      ...(existsSync(mcpNodeCandidate) ? { mcpNodeExecutable: mcpNodeCandidate } : {}),
+    });
+  } catch {
+    // Tool runtime discovery must not disable unrelated chat capabilities.
+    // Do not fall back to an unverified helper, or expose arbitrary error data.
+    tools = { toolDiscoveryFailure: 'WINDOWS_SHARED_TOOLS_UNAVAILABLE' };
+  }
   return {
     desktopExecutable,
     desktopSha256: hashFileSha256(desktopExecutable),
@@ -306,8 +322,7 @@ export function discoverInstalledWindowsCodex(
     archivePath,
     desktopVersion: archive.version,
     asarSha256: archive.asarSha256,
-    ...(existsSync(nodeReplCandidate) ? { nodeReplExecutable: nodeReplCandidate } : {}),
-    ...(existsSync(mcpNodeCandidate) ? { mcpNodeExecutable: mcpNodeCandidate } : {}),
+    ...tools,
   };
 }
 

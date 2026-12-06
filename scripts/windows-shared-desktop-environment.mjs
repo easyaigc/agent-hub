@@ -1,6 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,9 +27,16 @@ import {
   discoverInstalledWindowsCodex,
   verifyWindowsDesktopSharedService,
 } from '../packages/codex-adapter/dist/windows-shared-service.js';
+import {
+  SHARED_DESKTOP_ENV_KEY,
+  applySharedDesktopEnvironment,
+  planSharedDesktopEnvironment,
+  restoreSharedDesktopEnvironment,
+  validateSharedDesktopEnvironmentPlan,
+} from './windows-shared-desktop-migration.mjs';
 
 export const WINDOWS_SHARED_DESKTOP_TASK_NAME = 'CodexManage Shared Desktop Service';
-const ENV_KEY = 'CODEX_APP_SERVER_WS_URL';
+const ENV_KEY = SHARED_DESKTOP_ENV_KEY;
 
 const powerShellExe = () =>
   join(
@@ -73,31 +88,67 @@ function writePrivateAtomic(filePath, content) {
 }
 
 function getUserEnvironmentValue(name) {
-  return runPowerShell(
-    `[Environment]::GetEnvironmentVariable('${name.replaceAll("'", "''")}', 'User')`,
-  );
+  try {
+    return execFileSync(
+      powerShellExe(),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        fileURLToPath(new URL('./windows-shared-desktop-user-environment.ps1', import.meta.url)),
+        '-Action',
+        'Get',
+        '-Name',
+        name,
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 15_000,
+        windowsHide: true,
+        env: windowsPowerShellEnvironment(),
+        stdio: 'pipe',
+      },
+    );
+  } catch {
+    throw new Error('SHARED_USER_ENV_READ_FAILED');
+  }
 }
 
-function setUserEnvironmentValue(name, value) {
-  const safeName = name.replaceAll("'", "''");
-  const setCmd =
-    value === null
-      ? `[Environment]::SetEnvironmentVariable('${safeName}', $null, 'User')`
-      : `[Environment]::SetEnvironmentVariable('${safeName}', '${value.replaceAll("'", "''")}', 'User')`;
-  runPowerShell(`
-$ErrorActionPreference = 'Stop'
-${setCmd}
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class AgentHubEnvBroadcast {
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
-}
-'@
-$out = [UIntPtr]::Zero
-[void][AgentHubEnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$out)
-`);
+function setUserEnvironmentValue(name, value, stateDir) {
+  // Local paths can contain Unicode. Values stay in a private UTF-8 file, never
+  // interpolated into PowerShell source or exposed on a process command line.
+  const input = join(stateDir, 'environment-write-' + randomUUID() + '.json');
+  try {
+    writePrivateAtomic(input, JSON.stringify({ value }));
+    execFileSync(
+      powerShellExe(),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        fileURLToPath(new URL('./windows-shared-desktop-user-environment.ps1', import.meta.url)),
+        '-Name',
+        name,
+        '-ValueFile',
+        input,
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 15_000,
+        windowsHide: true,
+        env: windowsPowerShellEnvironment(),
+        stdio: 'pipe',
+      },
+    );
+  } catch {
+    throw new Error('SHARED_USER_ENV_WRITE_FAILED');
+  } finally {
+    if (existsSync(input)) unlinkSync(input);
+  }
 }
 
 function getTaskStatus(taskName = WINDOWS_SHARED_DESKTOP_TASK_NAME) {
@@ -131,6 +182,8 @@ $recoveryTrigger.Repetition.StopAtDurationEnd = $false
 $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1)) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
 $action = New-ScheduledTaskAction -Execute '${q(executePath)}' -Argument '${q(argumentsString)}' -WorkingDirectory '${q(workingDirectory)}'
 $existing = Get-ScheduledTask -TaskName '${q(taskName)}' -ErrorAction SilentlyContinue
+$previousXml = if ($null -ne $existing) { Export-ScheduledTask -TaskName '${q(taskName)}' } else { $null }
+try {
 if ($null -eq $existing) {
   $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
   $null = Register-ScheduledTask -TaskName '${q(taskName)}' -Action $action -Principal $principal -Trigger @($loginTrigger, $recoveryTrigger) -Settings $settings
@@ -138,6 +191,16 @@ if ($null -eq $existing) {
   $null = Set-ScheduledTask -TaskName '${q(taskName)}' -Action $action -Trigger @($loginTrigger, $recoveryTrigger) -Settings $settings
 }
 $null = Enable-ScheduledTask -TaskName '${q(taskName)}'
+} catch {
+  $originalFailure = $_
+  if ($null -ne $previousXml) {
+    $null = Register-ScheduledTask -TaskName '${q(taskName)}' -Xml $previousXml -Force
+  } else {
+    $task = Get-ScheduledTask -TaskName '${q(taskName)}' -ErrorAction SilentlyContinue
+    if ($null -ne $task) { Unregister-ScheduledTask -TaskName '${q(taskName)}' -Confirm:$false }
+  }
+  throw $originalFailure
+}
 `);
 }
 
@@ -150,6 +213,7 @@ if ($null -ne $task) {
   $null = Disable-ScheduledTask -TaskName '${safeName}'
   if ($task.State -eq 'Running') { Stop-ScheduledTask -TaskName '${safeName}' -ErrorAction SilentlyContinue }
 }
+exit 0
 `);
   if (existsSync(ownerFile)) {
     try {
@@ -174,11 +238,94 @@ if ($null -ne $task) {
 export async function windowsSharedDesktopEnvironment({
   state = defaultWindowsSharedServiceDirectory(),
   taskName = WINDOWS_SHARED_DESKTOP_TASK_NAME,
+  environment,
 } = {}) {
   const stateDir = resolve(state);
   const configFile = join(stateDir, 'config.json');
   const ownerFile = join(stateDir, 'service-owner.json');
   const tokenFile = join(stateDir, 'upstream-ws-token');
+  const migrationFile = join(stateDir, 'environment-migration.json');
+  const userEnvironment = environment ?? {
+    get: getUserEnvironmentValue,
+    set: (name, value) => setUserEnvironmentValue(name, value, stateDir),
+  };
+
+  function readPrivateText(path) {
+    assertPrivateFile(path);
+    if (statSync(path).size > 1024 * 1024) throw new Error('SHARED_ENV_FILE_TOO_LARGE');
+    const text = readFileSync(path, 'utf8');
+    if (Buffer.byteLength(text, 'utf8') > 1024 * 1024) throw new Error('SHARED_ENV_FILE_TOO_LARGE');
+    return text;
+  }
+
+  function readMigration() {
+    if (!existsSync(migrationFile)) return null;
+    const record = JSON.parse(readPrivateText(migrationFile));
+    if (
+      record.format !== 'agent-hub-windows-shared-environment-v1' ||
+      !['prepared', 'applied', 'disabled', 'failed'].includes(record.phase) ||
+      !(record.configurationBefore === null || typeof record.configurationBefore === 'string') ||
+      typeof record.installedConfiguration !== 'string'
+    )
+      throw new Error('SHARED_ENV_INVALID_JOURNAL');
+    validateSharedDesktopEnvironmentPlan(record.plan);
+    return record;
+  }
+
+  function saveMigration(record) {
+    writePrivateAtomic(migrationFile, JSON.stringify(record, null, 2) + '\n');
+  }
+
+  function restoreConfiguration(record) {
+    if (existsSync(configFile) && readPrivateText(configFile) === record.installedConfiguration) {
+      if (record.configurationBefore === null) unlinkSync(configFile);
+      else writePrivateAtomic(configFile, record.configurationBefore);
+      return true;
+    }
+    return false;
+  }
+
+  function prepareMigration(proxyUrl, installedConfiguration, forceUserEnv) {
+    if (userEnvironment.get('CODEX_APP_SERVER_FORCE_CLI') === '1')
+      throw new Error('SHARED_ENV_PRESERVE_FORCE_CLI');
+    const existing = readMigration();
+    if (existing && existing.phase !== 'disabled') {
+      if (existing.plan.installed[ENV_KEY] !== proxyUrl)
+        throw new Error('SHARED_ENV_DISABLE_BEFORE_CHANGING_ROUTE');
+      // Keep the original predecessor across repeated installs. Replacing this
+      // with the current proxy route would destroy the rollback information.
+      return { ...existing, installedConfiguration };
+    }
+    const current = Object.fromEntries(
+      [ENV_KEY, 'CODEX_CLI_PATH', 'CODEX_APP_SERVER_FORCE_CLI'].map((name) => [
+        name,
+        userEnvironment.get(name),
+      ]),
+    );
+    const expectedLauncher = join(stateDir, 'launcher.exe');
+    let legacy;
+    if (
+      current.CODEX_CLI_PATH &&
+      resolve(current.CODEX_CLI_PATH).toLowerCase() === expectedLauncher.toLowerCase()
+    ) {
+      const manifest = JSON.parse(readPrivateText(join(stateDir, 'installation.json')));
+      assertPrivateFile(expectedLauncher);
+      if (statSync(expectedLauncher).size > 16 * 1024 * 1024)
+        throw new Error('SHARED_ENV_LEGACY_LAUNCHER_TOO_LARGE');
+      legacy = {
+        manifest,
+        expectedLauncher,
+        launcherSha256: createHash('sha256').update(readFileSync(expectedLauncher)).digest('hex'),
+      };
+    }
+    return {
+      format: 'agent-hub-windows-shared-environment-v1',
+      phase: 'prepared',
+      plan: planSharedDesktopEnvironment({ proxyUrl, current, legacy, forceUserEnv }),
+      configurationBefore: existsSync(configFile) ? readPrivateText(configFile) : null,
+      installedConfiguration,
+    };
+  }
 
   function readConfig() {
     if (!existsSync(configFile)) return null;
@@ -223,27 +370,46 @@ export async function windowsSharedDesktopEnvironment({
         ownerFile,
         codexHome: resolve(codexHome),
       };
-      writePrivateAtomic(configFile, JSON.stringify(configRecord, null, 2) + '\n');
-
-      if (setUserEnv) {
-        const currentEnv = getUserEnvironmentValue(ENV_KEY);
-        if (currentEnv && currentEnv !== proxyUrl && !forceUserEnv)
-          throw new Error(
-            `Preserve existing ${ENV_KEY}=${currentEnv}; pass --force-user-env to overwrite`,
-          );
-        setUserEnvironmentValue(ENV_KEY, proxyUrl);
-      }
-
-      if (registerScheduledTask) {
-        const serviceArgs = `"${serviceScript}" "${configFile}"`;
-        const executePath = launcher ? resolve(launcher) : nodeExecutable;
-        const argumentsString = launcher ? `"${nodeExecutable}" ${serviceArgs}` : serviceArgs;
-        registerTask({
-          taskName,
-          executePath,
-          argumentsString,
-          workingDirectory: join(programDir, 'scripts'),
-        });
+      const installedConfiguration = JSON.stringify(configRecord, null, 2) + '\n';
+      const priorMigration = setUserEnv ? readMigration() : null;
+      const migration = setUserEnv
+        ? prepareMigration(proxyUrl, installedConfiguration, forceUserEnv)
+        : null;
+      const previousConfiguration = existsSync(configFile) ? readPrivateText(configFile) : null;
+      if (
+        !setUserEnv &&
+        previousConfiguration &&
+        JSON.parse(previousConfiguration).format === 'agent-hub-windows-shared-v1'
+      )
+        throw new Error('SHARED_ENV_LEGACY_REQUIRES_MIGRATION');
+      // Persist recovery information before either configuration or registry
+      // mutation. All validation above is read-only with respect to both.
+      if (migration) saveMigration({ ...migration, phase: 'prepared' });
+      let environmentUndo;
+      try {
+        writePrivateAtomic(configFile, installedConfiguration);
+        if (migration)
+          environmentUndo = applySharedDesktopEnvironment(migration.plan, userEnvironment);
+        if (migration) saveMigration({ ...migration, phase: 'applied' });
+        if (registerScheduledTask) {
+          const serviceArgs = `"${serviceScript}" "${configFile}"`;
+          const executePath = launcher ? resolve(launcher) : nodeExecutable;
+          const argumentsString = launcher ? `"${nodeExecutable}" ${serviceArgs}` : serviceArgs;
+          registerTask({
+            taskName,
+            executePath,
+            argumentsString,
+            workingDirectory: join(programDir, 'scripts'),
+          });
+        }
+      } catch (error) {
+        if (environmentUndo) restoreSharedDesktopEnvironment(environmentUndo, userEnvironment);
+        if (existsSync(configFile) && readPrivateText(configFile) === installedConfiguration) {
+          if (previousConfiguration === null) unlinkSync(configFile);
+          else writePrivateAtomic(configFile, previousConfiguration);
+        }
+        if (migration) saveMigration(priorMigration ?? { ...migration, phase: 'prepared' });
+        throw error;
       }
 
       return {
@@ -256,7 +422,10 @@ export async function windowsSharedDesktopEnvironment({
         desktopVersion: installed.desktopVersion,
         desktopExecutable: installed.desktopExecutable,
         cliExecutable: installed.cliExecutable,
-        userEnvConfigured: setUserEnv ? getUserEnvironmentValue(ENV_KEY) === proxyUrl : false,
+        userEnvConfigured: setUserEnv ? userEnvironment.get(ENV_KEY) === proxyUrl : false,
+        legacyCliMigrated: Boolean(
+          migration && Object.hasOwn(migration.plan.installed, 'CODEX_CLI_PATH'),
+        ),
         taskRegistered: registerScheduledTask ? getTaskStatus(taskName).installed : false,
         desktopProcessesStarted: 0,
       };
@@ -301,7 +470,7 @@ if ((Get-ScheduledTask -TaskName '${safeName}').State -ne 'Running') {
 
     async status() {
       const config = readConfig();
-      const userEnv = getUserEnvironmentValue(ENV_KEY);
+      const userEnv = userEnvironment.get(ENV_KEY);
       const task = getTaskStatus(taskName);
       let live = null;
       let liveError = null;
@@ -325,7 +494,11 @@ if ((Get-ScheduledTask -TaskName '${safeName}').State -ne 'Running') {
         configFile,
         config,
         userEnv: userEnv || null,
-        futureLaunchEnvironmentReady: Boolean(config && userEnv === config.proxyUrl),
+        futureLaunchEnvironmentReady: Boolean(
+          config &&
+          userEnv === config.proxyUrl &&
+          userEnvironment.get('CODEX_APP_SERVER_FORCE_CLI') !== '1',
+        ),
         task,
         live,
         liveError,
@@ -340,14 +513,23 @@ if ((Get-ScheduledTask -TaskName '${safeName}').State -ne 'Running') {
 $ErrorActionPreference = 'Stop'
 $task = Get-ScheduledTask -TaskName '${safeName}' -ErrorAction SilentlyContinue
 if ($null -ne $task) { Unregister-ScheduledTask -TaskName '${safeName}' -Confirm:$false }
+exit 0
 `);
-      const currentEnv = getUserEnvironmentValue(ENV_KEY);
-      if (config && currentEnv === config.proxyUrl) {
-        setUserEnvironmentValue(ENV_KEY, null);
+      const migration = readMigration();
+      let migrationRestored = false;
+      if (migration && migration.phase !== 'disabled') {
+        const restored = restoreSharedDesktopEnvironment(migration.plan, userEnvironment);
+        if (restored.preserved.length === 0) {
+          migrationRestored = restoreConfiguration(migration);
+          saveMigration({ ...migration, phase: 'disabled' });
+        }
+      } else if (!migration && config && userEnvironment.get(ENV_KEY) === config.proxyUrl) {
+        userEnvironment.set(ENV_KEY, null);
       }
       return {
         disabled: true,
-        userEnvCleared: !getUserEnvironmentValue(ENV_KEY),
+        userEnvCleared: !userEnvironment.get(ENV_KEY),
+        migrationRestored,
         task: getTaskStatus(taskName),
       };
     },

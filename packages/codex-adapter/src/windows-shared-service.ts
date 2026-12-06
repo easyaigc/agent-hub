@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   assertPrivateFile,
+  discoverWindowsDesktopCli,
   windowsPowerShellEnvironment,
   type WindowsDesktopIdentity,
 } from './desktop-platform.js';
@@ -282,10 +283,14 @@ export function discoverInstalledWindowsCodex(
     }
   }
   const desktopExecutable = resolve(join(selectedDir, 'app', 'ChatGPT.exe'));
-  const cliExecutable = resolve(join(selectedDir, 'app', 'resources', 'codex.exe'));
+  const bundledCli = resolve(join(selectedDir, 'app', 'resources', 'codex.exe'));
   const archivePath = resolve(join(selectedDir, 'app', 'resources', 'app.asar'));
-  if (!existsSync(desktopExecutable) || !existsSync(cliExecutable) || !existsSync(archivePath))
+  if (!existsSync(desktopExecutable) || !existsSync(bundledCli) || !existsSync(archivePath))
     throw new Error('Installed OpenAI.Codex Windows package incomplete');
+  // WindowsApps payloads may be readable but not spawnable. Reuse the existing
+  // bounded resolver: a staged CLI is eligible only if it matches this package.
+  // The service owner record and its verifier must use this actual launch path.
+  const cliExecutable = discoverWindowsDesktopCli({ executable: desktopExecutable });
   const nodeReplCandidate = resolve(
     join(selectedDir, 'app', 'resources', 'cua_node', 'bin', 'node_repl.exe'),
   );

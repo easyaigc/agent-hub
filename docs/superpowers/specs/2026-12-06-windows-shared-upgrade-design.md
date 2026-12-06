@@ -26,8 +26,13 @@ with updates and is excluded. Neither is necessary for the verified path fix.
 3. Carry deterministic desktop tool runtime arguments through a narrow local
    launch builder using installed resource paths and the selected Codex home.
    Never recover or copy another process's random desktop tool pipe. Document
-   the remaining desktop-native handoff limitation and require actual tool
-   execution before calling browser compatibility verified.
+   the official desktop's existing per-thread handoff and require actual native
+   tool execution before calling browser compatibility verified.
+4. Release only the Host's verified idle shared-thread subscription, allowing
+   the official desktop to refresh its own per-thread MCP context. Protect
+   active turns, pending approvals and commands; fence release/reacquisition and
+   reconnect generations. Reconcile unknown release outcomes without replaying
+   input. Retain compatibility if an older engine lacks unsubscribe support.
 
 ## Compatibility and validation
 
@@ -40,12 +45,16 @@ Keep changes in separate local commits on the current public main baseline.
 Re-fetch public main before closeout; rebase and rerun affected checks if it
 moved. A clean merge is not proof of behavior, nor a promise of no future
 conflict. The Gitea development-main and PR endpoint require authorized access;
-public GitHub is a mirror, not a substitute submission target.
+public GitHub is a mirror, not the default development submission target. For
+this change the human user explicitly requested a GitHub PR to
+`easyaigc/agent-hub`; that task-scoped exception does not alter repository defaults.
 
 ## Acceptance boundary
 
 Passing isolated tests proves only the tested service and migration behavior.
-Real logged-in desktop/mobile messages, browser access in its owning chat,
-desktop-tool lifecycle, Codex++ interactions, and a true application upgrade
-remain separate acceptance steps. Do not claim deployment or automatic repair
-of future desktop changes from source tests alone.
+The real official engine with a synthetic local model/MCP also verifies
+per-thread generation renewal, active-turn retention and completion release.
+Real logged-in desktop/mobile messages, native browser access in its owning
+chat, Codex++ interactions and a true application upgrade remain separate
+acceptance steps. Do not claim deployment or automatic repair of future desktop
+changes from these tests alone.

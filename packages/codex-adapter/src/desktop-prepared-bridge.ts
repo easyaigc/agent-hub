@@ -110,6 +110,8 @@ const loadedDigest = (() => {
     'desktop-forks.js',
     'fork-worktree.js',
     'desktop-ipc.js',
+    'desktop-shared-control.js',
+    'windows-shared-service.js',
     'desktop-framing.js',
     'desktop-creation.js',
     'runtime-session.js',
@@ -138,6 +140,7 @@ const loadedDigest = (() => {
   digest.update(readFileSync(new URL('../windows/desktop-open.ps1', import.meta.url)));
   digest.update(readFileSync(new URL('../windows/private-state.cs', import.meta.url)));
   digest.update(readFileSync(new URL('../windows/private-state.ps1', import.meta.url)));
+  digest.update(readFileSync(new URL('../windows/windows-shared-peer.ps1', import.meta.url)));
   return digest.digest('hex');
 })();
 export const preparedAdapterDigest = () => loadedDigest;

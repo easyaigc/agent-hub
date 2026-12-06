@@ -11,6 +11,7 @@ export class DesktopWorkspaceManagement {
     private readonly executable: MetadataExecutable,
     private readonly home: string,
     private readonly sharedWebsocketUrl?: string,
+    private readonly sharedWebsocketTokenFile?: string,
   ) {}
   private async connection<T>(
     work: (client: Pick<MetadataConnection, 'rpc'>) => Promise<T>,
@@ -19,6 +20,9 @@ export class DesktopWorkspaceManagement {
       const runtime = new CodexRuntime({
         mode: 'shared-runtime',
         sharedWebsocketUrl: this.sharedWebsocketUrl,
+        ...(this.sharedWebsocketTokenFile
+          ? { sharedWebsocketTokenFile: this.sharedWebsocketTokenFile }
+          : {}),
       });
       runtime.onRequest = (id) => runtime.rejectRequest(id);
       try {

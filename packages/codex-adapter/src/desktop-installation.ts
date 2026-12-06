@@ -2,6 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { RuntimeOptions } from './runtime.js';
 import { loadWindowsDesktop, readMacDesktopVersion } from './desktop-platform.js';
+import { verifyWindowsDesktopSharedService } from './windows-shared-service.js';
 
 export const macMetadataExecutable =
   '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
@@ -78,9 +79,37 @@ export class DesktopInstallation {
         return Promise.resolve(this.snapshot);
     }
     const work = Promise.resolve()
-      .then(() => {
+      .then(async () => {
         let snapshot: Installation;
-        if (process.platform === 'win32') {
+        if (process.platform === 'win32' && this.options.sharedWebsocketUrl) {
+          const verified = await verifyWindowsDesktopSharedService(
+            this.options.sharedWebsocketUrl,
+            this.options.windowsSharedServiceConfig,
+          );
+          snapshot = {
+            executable: verified.executable,
+            version: verified.version,
+            windows: {
+              config: {
+                executable: verified.desktopIdentity.executable,
+                archive: verified.archivePath,
+                desktopVersion: verified.version,
+              },
+              identity: verified.desktopIdentity,
+              archive: { version: verified.version, asarSha256: verified.asarSha256 },
+              executable: verified.executable,
+              verificationStatus: 'not-run',
+            },
+            generation: JSON.stringify([
+              verified.executable,
+              verified.owner.executorPid,
+              verified.owner.executorStartedAtUnixMs,
+              verified.owner.executorSha256,
+              verified.owner.desktopSha256,
+              verified.asarSha256,
+            ]),
+          };
+        } else if (process.platform === 'win32') {
           if (!this.options.windowsDesktopConfig)
             throw new Error('CODEX_DESKTOP_WINDOWS_CONFIG required');
           const windows = loadWindowsDesktop(this.options.windowsDesktopConfig, this.hostId, {

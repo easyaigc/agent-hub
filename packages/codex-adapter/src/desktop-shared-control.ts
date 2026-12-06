@@ -5,10 +5,14 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { diagnosticEvent } from './diagnostic-events.js';
-import { CodexRuntime, object, list, string, type WireObject } from './runtime.js';
+import { CodexRejection, CodexRuntime, object, list, string, type WireObject } from './runtime.js';
 import { DesktopCommandNotSubmitted } from './desktop-ipc.js';
 import type { DesktopLiveObservation } from './desktop-live-window.js';
 import type { WindowsDesktopIdentity } from './desktop-platform.js';
+import {
+  verifyWindowsDesktopSharedServiceIdentity,
+  WINDOWS_SHARED_LISTENER_TIMEOUT,
+} from './windows-shared-service.js';
 
 const execute = promisify(execFile);
 
@@ -83,7 +87,29 @@ export async function verifyDesktopSharedLauncher(
 export async function verifyDesktopSharedService(
   urlValue: string,
   executable: string,
+  options: { windowsSharedServiceConfig?: string } = {},
 ): Promise<string> {
+  if (process.platform === 'win32') {
+    try {
+      return await verifyWindowsDesktopSharedServiceIdentity(
+        urlValue,
+        options.windowsSharedServiceConfig,
+      );
+    } catch (error) {
+      if (
+        error &&
+        typeof error === 'object' &&
+        'listenerProbeFailure' in error &&
+        (error as { listenerProbeFailure?: unknown }).listenerProbeFailure ===
+          WINDOWS_SHARED_LISTENER_TIMEOUT
+      ) {
+        throw Object.assign(new DesktopCommandNotSubmitted('原桌面监听进程校验超时，请稍后重试'), {
+          listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
+        });
+      }
+      throw error;
+    }
+  }
   if (process.platform !== 'darwin') throw new Error('Shared desktop control requires macOS');
   const url = new URL(urlValue);
   if (
@@ -220,12 +246,27 @@ export class DesktopSharedControl {
     dependencies: {
       inspectService?: () => string | Promise<string>;
       client?: DesktopSharedControl['client'];
+      sharedWebsocketTokenFile?: string;
+      windowsSharedServiceConfig?: string;
     } = {},
   ) {
     this.inspectService =
-      dependencies.inspectService ?? (() => verifyDesktopSharedService(url, executable));
+      dependencies.inspectService ??
+      (() =>
+        verifyDesktopSharedService(url, executable, {
+          ...(dependencies.windowsSharedServiceConfig
+            ? { windowsSharedServiceConfig: dependencies.windowsSharedServiceConfig }
+            : {}),
+        }));
     this.client =
-      dependencies.client ?? new CodexRuntime({ mode: 'shared-runtime', sharedWebsocketUrl: url });
+      dependencies.client ??
+      new CodexRuntime({
+        mode: 'shared-runtime',
+        sharedWebsocketUrl: url,
+        ...(dependencies.sharedWebsocketTokenFile
+          ? { sharedWebsocketTokenFile: dependencies.sharedWebsocketTokenFile }
+          : {}),
+      });
     this.client.onDisconnect = () => this.disconnected();
     this.client.onEvent = (method, params) => {
       const id = string(params.threadId) || string(object(params.thread).id);
@@ -434,35 +475,65 @@ export class DesktopSharedControl {
     if (thread.id !== id || !string(object(thread.status).type))
       throw new Error('Original thread target mismatch');
     let turns: WireObject[];
+    const emptyUnmaterialized =
+      !string(thread.preview) &&
+      Array.isArray(thread.turns) &&
+      thread.turns.length === 0 &&
+      string(object(thread.status).type) === 'idle';
     if (thread.historyMode === 'paginated') {
-      const [summaries, items] = await Promise.all([
-        this.client.call('thread/turns/list', {
-          threadId: id,
-          limit: 2,
-          sortDirection: 'desc',
-          itemsView: 'notLoaded',
-        }),
-        this.client.call('thread/items/list', { threadId: id, limit: 30, sortDirection: 'desc' }),
-      ]);
-      if (!Array.isArray(summaries.data) || !Array.isArray(items.data))
-        throw new Error('Invalid shared history window');
-      turns = list(summaries.data)
-        .map(object)
-        .reverse()
-        .map((turn) => ({
-          ...turn,
-          items: list(items.data)
-            .map(object)
-            .filter((row) => row.turnId === turn.id)
-            .reverse()
-            .map((row) => object(row.item)),
-        }));
+      try {
+        const [summaries, items] = await Promise.all([
+          this.client.call('thread/turns/list', {
+            threadId: id,
+            limit: 2,
+            sortDirection: 'desc',
+            itemsView: 'notLoaded',
+          }),
+          this.client.call('thread/items/list', { threadId: id, limit: 30, sortDirection: 'desc' }),
+        ]);
+        if (!Array.isArray(summaries.data) || !Array.isArray(items.data))
+          throw new Error('Invalid shared history window');
+        turns = list(summaries.data)
+          .map(object)
+          .reverse()
+          .map((turn) => ({
+            ...turn,
+            items: list(items.data)
+              .map(object)
+              .filter((row) => row.turnId === turn.id)
+              .reverse()
+              .map((row) => object(row.item)),
+          }));
+      } catch (error) {
+        if (
+          emptyUnmaterialized &&
+          error instanceof CodexRejection &&
+          (error.code === -32600 || error.code === -32601)
+        ) {
+          turns = [];
+        } else {
+          throw error;
+        }
+      }
     } else {
-      const full = object(
-        (await this.client.call('thread/read', { threadId: id, includeTurns: true })).thread,
-      );
-      if (full.id !== id) throw new Error('Original thread target mismatch');
-      turns = list(full.turns).map(object);
+      try {
+        const full = object(
+          (await this.client.call('thread/read', { threadId: id, includeTurns: true })).thread,
+        );
+        if (full.id !== id) throw new Error('Original thread target mismatch');
+        turns = list(full.turns).map(object);
+      } catch (error) {
+        if (
+          emptyUnmaterialized &&
+          error instanceof CodexRejection &&
+          error.code === -32600 &&
+          /not materialized yet/i.test(error.message)
+        ) {
+          turns = [];
+        } else {
+          throw error;
+        }
+      }
     }
     await this.verify();
     if (!this.ready || generation !== this.generation) return;
@@ -526,11 +597,30 @@ export class DesktopSharedControl {
     if (!this.attached.has(id)) {
       // Same already-loaded executor; no new service, no history replacement,
       // no settings/speed override and no model input during attachment.
-      const result = await this.client.call('thread/resume', { threadId: id, excludeTurns: true });
-      if (object(result.thread).id !== id)
-        throw new Error('Shared desktop attachment target mismatch');
-      await this.verify(true);
-      this.attached.add(id);
+      try {
+        const result = await this.client.call('thread/resume', {
+          threadId: id,
+          excludeTurns: true,
+        });
+        if (object(result.thread).id !== id)
+          throw new Error('Shared desktop attachment target mismatch');
+        await this.verify(true);
+        this.attached.add(id);
+      } catch (error) {
+        // Brand-new zero-turn threads on current codex app-server are positively
+        // loaded in memory (thread/loaded/list + thread/read) before Turn 1 writes
+        // a rollout file; allow explicit first turn or settings update without
+        // synthesizing a separate thread or skipping service verification.
+        const zeroTurnNoRollout =
+          error instanceof CodexRejection &&
+          error.code === -32600 &&
+          /no rollout found/i.test(error.message) &&
+          list(state.turns).length === 0 &&
+          ['thread-follower-start-turn', 'thread-follower-update-thread-settings'].includes(method);
+        if (!zeroTurnNoRollout) throw error;
+        await this.verify(true);
+        this.attached.add(id);
+      }
     }
     let operation: string, request: WireObject;
     if (method === 'thread-follower-start-turn') {

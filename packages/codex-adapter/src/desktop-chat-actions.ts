@@ -56,8 +56,12 @@ interface ChatMetadataConnection {
 /** A second connection to the selected service; never resumes or executes a thread. */
 class SharedChatMetadata implements ChatMetadataConnection {
   private runtime: CodexRuntime;
-  constructor(url: string) {
-    this.runtime = new CodexRuntime({ mode: 'shared-runtime', sharedWebsocketUrl: url });
+  constructor(url: string, tokenFile?: string) {
+    this.runtime = new CodexRuntime({
+      mode: 'shared-runtime',
+      sharedWebsocketUrl: url,
+      ...(tokenFile ? { sharedWebsocketTokenFile: tokenFile } : {}),
+    });
     this.runtime.onRequest = (id) => this.runtime.rejectRequest(id);
   }
   async initialize() {
@@ -234,6 +238,7 @@ export class DesktopChatActions {
     private home: string,
     private guard: (request: ChatActionRequest) => Promise<void>,
     private sharedWebsocketUrl?: string,
+    private sharedWebsocketTokenFile?: string,
   ) {
     makePrivateDirectorySync(directory);
     protectWindowsStateDirectory(directory);
@@ -337,7 +342,7 @@ export class DesktopChatActions {
     };
     try {
       client = this.sharedWebsocketUrl
-        ? new SharedChatMetadata(this.sharedWebsocketUrl)
+        ? new SharedChatMetadata(this.sharedWebsocketUrl, this.sharedWebsocketTokenFile)
         : new ChatMetadata(
             typeof this.executable === 'function' ? await this.executable() : this.executable,
             this.home,

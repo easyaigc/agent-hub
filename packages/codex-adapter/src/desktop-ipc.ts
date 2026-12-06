@@ -1587,9 +1587,10 @@ export class DesktopRuntime {
     )
       return originalPermissionSettings(params);
     if (!(this.ipc instanceof DesktopSharedControl)) return;
-    const home = dirname(
-      dirname(this.options.socket ?? join(homedir(), '.codex', 'ipc', 'ipc.sock')),
-    );
+    const home =
+      process.platform === 'win32'
+        ? (process.env.CODEX_HOME ?? join(homedir(), '.codex'))
+        : dirname(dirname(this.options.socket ?? join(homedir(), '.codex', 'ipc', 'ipc.sock')));
     return readOriginalQuestionPermissions(home, string(state.path), threadId, turnId);
   }
   /** Read this computer's desktop choice fresh; never copy another Host's settings. */
@@ -1698,27 +1699,48 @@ export class DesktopRuntime {
     check();
     try {
       if (!this.ipc.ready) {
-        try {
+        if (process.platform === 'win32' && this.options.sharedWebsocketUrl) {
+          if (!(this.ipc instanceof DesktopSharedControl)) {
+            this.ipc.close();
+            this.ipc = new DesktopSharedControl(
+              this.options.sharedWebsocketUrl,
+              installed.executable,
+              {
+                ...(this.options.sharedWebsocketTokenFile
+                  ? { sharedWebsocketTokenFile: this.options.sharedWebsocketTokenFile }
+                  : {}),
+                ...(this.options.windowsSharedServiceConfig
+                  ? { windowsSharedServiceConfig: this.options.windowsSharedServiceConfig }
+                  : {}),
+              },
+            );
+            if (installed.windows) this.ipc.windowsIdentity = installed.windows.identity;
+            this.bindIpc();
+          }
           await this.ipc.connect();
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException)?.code;
-          // A missing/refusing legacy endpoint is a transport change, not a
-          // reason to discard the original machine target or reader. Protocol
-          // and permission failures never authorize a fallback.
-          if (
-            !(this.ipc instanceof DesktopIpc) ||
-            process.platform !== 'darwin' ||
-            !this.options.sharedWebsocketUrl ||
-            !['ENOENT', 'ECONNREFUSED'].includes(code ?? '')
-          )
-            throw error;
-          this.ipc.close();
-          this.ipc = new DesktopSharedControl(
-            this.options.sharedWebsocketUrl,
-            installed.executable,
-          );
-          this.bindIpc();
-          await this.ipc.connect();
+        } else {
+          try {
+            await this.ipc.connect();
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException)?.code;
+            // A missing/refusing legacy endpoint is a transport change, not a
+            // reason to discard the original machine target or reader. Protocol
+            // and permission failures never authorize a fallback.
+            if (
+              !(this.ipc instanceof DesktopIpc) ||
+              process.platform !== 'darwin' ||
+              !this.options.sharedWebsocketUrl ||
+              !['ENOENT', 'ECONNREFUSED'].includes(code ?? '')
+            )
+              throw error;
+            this.ipc.close();
+            this.ipc = new DesktopSharedControl(
+              this.options.sharedWebsocketUrl,
+              installed.executable,
+            );
+            this.bindIpc();
+            await this.ipc.connect();
+          }
         }
       }
       check();
@@ -1726,7 +1748,8 @@ export class DesktopRuntime {
       this.ipc.close();
       // A later desktop instance may publish the original local socket again.
       // Retry the native transport before trying the verified shared fallback.
-      if (this.ipc instanceof DesktopSharedControl) this.ipc = this.nativeIpc;
+      if (this.ipc instanceof DesktopSharedControl && process.platform !== 'win32')
+        this.ipc = this.nativeIpc;
       this.reader.close();
       throw error;
     }

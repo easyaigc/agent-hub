@@ -154,6 +154,14 @@ export async function startRuntimeServer() {
     ...(process.env.CODEX_SHARED_SERVER_URL
       ? { sharedWebsocketUrl: process.env.CODEX_SHARED_SERVER_URL }
       : {}),
+    ...(process.env.CODEX_SHARED_SERVER_TOKEN_FILE
+      ? { sharedWebsocketTokenFile: resolve(process.env.CODEX_SHARED_SERVER_TOKEN_FILE) }
+      : {}),
+    ...(process.env.CODEX_WINDOWS_SHARED_SERVICE_CONFIG
+      ? {
+          windowsSharedServiceConfig: resolve(process.env.CODEX_WINDOWS_SHARED_SERVICE_CONFIG),
+        }
+      : {}),
     ...(process.env.CODEX_DESKTOP_WINDOWS_CONFIG
       ? {
           windowsDesktopConfig: resolve(process.env.CODEX_DESKTOP_WINDOWS_CONFIG),
@@ -337,6 +345,9 @@ export async function startRuntimeServer() {
             await session.guardChatAction(request.threadId);
           },
           process.env.CODEX_SHARED_SERVER_URL,
+          process.env.CODEX_SHARED_SERVER_TOKEN_FILE
+            ? resolve(process.env.CODEX_SHARED_SERVER_TOKEN_FILE)
+            : undefined,
         )
       : undefined;
   const voiceExpiryTimer = setInterval(() => {

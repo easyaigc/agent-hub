@@ -9,7 +9,7 @@ import {
   protectWindowsStateDirectory,
   protectWindowsStateFile,
 } from '../packages/codex-adapter/dist/desktop-platform.js';
-import { refreshWindowsHostConfiguration } from './windows-desktop-recovery.mjs';
+import { refreshWindowsHostConfigurationAsync } from './windows-desktop-recovery.mjs';
 import { safeWorkerFailure, superviseWorker } from './host-worker-supervisor.mjs';
 import {
   validateWindowsHostEnvironment,
@@ -47,7 +47,7 @@ if (configuration.format === 'windows-host-startup-preflight-v1') {
 } else {
   validateWindowsHostEnvironment(configuration);
   if (process.argv[3] === '--host-child') {
-    const refreshed = refreshWindowsHostConfiguration(configurationPath);
+    const refreshed = await refreshWindowsHostConfigurationAsync(configurationPath);
     configuration = refreshed.configuration;
     if (refreshed.changed)
       console.error(

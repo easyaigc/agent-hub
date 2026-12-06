@@ -1,7 +1,9 @@
 import { withWindowsProcessCreation } from './windows-process.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { createJsonLineReader } from './json-lines.js';
 import type { DesktopCreationConfiguration } from './desktop-creation-driver.js';
+import { assertPrivateFile } from './desktop-platform.js';
 import { localMessagePath, messageLinks } from './message-links.js';
 
 // Version-sensitive wire access stays in this package. No history file is edited.
@@ -16,6 +18,8 @@ export interface RuntimeOptions {
   mode: 'managed-runtime' | 'shared-runtime' | 'desktop-runtime';
   socket?: string;
   sharedWebsocketUrl?: string;
+  sharedWebsocketTokenFile?: string;
+  windowsSharedServiceConfig?: string;
   desktopVersion?: string;
   desktopCreation?: DesktopCreationConfiguration;
   desktopController?: string;
@@ -119,7 +123,22 @@ export class CodexRuntime {
       url.hash
     )
       throw new Error('Shared app-server requires an explicit local WebSocket endpoint');
-    const websocket = new WebSocket(url);
+    let websocket: WebSocket;
+    if (this.options.sharedWebsocketTokenFile) {
+      assertPrivateFile(this.options.sharedWebsocketTokenFile);
+      const token = readFileSync(this.options.sharedWebsocketTokenFile, 'utf8').trim();
+      if (!token) throw new Error('Shared app-server bearer token required');
+      // Node 24 undici WebSocket supports custom upgrade headers without extra dependencies.
+      const WebSocketWithHeaders = WebSocket as unknown as new (
+        url: URL,
+        init: { headers: Record<string, string> },
+      ) => WebSocket;
+      websocket = new WebSocketWithHeaders(url, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } else {
+      websocket = new WebSocket(url);
+    }
     this.websocket = websocket;
     websocket.addEventListener('message', (event) => {
       if (generation !== this.generation) return;

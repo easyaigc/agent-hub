@@ -2899,6 +2899,7 @@ export class RuntimeSession {
           : 'codex'),
       home,
       this.options.sharedWebsocketUrl,
+      this.options.sharedWebsocketTokenFile,
     );
     this.state.workspaceManagement ??= {};
     this.workspaceManagement = new WorkspaceManagementBroker(
@@ -2990,6 +2991,7 @@ export class RuntimeSession {
             : 'codex'),
         home,
         this.options.sharedWebsocketUrl,
+        this.options.sharedWebsocketTokenFile,
       );
       // Query the saved official response ID or exact operation/Host marker; never create.
       const id = await metadata.findCreatedProject(record, true);
@@ -3064,6 +3066,7 @@ export class RuntimeSession {
               : 'codex'),
           home,
           this.options.sharedWebsocketUrl,
+          this.options.sharedWebsocketTokenFile,
         );
         this.state.projectCreations ??= {};
         this.desktopProjectCreation = new DesktopProjectCreation(

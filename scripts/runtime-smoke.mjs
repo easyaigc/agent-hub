@@ -896,7 +896,12 @@ try {
   assert.equal(wire.collaborationMode.settings.reasoning_effort, 'medium');
   assert(!('permissions' in wire), 'Public App Server needs a concrete sandbox policy');
   assert.equal(wire.sandboxPolicy.type, 'workspaceWrite');
-  assert(wire.sandboxPolicy.writableRoots.includes(await realpath(root)));
+  // Windows TEMP can use a short user-profile spelling. Compare the actual
+  // directories so an equivalent long path still has to resolve to this root.
+  const writableRoots = await Promise.all(
+    wire.sandboxPolicy.writableRoots.map((path) => realpath(path)),
+  );
+  assert(writableRoots.includes(await realpath(root)));
   assert.equal(wire.approvalPolicy, 'on-request');
   assert.equal(wire.approvalsReviewer, 'guardian_subagent');
   assert.equal(wire.serviceTier, 'priority');

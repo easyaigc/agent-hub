@@ -277,7 +277,10 @@ export class DesktopThreadPreparer {
     private readonly executable: MetadataExecutable,
     private readonly home: string,
   ) {
-    if (!isAbsolute(metadataExecutablePath(executable)) || !isAbsolute(home))
+    // A desktop Host may be constructed before installation discovery has run.
+    // Resolve providers at the spawn boundary, where MetadataConnection still
+    // rejects a missing/relative CLI before starting any process or operation.
+    if ((typeof executable === 'string' && !isAbsolute(executable)) || !isAbsolute(home))
       throw new Error('空会话准备需要本机固定的官方 CLI 与 Codex 目录');
   }
   async prepare(target: EmptyThreadTarget, observer: PreparationObserver): Promise<string> {

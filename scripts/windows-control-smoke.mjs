@@ -164,6 +164,14 @@ try {
       'packages/codex-adapter/dist/windows-process.js',
     ],
     [
+      '../packages/codex-adapter/dist/windows-shared-service.js',
+      'packages/codex-adapter/dist/windows-shared-service.js',
+    ],
+    [
+      '../packages/codex-adapter/dist/windows-shared-tools.js',
+      'packages/codex-adapter/dist/windows-shared-tools.js',
+    ],
+    [
       '../packages/codex-adapter/dist/desktop-private-state-native.js',
       'packages/codex-adapter/dist/desktop-private-state-native.js',
     ],

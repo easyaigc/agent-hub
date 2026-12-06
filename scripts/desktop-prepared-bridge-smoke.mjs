@@ -368,8 +368,29 @@ try {
   assert.throws(() => new DesktopThreadPreparer('relative-cli', home));
   // A broker constructed before a Windows installation refresh must use the
   // newly verified CLI when it next prepares empty metadata, not its old path.
-  let selectedExecutable = join(directory, 'removed-installation', 'codex.exe');
-  const dynamicPreparer = new DesktopThreadPreparer(() => selectedExecutable, home);
+  let selectedExecutable = 'codex';
+  let executableLookups = 0;
+  const dynamicPreparer = new DesktopThreadPreparer(() => {
+    executableLookups++;
+    return selectedExecutable;
+  }, home);
+  assert.equal(executableLookups, 0, 'Offline Host construction must not require CLI discovery');
+  const callsBeforeDiscovery = await readFile(calls, 'utf8');
+  await assert.rejects(
+    dynamicPreparer.prepare(
+      { cwd, projectId: null, title: 'not discovered' },
+      {
+        starting() {
+          assert.fail('An undiscovered CLI must not start');
+        },
+        identified() {},
+        materialized() {},
+        exited() {},
+      },
+    ),
+    /固定的官方 CLI/,
+  );
+  assert.equal(await readFile(calls, 'utf8'), callsBeforeDiscovery);
   selectedExecutable = executable;
   let exited = false;
   const prepared = await dynamicPreparer.prepare(

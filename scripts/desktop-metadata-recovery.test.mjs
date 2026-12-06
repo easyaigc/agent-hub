@@ -31,7 +31,13 @@ async function fixture(t) {
 createInterface({input:process.stdin}).on('line',line=>{
  const r=JSON.parse(line); if(r.id===undefined)return;
  if(r.method==='model/list')return;
- if(r.method==='config/read'){process.stdout.end();return;}
+ // Windows keeps Node's inherited pipe handle open while readline is alive.
+ // Exit this metadata-only fixture to produce actual transport loss there;
+ // POSIX additionally covers EOF with the child still running.
+ if(r.method==='config/read'){
+   if(process.platform==='win32')process.exit(0);
+   process.stdout.end();return;
+ }
  process.stdout.write(JSON.stringify({id:r.id,result:{}})+'\\n');
 });\n`,
   );

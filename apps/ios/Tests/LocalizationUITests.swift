@@ -68,6 +68,23 @@ final class LocalizationUITests: XCTestCase {
     screenshot("english-clients")
   }
 
+  func testAppFilingNumberInBothLanguages() {
+    launch(language: "en")
+    settings()
+    let filing = app.descendants(matching: .any).matching(identifier: "settings-app-filing").firstMatch
+    choose("English")
+    for _ in 0..<8 where !filing.isHittable { app.swipeUp() }
+    XCTAssertTrue(filing.isHittable)
+    XCTAssertTrue(filing.label.contains("App filing number"))
+    XCTAssertTrue(filing.label.contains("皖ICP备2024030146号-8A") || app.staticTexts["皖ICP备2024030146号-8A"].exists)
+    for _ in 0..<8 where !app.buttons["language-picker"].isHittable { app.swipeDown() }
+    choose("中文")
+    for _ in 0..<8 where !filing.isHittable { app.swipeUp() }
+    XCTAssertTrue(filing.isHittable)
+    XCTAssertTrue(filing.label.contains("APP 备案号"))
+    XCTAssertTrue(filing.label.contains("皖ICP备2024030146号-8A") || app.staticTexts["皖ICP备2024030146号-8A"].exists)
+  }
+
   func testFollowSystemUsesChineseAndEnglish() {
     launch(language: "en")
     settings()
@@ -103,7 +120,7 @@ final class LocalizationUITests: XCTestCase {
     let add = app.buttons["add-client"]
     for _ in 0..<6 where !add.isHittable { app.swipeUp() }
     add.tap()
-    app.buttons["codex-connection-method"].tap()
+    app.buttons["client-connection-method"].tap()
     app.buttons["Manual connection"].tap()
     let field = app.textFields["client-address"]
     XCTAssertTrue(field.waitForExistence(timeout: 10))

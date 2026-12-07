@@ -31,7 +31,7 @@ import VisionKit
     let endpoint = "https://\(host):\(sender.port)"
     let deviceId = sender.txtRecordData().flatMap { NetService.dictionary(fromTXTRecord: $0)["deviceId"] }.flatMap { String(data: $0, encoding: .utf8) }
     localHosts.removeAll { $0.id == sender.name }
-    localHosts.append(Host(id: sender.name, name: sender.name, endpoint: endpoint, deviceId: deviceId))
+    localHosts.append(Host(id: sender.name, name: host, endpoint: endpoint, deviceId: deviceId))
     EasyWorkKnownHosts.shared.offerBonjour(endpoint: endpoint, deviceId: deviceId)
     rebuild()
     // Public display metadata is read-only. It must not create a device binding.
@@ -45,6 +45,7 @@ import VisionKit
         let index = self.localHosts.firstIndex(where: { $0.id == serviceName && $0.endpoint == endpoint }) else { return }
       self.localHosts[index].name = descriptor.displayName
       self.localHosts[index].deviceId = descriptor.target.desktopDeviceId
+      self.localHosts[index].observedDescriptor = descriptor
       self.localHosts[index].detail = descriptor.connectionMode == "automatic" ? nil : L10n.tr("需扫码配对")
       self.rebuild()
     }
@@ -52,29 +53,58 @@ import VisionKit
   private func rebuild() {
     guard searching else { return }
     let known = EasyWorkKnownHosts.shared.hosts
-    hosts = known.map { Host(id: $0.id, name: $0.name, endpoint: $0.endpoint, knownClientId: $0.id, detail: $0.reachable ? L10n.tr("已发现 · ") + ($0.networkKind == .vpn ? "VPN" : L10n.tr("直连")) : L10n.tr("已保存，暂不可达"), deviceId: $0.deviceId) }
-    for item in OfficeHostDiscovery.shared.easyworkHosts + VPNHostDiscovery.shared.easyworkHosts + localHosts where !hosts.contains(where: { $0.deviceId == item.deviceId && item.deviceId != nil || $0.endpoint == item.endpoint }) { hosts.append(item) }
+    hosts = known.map { Host(id: $0.id, name: $0.name, endpoint: $0.endpoint, knownClientId: $0.id, detail: $0.reachable ? L10n.tr("已发现 · ") + ($0.networkKind == .vpn ? "VPN" : L10n.tr("直连")) : L10n.tr("已保存，暂不可达"), deviceId: $0.deviceId, observedDescriptor: $0.observedDescriptor) }
+    for item in OfficeHostDiscovery.shared.easyworkHosts + VPNHostDiscovery.shared.easyworkHosts + localHosts {
+      if let id = item.knownClientId {
+        if !hosts.contains(where: { $0.knownClientId == id }) { hosts.append(item) }
+        continue
+      }
+      if let descriptor = item.observedDescriptor {
+        if hosts.contains(where: { existing in
+          existing.observedDescriptor?.target == descriptor.target &&
+            existing.observedDescriptor?.publicKey == descriptor.publicKey &&
+            existing.observedDescriptor?.fingerprint.lowercased() == descriptor.fingerprint.lowercased()
+        }) { continue }
+      } else if hosts.contains(where: { $0.endpoint == item.endpoint }) { continue }
+      hosts.append(item)
+    }
   }
 }
 
-struct EasyWorkQRScanner: UIViewControllerRepresentable {
+struct ClientQRScanner: UIViewControllerRepresentable {
+  var accepts: (String) -> Bool = { AgentConfigurationViews.adapter(for: $0) != nil }
   var scanned: (String) -> Void
-  var prefix: String = "easywork-host://pair?"
-  func makeCoordinator() -> Coordinator { Coordinator(scanned: scanned, prefix: prefix) }
+  static var isAvailable: Bool { DataScannerViewController.isSupported && DataScannerViewController.isAvailable }
+
+  func makeCoordinator() -> Coordinator { Coordinator(accepts: accepts, scanned: scanned) }
   func makeUIViewController(context: Context) -> DataScannerViewController {
     let view = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], qualityLevel: .balanced, recognizesMultipleItems: false, isHighlightingEnabled: true)
     view.delegate = context.coordinator
     try? view.startScanning()
     return view
   }
+
   func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {}
+
   @MainActor final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+    let accepts: (String) -> Bool
     let scanned: (String) -> Void
-    let prefix: String
-    init(scanned: @escaping (String) -> Void, prefix: String) { self.scanned = scanned; self.prefix = prefix }
+    private var completed = false
+
+    init(accepts: @escaping (String) -> Bool, scanned: @escaping (String) -> Void) {
+      self.accepts = accepts
+      self.scanned = scanned
+    }
+
     func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+      guard !completed else { return }
       for case .barcode(let barcode) in addedItems {
-        if let value = barcode.payloadStringValue, value.hasPrefix(prefix) || prefix == "easywork-host://pair?" && value.hasPrefix("easywork://pair?") { dataScanner.stopScanning(); scanned(value); return }
+        if let value = barcode.payloadStringValue, accepts(value) {
+          completed = true
+          dataScanner.stopScanning()
+          scanned(value)
+          return
+        }
       }
     }
   }
@@ -98,9 +128,9 @@ struct EasyWorkHostDescriptor: Decodable, Sendable {
   var computer: Computer?
   var displayName: String {
     if let computer {
-      return "EasyWork " + computer.name + (computer.username.flatMap { $0.isEmpty ? nil : " · " + $0 } ?? "")
+      return computer.name
     }
-    return name.hasPrefix("EasyWork ") ? name : "EasyWork " + name
+    return name
   }
 }
 
@@ -223,7 +253,7 @@ extension EasyWorkPairing {
   static func connect(endpoint: String, name: String, offer: EasyWorkLANOffer) async throws -> (EasyWorkBinding, [AgentConnectionCandidate]) {
     let url = try localEndpoint(endpoint)
     let host = try await readHost(endpoint: endpoint, fingerprint: offer.fingerprint, target: offer.target, publicKey: offer.publicKey, timeout: 5)
-    guard host.connectionMode == "automatic" else { throw HostServiceError.message(L10n.tr("这台电脑未提供自动直连，请扫描桌面配对二维码；更新 EasyWork 后可点选连接。")) }
+    guard host.connectionMode == "automatic" else { throw HostServiceError.message(L10n.tr("这台电脑未提供自动直连。请扫描电脑上的配对二维码。")) }
     let identity = try EasyWorkIdentity.load()
     let configuration = URLSessionConfiguration.ephemeral
     configuration.timeoutIntervalForRequest = 15; configuration.timeoutIntervalForResource = 30
@@ -240,7 +270,7 @@ extension EasyWorkPairing {
   static func connectDiscovered(endpoint: String, name: String, expectedDeviceId: String? = nil, observed: EasyWorkHostDescriptor? = nil) async throws -> (EasyWorkBinding, [AgentConnectionCandidate]) {
     let host = try await readHost(endpoint: endpoint, fingerprint: observed?.fingerprint, target: observed?.target, publicKey: observed?.publicKey, timeout: 5)
     guard expectedDeviceId == nil || host.target.desktopDeviceId == expectedDeviceId else { throw HostServiceError.wrongHost }
-    guard host.connectionMode == "automatic" else { throw HostServiceError.message(L10n.tr("这台电脑未提供自动直连，请扫描桌面配对二维码；更新 EasyWork 后可点选连接。")) }
+    guard host.connectionMode == "automatic" else { throw HostServiceError.message(L10n.tr("这台电脑未提供自动直连。请扫描电脑上的配对二维码。")) }
     let offer = EasyWorkLANOffer(endpoints: [endpoint], fingerprint: host.fingerprint, publicKey: host.publicKey, target: host.target, offerId: "", pairingCode: "", expiresAt: "", connectionMode: "automatic", endpointHints: host.endpointHints)
     return try await connect(endpoint: endpoint, name: name, offer: offer)
   }
@@ -252,12 +282,13 @@ extension EasyWorkPairing {
   struct Host: Identifiable {
     var id: String; var name: String; var deviceId: String; var endpoint: String
     var networkKind: AgentConnectionCandidate.NetworkKind?; var reachable: Bool
+    var observedDescriptor: EasyWorkHostDescriptor? = nil
   }
   private struct Probe: Sendable {
     var clientId: String; var candidate: AgentConnectionCandidate; var binding: EasyWorkBinding
   }
   private struct Result: Sendable {
-    var probe: Probe; var candidates: [AgentConnectionCandidate]; var displayName: String
+    var probe: Probe; var candidates: [AgentConnectionCandidate]; var descriptor: EasyWorkHostDescriptor
   }
   @Published private(set) var hosts: [Host] = []
   private weak var store: SessionStore?
@@ -324,7 +355,7 @@ extension EasyWorkPairing {
           do {
             let host = try await EasyWorkPairing.readHost(endpoint: probe.candidate.endpoint, fingerprint: probe.candidate.peerFingerprint, target: probe.binding.target, publicKey: probe.binding.desktopPublicKey)
             let candidates = try EasyWorkPairing.directCandidates([probe.candidate.endpoint] + (host.endpoints ?? []), hints: host.endpointHints ?? [], fingerprint: host.fingerprint)
-            return Result(probe: probe, candidates: candidates, displayName: host.displayName)
+            return Result(probe: probe, candidates: candidates, descriptor: host)
           } catch { return nil }
         }
       }
@@ -333,12 +364,13 @@ extension EasyWorkPairing {
         guard active, generation == scanGeneration, !Task.isCancelled else { group.cancelAll(); return }
         if let result, !found.contains(result.probe.clientId) {
           found.insert(result.probe.clientId)
-          if await store.updateEasyWorkCandidates(result.probe.clientId, binding: result.probe.binding, candidates: result.candidates, displayName: result.displayName) {
+          if await store.updateEasyWorkCandidates(result.probe.clientId, binding: result.probe.binding, candidates: result.candidates, displayName: result.descriptor.displayName) {
             guard active, generation == scanGeneration, !Task.isCancelled else { group.cancelAll(); return }
             if let i = hosts.firstIndex(where: { $0.id == result.probe.clientId }) {
               hosts[i].name = store.saved.clients.first { $0.id == result.probe.clientId }?.name ?? hosts[i].name
               hosts[i].reachable = true; hosts[i].endpoint = result.probe.candidate.endpoint
               hosts[i].networkKind = result.candidates.first?.networkKind
+              hosts[i].observedDescriptor = result.descriptor
             }
           }
         }

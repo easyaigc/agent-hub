@@ -1,7 +1,5 @@
 // iOS-owned copy. Shared Localizable keys remain the cross-platform catalog.
-"EasyWork 语音转写" = "EasyWork transcription";
 "语音如何处理" = "How voice is processed";
-"录音结束后，原录音文件将发送至这台电脑，由 EasyWork 的本地语音识别处理。返回的文字只填入输入框，由你确认后发送。" = "When recording ends, the original audio is sent to this computer for EasyWork's local speech recognition. Returned text only fills the input field for you to review and send.";
 "连接等待已结束；文件已保留，请查询接收结果。" = "The connection wait ended. Your file is preserved; query the receipt to confirm the result.";
 "，下载" = ", download";
 "，预览" = ", preview";
@@ -10,7 +8,6 @@
 "未查到原分支记录；结果仍未确认，不会重新提交。" = "The original fork record was not found. Its result is still unconfirmed; it will not be submitted again.";
 "请更新电脑连接程序以使用文件互传。" = "Update the computer connection software to use file transfers.";
 "电脑未完成原文件接收，原记录和手机文件已保留；此查询不会重新上传。" = "The computer has not confirmed receiving the original file. The original record and phone file have been retained; this query will not upload it again.";
-"迁移的 EasyWork 连接需要重新配对，请先核对电脑身份。" = "Re-pair the migrated EasyWork connection after verifying the computer identity.";
 "此安装已有设备身份或登录请求，原资料已保留，请使用新安装导入。" = "This installation already has a device identity or sign-in request. Its data is preserved. Import into a new installation.";
 "迁移后需重新配对" = "Re-pair after migration";
 "还有待处理的录音，请先在原设备完成或明确结束，再导出迁移文件。原录音未更改。" = "Pending recordings remain. Finish or explicitly end them on the original device before exporting. The original audio is unchanged.";

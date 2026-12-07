@@ -91,7 +91,7 @@ private struct TaskHubConsentTargetView: View {
       Text(destination.projectName).font(.subheadline).foregroundStyle(.secondary)
       LabeledContent("Agent", value: target.agentId)
       if target.agentId == "codex" {
-        Text(L10n.tr("Codex 账户仅为信息，不作为机器身份或许可范围。证书及已批准客户端密钥仍须核对。")).font(.caption)
+        Text(L10n.tr("电脑端登录账号仅供参考。连接和许可范围按机器身份核对，仍需验证证书和已授权密钥。")).font(.caption)
       } else {
         identity(L10n.tr("AI 账户来源"), target.account?.authority ?? L10n.tr("未核对"))
         identity(L10n.tr("AI 账户标识"), target.account?.subject ?? L10n.tr("未核对"))
@@ -132,7 +132,7 @@ private struct TaskHubConsentPermissionView: View {
         }
         Section(L10n.tr("第三方 AI 如何处理任务")) {
           Text(L10n.tr("任务需求、反馈、回复、图片证据、候选材料及相关任务上下文可能由主服务自动派发到这些电脑，再由电脑配置的第三方 AI 处理，用于开发、自验、独立验收和最终交付。"))
-          Text(L10n.tr("跟随电脑表示允许该目标使用电脑端当前及之后调整的 AI 配置；这里没有承诺某个固定模型或服务商。请在电脑端核对实际服务商、数据保留、训练用途和处理地区。Agent 或机器运行目标变化后需要重新确认；Codex 账户变化不改变机器许可，其他 Agent 的账户规则保持。"))
+          Text(L10n.tr("跟随电脑表示允许该目标使用电脑端当前及之后调整的 AI 配置。请在电脑端核对实际服务商、数据保留、训练用途和处理地区。切换客户端或机器运行目标后，需要重新确认。许可绑定机器时，桌面登录账号变化不改变机器许可。"))
           Text(L10n.tr("允许只保存目标许可。返回后须再次点击原提交按钮；本页不会发送内容、派发任务或重放未知操作。许可不代替项目权限、Host 授权或沙盒权限。"))
           Text(L10n.tr("可在“主服务与账户 → 任务 AI 数据共享”撤回。撤回会阻止本机后续提交，不能撤回已经发到主服务或 AI 的内容，也不会停止已获派发的自动工作流；需要停止时请处理对应电脑的任务。"))
           Link(L10n.tr("隐私政策"), destination: L10n.privacyPolicyURL)

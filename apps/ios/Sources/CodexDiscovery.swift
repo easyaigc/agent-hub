@@ -630,11 +630,15 @@ struct VPNPeerSnapshot: Decodable, Sendable {
         guard active, generation == current, revision == path, !Task.isCancelled else { group.cancelAll(); return }
         switch result {
         case .codex(let probe, let host):
+          let known = store.saved.clients.first { $0.id == host.target.hostId && $0.codexDirect?.target == host.target && $0.codexDirect?.fingerprint == host.fingerprint.lowercased() }
+          if store.saved.clients.contains(where: { $0.id == host.target.hostId && $0.codexDirect != nil }), known == nil { break }
           remember(host, endpoint: probe.endpoint)
           if found.insert(probe.key).inserted {
-            let known = store.saved.clients.first { $0.id == host.target.hostId && $0.codexDirect?.target == host.target && $0.codexDirect?.fingerprint == host.fingerprint.lowercased() }
             if let known, !known.online { _ = store.updateCodexDiscovery(known, host: host, reachableEndpoint: probe.endpoint) }
-            let row = CodexHostDiscovery.Host(id: host.target.hostId, name: host.name, endpoint: probe.endpoint, known: known != nil, reachable: true, networkKind: .vpn)
+            let observed = CodexDirectConnection(target: host.target, candidates: (try? host.candidates()) ?? [],
+              fingerprint: host.fingerprint.lowercased(), observedEndpoint: probe.endpoint)
+            let row = CodexHostDiscovery.Host(id: host.target.hostId, name: host.name, endpoint: probe.endpoint,
+              known: known != nil, reachable: true, networkKind: .vpn, observedConnection: observed)
             seenCodex[row.id] = (row, ProcessInfo.processInfo.systemUptime)
             // Publish a validated target immediately, before unrelated peers
             // exhaust their scan budgets. A missed scan does not erase it.
@@ -648,8 +652,8 @@ struct VPNPeerSnapshot: Decodable, Sendable {
               return credential.binding.target == host.target && credential.binding.desktopPublicKey == host.publicKey && connection.candidates.contains { $0.peerFingerprint?.lowercased() == host.fingerprint.lowercased() }
             }
             EasyWorkKnownHosts.shared.offerBonjour(endpoint: probe.endpoint, deviceId: host.target.desktopDeviceId)
-            if !easyworkRows.contains(where: { $0.deviceId == host.target.desktopDeviceId }) {
-              easyworkRows.append(.init(id: "vpn-" + host.target.desktopDeviceId, name: host.displayName, endpoint: probe.endpoint, knownClientId: known?.id, detail: "VPN · " + (known == nil ? L10n.tr("点选连接") : L10n.tr("已发现")), deviceId: host.target.desktopDeviceId))
+            if !easyworkRows.contains(where: { $0.observedDescriptor?.target == host.target && $0.observedDescriptor?.publicKey == host.publicKey && $0.observedDescriptor?.fingerprint.lowercased() == host.fingerprint.lowercased() }) {
+              easyworkRows.append(.init(id: "vpn-" + HostService.hash(Data(probe.endpoint.utf8)).prefix(12) + "-" + host.target.desktopDeviceId, name: host.displayName, endpoint: probe.endpoint, knownClientId: known?.id, detail: "VPN · " + (known == nil ? L10n.tr("点选连接") : L10n.tr("已发现")), deviceId: host.target.desktopDeviceId, observedDescriptor: host))
             }
           }
         case nil: break
@@ -1021,16 +1025,15 @@ enum LocalDiscoveryNetworks {
             codexHosts.append(.init(id: host.target.hostId, name: host.name, endpoint: endpoint, known: saved != nil, reachable: true, networkKind: .lan, observedConnection: CodexDirectConnection(target: host.target, candidates: (try? host.candidates()) ?? [], fingerprint: host.fingerprint.lowercased(), observedEndpoint: endpoint)))
           }
         case .easywork(let endpoint, let host):
-          let saved = store.saved.clients.first { $0.agentConnection?.target.hostId == host.target.desktopDeviceId }
-          if let saved {
-            guard let connection = saved.agentConnection,
-              let credential = try? JSONDecoder().decode(EasyWorkCredential.self, from: Data(CredentialVault.token(connection.credentialRef).utf8)),
-              credential.binding.target == host.target, credential.binding.desktopPublicKey == host.publicKey,
-              connection.candidates.contains(where: { $0.peerFingerprint?.lowercased() == host.fingerprint.lowercased() }) else { break }
+          let saved = store.saved.clients.first { client in
+            guard let connection = client.agentConnection,
+              let credential = try? JSONDecoder().decode(EasyWorkCredential.self, from: Data(CredentialVault.token(connection.credentialRef).utf8)) else { return false }
+            return credential.binding.target == host.target && credential.binding.desktopPublicKey == host.publicKey &&
+              connection.candidates.contains { $0.peerFingerprint?.lowercased() == host.fingerprint.lowercased() }
           }
           EasyWorkKnownHosts.shared.offerBonjour(endpoint: endpoint, deviceId: host.target.desktopDeviceId)
-          if !easyworkHosts.contains(where: { $0.deviceId == host.target.desktopDeviceId }) {
-            easyworkHosts.append(.init(id: "office-" + host.target.desktopDeviceId, name: host.displayName, endpoint: endpoint, knownClientId: saved?.id, detail: L10n.tr("办公室网络"), deviceId: host.target.desktopDeviceId, observedDescriptor: host))
+          if !easyworkHosts.contains(where: { $0.observedDescriptor?.target == host.target && $0.observedDescriptor?.publicKey == host.publicKey && $0.observedDescriptor?.fingerprint.lowercased() == host.fingerprint.lowercased() }) {
+            easyworkHosts.append(.init(id: "office-" + HostService.hash(Data(endpoint.utf8)).prefix(12) + "-" + host.target.desktopDeviceId, name: host.displayName, endpoint: endpoint, knownClientId: saved?.id, detail: L10n.tr("办公室网络"), deviceId: host.target.desktopDeviceId, observedDescriptor: host))
           }
         case nil: break
         }

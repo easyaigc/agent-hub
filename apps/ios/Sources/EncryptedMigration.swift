@@ -242,7 +242,7 @@ struct EncryptedMigrationView: View {
           .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("migration-password")
         Button { export() } label: { Label(busy ? L10n.tr("正在准备…") : L10n.tr("导出加密迁移文件"), systemImage: "lock.doc") }.disabled(busy || password.count < 12).accessibilityIdentifier("migration-export")
         Button(L10n.tr("导入加密迁移文件"), systemImage: "square.and.arrow.down") { importing = true }.disabled(busy || password.count < 12).accessibilityIdentifier("migration-import")
-      } footer: { Text(L10n.tr("切换签名团队前先导出，并妥善保存密码。Agent Hub 可导入原 Codex Manage 的加密备份，恢复连接、草稿、附件及未确认回执。文件只通过你选择的位置保存；导入适用于尚未添加真实电脑的新安装，导入后需重新开启通知。")) }
+      } footer: { Text(L10n.tr("切换签名团队前请导出并妥善保存密码。可导入旧版加密备份，恢复连接、草稿、附件及未确认回执。文件保存在你选择的位置。请在新安装且尚未添加电脑时导入，之后重新开启通知。")) }
       if let result { Section { Text(result).accessibilityIdentifier("migration-result") } }
       PreservedVoiceOriginalSection(records: voiceRecords, readError: voiceReadError).id(store.saved.historyCacheNamespace)
     }.navigationTitle(L10n.tr("安全迁移"))

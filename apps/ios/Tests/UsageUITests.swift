@@ -195,7 +195,7 @@ final class UsageUITests: XCTestCase {
       "EASYWORK_DEV_RELAY_CODE": try XCTUnwrap(offer["pairingCode"] as? String)]
     app.launch()
     func chooseMethod(_ method: String) {
-      let picker = app.descendants(matching: .any).matching(identifier: "easywork-connection-method").firstMatch
+      let picker = app.descendants(matching: .any).matching(identifier: "client-connection-method").firstMatch
       XCTAssertTrue(picker.waitForExistence(timeout: 10)); picker.tap()
       app.buttons[method].firstMatch.tap()
     }
@@ -205,11 +205,10 @@ final class UsageUITests: XCTestCase {
       for _ in 0..<4 where !app.buttons["add-client"].isHittable { app.swipeUp() }
       XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 10)); app.buttons["add-client"].tap()
       XCTAssertTrue(app.navigationBars["添加客户端"].waitForExistence(timeout: 10))
-      app.buttons["EasyWork"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-      XCTAssertTrue(app.textFields["easywork-name"].waitForExistence(timeout: 10))
+      XCTAssertTrue(app.buttons["client-connection-method"].waitForExistence(timeout: 10))
     }
     func waitConnected() {
-      let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND label CONTAINS 'EasyWork'"), object: app.buttons["client-switch"])
+      let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND isEnabled == true"), object: app.buttons["new-chat"])
       XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 90), .completed)
     }
     func footer(_ route: String) async throws {
@@ -245,7 +244,7 @@ final class UsageUITests: XCTestCase {
       collapse.tap(); XCTAssertTrue(app.buttons["open-sidebar"].waitForExistence(timeout: 10))
     }
     addEasyWork(); chooseMethod("扫码连接")
-    let lanButton = app.buttons["easywork-pair-lan"]
+    let lanButton = app.buttons["connect-client-qr"]
     XCTAssertTrue(lanButton.isHittable); lanButton.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap(); waitConnected(); try await footer("lan")
     addEasyWork(); chooseMethod("通过中继连接")
     for _ in 0..<4 where !app.buttons["easywork-dev-login"].isHittable { app.swipeUp() }
@@ -295,10 +294,10 @@ final class UsageUITests: XCTestCase {
     }
     app.launch()
     XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30)); app.buttons["client-switch"].tap()
-    app.buttons["add-client"].tap(); app.buttons["EasyWork"].firstMatch.tap()
-    app.buttons["easywork-connection-method"].tap(); app.buttons["扫码连接"].firstMatch.tap()
-    app.buttons["easywork-pair-lan"].tap()
-    XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND label CONTAINS 'EasyWork'"), object: app.buttons["client-switch"])], timeout: 90), .completed)
+    app.buttons["add-client"].tap()
+    app.buttons["client-connection-method"].tap(); app.buttons["扫码连接"].firstMatch.tap()
+    app.buttons["connect-client-qr"].tap()
+    XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND isEnabled == true"), object: app.buttons["new-chat"])], timeout: 90), .completed)
     app.buttons["open-sidebar"].tap()
     let usage = app.buttons["current-client-usage"], settings = app.buttons["open-settings"], collapse = app.buttons["close-sidebar"]
     XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", display + " 算力"), object: usage)], timeout: 45), .completed)

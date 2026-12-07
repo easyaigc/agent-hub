@@ -144,7 +144,7 @@
           desktop-approved device authorization, public keys, scoped grants and connection status.
           Legacy account-based connections may also process account identifiers and session status.
           Credentials are stored in the system Keychain. The app does not ask for your computer’s
-          Apple or Codex account password.
+          Apple or desktop account password.
         </li>
         <li>
           <strong>Messages and tasks:</strong> Messages, drafts, model responses, tool activity,
@@ -167,16 +167,18 @@
           not blindly submit a second operation. The phone system uses on-device recognition when
           available or Apple's online speech service; this path does not send audio to your selected
           computer. After you allow sharing and end a computer recording, the original audio is sent
-          to the selected computer, which uses its current Codex / ChatGPT login to call OpenAI
-          transcription. Returned text remains an editable draft until you send it. Temporary audio
-          supports transfer and recovery. Explicitly discarding or re-recording deletes the local
-          audio; leaving a screen or cancelling a wait may retain it for recovery. Successful
-          computer transcription removes the local recovery copy. Choosing phone transcription after
-          a computer failure can retain the original recording and operation metadata until their
-          24-hour expiry, with cleanup when accessed; it does not cancel or replay an already
-          submitted computer operation. Computer audio/transcripts are cleaned after their 24-hour
-          expiry, while operation records remain to prevent duplicate submissions. Apple's or the
-          selected transcription provider's policies govern their processing.
+          to the selected computer. Depending on the connection, the computer transcribes it locally
+          or forwards the original audio to OpenAI’s transcription service using the desktop’s
+          existing login. The consent screen explains the selected path before sharing. Returned
+          text remains an editable draft until you send it. Temporary audio supports transfer and
+          recovery. Explicitly discarding or re-recording deletes the local audio; leaving a screen
+          or cancelling a wait may retain it for recovery. Successful computer transcription removes
+          the local recovery copy. Choosing phone transcription after a computer failure can retain
+          the original recording and operation metadata until their 24-hour expiry, with cleanup
+          when accessed; it does not cancel or replay an already submitted computer operation.
+          Computer audio/transcripts are cleaned after their 24-hour expiry, while operation records
+          remain to prevent duplicate submissions. Apple's or the selected transcription provider's
+          policies govern their processing.
         </li>
         <li>
           <strong>Notifications:</strong> When enabled, app-generated device identifiers, APNs push
@@ -224,10 +226,10 @@
         send content and does not need this permission.
       </p>
       <p>
-        Your selected computer and agent services receive your tasks and attachments. Services used
-        by Codex may include OpenAI; EasyWork and other connections use the model or service
-        providers actually configured for them. Their retention, training use and processing
-        locations depend on their policies and your account settings.
+        Your selected computer receives your tasks and attachments. It uses the model or service
+        providers configured on that computer to process them. Those providers may include OpenAI.
+        Their retention, training use and processing locations depend on their policies and your
+        account settings.
       </p>
       <p>
         Apple provides system permissions, file and photo selection and APNs, subject also to

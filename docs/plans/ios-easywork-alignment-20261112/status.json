@@ -879,11 +879,12 @@
       },
       "acceptance": {
         "state": "historical-partial",
-        "scope": "按冻结源/目标包/设备/通道/子断言；本次状态整理未新增运行 R259：普通发现/取消回原会话已通过，首次真实授权仍待补证。 R266：第二真实EasyWork普通自动连接、往返切换和两目标原草稿冷恢复通过；其他原父项边界保留。",
+        "scope": "按冻结源/目标包/设备/通道/子断言；本次状态整理未新增运行 R259：普通发现/取消回原会话已通过，首次真实授权仍待补证。 R266：第二真实EasyWork普通自动连接、往返切换和两目标原草稿冷恢复通过；其他原父项边界保留。 2026-11-28：原装独立 iPhone build 116 经真实 EasyWork 局域网二维码建立唯一设备绑定，手机读到隔离桌面的合成工作区。",
         "evidenceRefs": ["LEDGER"],
         "currentEvidence": [
           "PHASE1-ORDINARY-NAVIGATION-FILE-CANCEL-DISCOVERY-C22-D8-R259",
-          "PHASE1-REAL-SECOND-TARGET-PAIR-SWITCH-COLD-DRAFT-ISOLATION-R266"
+          "PHASE1-REAL-SECOND-TARGET-PAIR-SWITCH-COLD-DRAFT-ISOLATION-R266",
+          "EASYWORK-IOS-LAN-QR-ONE-TEXT-PHYSICAL-20261128"
         ]
       },
       "delivery": {
@@ -896,7 +897,7 @@
       },
       "nextAction": "原配对与第二目标切换沿原合并复用；新增EasyWork可信网络范围学习按F06-easywork-authenticated-discovery-networks/INC01补齐，不重验旧配对。",
       "openItemIds": [],
-      "updatedAt": "2026-11-23T01:32:11+08:00",
+      "updatedAt": "2026-11-28",
       "initialScopeStatus": "open",
       "acceptancePlan": {
         "scenarioIds": ["AC03"],
@@ -3402,7 +3403,7 @@
       },
       "acceptance": {
         "state": "historical-partial",
-        "scope": "Current actual native/Desktop bounded assertions inR156 passed; whole feature remains open for explicit remaining UI/target/recovery assertions. Synchronous question/queue/control actualreceipts passed; UI mask/longinput/negativeRun/request andlostACK/late controls remain, modelappliedguidance notproven. R260：当前真实工作从普通模拟器停止，原Desktop同一Run终态可见。 R261：停止后明确继续在同一聊天启动唯一新运行，原上下文/回执与实际双端终态核实。 R289: 普通“重新运行上一任务”入口实际点击一次，新增独立操作/用户输入0685326C及Run3c59c302完成，旧图片Run仍completed；官方模拟器1/0，菜单/新输入/独立结果/原B2完整草稿和阅读末尾截图由root核实。首个CUA窗口绑定386.8秒挂起已中断并完成工具收尾，无桌面输入；新的Terra只读CDP见证真实桌面同屏旧回复、新正文与其后独立回复/已处理8s，0业务输入。root独立核canonical新用户触发Run唯一、原操作映射及两端原图/driver。必要菜单/guard/runAgain/KMP和普通新Turn传输路径与已合源匹配，普通重新运行无需候选补丁；不升级lostACK/重复控制或最新组合部署。",
+        "scope": "Current actual native/Desktop bounded assertions inR156 passed; whole feature remains open for explicit remaining UI/target/recovery assertions. Synchronous question/queue/control actualreceipts passed; UI mask/longinput/negativeRun/request andlostACK/late controls remain, modelappliedguidance notproven. R260：当前真实工作从普通模拟器停止，原Desktop同一Run终态可见。 R261：停止后明确继续在同一聊天启动唯一新运行，原上下文/回执与实际双端终态核实。 R289: 普通“重新运行上一任务”入口实际点击一次，新增独立操作/用户输入0685326C及Run3c59c302完成，旧图片Run仍completed；官方模拟器1/0，菜单/新输入/独立结果/原B2完整草稿和阅读末尾截图由root核实。首个CUA窗口绑定386.8秒挂起已中断并完成工具收尾，无桌面输入；新的Terra只读CDP见证真实桌面同屏旧回复、新正文与其后独立回复/已处理8s，0业务输入。root独立核canonical新用户触发Run唯一、原操作映射及两端原图/driver。必要菜单/guard/runAgain/KMP和普通新Turn传输路径与已合源匹配，普通重新运行无需候选补丁；不升级lostACK/重复控制或最新组合部署。 2026-11-28：原装独立 iPhone build 116 在 Wi-Fi 局域网内主动提交一条文本任务，桌面唯一用户输入、完成回执及手机结果由双方核对。",
         "evidenceRefs": ["LEDGER"],
         "currentEvidence": [
           "AC12-ACTUAL-COMPOSER-AX-DISABLED-R108",
@@ -3419,7 +3420,8 @@
           "F39-RERUN-INDEPENDENT-REAL-DESKTOP-READONLY-WITNESS-R289",
           "F39-RERUN-ROOT-NATIVE-CANONICAL-DESKTOP-SOURCE-REVIEW-R289",
           "F39-RERUN-MENU-GUARD-MAPPING-BOUNDED-MAIN-MATCH-R289",
-          "NATIVE-TRAIT-42D7-PACKAGE766-HOSTED-AND-REAL-E-DUAL-END-COMPLETED-R439"
+          "NATIVE-TRAIT-42D7-PACKAGE766-HOSTED-AND-REAL-E-DUAL-END-COMPLETED-R439",
+          "EASYWORK-IOS-LAN-QR-ONE-TEXT-PHYSICAL-20261128"
         ],
         "auxiliaryEvidence": [
           "AC12-FINAL-NATIVE-ACTION-GUARDS-PASS-R119",
@@ -3437,7 +3439,7 @@
       },
       "nextAction": "普通停止、明确继续和重新运行均有原真实通过及已合主线来源，不重复。剩余迟到/并发控制、未知回执等按原工程子项；当前先处理受影响的新主线上传互通及其他具名未过核心动作。",
       "openItemIds": ["REV13"],
-      "updatedAt": "2026-11-21T11:51:22.542574+08:00",
+      "updatedAt": "2026-11-28",
       "initialScopeStatus": "open",
       "acceptancePlan": {
         "scenarioIds": ["AC16"],
@@ -6063,8 +6065,8 @@
       "functionalDeliverableIds": ["F75-project-git"]
     }
   ],
-  "revision": 549,
-  "updatedAt": "2026-11-24",
+  "revision": 551,
+  "updatedAt": "2026-11-28",
   "authority": {
     "scope": "仅iOS对接EasyWork的计划、差距、实施/集成/验收/交付状态；不接管Android独立进度或其他业务域",
     "effectiveAt": "2026-11-12",
@@ -18505,6 +18507,26 @@
       "path": "private life01-completion-20261123/delivery/source-main-delivery-review.json",
       "sha256": "172c5c5a8726c5e76cace6140fa8a5a3d09b0ff88a4d521e68f44686890a6e61",
       "scope": "Actual local commit3bbf preserves68approvedLIFE01 files; source merge7f22 includes origin3998 and localmetadata73d9/11aa. Full combined pnpmcheck0 at immutable20stagedfile/tree and52mobile source scope; raw whole-workspace stability false from unrelated unstagedF69 doc, explicitly excluded and preserved. Normal push and independent remoteSHA/parents/tree/ancestry confirmed. Source integration only: original native/real scopes and unverified matrix stay unchanged, no package deployment. Subsequent R549 document record separately pushed; final documentation SHA kept in private receipt."
+    },
+    "N21-ORIGINAL-DESKTOP-WORKTREE-RETIREMENT-20261126": {
+      "kind": "auxiliary-check",
+      "sourceCommit": "8b69ddcbc8f405d6ed2a170d3fd0b0bfa7c36a3d",
+      "packageSha256": null,
+      "mobileEnvironment": "not-required",
+      "environment": "Local owned ordinary Git worktree; official task:finish and nonblocking shared cleanup lock; no app or model test",
+      "path": "private ios-easywork-n21-retirement-20261126/closeout.json",
+      "sha256": "4717b9b1a691d4d2c2661fbbd9c0f3a0c0f85632ec008c1a1a9c40191650cc81",
+      "scope": "原 N21/ALIGN01 桌面读恢复工作树已由正式 task:finish 回收，目录及 Git 登记不存在，原临时本地分支正常 -d 删除，PR77 仍为已合 master。107 个素材逐项匹配 Git/LFS 恢复输入；68 份原回执及一个实际安装的加载器共 437333 字节移至树外私有目录并复核原指纹。旧本地主检出脚本的十秒中断已按原操作对账：主检出正常快进至已有官方修复，仅恢复本次中断删除的1996个已跟踪文件后沿用原清单完成；未使用 force 或绕过保护。未处理其他工作树，原 DEV/profile、账号、正式服务及其他 WIP 保留。仅资源收尾，新增产品验收和模型业务输入均为0。"
+    },
+    "EASYWORK-IOS-LAN-QR-ONE-TEXT-PHYSICAL-20261128": {
+      "kind": "real-dev",
+      "sourceCommit": "651e4efa880216c743b93abcef9ef81783fa0b4b",
+      "packageSha256": null,
+      "mobileEnvironment": "physical",
+      "environment": "iPhone 15 Pro Max existing build 116, isolated EasyWork Electron, Wi-Fi LAN, real desktop task and synchronous Xcode Device Hub mirror",
+      "path": "private easywork-lan-demo-20261128/lan-result.json",
+      "sha256": "612c6b227783bb99d6ae01a49c84be5365ecdf4440797616aaf712f83f8d009b",
+      "scope": "支持 F06 局域网二维码首配与工作区读取，以及 F39 一次正常文字任务执行与手机结果回显。镜像录屏与独立桌面回执相互核对。"
     }
   },
   "openItems": [
@@ -30499,6 +30521,26 @@
       "scope": "组合完整检查通过，LIFE01代码3bbf与本地metadata恢复73d9/11aa及远端3998d598持久化/标题修复已正常合并推送Gitea main，独立远端SHA核对一致。源码进入主线只更新开发/交付状态，未验矩阵和部署/真机结论不升级；本修订为随后文档交付记录。",
       "newProductAcceptancePasses": 0,
       "newProductAcceptanceModelTurns": 0
+    },
+    {
+      "revision": 550,
+      "date": "2026-11-26",
+      "kind": "original-n21-desktop-stage-resource-retired",
+      "scope": "原 N21/ALIGN01 已合主线阶段的桌面临时工作树及本地分支从保留变为已回收；正式入口、原指纹保全及目录/登记/分支复核已完成。小型原回执与安装补丁保留树外，其他环境及 WIP 保持。新增功能通过数0，既有开发/验收/交付及F75/A6暂停结论不变。",
+      "evidence": ["N21-ORIGINAL-DESKTOP-WORKTREE-RETIREMENT-20261126"],
+      "newProductAcceptancePasses": 0,
+      "newProductAcceptanceModelTurns": 0
+    },
+    {
+      "revision": 551,
+      "date": "2026-11-28",
+      "kind": "real-wifi-lan-one-text-physical",
+      "scope": "补记 EasyWork 真机局域网二维码配对、工作区读取、一次文字任务执行和双窗回显，保留相关范围的原有状态及其他未覆盖断言。",
+      "evidence": [
+        "EASYWORK-IOS-LAN-QR-ONE-TEXT-PHYSICAL-20261128"
+      ],
+      "newProductAcceptancePasses": 1,
+      "newProductAcceptanceModelTurns": 1
     }
   ],
   "maintenanceValidation": {
@@ -42847,7 +42889,21 @@
       "normalMergeAllowed": true,
       "scope": "Pure canonical-ledger docs only; current product source must equal reviewed main. Run renderer/format/diff/metadata checks. Existing actual code tests/Native/sourcePRCI reused; asynchronous workflow state recorded, not claimed passed. Code/runtime changes retain relevant checks.",
       "evidenceRef": "GITEA-ACTUAL-NO-SERVER-CI-GATE-AND-PURE-LEDGER-DELIVERY-POLICY-R503"
-    }
+    },
+    "resourceCloseouts": [
+      {
+        "id": "N21-original-desktop-worktree-retirement",
+        "date": "2026-11-26",
+        "owner": "Root",
+        "scope": "原 N21/ALIGN01 桌面临时 Git 工作树及对应临时本地分支",
+        "status": "closed",
+        "sourceCommit": "8b69ddcbc8f405d6ed2a170d3fd0b0bfa7c36a3d",
+        "pullRequest": "BCAI/comfy-desktop#77",
+        "currentEvidence": ["N21-ORIGINAL-DESKTOP-WORKTREE-RETIREMENT-20261126"],
+        "preserved": "69个原回执/安装加载器文件，437333字节；准确路径、指纹、恢复方法和留存条件仅在私有原回执中登记。",
+        "next": "沿用原功能验收及合并结论；该工作树不再是开发或验收依赖。原验收回执按既定证据留存，安装加载器待明确验证的等价恢复输入替代后复核；不重跑已通过功能。"
+      }
+    ]
   },
   "activeCoordination": [
     {

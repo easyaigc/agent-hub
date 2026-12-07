@@ -655,10 +655,10 @@ extension CodexManageUITests {
     for _ in 0..<6 where !addClient.isHittable { app.swipeUp() }
     XCTAssertTrue(addClient.waitForExistence(timeout: 15)); addClient.tap()
     selectConnectionMethod("扫码连接", agent: "codex")
-    let description = app.textFields["codex-qr-description"]
+    let description = app.textFields["client-qr-description"]
     XCTAssertTrue(description.waitForExistence(timeout: 15)); description.tap(); description.typeText(fixture.pairingUri)
     if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-    app.buttons["codex-connect-qr"].tap()
+    app.buttons["connect-client-qr"].tap()
     XCTAssertTrue(description.waitForNonExistence(timeout: 90), app.debugDescription)
     dismissSystemPasswordOffer()
     if !app.buttons["new-chat"].exists { app.buttons["open-sidebar"].tap() }
@@ -1656,8 +1656,7 @@ final class CodexManageUITests: XCTestCase {
       guard app.buttons["add-client"].waitForExistence(timeout: 15), app.buttons["add-client"].isHittable else { throw NSError(domain: "MacBookReadOnly", code: 3) }
       app.buttons["add-client"].tap()
     }
-    guard app.buttons["EasyWork"].firstMatch.waitForExistence(timeout: 15) else { throw NSError(domain: "MacBookReadOnly", code: 4) }
-    app.buttons["EasyWork"].firstMatch.tap()
+    guard app.buttons["client-connection-method"].waitForExistence(timeout: 15) else { throw NSError(domain: "MacBookReadOnly", code: 4) }
     let routes: [String: String]
     if let rawRoutes = c["allowedRoutes"] {
       routes = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rawRoutes.utf8)) as? [String: String])
@@ -1763,8 +1762,7 @@ final class CodexManageUITests: XCTestCase {
       app.buttons["client-switch"].tap()
       guard app.buttons["add-client"].waitForExistence(timeout: 15) else { throw NSError(domain: "UpdatedTwoHosts", code: 4) }
       app.buttons["add-client"].tap()
-      guard app.buttons["EasyWork"].firstMatch.waitForExistence(timeout: 15) else { throw NSError(domain: "UpdatedTwoHosts", code: 5) }
-      app.buttons["EasyWork"].firstMatch.tap()
+      guard app.buttons["client-connection-method"].waitForExistence(timeout: 15) else { throw NSError(domain: "UpdatedTwoHosts", code: 5) }
     }
     func rows(_ host: [String: String], _ allowed: [String: String]) -> XCUIElementQuery {
       app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@ AND value IN %@", "easywork-discovered-", host["displayName"]!, Array(allowed.keys)))
@@ -1879,8 +1877,7 @@ final class CodexManageUITests: XCTestCase {
     app.buttons["client-switch"].tap()
     XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 10))
     app.buttons["add-client"].tap()
-    XCTAssertTrue(app.buttons["EasyWork"].firstMatch.waitForExistence(timeout: 10))
-    app.buttons["EasyWork"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["client-connection-method"].waitForExistence(timeout: 10))
     for host in hosts {
       let id = try XCTUnwrap(host["serviceName"])
       let display = try XCTUnwrap(host["displayName"])
@@ -1902,9 +1899,9 @@ final class CodexManageUITests: XCTestCase {
     XCTAssertTrue(useQR.waitForExistence(timeout: 10))
     shot("easywork-real-legacy-scan-prompt", fullScreen: true)
     useQR.tap()
-    XCTAssertTrue(app.textFields["easywork-qr-description"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.textFields["client-qr-description"].waitForExistence(timeout: 10))
     XCTAssertTrue(app.buttons["easywork-scan"].exists)
-    XCTAssertFalse(app.buttons["easywork-pair-lan"].isEnabled)
+    XCTAssertFalse(app.buttons["connect-client-qr"].isEnabled)
     shot("easywork-real-scan-form", fullScreen: true)
   }
   @MainActor func testF77SourceConflict() throws {
@@ -2201,27 +2198,12 @@ final class CodexManageUITests: XCTestCase {
       }
       try await tapStable(app.descendants(matching:.any).matching(identifier:"client-switch").firstMatch)
       try await tapStable(app.descendants(matching:.any).matching(identifier:"add-client").firstMatch)
-      let form = app.descendants(matching:.any).matching(identifier:"agent-type").firstMatch
-      guard form.waitForExistence(timeout:15) else { throw NSError(domain:"EasyWorkVoiceMigrationSource",code:11,userInfo:[NSLocalizedDescriptionKey:app.debugDescription]) }
-      let agent = app.descendants(matching:.any).matching(identifier:"EasyWork").firstMatch
-      let ready = XCTNSPredicateExpectation(predicate:NSPredicate(format:"exists == true AND isHittable == true AND isEnabled == true"),object:agent)
-      guard XCTWaiter.wait(for:[ready],timeout:20) == .completed else { throw NSError(domain:"EasyWorkVoiceMigrationSource",code:9,userInfo:[NSLocalizedDescriptionKey:app.debugDescription]) }
-      try await tapStable(agent)
-      if manualCode {
-        let picker = app.descendants(matching:.any).matching(identifier:"easywork-connection-method").firstMatch
-        // Picker's AX rectangle includes the noninteractive leading form label
-        // and blank space. Its visible trailing value is the actual menu hit area.
-        let value = picker.descendants(matching:.staticText).matching(NSPredicate(format:"label IN %@",["自动发现","手动连接","扫码连接","通过中继连接"])).firstMatch
-        try await tapStable(value)
-        let method = app.descendants(matching:.any).matching(NSPredicate(format:"label == %@","通过中继连接")).firstMatch
-        try await tapStable(method)
-      }
-    } else { app.buttons["client-switch"].tap();app.buttons["add-client"].tap();app.buttons["EasyWork"].firstMatch.tap() }
-    if config["scenario"] as? String != "voice-pending-migration-source" { selectConnectionMethod(manualCode ? "通过中继连接" : "扫码连接", agent: "easywork") }
-    let pair = app.buttons[manualCode ? "easywork-pair-relay" : "easywork-pair-lan"]
+    } else { app.buttons["client-switch"].tap(); app.buttons["add-client"].tap() }
+    selectConnectionMethod(manualCode ? "通过中继连接" : "扫码连接", agent: "easywork")
+    let pair = app.buttons[manualCode ? "easywork-pair-relay" : "connect-client-qr"]
     for _ in 0..<5 where !pair.isHittable { app.swipeUp() }
     XCTAssertTrue(pair.isHittable); pair.tap()
-    let pending = app.descendants(matching: .any).matching(identifier: "easywork-connecting").firstMatch
+    let pending = app.descendants(matching: .any).matching(NSPredicate(format: "identifier IN %@", ["easywork-connecting", "client-qr-progress"])).firstMatch
     let waiting = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS '确认此设备'"), object: pending)
     guard XCTWaiter.wait(for: [waiting], timeout: 60) == .completed else {
       XCTFail("Original device authorization did not reach pending state: " + app.debugDescription)
@@ -2230,7 +2212,7 @@ final class CodexManageUITests: XCTestCase {
     XCTAssertFalse(app.buttons["登录 EasyAI"].exists)
     if !["inc01-trusted-discovery", "f77-media-pair"].contains(config["scenario"] as? String ?? "") { shot("native-ios-device-authorization-pending") }
     try await control("desktop.device-claim-approve")
-    let online = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND label CONTAINS 'EasyWork'"), object: app.buttons["client-switch"])
+    let online = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND isEnabled == true"), object: app.buttons["new-chat"])
     XCTAssertEqual(XCTWaiter.wait(for: [online], timeout: 90), .completed, app.debugDescription)
     }
     if config["scenario"] as? String == "f77-media-pair" { return }
@@ -2270,7 +2252,7 @@ final class CodexManageUITests: XCTestCase {
         XCTAssertTrue(clients.waitForExistence(timeout: 5)); clients.swipeUp()
       }
       XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 15)); app.buttons["add-client"].tap()
-      XCTAssertTrue(app.buttons["EasyWork"].firstMatch.waitForExistence(timeout: 15)); app.buttons["EasyWork"].firstMatch.tap()
+      XCTAssertTrue(app.buttons["client-connection-method"].waitForExistence(timeout: 15))
       let progress = app.staticTexts["office-discovery-progress"]
       XCTAssertTrue(progress.waitForExistence(timeout: 30), "A network must be available for automatic discovery")
       let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND value == %@ AND label CONTAINS %@", "easywork-discovered-", expectedEndpoint, "本轮已发现")).firstMatch
@@ -2905,7 +2887,6 @@ final class CodexManageUITests: XCTestCase {
     for _ in 0..<8 where !add.isHittable { app.swipeUp() }
     XCTAssertTrue(add.isHittable); add.tap()
     for agent in ["codex", "easywork"] {
-      if agent == "easywork" { app.segmentedControls["agent-type"].buttons["EasyWork"].tap() }
       for host in expected where host["agentId"] == agent {
         let id = try XCTUnwrap(host["id"]), endpoint = try XCTUnwrap(host["endpoint"])
         let endpoints = (host["endpoints"] ?? endpoint).split(separator: ",").map(String.init)
@@ -2926,14 +2907,13 @@ final class CodexManageUITests: XCTestCase {
         let addClient = app.buttons["add-client"]
         for _ in 0..<8 where !addClient.isHittable { app.swipeUp() }
         XCTAssertTrue(addClient.isHittable); addClient.tap()
-        app.segmentedControls["agent-type"].buttons[agent == "codex" ? "Codex" : "EasyWork"].tap()
         let host = try XCTUnwrap(expected.first { $0["agentId"] == agent && (agent == "easywork" || $0["source"] == "true") })
         let id = try XCTUnwrap(host["id"])
         let row = agent == "codex" ? app.buttons["codex-discovered-" + id] : app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND identifier ENDSWITH %@", "easywork-discovered-", id)).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 90)); row.tap()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.buttons["cancel-client-form"])], timeout: 90), .completed)
         XCTAssertTrue(app.buttons["new-chat"].waitForExistence(timeout: 30))
-        XCTAssertFalse(app.textFields["codex-qr-description"].exists)
+        XCTAssertFalse(app.textFields["client-qr-description"].exists)
         shot("physical-vpn-" + agent + "-automatic-connection", fullScreen: true)
       }
       app.terminate(); app.launchArguments = []; app.activate()
@@ -3314,10 +3294,10 @@ final class CodexManageUITests: XCTestCase {
     let peers = try XCTUnwrap(fixture["peerIds"]).split(separator: ",").map(String.init)
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
     selectConnectionMethod("扫码连接", agent: "codex")
-    let qr = app.textFields["codex-qr-description"]
+    let qr = app.textFields["client-qr-description"]
     XCTAssertTrue(qr.waitForExistence(timeout: 15)); qr.tap(); qr.typeText(uri)
     if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-    app.buttons["codex-connect-qr"].tap()
+    app.buttons["connect-client-qr"].tap()
     XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: qr)], timeout: 90), .completed)
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
     for id in peers {
@@ -3389,8 +3369,8 @@ final class CodexManageUITests: XCTestCase {
     app.launchChineseTest()
     XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30))
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
-    app.buttons["EasyWork"].firstMatch.tap(); selectConnectionMethod("扫码连接", agent: "easywork")
-    let pair = app.buttons["easywork-pair-lan"]
+    selectConnectionMethod("扫码连接", agent: "easywork")
+    let pair = app.buttons["connect-client-qr"]
     XCTAssertTrue(pair.waitForExistence(timeout: 10)); pair.tap()
     XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true AND isHittable == true"), object: app.buttons["new-chat"])], timeout: 120), .completed)
     if !app.buttons["recent-thread-" + threadId].isHittable { app.buttons["open-sidebar"].tap() }
@@ -3444,10 +3424,10 @@ final class CodexManageUITests: XCTestCase {
     app.launchChineseTest()
     XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 25))
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
-    app.buttons["EasyWork"].firstMatch.tap(); selectConnectionMethod("扫码连接", agent: "easywork")
-    XCTAssertTrue(app.buttons["easywork-pair-lan"].waitForExistence(timeout: 10)); app.buttons["easywork-pair-lan"].tap()
+    selectConnectionMethod("扫码连接", agent: "easywork")
+    XCTAssertTrue(app.buttons["connect-client-qr"].waitForExistence(timeout: 10)); app.buttons["connect-client-qr"].tap()
     if config != nil {
-      let pending = app.descendants(matching: .any).matching(identifier: "easywork-connecting").firstMatch
+      let pending = app.descendants(matching: .any).matching(NSPredicate(format: "identifier IN %@", ["easywork-connecting", "client-qr-progress"])).firstMatch
       XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS '确认此设备'"), object: pending)], timeout: 60), .completed)
       XCTAssertFalse(app.buttons["登录 EasyAI"].exists)
       shot("native-receive-device-authorization-pending")
@@ -3456,7 +3436,7 @@ final class CodexManageUITests: XCTestCase {
     XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true AND isHittable == true"), object: app.buttons["new-chat"])], timeout: 120), .completed)
     if config == nil {
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
-    app.buttons["EasyWork"].firstMatch.tap(); selectConnectionMethod("通过中继连接", agent: "easywork")
+    selectConnectionMethod("通过中继连接", agent: "easywork")
     for _ in 0..<3 where !app.buttons["easywork-dev-login"].isHittable { app.swipeUp() }
     XCTAssertTrue(app.buttons["easywork-dev-login"].waitForExistence(timeout: 10)); app.buttons["easywork-dev-login"].tap()
     let relayState = try await evidence()
@@ -3809,12 +3789,11 @@ final class CodexManageUITests: XCTestCase {
       if app.buttons["stop-turn"].waitForExistence(timeout: 4) { app.buttons["stop-turn"].tap() }
     } else {
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
-    app.buttons["EasyWork"].firstMatch.tap()
     selectConnectionMethod("扫码连接", agent: "easywork")
-    XCTAssertTrue(app.buttons["easywork-pair-lan"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["connect-client-qr"].waitForExistence(timeout: 5))
     shot("native-lan-pairing")
-    app.buttons["easywork-pair-lan"].tap()
-    let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND label CONTAINS 'EasyWork'"), object: app.buttons["client-switch"])
+    app.buttons["connect-client-qr"].tap()
+    let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND isEnabled == true"), object: app.buttons["new-chat"])
     XCTAssertEqual(XCTWaiter.wait(for: [paired], timeout: 120), .completed, app.debugDescription)
     let connected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true AND isHittable == true"), object: app.buttons["new-chat"])
     XCTAssertEqual(XCTWaiter.wait(for: [connected], timeout: 45), .completed, app.debugDescription)
@@ -3858,7 +3837,6 @@ final class CodexManageUITests: XCTestCase {
     try passed("lan-pair-history-create-mixed-tools-download", ["codes": codes, "executions": executions.map { $0["id"] ?? "" }, "modelEvidenceReused": resume != nil])
     // Add Relay to the same full target and keep one EasyWork client row.
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
-    app.buttons["EasyWork"].firstMatch.tap()
     selectConnectionMethod("通过中继连接", agent: "easywork")
     for _ in 0..<3 where !app.buttons["easywork-dev-login"].isHittable { app.swipeUp() }
     app.buttons["easywork-dev-login"].tap()
@@ -3996,7 +3974,7 @@ final class CodexManageUITests: XCTestCase {
       print("EASYWORK_REAL_SCENARIO:" + String(decoding: try JSONSerialization.data(withJSONObject: ["scenario": scenario, "outcome": "passed", "proof": ["desktopIndependentlyChecked": true]], options: [.sortedKeys]), as: UTF8.self))
     }
     func waitForConnection() {
-      let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND label CONTAINS 'EasyWork'"), object: app.buttons["client-switch"])
+      let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND isEnabled == true"), object: app.buttons["new-chat"])
       XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 90), .completed, app.debugDescription)
     }
     func setPreference(_ value: String) {
@@ -4060,19 +4038,16 @@ final class CodexManageUITests: XCTestCase {
     for _ in 0..<4 where !app.buttons["add-client"].isHittable { app.swipeUp() }
     XCTAssertTrue(app.buttons["add-client"].isHittable, app.debugDescription)
     app.buttons["add-client"].tap()
-    let easyWorkChoice = app.buttons["EasyWork"].firstMatch
-    XCTAssertTrue(easyWorkChoice.waitForExistence(timeout: 10), app.debugDescription)
-    easyWorkChoice.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-    XCTAssertTrue(app.textFields["easywork-name"].waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertTrue(app.buttons["client-connection-method"].waitForExistence(timeout: 10), app.debugDescription)
     let discovered = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'easywork-discovered-' AND value CONTAINS %@", ":" + String(port))).firstMatch
     XCTAssertTrue(discovered.waitForExistence(timeout: 30), app.debugDescription)
     shot("native-simple-lan-discovery")
     XCTAssertTrue(discovered.isHittable, app.debugDescription)
     discovered.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-    XCTAssertTrue(app.textFields["easywork-qr-description"].waitForExistence(timeout: 5), "Unknown desktop must lead to the QR form")
-    for _ in 0..<4 where !app.buttons["easywork-pair-lan"].isHittable { app.swipeUp() }
-    XCTAssertTrue(app.buttons["easywork-pair-lan"].isHittable, app.debugDescription)
-    app.buttons["easywork-pair-lan"].tap()
+    XCTAssertTrue(app.textFields["client-qr-description"].waitForExistence(timeout: 5), "Unknown desktop must lead to the QR form")
+    for _ in 0..<4 where !app.buttons["connect-client-qr"].isHittable { app.swipeUp() }
+    XCTAssertTrue(app.buttons["connect-client-qr"].isHittable, app.debugDescription)
+    app.buttons["connect-client-qr"].tap()
     shot("native-simple-lan-qr-connected")
     waitForConnection()
     chooseDesktopProject(nil)
@@ -4089,10 +4064,7 @@ final class CodexManageUITests: XCTestCase {
     for _ in 0..<4 where !app.buttons["add-client"].isHittable { app.swipeUp() }
     XCTAssertTrue(app.buttons["add-client"].isHittable, app.debugDescription)
     app.buttons["add-client"].tap()
-    let easyWorkChoice = app.buttons["EasyWork"].firstMatch
-    XCTAssertTrue(easyWorkChoice.waitForExistence(timeout: 10), app.debugDescription)
-    easyWorkChoice.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-    XCTAssertTrue(app.textFields["easywork-name"].waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertTrue(app.buttons["client-connection-method"].waitForExistence(timeout: 10), app.debugDescription)
     selectConnectionMethod("通过中继连接", agent: "easywork")
     shot("native-simple-relay-password")
     for _ in 0..<4 where !app.buttons["easywork-dev-login"].isHittable { app.swipeUp() }
@@ -4385,10 +4357,10 @@ final class CodexManageUITests: XCTestCase {
     app.buttons["client-switch"].tap()
     // Repair only a test configuration reset by the failed XCTest runner.
     if !app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'edit-client-easywork-' ")).firstMatch.exists {
-      app.buttons["add-client"].tap(); app.buttons["EasyWork"].firstMatch.tap()
+      app.buttons["add-client"].tap()
       selectConnectionMethod("扫码连接", agent: "easywork")
-      XCTAssertTrue(app.buttons["easywork-pair-lan"].waitForExistence(timeout: 10)); app.buttons["easywork-pair-lan"].tap()
-      let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND label CONTAINS 'EasyWork'"), object: app.buttons["client-switch"])
+      XCTAssertTrue(app.buttons["connect-client-qr"].waitForExistence(timeout: 10)); app.buttons["connect-client-qr"].tap()
+      let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND isEnabled == true"), object: app.buttons["new-chat"])
       XCTAssertEqual(XCTWaiter.wait(for: [paired], timeout: 90), .completed, app.debugDescription)
       app.buttons["client-switch"].tap()
       app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'edit-client-easywork-' ")).firstMatch.tap()
@@ -4628,7 +4600,7 @@ final class CodexManageUITests: XCTestCase {
       try await control("phone.open-pair-link")
       let systemOpen = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["打开"]
       if systemOpen.waitForExistence(timeout: 5) { systemOpen.tap() }
-      let pair = app.buttons["easywork-pair-lan"]
+      let pair = app.buttons["connect-client-qr"]
       for _ in 0..<6 where !pair.exists { app.swipeUp() }
       XCTAssertTrue(pair.waitForExistence(timeout: 10)); XCTAssertTrue(pair.isHittable)
       pair.tap()
@@ -4952,7 +4924,7 @@ final class CodexManageUITests: XCTestCase {
       try await control("phone.open-pair-link")
       let systemOpen = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["打开"]
       if systemOpen.waitForExistence(timeout: 5) { systemOpen.tap() }
-      let pair = app.buttons["easywork-pair-lan"]
+      let pair = app.buttons["connect-client-qr"]
       for _ in 0..<6 where !pair.exists { app.swipeUp() }
       XCTAssertTrue(pair.waitForExistence(timeout: 10)); XCTAssertTrue(pair.isHittable); pair.tap()
       let paired = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: app.buttons["client-switch"])
@@ -5313,7 +5285,7 @@ final class CodexManageUITests: XCTestCase {
         try await control("phone.open-pair-link")
         let systemOpen = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["打开"]
         if systemOpen.waitForExistence(timeout: 3) { systemOpen.tap() }
-        XCTAssertTrue(app.buttons["easywork-pair-lan"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.buttons["connect-client-qr"].waitForExistence(timeout: 20), app.debugDescription)
         let current = try await evidence()
         let fresh = try XCTUnwrap((current["lan"] as? [String: Any])?["pairingUri"] as? String)
         let field = app.descendants(matching: .any).matching(identifier: "easywork-lan-offer").firstMatch
@@ -5332,7 +5304,7 @@ final class CodexManageUITests: XCTestCase {
         // Cancellation must release that link and allow another public presentation.
         try await openLink()
       }
-      app.buttons["easywork-pair-lan"].tap()
+      app.buttons["connect-client-qr"].tap()
       let connected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS 'EasyWork' AND value CONTAINS '直连' AND value CONTAINS '实时连接'"), object: app.buttons["client-switch"])
       XCTAssertEqual(XCTWaiter.wait(for: [connected], timeout: 90), .completed, app.debugDescription)
       if ordinary { XCTAssertFalse(app.staticTexts["agent-dev-target"].exists) }
@@ -7784,13 +7756,13 @@ final class CodexManageUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["client-form-error"].exists)
       } else {
         if !injectPairing { selectConnectionMethod("扫码连接", agent: "codex") }
-        let qr = app.textFields["codex-qr-description"]
+        let qr = app.textFields["client-qr-description"]
         XCTAssertTrue(qr.waitForExistence(timeout: 15))
         if !injectPairing {
           qr.tap(); qr.typeText(try XCTUnwrap(fixture["uri"]))
         }
         if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-        app.buttons["codex-connect-qr"].tap()
+        app.buttons["connect-client-qr"].tap()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: qr)], timeout: 90), .completed)
       }
     }
@@ -7942,7 +7914,7 @@ final class CodexManageUITests: XCTestCase {
     app.launchArguments = ["-ui-testing", "-voice-pairing-fixture", "-voice-file-fixture"]
     app.launchEnvironment = ["VOICE_PAIRING_URI": pairing, "VOICE_FILE_FIXTURE_URL": audioURL]
     app.launchChineseTest()
-    let connect = app.buttons["codex-connect-qr"]
+    let connect = app.buttons["connect-client-qr"]
     XCTAssertTrue(connect.waitForExistence(timeout: 20)); connect.tap()
     let permissionDeadline = Date().addingTimeInterval(90)
     let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
@@ -9454,36 +9426,27 @@ final class CodexManageUITests: XCTestCase {
   }
   @MainActor func testConnectionMethodDropdownShowsOnlySelectedForm() {
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
-    XCTAssertTrue(app.buttons["codex-connection-method"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["client-connection-method"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["可连接的客户端"].exists)
+    XCTAssertFalse(app.segmentedControls["agent-type"].exists)
     XCTAssertFalse(app.textFields["client-address"].exists)
-    XCTAssertFalse(app.textFields["codex-qr-description"].exists)
+    XCTAssertFalse(app.textFields["client-qr-description"].exists)
     selectConnectionMethod("扫码连接", agent: "codex")
-    XCTAssertTrue(app.textFields["codex-qr-description"].exists)
     XCTAssertFalse(app.textFields["client-address"].exists)
-    shot("client-codex-qr-menu")
+    let link = app.textFields["client-qr-description"]
+    link.tap(); link.typeText("unknown://pair?value=test")
+    if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
+    app.buttons["connect-client-qr"].tap()
+    XCTAssertTrue(app.staticTexts["client-qr-error"].waitForExistence(timeout: 5))
     selectConnectionMethod("手动连接", agent: "codex")
     XCTAssertTrue(app.textFields["client-address"].exists)
-    XCTAssertFalse(app.textFields["codex-qr-description"].exists)
-    shot("client-codex-manual-menu")
-    selectConnectionMethod("自动发现", agent: "codex")
-    XCTAssertFalse(app.textFields["client-address"].exists)
-    app.buttons["EasyWork"].firstMatch.tap()
-    XCTAssertTrue(app.buttons["easywork-connection-method"].waitForExistence(timeout: 10))
-    XCTAssertFalse(app.textFields["easywork-manual-address"].exists)
-    selectConnectionMethod("扫码连接", agent: "easywork")
-    XCTAssertTrue(app.textFields["easywork-qr-description"].exists)
-    XCTAssertFalse(app.textFields["easywork-manual-address"].exists)
-    shot("client-easywork-qr-menu")
-    selectConnectionMethod("手动连接", agent: "easywork")
-    XCTAssertTrue(app.textFields["easywork-manual-address"].exists)
-    XCTAssertFalse(app.textFields["easywork-qr-description"].exists)
+    XCTAssertFalse(app.textFields["client-qr-description"].exists)
     selectConnectionMethod("通过中继连接", agent: "easywork")
     XCTAssertTrue(app.textFields["easywork-relay-url"].exists)
-    XCTAssertFalse(app.textFields["easywork-manual-address"].exists)
-    shot("client-easywork-relay-menu")
+    XCTAssertFalse(app.textFields["client-address"].exists)
     selectConnectionMethod("自动发现", agent: "easywork")
+    XCTAssertTrue(app.staticTexts["可连接的客户端"].exists)
     XCTAssertFalse(app.textFields["easywork-relay-url"].exists)
-    XCTAssertFalse(app.textFields["easywork-qr-description"].exists)
   }
   @MainActor func testMobileUnreadBadgeAggregatesEveryComputer() async throws {
     let base = ProcessInfo.processInfo.environment["UNREAD_FIXTURE_URL"] ?? "http://127.0.0.1:8806"
@@ -11763,57 +11726,23 @@ final class CodexManageUITests: XCTestCase {
     return fixture
   }
   @MainActor private func selectConnectionMethod(_ title: String, agent: String) {
-    let segments = app.segmentedControls[agent + "-connection-method"]
-    // The sheet can still be presenting after Add Client returns. Give its
-    // current segmented control time to appear before trying the legacy menu.
-    if segments.waitForExistence(timeout: 10) {
-      let option = segments.buttons[title]
-      XCTAssertTrue(option.waitForExistence(timeout: 10))
-      let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true AND isEnabled == true"), object: option)
-      XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
-      option.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-      let formFieldId: String? = title == "手动连接"
-        ? (agent == "easywork" ? "easywork-manual-address" : "client-address")
-        : (title == "扫码连接" && agent == "codex" ? "codex-qr-description" : nil)
-      if let formFieldId {
-        if !app.textFields[formFieldId].waitForExistence(timeout: 3), !option.isSelected {
-          // Discovery can finish while the connection sheet is presenting.
-          // Selecting this same local form again does not submit a connection.
-          print("CONNECTION_FORM_RESELECT", agent, title)
-          option.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        }
-        XCTAssertTrue(app.textFields[formFieldId].waitForExistence(timeout: 10))
-      }
-      return
-    }
-    let picker = app.buttons[agent + "-connection-method"].firstMatch
+    let picker = app.buttons["client-connection-method"].firstMatch
     XCTAssertTrue(picker.waitForExistence(timeout: 10), app.debugDescription)
+    picker.tap()
     let choice = app.buttons[title].firstMatch
-    for _ in 0..<2 {
-      if !choice.exists { picker.tap() }
-      // The native menu can move while discovery rows arrive. A hittable
-      // frame alone does not prove its presentation has finished.
-      var previous = CGRect.null
-      let stable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-        guard choice.exists, choice.isHittable, choice.isEnabled else { return false }
-        let frame = choice.frame
-        defer { previous = frame }
-        return !frame.isNull && !frame.isInfinite && !frame.isEmpty && frame == previous
-      }, object: choice)
-      XCTAssertEqual(XCTWaiter.wait(for: [stable], timeout: 10), .completed)
-      choice.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-      let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-        guard !choice.exists, picker.label.contains(title) else { return false }
-        if title == "手动连接" {
-          let addressId = agent == "easywork" ? "easywork-manual-address" : "client-address"
-          return self.app.textFields[addressId].exists
-        }
-        return true
-      }, object: picker)
-      if XCTWaiter.wait(for: [selected], timeout: 10) == .completed { return }
-    }
+    XCTAssertTrue(choice.waitForExistence(timeout: 10), app.debugDescription)
+    choice.tap()
+    let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+      switch title {
+      case "手动连接": return self.app.textFields["client-address"].exists
+      case "扫码连接": return self.app.textFields["client-qr-description"].exists
+      case "通过中继连接": return self.app.textFields["easywork-relay-url"].exists
+      default: return self.app.staticTexts["可连接的客户端"].exists
+      }
+    }, object: picker)
+    if XCTWaiter.wait(for: [selected], timeout: 10) == .completed { return }
     shot("connection-method-selection-failure", fullScreen: true)
-    XCTFail("The named connection method and its selected form must appear")
+    XCTFail("The connection method \(title) must appear for the \(agent) scenario")
   }
   @MainActor private func dismissLiveQuestionPresentation(wait: TimeInterval = 0) {
     let close = app.buttons["close-async-questions"]
@@ -12080,8 +12009,8 @@ final class CodexManageUITests: XCTestCase {
     app.launchChineseTest()
     XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 20))
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
-    app.buttons["EasyWork"].firstMatch.tap(); selectConnectionMethod("扫码连接", agent: "easywork")
-    let pair = app.buttons["easywork-pair-lan"]
+    selectConnectionMethod("扫码连接", agent: "easywork")
+    let pair = app.buttons["connect-client-qr"]
     XCTAssertTrue(pair.waitForExistence(timeout: 15)); pair.tap()
     let connected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "EasyWork"), object: app.buttons["client-switch"])
     XCTAssertEqual(XCTWaiter.wait(for: [connected], timeout: 90), .completed, app.debugDescription)
@@ -12881,13 +12810,13 @@ final class CodexManageUITests: XCTestCase {
       if let pairing = metadata["pairingURI"] as? String {
         app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
         selectConnectionMethod("扫码连接", agent: "codex")
-        let field = app.textFields["codex-qr-description"]
+        let field = app.textFields["client-qr-description"]
         XCTAssertTrue(field.waitForExistence(timeout: 10)); field.tap(); field.typeText(pairing)
         if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-        app.buttons["codex-connect-qr"].tap()
+        app.buttons["connect-client-qr"].tap()
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let deadline = Date().addingTimeInterval(90)
-        while Date() < deadline && app.buttons["codex-connect-qr"].exists {
+        while Date() < deadline && app.buttons["connect-client-qr"].exists {
           let alert = springboard.alerts.firstMatch
           if alert.exists {
             let text = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " ")
@@ -12899,7 +12828,7 @@ final class CodexManageUITests: XCTestCase {
           if app.staticTexts["client-form-error"].exists { break }
           Thread.sleep(forTimeInterval: 0.3)
         }
-        XCTAssertFalse(app.buttons["codex-connect-qr"].exists, "The pinned ordinary QR connection must finish")
+        XCTAssertFalse(app.buttons["connect-client-qr"].exists, "The pinned ordinary QR connection must finish")
       } else {
         connectLive(try fixture.connection(threadId: fixture.threadAId, title: fixture.threadATitle), supportsCreation: false)
       }
@@ -16127,7 +16056,7 @@ final class CodexManageUITests: XCTestCase {
     app.buttons["client-switch"].tap(); app.buttons["add-client"].tap()
     let row = app.buttons["codex-discovered-" + host]
     XCTAssertTrue(row.waitForExistence(timeout: 60), "The actual isolated Host must appear through native Bonjour, without QR/manual input")
-    XCTAssertTrue(row.label.contains("点选连接")); XCTAssertFalse(app.textFields["codex-qr-description"].exists)
+    XCTAssertTrue(row.label.contains("点选连接")); XCTAssertFalse(app.textFields["client-qr-description"].exists)
     let before = try await read("stats"); XCTAssertEqual(before["claimPosts"] as? Int, 0)
     shot("um04-real-bonjour-before-click")
     row.tap()
@@ -17902,10 +17831,10 @@ extension CodexManageUITests {
       XCTAssertTrue(add.waitForExistence(timeout: 15)); add.tap()
       if let uri = fixture.pairingUri {
         selectConnectionMethod("扫码连接", agent: "codex")
-        let qr = app.textFields["codex-qr-description"]
+        let qr = app.textFields["client-qr-description"]
         XCTAssertTrue(qr.waitForExistence(timeout: 15)); qr.tap(); qr.typeText(uri)
         if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-        app.buttons["codex-connect-qr"].tap()
+        app.buttons["connect-client-qr"].tap()
         XCTAssertTrue(qr.waitForNonExistence(timeout: 90), app.debugDescription)
       } else {
         let host = app.buttons["codex-discovered-" + fixture.connection.hostId]
@@ -18111,10 +18040,10 @@ extension CodexManageUITests {
     let existing = app.buttons["client-" + fixture.connection.hostId]
     if existing.exists { existing.tap() } else {
       app.buttons["add-client"].tap(); selectConnectionMethod("扫码连接", agent: "codex")
-      let qr = app.textFields["codex-qr-description"]
+      let qr = app.textFields["client-qr-description"]
       XCTAssertTrue(qr.waitForExistence(timeout: 15)); qr.tap(); qr.typeText(fixture.pairingUri)
       if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-      app.buttons["codex-connect-qr"].tap()
+      app.buttons["connect-client-qr"].tap()
       XCTAssertTrue(qr.waitForNonExistence(timeout: 90), app.debugDescription)
       dismissSystemPasswordOffer()
     }
@@ -18288,10 +18217,10 @@ extension CodexManageUITests {
       for _ in 0..<6 where !add.isHittable { app.swipeUp() }
       XCTAssertTrue(add.waitForExistence(timeout: 15)); add.tap()
       selectConnectionMethod("扫码连接", agent: "codex")
-      let qr = app.textFields["codex-qr-description"]
+      let qr = app.textFields["client-qr-description"]
       XCTAssertTrue(qr.waitForExistence(timeout: 15)); qr.tap(); qr.typeText(pairingUri)
       if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-      app.buttons["codex-connect-qr"].tap()
+      app.buttons["connect-client-qr"].tap()
       XCTAssertTrue(qr.waitForNonExistence(timeout: 90), app.debugDescription)
       dismissSystemPasswordOffer()
     } else {
@@ -18361,10 +18290,10 @@ extension CodexManageUITests {
     for _ in 0..<6 where !add.isHittable { app.swipeUp() }
     XCTAssertTrue(add.waitForExistence(timeout: 15)); add.tap()
     selectConnectionMethod("扫码连接", agent: "codex")
-    let qr = app.textFields["codex-qr-description"]
+    let qr = app.textFields["client-qr-description"]
     XCTAssertTrue(qr.waitForExistence(timeout: 15)); qr.tap(); qr.typeText(pairingUri)
     if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-    app.buttons["codex-connect-qr"].tap()
+    app.buttons["connect-client-qr"].tap()
     XCTAssertTrue(qr.waitForNonExistence(timeout: 90), app.debugDescription)
     dismissSystemPasswordOffer()
     } else {
@@ -19267,10 +19196,10 @@ extension CodexManageUITests {
       for _ in 0..<6 where !add.isHittable { app.swipeUp() }
       XCTAssertTrue(add.waitForExistence(timeout: 15)); add.tap()
       selectConnectionMethod("扫码连接", agent: "codex")
-      let qr = app.textFields["codex-qr-description"]
+      let qr = app.textFields["client-qr-description"]
       XCTAssertTrue(qr.waitForExistence(timeout: 15)); qr.tap(); qr.typeText(pairingUri)
       if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-      app.buttons["codex-connect-qr"].tap()
+      app.buttons["connect-client-qr"].tap()
       XCTAssertTrue(qr.waitForNonExistence(timeout: 90), app.debugDescription)
       dismissSystemPasswordOffer()
     } else { connectLive(fixture.connection, supportsCreation: false, nickname: "消息重发 DEV") }
@@ -19624,10 +19553,10 @@ extension CodexManageUITests {
     for _ in 0..<6 where !add.isHittable { app.swipeUp() }
     XCTAssertTrue(add.waitForExistence(timeout: 15)); add.tap()
     selectConnectionMethod("扫码连接", agent: "codex")
-    let code = app.textFields["codex-qr-description"]
+    let code = app.textFields["client-qr-description"]
     XCTAssertTrue(code.waitForExistence(timeout: 15)); code.tap(); code.typeText(pairing.pairingUri)
     if app.buttons["完成输入"].exists { app.buttons["完成输入"].tap() }
-    app.buttons["codex-connect-qr"].tap()
+    app.buttons["connect-client-qr"].tap()
     XCTAssertTrue(code.waitForNonExistence(timeout: 90), "Pinned synthetic HTTPS pairing must complete")
     dismissSystemPasswordOffer()
   }
@@ -19725,8 +19654,6 @@ extension CodexManageUITests {
     func openDiscovery() {
       XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30)); app.buttons["client-switch"].tap()
       XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 15)); app.buttons["add-client"].tap()
-      let codex = app.buttons["Codex"].firstMatch
-      if codex.waitForExistence(timeout: 5) { codex.tap() }
       let field = app.textFields["office-discovery-subnet"]
       for _ in 0..<6 where !field.isHittable { app.swipeUp() }
       XCTAssertTrue(field.waitForExistence(timeout: 15))
@@ -19781,8 +19708,6 @@ extension CodexManageUITests {
     app.launch()
     XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30)); app.buttons["client-switch"].tap()
     XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 15)); app.buttons["add-client"].tap()
-    let codex = app.buttons["Codex"].firstMatch
-    if codex.waitForExistence(timeout: 5) { codex.tap() }
     let field = app.textFields["office-discovery-subnet"]
     for _ in 0..<6 where !field.isHittable { app.swipeUp() }
     XCTAssertTrue(field.waitForExistence(timeout: 15)); field.tap(); field.typeText(subnet)
@@ -19822,8 +19747,6 @@ extension CodexManageUITests {
     app.launch()
     XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30)); app.buttons["client-switch"].tap()
     XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 15)); app.buttons["add-client"].tap()
-    let codex = app.buttons["Codex"].firstMatch
-    if codex.waitForExistence(timeout: 5) { codex.tap() }
     let field = app.textFields["office-discovery-subnet"]
     for _ in 0..<6 where !field.isHittable { app.swipeUp() }
     XCTAssertTrue(field.waitForExistence(timeout: 15)); field.tap(); field.typeText(subnet)
@@ -19869,8 +19792,6 @@ extension CodexManageUITests {
     app.launch()
     XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30)); app.buttons["client-switch"].tap()
     XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 15)); app.buttons["add-client"].tap()
-    let codex = app.buttons["Codex"].firstMatch
-    if codex.waitForExistence(timeout: 5) { codex.tap() }
     let field = app.textFields["office-discovery-subnet"]
     for _ in 0..<6 where !field.isHittable { app.swipeUp() }
     XCTAssertTrue(field.waitForExistence(timeout: 15)); field.tap(); field.typeText(subnet)
@@ -19918,8 +19839,6 @@ final class OfficePhysicalPreparationTests: XCTestCase {
       let onboarding = app.buttons["onboarding-add"]
       XCTAssertTrue(onboarding.waitForExistence(timeout: 25), "Normal store must show empty unbound onboarding")
       onboarding.tap(); allowLocalNetworkIfPrompted()
-      let codex = app.buttons["Codex"].firstMatch
-      if codex.waitForExistence(timeout: 3) { codex.tap() }
       let field = app.textFields["office-discovery-subnet"]
       for _ in 0..<6 where !field.isHittable { app.swipeUp() }
       XCTAssertTrue(field.waitForExistence(timeout: 15))
@@ -20011,7 +19930,6 @@ final class OfficePhysicalCellularDiscoveryTests: XCTestCase {
       XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 10)); app.buttons["client-switch"].tap()
       XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 10)); app.buttons["add-client"].tap()
     }
-    let codex = app.buttons["Codex"].firstMatch; if codex.waitForExistence(timeout: 3) { codex.tap() }
     let field = app.textFields["office-discovery-subnet"]
     for _ in 0..<6 where !field.isHittable { app.swipeUp() }
     XCTAssertTrue(field.waitForExistence(timeout: 15)); XCTAssertEqual(field.value as? String, subnet)
@@ -20151,8 +20069,6 @@ final class AutomaticRoutedDiscoveryTests: XCTestCase {
       }
       XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: connected, object: known)], timeout: 60), .completed, "Existing connection must be online before network learning")
       app.buttons["add-client"].tap()
-      let codex = app.buttons["Codex"].firstMatch
-      if codex.waitForExistence(timeout: 5) { codex.tap() }
       XCTAssertTrue(app.staticTexts["office-discovery-progress"].waitForExistence(timeout: 30), "A learned or local network must start discovery")
       XCTAssertFalse(app.textFields["office-discovery-subnet"].exists)
       XCTAssertFalse(app.buttons["office-discovery-save"].exists)
@@ -20198,8 +20114,6 @@ final class AutomaticDiscoveryIsolatedSimulatorTests: XCTestCase {
     func openDiscovery() {
       XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30)); app.buttons["client-switch"].tap()
       XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 15)); app.buttons["add-client"].tap()
-      let codex = app.buttons["Codex"].firstMatch
-      if codex.waitForExistence(timeout: 5) { codex.tap() }
       XCTAssertFalse(app.textFields["office-discovery-subnet"].exists)
       XCTAssertFalse(app.buttons["office-discovery-save"].exists)
       XCTAssertFalse(app.buttons["office-discovery-remove"].exists)
@@ -20255,8 +20169,6 @@ final class AutomaticDiscoveryIsolatedSimulatorTests: XCTestCase {
     app.launch()
     XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30)); app.buttons["client-switch"].tap()
     XCTAssertTrue(app.buttons["add-client"].waitForExistence(timeout: 15)); app.buttons["add-client"].tap()
-    let codex = app.buttons["Codex"].firstMatch
-    if codex.waitForExistence(timeout: 5) { codex.tap() }
     let progress = app.staticTexts["office-discovery-progress"]
     XCTAssertTrue(progress.waitForExistence(timeout: 30))
     let deadline = ProcessInfo.processInfo.systemUptime + 30
@@ -20517,13 +20429,11 @@ extension ExistingRealRunSpeedUITests {
       }
       XCTAssertTrue(add.waitForExistence(timeout: 15)); XCTAssertTrue(add.isHittable); add.tap()
     }
-    let easywork = app.buttons["EasyWork"]
-    XCTAssertTrue(easywork.waitForExistence(timeout: 15)); easywork.tap()
-    let method = app.buttons["easywork-connection-method"]
+    let method = app.buttons["client-connection-method"]
     XCTAssertTrue(method.waitForExistence(timeout: 15)); method.tap()
     let choice = app.buttons["扫码连接"]
     XCTAssertTrue(choice.waitForExistence(timeout: 10)); choice.tap()
-    let pair = app.buttons["easywork-pair-lan"]
+    let pair = app.buttons["connect-client-qr"]
     XCTAssertTrue(pair.waitForExistence(timeout: 10)); XCTAssertTrue(pair.isEnabled); pair.tap()
     let error = app.staticTexts["easywork-pair-error"]
     let done = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !pair.exists || error.exists }, object: app)

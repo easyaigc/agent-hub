@@ -2089,7 +2089,7 @@ struct RootView: View {
             Circle().fill(store.client?.online == true ? Color.green : Color.gray).frame(width: 6, height: 6)
           }
           VStack(alignment: .leading, spacing: 1) {
-            Text(store.client?.name ?? L10n.tr("添加电脑")).font(.caption).lineLimit(1)
+            Text(store.client?.displayName ?? L10n.tr("添加电脑")).font(.caption).lineLimit(1)
             if let project = store.project {
               Text(project.name).font(.caption2).foregroundStyle(Palette.secondary)
                 .lineLimit(1)
@@ -2100,7 +2100,7 @@ struct RootView: View {
           .floatingSurface()
       }.buttonStyle(.plain).accessibilityIdentifier("client-switch")
         .accessibilityLabel(
-          L10n.tr("切换客户端，\(store.client?.name ?? L10n.tr("未连接"))，\(store.project?.name ?? L10n.tr("无项目"))"))
+          L10n.tr("切换客户端，\(store.client?.displayName ?? L10n.tr("未连接"))，\(store.project?.name ?? L10n.tr("无项目"))"))
         .accessibilityValue(store.modeLabel + L10n.tr("，手机共\(notifications.unreadCount)个未读对话"))
   }
 
@@ -2521,7 +2521,7 @@ struct RootView: View {
         } label: {
           VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 8) {
-              Text(store.client?.name ?? "Agent Hub")
+              Text(store.client?.displayName ?? "Agent Hub")
                 .font(.title3).fontWeight(.semibold).lineLimit(1)
               Image(systemName: "chevron.down").font(.caption)
                 .foregroundStyle(Palette.secondary)
@@ -2530,7 +2530,7 @@ struct RootView: View {
               .foregroundStyle(Palette.secondary).lineLimit(1)
           }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
-        }.accessibilityLabel(L10n.tr("切换客户端，\(store.client?.name ?? L10n.tr("未连接"))，\(store.sourceLabel(for: store.client))"))
+        }.accessibilityLabel(L10n.tr("切换客户端，\(store.client?.displayName ?? L10n.tr("未连接"))，\(store.sourceLabel(for: store.client))"))
           .accessibilityIdentifier("sidebar-client-switch")
           .accessibilityValue(L10n.tr("手机共\(notifications.unreadCount)个未读对话"))
         IconButton(symbol: "magnifyingglass", label: L10n.tr("搜索项目和对话"), id: "sidebar-search-toggle",native:store.client?.agentConnection?.target.agentId=="easywork") {
@@ -5299,7 +5299,7 @@ private struct ComposerView: View,Equatable {
   private var composerDetails: some View {
     VStack(spacing: 5) {
       if store.client?.migrationNeedsVerification == true {
-        Text(L10n.tr("迁移的 EasyWork 连接需要重新配对，请先核对电脑身份。"))
+        Text(L10n.tr("迁移的连接需要重新配对，请先核对电脑身份。"))
           .font(.caption2).foregroundStyle(Palette.secondary)
           .accessibilityIdentifier("migration-verification-required")
       } else if let client = store.client, store.isConnecting(client) {

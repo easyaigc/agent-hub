@@ -191,6 +191,7 @@ final class SessionStore: ObservableObject {
   @Published var replyMode = "queue"
   @Published var devAttachmentEvidence: String?
   @Published var devOperationEvidence: String?
+  @Published var clientConnectionInProgress = false
   @Published var pendingConnection: (agentId: String, payload: String, presentation: UUID)?
   @Published var connectionRoutes: [String: String] = [:]
   enum ConnectionPhase { case connecting, waiting, failed }
@@ -858,9 +859,9 @@ private var userRequestedWorkspaceGeneration: UUID?
       error = "原输入的授权目标已变化，请查询原回执。"; return false
     }
     if saved.aiSharingGrants?.contains(where: { $0.scope == scope }) == true { return true }
-    aiSharingRequest = AISharingRequest(scope: scope, targetKey: targetKey, computerName: host.name,
-      agentName: saved.workspaces[host.id]?.clientType?.name ?? (scope.target.agentId == "easywork" ? "EasyWork" : "Codex"),
-      modelName: scope.model == "codex-dictation" ? L10n.tr(scope.target.agentId == "easywork" ? "EasyWork 语音转写" : "Codex 语音转写") : scope.model == "follow-computer" ? L10n.tr("跟随电脑端配置") : models.first(where: { $0.id == scope.model })?.name ?? scope.model)
+    aiSharingRequest = AISharingRequest(scope: scope, targetKey: targetKey, computerName: host.displayName,
+      agentName: L10n.tr("电脑端客户端"),
+      modelName: scope.model == "codex-dictation" ? L10n.tr("电脑端转写") : scope.model == "follow-computer" ? L10n.tr("跟随电脑端配置") : models.first(where: { $0.id == scope.model })?.name ?? scope.model)
     sheet = .aiSharing
     return false
   }
@@ -2252,25 +2253,18 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
   #endif
   var transferStatus: String? { transfers[targetKey] }
-  func clientTypeName(for host: Client?) -> String {
-    guard let host else { return L10n.tr("客户端") }
-    // Hosts predating clientType only support Codex. Keep their saved connections readable.
-    let name = saved.workspaces[host.id]?.clientType?.name.trimmingCharacters(in: .whitespacesAndNewlines)
-    if let name, !name.isEmpty { return name }
-    return "Codex"
-  }
-  var clientTypeName: String { clientTypeName(for: client) }
+  var clientTypeName: String { L10n.tr("电脑端") }
   func sourceLabel(for host: Client?) -> String {
     guard let host else { return L10n.tr("未连接") }
     if host.isDemo { return L10n.tr("界面体验 · 本地示例") }
     if host.agentConnection != nil {
-      return L10n.tr("\(clientTypeName(for: host)) · 同一运行时 · \(connectionRoutes[host.id] ?? L10n.tr("等待连接"))")
+      return L10n.tr("\(clientTypeName) · 同一运行时 · \(connectionRoutes[host.id] ?? L10n.tr("等待连接"))")
     }
     switch saved.workspaces[host.id]?.connectionMode {
-    case "history-only": return L10n.tr("\(clientTypeName(for: host)) 历史 · 只读")
-    case "managed-runtime": return L10n.tr("\(clientTypeName(for: host)) · Agent 托管")
-    case "shared-runtime": return L10n.tr("\(clientTypeName(for: host)) · 共享运行时")
-    case "desktop-runtime": return L10n.tr("\(clientTypeName(for: host)) · 同一运行时")
+    case "history-only": return L10n.tr("\(clientTypeName) 历史 · 只读")
+    case "managed-runtime": return L10n.tr("\(clientTypeName) · Agent 托管")
+    case "shared-runtime": return L10n.tr("\(clientTypeName) · 共享运行时")
+    case "desktop-runtime": return L10n.tr("\(clientTypeName) · 同一运行时")
     default: return L10n.tr("等待确认数据来源")
     }
   }
@@ -3292,7 +3286,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     }
   }
 
-  func addClient(name: String, address: String, token: String = "") async throws {
+  func addClient(name: String, address: String, token: String = "", historyOnly: Bool = false) async throws {
     let directoryObservation = captureWorkspacePublications()
     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       throw ClientFormError.emptyName
@@ -3301,13 +3295,24 @@ private var userRequestedWorkspaceGeneration: UUID?
     snapshot.capabilities = CodexAgentClient().normalizedCapabilities(snapshot.capabilities ?? [], connectionMode: snapshot.connectionMode)
     guard
       ["history-only", "managed-runtime", "shared-runtime", "desktop-runtime", "easywork-runtime"].contains(snapshot.connectionMode),
+      !historyOnly || snapshot.connectionMode == "history-only",
       snapshot.projects.allSatisfy({ $0.hostId == snapshot.hostId }),
       snapshot.threads.allSatisfy({ $0.hostId == snapshot.hostId })
     else { throw HostServiceError.invalidResponse }
+    let index = saved.clients.firstIndex { $0.id == snapshot.hostId }
+    if let index {
+      let previous = saved.clients[index]
+      let previousTarget = previous.readingTarget ?? saved.workspaces[previous.id]?.readTarget
+      guard !previous.isDemo, previous.agentConnection == nil, previous.codexDirect == nil,
+        previous.endpoint.flatMap({ try? HostService.baseURL($0) }) == (try? HostService.baseURL(address)),
+        !historyOnly || saved.workspaces[previous.id]?.connectionMode == "history-only",
+        previousTarget == nil || snapshot.readTarget == previousTarget else {
+        throw HostServiceError.wrongHost
+      }
+    }
     try CredentialVault.set(token, id: snapshot.hostId)
-    if let index = saved.clients.firstIndex(where: { $0.id == snapshot.hostId }) {
+    if let index {
       saved.clients[index].endpoint = address
-      saved.clients[index].name = name
       saved.clients[index].online = true
     } else {
       saved.clients.append(
@@ -3379,8 +3384,12 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
   private func saveCodexConnection(_ offer: CodexHostDescriptor, incoming: Client, rawSnapshot: WorkspaceSnapshot, name: String, observed: [String: WorkspacePublication]) throws {
     guard rawSnapshot.projects.allSatisfy({ $0.hostId == incoming.id }), rawSnapshot.threads.allSatisfy({ $0.hostId == incoming.id }) else { throw HostServiceError.wrongHost }
-    if let old = saved.clients.first(where: { $0.id == incoming.id }),
-      let target = old.codexDirect?.target ?? saved.workspaces[old.id]?.readTarget, target != offer.target { throw HostServiceError.wrongHost }
+    if let old = saved.clients.first(where: { $0.id == incoming.id }) {
+      let target = old.codexDirect?.target ?? old.readingTarget ?? saved.workspaces[old.id]?.readTarget
+      guard !old.isDemo, old.agentConnection == nil, target == nil || target == offer.target else {
+        throw HostServiceError.wrongHost
+      }
+    }
     var incoming = incoming
     if let old = saved.clients.first(where: { $0.id == incoming.id }), var direct = incoming.codexDirect {
       guard old.codexDirect == nil || old.codexDirect?.fingerprint == direct.fingerprint else { throw HostServiceError.wrongHost }
@@ -3648,7 +3657,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     guard !sidebarInteracting else { return .obsolete }
     guard pendingConnection == nil, let host = client, !host.isDemo, host.endpoint != nil || host.agentConnection != nil else { return .obsolete }
     guard host.migrationNeedsVerification != true else {
-      if userInitiated { error = L10n.tr("迁移的 EasyWork 连接需要重新配对，请先核对电脑身份。") }
+      if userInitiated { error = L10n.tr("迁移的连接需要重新配对，请先核对电脑身份。") }
       return .failed
     }
     let generation = clientGeneration
@@ -3762,7 +3771,7 @@ private var userRequestedWorkspaceGeneration: UUID?
         objectWillChange.send()
       }
       if let index = saved.clients.firstIndex(where: { $0.id == host.id }) {
-        if saved.clients[index].name == L10n.tr("本机 Codex · 原桌面") {
+        if ["本机 Codex · 原桌面", "Local Codex · Original desktop"].contains(saved.clients[index].name) {
           saved.clients[index].name = result.name
         }
       }
@@ -3917,7 +3926,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     let key = cacheKey(host, threadId: threadId)
     guard openingDesktopTargets.insert(key).inserted else { return }
     let generation = historyGeneration
-    let progress = L10n.tr("正在连接 \(clientTypeName(for: host))…")
+    let progress = L10n.tr("正在连接 \(clientTypeName)…")
     Task {
       defer {
         openingDesktopTargets.remove(key)
@@ -3951,7 +3960,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     try requireReplyTarget(host, threadId: threadId, generation: generation)
     let adapter = try AgentClients.resolve(host)
     let existingOperation = drafts.values[key]?.desktopOpenOperationId
-    transfers[key] = L10n.tr("正在连接 \(clientTypeName(for: host))…")
+    transfers[key] = L10n.tr("正在连接 \(clientTypeName)…")
     // History can contain an owner snapshot cached before the renderer unloaded
     // this chat. The named open operation checks the actual owner first and
     // acknowledges an already connected chat without navigating the desktop.
@@ -3986,7 +3995,7 @@ private var userRequestedWorkspaceGeneration: UUID?
         return
       }
       if operation.phase == "opened" {
-        throw HostServiceError.message(L10n.tr("\(clientTypeName(for: host)) 尚未连接此对话，消息和附件仍保留在草稿中。"))
+        throw HostServiceError.message(L10n.tr("\(clientTypeName) 尚未连接此对话，消息和附件仍保留在草稿中。"))
       }
       if operation.phase == "outcome-unknown", let reason = operation.error, !reason.isEmpty {
         // End only this wait after a reported failure. The same open ID and

@@ -154,11 +154,11 @@ private struct AppStartupBrandView: View {
             Color(uiColor: .systemBackground).ignoresSafeArea()
 
             VStack(spacing: 18) {
+                // The launch storyboard uses this same asset with transparent, rounded corners.
                 Image("StartupLogo")
                     .resizable()
                     .scaledToFit()
                     .frame(width: 80, height: 80)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .shadow(color: blue.opacity(colorScheme == .dark ? 0.08 : 0.05), radius: 12, y: 4)
                     .scaleEffect(breathing ? 1.025 : 1)
                     .background {

@@ -278,7 +278,9 @@ private struct HubDiscoveryView: View {
     }
     .sheet(isPresented: $scanning) {
       NavigationStack {
-        EasyWorkQRScanner(scanned: { value in endpoint = value; scanning = false; Task { await probe() } }, prefix: "{")
+        ClientQRScanner(accepts: { $0.hasPrefix("{") }) { value in
+          endpoint = value; scanning = false; Task { await probe() }
+        }
           .ignoresSafeArea(edges: .bottom).navigationTitle(L10n.tr("扫描任务主服务"))
           .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.tr("取消")) { scanning = false } } }
       }

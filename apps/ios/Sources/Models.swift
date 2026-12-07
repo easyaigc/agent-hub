@@ -33,6 +33,15 @@ struct Client: Identifiable, Codable, Equatable, Sendable {
   var codexDirect: CodexDirectConnection? = nil
   var migrationNeedsVerification: Bool? = nil
   var hostDiscoveryObservation: HostDiscoveryObservation? = nil
+  var displayName: String {
+    switch name {
+    case "EasyWork", "本机 Codex · 原桌面", "Local Codex · Original desktop":
+      return L10n.tr("电脑")
+    default:
+      return name
+    }
+  }
+
   var authenticatedDiscoveryNetworks: [HostDiscoveryNetwork] {
     if let networks = codexDirect?.discoveryNetworks { return networks }
     guard let connection = agentConnection, let observation = hostDiscoveryObservation,

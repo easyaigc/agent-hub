@@ -96,7 +96,7 @@ actor EasyWorkSessions {
   func session(_ client: Client) async throws -> EasyWorkRemoteSession {
     try Task.checkCancellation()
     guard client.migrationNeedsVerification != true else {
-      throw HostServiceError.message(L10n.tr("迁移的 EasyWork 连接需要重新配对，请先核对电脑身份。"))
+      throw HostServiceError.message(L10n.tr("迁移的连接需要重新配对，请先核对电脑身份。"))
     }
     guard let connection = client.agentConnection else { throw HostServiceError.invalidResponse }
     // Closing a previous actor yields. Serialize the transition so concurrent

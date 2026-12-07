@@ -1442,7 +1442,7 @@ extension CodexManageUITests {
     shot("native-ios-migration-unverified-client")
     let edit = app.buttons["edit-client-"+clientId]
     XCTAssertTrue(edit.isHittable);edit.tap()
-    let method = app.descendants(matching:.any).matching(identifier:"easywork-connection-method").firstMatch
+    let method = app.descendants(matching:.any).matching(identifier:"client-connection-method").firstMatch
     XCTAssertTrue(method.waitForExistence(timeout:15));method.tap();app.buttons["通过中继连接"].firstMatch.tap()
     let origin = try XCTUnwrap(config["relayOrigin"] as? String)
     let code = try XCTUnwrap(config["connectionCode"] as? String)
@@ -3037,13 +3037,11 @@ final class EasyWorkOwnedDevicePairingUITests: XCTestCase {
       }
       XCTAssertTrue(add.waitForExistence(timeout: 15)); XCTAssertTrue(add.isHittable); add.tap()
     }
-    let easywork = app.buttons["EasyWork"]
-    XCTAssertTrue(easywork.waitForExistence(timeout: 15)); easywork.tap()
-    let method = app.buttons["easywork-connection-method"]
+    let method = app.buttons["client-connection-method"]
     XCTAssertTrue(method.waitForExistence(timeout: 15)); method.tap()
     let qr = app.buttons["扫码连接"]
     XCTAssertTrue(qr.waitForExistence(timeout: 10)); qr.tap()
-    let connect = app.buttons["easywork-pair-lan"]
+    let connect = app.buttons["connect-client-qr"]
     XCTAssertTrue(connect.waitForExistence(timeout: 10)); XCTAssertTrue(connect.isEnabled); connect.tap()
     let error = app.staticTexts["easywork-pair-error"]
     let done = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !connect.exists || error.exists }, object: app)
@@ -3146,8 +3144,9 @@ final class P3ExistingReadingIncrementUITests: XCTestCase {
     XCTAssertFalse(app.buttons["client-" + host].exists, "Bootstrap is permitted once on the new owned simulator")
     let add = app.buttons["add-client"]
     XCTAssertTrue(add.waitForExistence(timeout: 10)); add.tap()
-    let manual = app.segmentedControls["codex-connection-method"].buttons["手动连接"]
-    XCTAssertTrue(manual.waitForExistence(timeout: 15)); manual.tap()
+    let method = app.buttons["client-connection-method"]
+    XCTAssertTrue(method.waitForExistence(timeout: 15)); method.tap()
+    app.buttons["手动连接"].firstMatch.tap()
     let name = app.textFields["client-name"], address = app.textFields["client-address"]
     XCTAssertTrue(address.waitForExistence(timeout: 10))
     name.tap(); name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: (name.value as? String ?? "").count)); name.typeText("P3 原保存记录 Host13")

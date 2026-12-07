@@ -558,7 +558,7 @@ struct EasyWorkAgentClient: AgentClient {
   }
   func permissionOptions(_ client: Client) -> [AgentPermissionOption] {
     [AgentPermissionOption(id: "confirm_every_operation", title: L10n.tr("逐项确认"), detail: L10n.tr("每项受权限管理的工具操作都请求确认"), icon: "hand.raised"),
-     AgentPermissionOption(id: "confirm_high_risk", title: L10n.tr("高风险确认"), detail: L10n.tr("按 EasyWork 风险策略对高风险操作请求确认"), icon: "checkmark.shield"),
+     AgentPermissionOption(id: "confirm_high_risk", title: L10n.tr("高风险确认"), detail: L10n.tr("按电脑端策略确认高风险操作"), icon: "checkmark.shield"),
      AgentPermissionOption(id: "allow_all", title: L10n.tr("允许已授权操作"), detail: L10n.tr("免去任务工具确认，仍受设备授权和 Host 边界约束"), icon: "exclamationmark.shield", highPrivilege: true)]
   }
   func models(_ client: Client) async throws -> ModelList {
@@ -579,7 +579,7 @@ struct EasyWorkAgentClient: AgentClient {
     let access = try object(await channel.request("filesystem/access-status", [:]))["access"] as? [String: Any]
     guard access?["status"] as? String == "granted" else {
       _ = try await channel.request("filesystem/request-access", [:])
-      throw HostServiceError.message(L10n.tr("请在 EasyWork 桌面确认目录授权，然后重试。"))
+      throw HostServiceError.message(L10n.tr("请在电脑端确认目录授权，然后重试。"))
     }
     let roots = try object(await channel.request("filesystem/roots", [:]))["roots"] as? [[String: Any]] ?? []
     let requested: String

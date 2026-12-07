@@ -17,7 +17,7 @@ struct ClientPickerView: View {
                             HStack(spacing: 12) {
                                 Image(systemName: "laptopcomputer").font(.title3)
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(client.name)
+                                    Text(client.displayName)
                                     ClientUsageSummary(client: client, target: target, active: store.allowsPassiveClientRead(client))
                                     let running = store.runningConversationCount(for: client).map { $0.formatted() } ?? "—"
                                     let unread = store.unreadCount(for: client, snapshot: notifications.unreadSnapshot)
@@ -42,7 +42,7 @@ struct ClientPickerView: View {
                         if !client.isDemo {
                             Button(L10n.tr("编辑")) { editingClient = client }
                                 .buttonStyle(.borderless).frame(minHeight: 44)
-                                .accessibilityLabel(L10n.tr("编辑\(client.name)"))
+                                .accessibilityLabel(L10n.tr("编辑\(client.displayName)"))
                                 .accessibilityIdentifier("edit-client-\(client.id)")
                         }
                     }.swipeActions(edge: .leading, allowsFullSwipe: false) {
@@ -90,182 +90,329 @@ struct ClientPickerView: View {
 }
 
 @MainActor enum AgentConfigurationViews {
-    struct Registration: Identifiable { let id: String; let name: String; let form: (SessionStore, Client?) -> AnyView; let accepts: (URL) -> Bool }
-    private static var registrations: [Registration] = [
-        Registration(id: "codex", name: "Codex", form: { AnyView(CodexConnectionForm(store: $0, clientToEdit: $1)) }, accepts: { $0.scheme == "codex-host" && $0.host == "pair" }),
-        Registration(id: "easywork", name: "EasyWork", form: { AnyView(EasyWorkConnectionForm(store: $0, clientToEdit: $1)) }, accepts: { ["easywork-host", "easywork"].contains($0.scheme ?? "") && $0.host == "pair" }),
-    ]
     private static var linkPresentation = UUID()
+
+    static func adapter(for text: String) -> String? {
+        guard let link = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              link.host == "pair" else { return nil }
+        switch link.scheme {
+        case "codex-host": return "codex"
+        case "easywork-host", "easywork": return "easywork"
+        default: return nil
+        }
+    }
+
     static func open(_ url: URL, store: SessionStore) {
-        guard let registration = registrations.first(where: { $0.accepts(url) }) else { return }
+        guard !store.clientConnectionInProgress, let agentId = adapter(for: url.absoluteString) else { return }
         if let client = store.client { store.invalidateAgentConnection(client.id) }
         let presentation = UUID(), target = store.targetKey
         linkPresentation = presentation
         store.error = nil
         store.sheet = nil
-        store.pendingConnection = (registration.id, url.absoluteString, presentation)
+        store.pendingConnection = (agentId, url.absoluteString, presentation)
         // Let the previous alert or sheet finish dismissing before presenting this link.
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
-            guard linkPresentation == presentation, store.pendingConnection?.payload == url.absoluteString else { return }
-            guard store.targetKey == target, store.sheet == nil else { store.finishConnectionLink(); return }
+            guard linkPresentation == presentation, store.pendingConnection?.presentation == presentation else { return }
+            guard store.targetKey == target, store.sheet == nil else {
+                store.finishConnectionLink(presentation: presentation)
+                return
+            }
             store.error = nil
             store.sheet = .addClient
         }
     }
-    static var all: [Registration] { registrations }
-    static func register(_ registration: Registration) { registrations.removeAll { $0.id == registration.id }; registrations.append(registration) }
-    static func form(_ id: String, store: SessionStore, client: Client?) -> AnyView { registrations.first { $0.id == id }?.form(store, client) ?? AnyView(Text(L10n.tr("此 Agent 的配置界面尚未注册"))) }
 }
 
 struct AddClientView: View {
-  @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
+    private enum Method: String, CaseIterable {
+        case discovery, qr, manual, relay
+
+        var title: String {
+            switch self {
+            case .discovery: L10n.tr("自动发现")
+            case .qr: L10n.tr("扫码连接")
+            case .manual: L10n.tr("手动连接")
+            case .relay: L10n.tr("通过中继连接")
+            }
+        }
+    }
+
+    @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
     @ObservedObject var store: SessionStore
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var codexDiscovery = CodexHostDiscovery.shared
+    @ObservedObject private var vpnDiscovery = VPNHostDiscovery.shared
+    @ObservedObject private var officeDiscovery = OfficeHostDiscovery.shared
+    @StateObject private var easyWorkDiscovery = EasyWorkDiscovery()
     let clientToEdit: Client?
-    @State private var agentId: String
+    @State private var method: Method = .discovery
+    private var busy: Bool { store.clientConnectionInProgress }
+    private var busyBinding: Binding<Bool> { $store.clientConnectionInProgress }
     @State private var connectionLinkPresentation: UUID?
-    init(store: SessionStore, clientToEdit: Client? = nil) { self.store = store; self.clientToEdit = clientToEdit; _agentId = State(initialValue: clientToEdit?.agentConnection?.target.agentId ?? store.pendingConnection?.agentId ?? "codex"); _connectionLinkPresentation = State(initialValue: store.pendingConnection?.presentation) }
+    @State private var pairingLink = ""
+    @State private var scanning = false
+    @State private var pairingProgress: String?
+    @State private var pairingError: String?
+
+    init(store: SessionStore, clientToEdit: Client? = nil) {
+        self.store = store
+        self.clientToEdit = clientToEdit
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                if clientToEdit == nil { Picker(L10n.tr("Agent 客户端"), selection: $agentId) { ForEach(AgentConfigurationViews.all) { Text($0.name).tag($0.id) } }.pickerStyle(.segmented).accessibilityIdentifier("agent-type") }
-                AgentConfigurationViews.form(agentId, store: store, client: clientToEdit)
-            }.navigationTitle(clientToEdit == nil ? L10n.tr("添加客户端") : L10n.tr("编辑客户端")).navigationBarTitleDisplayMode(.inline)
-             .toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button(L10n.tr("完成输入")) { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) } }; ToolbarItem(placement: .cancellationAction) { Button(clientToEdit == nil ? L10n.tr("取消") : L10n.tr("完成")) { if clientToEdit != nil { dismiss() } else { store.finishConnectionLink(); store.sheet = .clients } }.accessibilityIdentifier("cancel-client-form") } }
-        }.onAppear {
-            connectionLinkPresentation = store.pendingConnection?.presentation
-        }.onDisappear {
-            if store.sheet != .addClient, let presentation = connectionLinkPresentation { store.finishConnectionLink(presentation: presentation) }
+                if let clientToEdit {
+                    if clientToEdit.agentConnection?.target.agentId == "easywork" {
+                        EasyWorkConnectionForm(store: store, clientToEdit: clientToEdit, mode: .edit, busy: busyBinding)
+                        addConnectionFields
+                    } else {
+                        CodexConnectionForm(store: store, clientToEdit: clientToEdit, discoveryOnly: false, connecting: busyBinding)
+                    }
+                } else {
+                    addConnectionFields
+                }
+            }
+            .navigationTitle(clientToEdit == nil ? L10n.tr("添加客户端") : L10n.tr("编辑客户端"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button(L10n.tr("完成输入")) {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(clientToEdit == nil ? L10n.tr("取消") : L10n.tr("完成")) {
+                        if clientToEdit != nil { dismiss() }
+                        else {
+                            if let connectionLinkPresentation { store.finishConnectionLink(presentation: connectionLinkPresentation) }
+                            store.sheet = .clients
+                        }
+                    }.disabled(busy).accessibilityIdentifier("cancel-client-form")
+                }
+            }
+        }
+        .interactiveDismissDisabled(busy)
+        .onAppear {
+            #if DEBUG
+            pairingLink = ProcessInfo.processInfo.arguments.contains("-easywork-local-dev")
+                ? ProcessInfo.processInfo.environment["EASYWORK_DEV_LAN_OFFER"] ?? "" : ""
+            #endif
+            applyIncomingLink()
+        }
+        .onChange(of: store.pendingConnection?.presentation) { _, _ in applyIncomingLink() }
+        .onChange(of: method) { _, next in
+            pairingError = nil
+            if next != .qr, let connectionLinkPresentation {
+                store.finishConnectionLink(presentation: connectionLinkPresentation)
+                self.connectionLinkPresentation = nil
+                pairingLink = ""
+            }
+        }
+        .onDisappear {
+            if store.sheet != .addClient, let connectionLinkPresentation {
+                store.finishConnectionLink(presentation: connectionLinkPresentation)
+            }
+        }
+        .sheet(isPresented: $scanning) {
+            ClientQRScanner { text in
+                pairingLink = text
+                scanning = false
+                connectLink()
+            }.ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder private var addConnectionFields: some View {
+        Section {
+            Menu {
+                ForEach(Method.allCases, id: \.self) { option in
+                    Button { method = option } label: {
+                        if method == option { Label(option.title, systemImage: "checkmark") }
+                        else { Text(option.title) }
+                    }
+                }
+            } label: {
+                HStack {
+                    Text(L10n.tr("连接方式")).foregroundStyle(Color.primary)
+                    Spacer(minLength: 12)
+                    Text(method.title)
+                    Image(systemName: "chevron.up.chevron.down")
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .disabled(busy)
+            .accessibilityLabel(L10n.tr("连接方式"))
+            .accessibilityValue(method.title)
+            .accessibilityIdentifier("client-connection-method")
+        }
+        switch method {
+        case .discovery:
+            Section(L10n.tr("可连接的客户端")) {
+                let hasSaved = store.saved.clients.contains { !$0.isDemo }
+                if !hasSaved && codexDiscovery.hosts.isEmpty && vpnDiscovery.codexHosts.isEmpty &&
+                    officeDiscovery.codexHosts.isEmpty && easyWorkDiscovery.hosts.isEmpty && officeDiscovery.easyworkHosts.isEmpty {
+                    Text(L10n.tr("尚未找到可连接的电脑。可重新查找、扫码或输入地址。"))
+                        .foregroundStyle(Palette.secondary)
+                }
+                CodexConnectionForm(store: store, clientToEdit: nil, discoveryOnly: true, connecting: busyBinding)
+                EasyWorkDiscoveredClients(store: store, discovery: easyWorkDiscovery, busy: busyBinding) {
+                    method = .qr
+                }
+                Button(L10n.tr("重新查找"), systemImage: "arrow.clockwise") {
+                    officeDiscovery.start(store)
+                    Task { await scanClients() }
+                }.disabled(busy).accessibilityIdentifier("refresh-discovered-clients")
+            }
+            OfficeDiscoverySection(store: store)
+                .disabled(busy)
+                .task {
+                    easyWorkDiscovery.start()
+                    await scanClients()
+                }
+                .onDisappear { easyWorkDiscovery.stop() }
+        case .qr:
+            qrConnection
+        case .manual:
+            CodexConnectionForm(store: store, clientToEdit: nil, discoveryOnly: false, connecting: busyBinding) {
+                method = .qr
+            }
+        case .relay:
+            EasyWorkConnectionForm(store: store, clientToEdit: nil, mode: .relay, busy: busyBinding)
+        }
+    }
+
+    private func scanClients() async {
+        async let codex: Void = codexDiscovery.scan(store)
+        async let saved: Void = EasyWorkKnownHosts.shared.scan(store)
+        async let vpn: Void = vpnDiscovery.scan(store)
+        _ = await (codex, saved, vpn)
+    }
+
+    private var qrConnection: some View {
+        Section(L10n.tr("扫码连接")) {
+            Button(L10n.tr("扫描电脑二维码"), systemImage: "qrcode.viewfinder") {
+                if ClientQRScanner.isAvailable { scanning = true }
+                else { pairingError = L10n.tr("当前设备无法使用相机，请粘贴电脑提供的连接链接。") }
+            }.accessibilityIdentifier("scan-client-qr")
+            TextField(L10n.tr("或粘贴连接二维码内容"), text: $pairingLink)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .privacySensitive().accessibilityIdentifier("client-qr-description")
+            Button(L10n.tr("连接电脑")) { connectLink() }
+                .disabled(pairingLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("connect-client-qr")
+            if busy { ProgressView(pairingProgress ?? L10n.tr("正在连接…")).accessibilityIdentifier("client-qr-progress") }
+            if let pairingError { Text(pairingError).foregroundStyle(.red).accessibilityIdentifier("client-qr-error") }
+        }.disabled(busy)
+    }
+
+    private func applyIncomingLink() {
+        guard clientToEdit == nil, let pending = store.pendingConnection else { return }
+        connectionLinkPresentation = pending.presentation
+        pairingLink = pending.payload
+        method = .qr
+    }
+
+    private func connectLink() {
+        let link = pairingLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy else { return }
+        guard let adapter = AgentConfigurationViews.adapter(for: link) else {
+            pairingError = L10n.tr("无法识别连接信息，请使用电脑提供的配对二维码。")
+            return
+        }
+        let presentation = connectionLinkPresentation
+        store.clientConnectionInProgress = true
+        pairingProgress = nil
+        pairingError = nil
+        Task {
+            defer { store.clientConnectionInProgress = false; pairingProgress = nil }
+            do {
+                if adapter == "codex" {
+                    try await store.addCodexQR(link, name: "")
+                } else if URLComponents(string: link)?.scheme == "easywork" {
+                    let offer = try EasyWorkDeviceOffer.parse(link)
+                    try await store.pairDesktopWithCode(offer) { pairingProgress = $0 }
+                } else {
+                    let (binding, candidates) = try await EasyWorkPairing.lan(link, name: UIDevice.current.name)
+                    try await store.saveEasyWork(name: L10n.tr("电脑"), binding: binding, candidates: candidates, useHostName: true)
+                }
+                if let presentation { store.finishConnectionLink(presentation: presentation) }
+                dismiss()
+            } catch { pairingError = error.userFacingDescription }
         }
     }
 }
 
 struct CodexConnectionForm: View {
   @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
-    private enum ConnectionMethod: String, CaseIterable {
-        case discovery = "自动发现"
-        case qr = "扫码连接"
-        case manual = "手动连接"
+    private enum ManualTarget {
+        case desktop(EasyWorkHostDescriptor, String)
+        case host(CodexHostDiscovery.Host)
 
-  var title: String {
-    switch self {
-    case .discovery: return L10n.tr("自动发现")
-    case .qr: return L10n.tr("扫码连接")
-    case .manual: return L10n.tr("手动连接")
+        var name: String {
+            switch self {
+            case .desktop(let descriptor, _): descriptor.displayName
+            case .host(let host): host.name
+            }
+        }
     }
-  }
-}
 
     @ObservedObject var store: SessionStore
     @Environment(\.dismiss) private var dismiss
     private let clientToEdit: Client?
     @State private var name: String
     @State private var address: String
-    @State private var connecting = false
+    let discoveryOnly: Bool
+    let useQR: (() -> Void)?
+    @Binding var connecting: Bool
+    @State private var manualTarget: ManualTarget?
+    @State private var offerHistoryConnection = false
     @State private var formError: String?
     @State private var token: String
     @ObservedObject private var discovery = CodexHostDiscovery.shared
     @ObservedObject private var vpnDiscovery = VPNHostDiscovery.shared
     @ObservedObject private var officeDiscovery = OfficeHostDiscovery.shared
-    @State private var showScanner = false
-    @State private var qrText = ""
-    @State private var connectionMethod = ConnectionMethod.discovery
     @State private var authorizationHost: CodexHostDiscovery.Host?
     @State private var hostKey = ""
     @State private var failedKnownHost: CodexHostDiscovery.Host?
 
-    init(store: SessionStore, clientToEdit: Client? = nil) {
+    init(store: SessionStore, clientToEdit: Client?, discoveryOnly: Bool, connecting: Binding<Bool>, useQR: (() -> Void)? = nil) {
         self.store = store
         self.clientToEdit = clientToEdit
-        _name = State(initialValue: clientToEdit?.name ?? L10n.tr("本机 Mac"))
-        _address = State(initialValue: clientToEdit?.endpoint ?? "http://127.0.0.1:8788")
+        self.discoveryOnly = discoveryOnly
+        self.useQR = useQR
+        _connecting = connecting
+        _name = State(initialValue: clientToEdit?.displayName ?? "")
+        _address = State(initialValue: clientToEdit?.endpoint ?? "")
         _token = State(initialValue: clientToEdit.map { CredentialVault.token($0.id) } ?? "")
     }
+
     var body: some View {
         Group {
-            if clientToEdit == nil {
-                Picker(L10n.tr("连接方式"), selection: $connectionMethod) {
-                    ForEach(ConnectionMethod.allCases, id: \.self) { method in
-                        Text(method.title).tag(method)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(minHeight: 44)
-                .accessibilityIdentifier("codex-connection-method")
-            }
-            if clientToEdit != nil || connectionMethod == .manual {
-                manualConnection
-            } else if connectionMethod == .qr {
-                qrConnection
-            } else {
-                discoveredHosts
-            }
-            Section {
-                Text(L10n.tr("自动查找当前局域网，以及已连接电脑提供的网络。跨网络时请保持手机 VPN 和子网路由可用；电脑只需运行 Host。发现后仍需电脑授权。"))
-                    .font(.footnote).foregroundStyle(Palette.secondary)
-                    .accessibilityIdentifier("codex-dual-channel-help")
-            }
-        }.disabled(connecting).interactiveDismissDisabled(connecting)
-        .onChange(of: connectionMethod) { _, _ in
-            formError = nil
-            authorizationHost = nil; hostKey = ""; failedKnownHost = nil
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        }
-        .task {
-            if let pending = store.pendingConnection, pending.agentId == "codex" {
-                connectionMethod = .qr
-                qrText = pending.payload
-            }
-            await discovery.scan(store)
-            await vpnDiscovery.scan(store)
-        }
-        .sheet(isPresented: $showScanner) { EasyWorkQRScanner(scanned: { text in qrText = text; showScanner = false; connectQR() }, prefix: "codex-host://pair?") }
-    }
-
-    private var qrConnection: some View {
-        Section {
-            Button(L10n.tr("扫描电脑二维码"), systemImage: "qrcode.viewfinder") { showScanner = true }
-                .accessibilityIdentifier("codex-scan-qr")
-            TextField(L10n.tr("或粘贴连接二维码内容"), text: $qrText)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .accessibilityIdentifier("codex-qr-description")
-            if let formError {
-                Text(formError).foregroundStyle(.red).accessibilityIdentifier("client-form-error")
-            }
-            Button { connectQR() } label: {
-                HStack {
-                    Text(connecting ? L10n.tr("正在连接…") : L10n.tr("使用二维码连接"))
-                    Spacer()
-                    if connecting { ProgressView() }
-                }
-            }
-            .disabled(qrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .accessibilityIdentifier("codex-connect-qr")
-        } footer: {
-            Text(L10n.tr("可扫描包含密钥的连接信息，或自动发现后输入 Host Key 授权。"))
-        }
+            if discoveryOnly { discoveredHosts }
+            else { manualConnection }
+        }.disabled(connecting)
+            .onChange(of: address) { _, _ in clearManualTarget() }
+            .onChange(of: token) { _, _ in clearManualTarget() }
     }
 
     @ViewBuilder private var discoveredHosts: some View {
-        OfficeDiscoverySection(store: store)
         if let host = authorizationHost {
-            Section {
-                Text(host.name)
-                SecureField(L10n.tr("Host Key"), text: $hostKey)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .accessibilityIdentifier("codex-host-key")
-                if let formError { Text(formError).foregroundStyle(.red).accessibilityIdentifier("client-form-error") }
-                Button(L10n.tr("授权并连接")) { connectDiscovered(host) }
-                    .disabled(hostKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("codex-authorize-connect")
-                Button(L10n.tr("取消")) { authorizationHost = nil; hostKey = ""; formError = nil }
-                    .accessibilityIdentifier("codex-authorize-cancel")
-            } header: { Text(L10n.tr("首次连接授权")) } footer: {
-                Text(L10n.tr("请从这台电脑的私有密钥文件读取 Host Key。授权后将安全保存设备凭据，后续自动重连。"))
+            Text(host.name)
+            SecureField(L10n.tr("客户端密钥"), text: $hostKey)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .accessibilityIdentifier("codex-host-key")
+            if let formError {
+                Text(formError).foregroundStyle(.red).accessibilityIdentifier("client-form-error")
             }
+            Button(L10n.tr("授权并连接")) { connectDiscovered(host) }
+                .disabled(hostKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("codex-authorize-connect")
+            Button(L10n.tr("取消")) { authorizationHost = nil; hostKey = ""; formError = nil }
+                .accessibilityIdentifier("codex-authorize-cancel")
         }
-        Section {
             ForEach(discoveryRows) { host in
                 Button {
                     authorizationHost = nil; hostKey = ""
@@ -287,32 +434,35 @@ struct CodexConnectionForm: View {
                     .accessibilityIdentifier("codex-discovered-\(host.id)")
                     .accessibilityValue(host.endpoint)
             }
-            if discoveryRows.isEmpty {
-                Text(L10n.tr("正在查找同一网络的电脑…")).foregroundStyle(Palette.secondary)
-            }
-            Button(L10n.tr("重新查找"), systemImage: "arrow.clockwise") { officeDiscovery.start(store); Task { await discovery.scan(store); await vpnDiscovery.scan(store) } }
-        } header: { Text(L10n.tr("自动发现")) } footer: {
-            Text(L10n.tr("自动查找同一网络的电脑；需要密钥的电脑会在首次连接时要求输入 Host Key。"))
-        }
-        if authorizationHost == nil, let formError { Section {
+        if authorizationHost == nil, let formError {
             Text(formError).foregroundStyle(.red).accessibilityIdentifier("client-form-error")
             if var host = failedKnownHost {
-                Button(L10n.tr("使用 Host Key 重新授权")) {
+                Button(L10n.tr("使用密钥重新授权")) {
                     host.known = false; authorizationHost = host; hostKey = ""; self.failedKnownHost = nil; self.formError = nil
                 }.accessibilityIdentifier("codex-reauthorize")
             }
-        } }
+        }
     }
 
     private var discoveryRows: [CodexHostDiscovery.Host] {
         let saved = store.saved.clients.filter { !$0.isDemo && $0.agentConnection == nil }
-        var discovered = officeDiscovery.codexHosts + vpnDiscovery.codexHosts.filter { vpn in !officeDiscovery.codexHosts.contains { $0.id == vpn.id } }
-        for host in discovery.hosts where !discovered.contains(where: { $0.id == host.id }) { discovered.append(host) }
-        return saved.map { client in
-            let found = discovered.first { $0.id == client.id }
-            return CodexHostDiscovery.Host(id: client.id, name: client.name,
-                endpoint: found?.endpoint ?? client.endpoint ?? "", known: true, reachable: found?.reachable ?? false, networkKind: found?.networkKind)
-        } + discovered.filter { found in !saved.contains { $0.id == found.id } }
+        let observations = officeDiscovery.codexHosts + vpnDiscovery.codexHosts + discovery.hosts
+        var seen = Set(saved.map(\.id))
+        let alreadySaved = saved.map { client in
+            let found = observations.first { host in
+                guard host.id == client.id, host.reachable else { return false }
+                if let observed = host.observedConnection, let paired = client.codexDirect {
+                    return observed.target == paired.target && observed.fingerprint == paired.fingerprint
+                }
+                // The authenticated discovery source may report the same saved
+                // route without attaching a public descriptor.
+                return host.known && host.observedConnection == nil
+            }
+            return CodexHostDiscovery.Host(id: client.id, name: client.displayName,
+                endpoint: found?.endpoint ?? client.endpoint ?? "", known: true, reachable: found != nil,
+                networkKind: found?.networkKind, observedConnection: found?.observedConnection)
+        }
+        return alreadySaved + observations.filter { seen.insert($0.id).inserted }
     }
     private func discoveryDetail(_ host: CodexHostDiscovery.Host) -> String {
         if officeDiscovery.codexHosts.contains(where: { $0.id == host.id && $0.reachable && $0.endpoint == host.endpoint }) {
@@ -377,27 +527,26 @@ struct CodexConnectionForm: View {
             if let formError {
                 Text(formError).foregroundStyle(.red).accessibilityIdentifier("client-form-error")
             }
+            if let manualTarget {
+                LabeledContent(L10n.tr("找到的电脑"), value: manualTarget.name)
+                Button(L10n.tr("确认并连接")) {
+                    submitAddress(target: manualTarget)
+                }.accessibilityIdentifier("confirm-client-address")
+            }
+            if offerHistoryConnection {
+                Button(L10n.tr("连接只读历史")) {
+                    submitAddress(historyOnly: true)
+                }.accessibilityIdentifier("connect-client-read-only")
+            }
+            if formError != nil, let useQR { Button(L10n.tr("改用扫码连接"), action: useQR) }
             Button {
-                connecting = true
-                formError = nil
-                Task {
-                    do {
-                        if let clientToEdit {
-                            try await store.updateClient(clientToEdit.id, name: name, address: address, token: token)
-                            dismiss()
-                        } else {
-                            try await store.addClient(name: name, address: address, token: token)
-                        }
-                    } catch {
-                        formError = error.userFacingDescription
-                    }
-                    connecting = false
-                }
+                submitAddress()
             } label: {
                 HStack {
                     Text(connecting
                         ? (clientToEdit == nil ? L10n.tr("正在连接…") : L10n.tr("正在保存…"))
-                        : (clientToEdit == nil ? L10n.tr("连接客户端") : L10n.tr("保存修改")))
+                        : (clientToEdit != nil ? L10n.tr("保存修改") :
+                            token.isEmpty ? L10n.tr("连接客户端") : L10n.tr("使用地址和密钥连接")))
                     Spacer()
                     if connecting { ProgressView() }
                 }
@@ -406,17 +555,104 @@ struct CodexConnectionForm: View {
         } header: {
             Text(L10n.tr("客户端"))
         } footer: {
-            Text(L10n.tr("填写电脑上 Host Agent 的 HTTPS 地址和客户端密钥。密钥保存在系统钥匙串。本机模拟器可使用回环地址；历史只读连接无需密钥。"))
+            Text(L10n.tr("输入电脑提供的连接地址。需要密钥时，请使用电脑端提供的密钥。也可以改用扫码连接。"))
         }
     }
 
-    private func connectQR() {
-        connecting = true; formError = nil
+    private func clearManualTarget() {
+        manualTarget = nil
+        offerHistoryConnection = false
+        formError = nil
+    }
+
+    private func submitAddress(historyOnly: Bool = false, target: ManualTarget? = nil) {
+        guard !connecting else { return }
+        connecting = true
+        clearManualTarget()
         Task {
-            do { try await store.addCodexQR(qrText, name: name); store.finishConnectionLink() }
-            catch { formError = error.userFacingDescription }
-            connecting = false
+            defer { connecting = false }
+            do {
+                if let clientToEdit {
+                    let label = name == clientToEdit.displayName ? clientToEdit.name : name
+                    try await store.updateClient(clientToEdit.id, name: label, address: address, token: token)
+                } else if let target {
+                    switch target {
+                    case .desktop(let descriptor, let endpoint):
+                        try await store.connectObservedDesktop(descriptor, endpoint: endpoint, name: name)
+                    case .host(let host):
+                        try await store.addCodexDiscovered(host)
+                    }
+                } else {
+                    guard try await connectAddress(historyOnly: historyOnly) else { return }
+                }
+                dismiss()
+            } catch { formError = error.userFacingDescription }
         }
+    }
+
+    private func connectAddress(historyOnly: Bool) async throws -> Bool {
+        let input = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = input.contains("://") ? input : "https://" + input
+        let base = try HostService.baseURL(normalized)
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = label.isEmpty ? base.host ?? L10n.tr("电脑") : label
+        if historyOnly {
+            try await store.addClient(name: displayName, address: normalized, historyOnly: true)
+            return true
+        }
+        let easyWorkAddress = try? EasyWorkPairing.localEndpoint(normalized).absoluteString
+        let saved = store.saved.clients.filter { client in
+            guard !client.isDemo else { return false }
+            if let easyWorkAddress, client.agentConnection?.target.agentId == "easywork" {
+                return client.agentConnection?.candidates.contains {
+                    $0.transportId == "lan-wss" &&
+                    (try? EasyWorkPairing.localEndpoint($0.endpoint).absoluteString) == easyWorkAddress
+                } == true
+            }
+            return client.agentConnection == nil && client.endpoint.flatMap { try? HostService.baseURL($0) } == base
+        }
+        guard saved.count <= 1 else {
+            throw HostServiceError.message(L10n.tr("此地址对应多个客户端，请从列表选择或扫码连接。"))
+        }
+        if let known = saved.first, token.isEmpty || known.agentConnection != nil || known.codexDirect != nil {
+            guard token.isEmpty else {
+                throw HostServiceError.message(L10n.tr("请使用已保存连接的编辑或重新授权入口。"))
+            }
+            store.selectClient(known.id, refreshAutomatically: false)
+            await store.refresh()
+            guard store.client?.id == known.id, store.client?.online == true else {
+                throw store.connectionFailure(for: known.id) ?? HostServiceError.unavailable
+            }
+            return true
+        }
+        // A typed address and key is an explicit request for the legacy address/key
+        // flow. Detection never forwards a key or retries with one after a failure.
+        if let easyWorkAddress, token.isEmpty, saved.isEmpty {
+            async let paired = try? EasyWorkPairing.readHost(endpoint: easyWorkAddress)
+            async let direct = try? CodexDiscoveryAPI.read(easyWorkAddress, fingerprint: nil, target: nil, discover: true)
+            let (other, codex) = await (paired, direct)
+            if other != nil && codex != nil {
+                throw HostServiceError.message(L10n.tr("此地址对应多个客户端，请从列表选择或扫码连接。"))
+            }
+            if let other, other.connectionMode == "automatic" {
+                manualTarget = .desktop(other, easyWorkAddress)
+                return false
+            }
+            if let codex, codex.connectionMode == "automatic" {
+                let observed = CodexDirectConnection(target: codex.target, candidates: try codex.candidates(),
+                    fingerprint: codex.fingerprint.lowercased(), observedEndpoint: easyWorkAddress)
+                let host = CodexHostDiscovery.Host(id: codex.target.hostId, name: codex.name, endpoint: easyWorkAddress,
+                    known: false, reachable: true, observedConnection: observed)
+                manualTarget = .host(host)
+                return false
+            }
+        }
+        guard !token.isEmpty else {
+            offerHistoryConnection = true
+            throw HostServiceError.message(L10n.tr("这台电脑需要配对或密钥。请扫码、输入密钥，或连接只读历史。"))
+        }
+        try await store.addClient(name: displayName, address: normalized, token: token)
+        return true
     }
 }
 
@@ -471,7 +707,7 @@ struct ProjectPickerView: View {
                             .foregroundStyle(Palette.secondary).accessibilityIdentifier("new-chat-empty-projects")
                     }
                 } header: {
-                    Text(store.client?.name ?? L10n.tr("未连接"))
+                    Text(store.client?.displayName ?? L10n.tr("未连接"))
                 }
                 Section {
                     if store.client?.isDemo != true {
@@ -637,7 +873,7 @@ struct WorkspaceManagementView: View {
   var body: some View {
     List {
       Section {
-        LabeledContent(L10n.tr("客户端"), value: store.client?.name ?? L10n.tr("未连接"))
+        LabeledContent(L10n.tr("客户端"), value: store.client?.displayName ?? L10n.tr("未连接"))
         Picker(L10n.tr("管理内容"), selection: $action) {
           Text(L10n.tr("项目")).tag(WorkspaceManagementAction.deleteProjects)
           Text(L10n.tr("对话")).tag(WorkspaceManagementAction.archiveThreads)
@@ -854,7 +1090,10 @@ struct SettingsView: View {
                     Text(L10n.tr("无需账号或连接电脑即可浏览示例、切换项目和体验对话。示例回复在手机本地生成，不会发送给电脑或 AI 服务。"))
                 }
                 Section(L10n.tr("关于")) {
-                    LabeledContent("Agent Hub", value: "0.1.0")
+                    LabeledContent("Agent Hub", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+                    Link(destination: URL(string: "https://beian.miit.gov.cn/")!) {
+                        LabeledContent(L10n.tr("APP 备案号"), value: "皖ICP备2024030146号-8A")
+                    }.accessibilityIdentifier("settings-app-filing")
                     Link(destination: L10n.privacyPolicyURL) {
                         Label(L10n.tr("隐私政策"), systemImage: "hand.raised")
                     }.accessibilityIdentifier("settings-privacy-policy")
@@ -862,7 +1101,7 @@ struct SettingsView: View {
                         Label(L10n.tr("帮助与支持"), systemImage: "questionmark.circle")
                     }.accessibilityIdentifier("settings-support")
                     Text(
-                        L10n.tr("统一管理局域网内多台电脑上的 Agent 客户端，目前支持 Codex 和 Easy Work，后续可兼容更多客户端。\n\n一键切换客户端，随时发起任务，让 AI 自动完成并交付工作。")
+                        L10n.tr("连接已授权的电脑，切换客户端，查看项目、会话和任务进度。")
                     ).font(.subheadline)
                         .foregroundStyle(Palette.secondary)
                 }
@@ -887,14 +1126,14 @@ struct AISharingPermissionView: View {
                 if let request = store.aiSharingRequest {
                     Section(L10n.tr("发送到哪里")) {
                         LabeledContent(L10n.tr("电脑"), value: request.computerName)
-                        LabeledContent("Agent", value: request.agentName)
+                        LabeledContent(L10n.tr("客户端"), value: request.agentName)
                         LabeledContent(L10n.tr("模型"), value: request.modelName)
                     }
                     Section(L10n.tr(request.scope.model == "codex-dictation" && request.scope.target.agentId == "easywork" ? "语音如何处理" : "第三方 AI 如何处理内容")) {
                         Text(request.scope.model == "codex-dictation"
                           ? (request.scope.target.agentId == "easywork"
-                            ? L10n.tr("录音结束后，原录音文件将发送至这台电脑，由 EasyWork 的本地语音识别处理。返回的文字只填入输入框，由你确认后发送。")
-                            : L10n.tr("录音结束后，原录音文件将发送至这台电脑，再使用 Codex 桌面当前 ChatGPT 账户提交给 OpenAI 的语音转写服务。手机只录音，返回的文字填入输入框，由你确认后发送。"))
+                            ? L10n.tr("录音结束后，App 将原录音发送至所选电脑，由电脑本地识别，文字返回草稿。")
+                            : L10n.tr("录音结束后，App 将原录音发送至所选电脑。此电脑端连接会使用桌面已有的登录会话，将录音转交 OpenAI 语音转写服务。文字返回草稿，由你确认后发送。"))
                           : L10n.tr("你的文字、图片、文件、问题回答及相关对话上下文将发送至这台电脑，并由电脑端实际配置的第三方 AI 服务处理，用于生成回复、分析附件和执行任务。"))
                         Text(L10n.tr("模型名称不一定代表服务商；请在电脑端确认实际服务商、数据保留、训练用途和处理地区。切换电脑或模型后需要重新允许。选择跟随电脑时，你允许使用该电脑的当前 AI 配置。"))
                         Text(L10n.tr("只发送你有权分享的内容。连接加密不影响 AI 服务读取已发送内容。你可以在设置中撤回许可；撤回不删除已经发送的内容，也不停止电脑上已有任务。"))
@@ -931,7 +1170,7 @@ struct AISharingSettingsView: View {
                 ForEach(store.saved.aiSharingGrants ?? []) { grant in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(grant.computerName).font(.headline)
-                        Text(grant.agentName + " · " + grant.modelName).font(.subheadline)
+                        Text(grant.scope.model == "codex-dictation" ? L10n.tr("电脑端转写") : grant.modelName).font(.subheadline)
                         Button(L10n.tr("撤回许可"), role: .destructive) { store.revokeAISharing(grant.id) }
                             .accessibilityIdentifier("ai-sharing-revoke-" + grant.id)
                     }.padding(.vertical, 4)

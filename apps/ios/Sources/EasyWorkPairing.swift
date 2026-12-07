@@ -223,7 +223,7 @@ enum AgentCache {
 
 extension SessionStore {
   private func bindingPin(_ candidates: [AgentConnectionCandidate]) -> String? { candidates.first(where: { $0.transportId == "lan-wss" })?.peerFingerprint }
-  func saveEasyWork(name: String, binding: EasyWorkBinding, candidates: [AgentConnectionCandidate], token: String? = nil, grantRef: String? = nil) async throws {
+  func saveEasyWork(name: String, binding: EasyWorkBinding, candidates: [AgentConnectionCandidate], token: String? = nil, grantRef: String? = nil, useHostName: Bool = false) async throws {
     let directoryObservation = captureWorkspacePublications()
     #if R2_REAL_DEV_ACCEPTANCE
     let admission = try R2Admission.require()
@@ -239,12 +239,13 @@ extension SessionStore {
     let id = "easywork-" + HostService.hash(try easyWorkJSON(JSONSerialization.jsonObject(with: encoded)))
     let existing = saved.clients.first(where: { $0.id == id })
     var displayName = name
-    if name == "EasyWork" || name.hasPrefix("EasyWork device-") {
+    if useHostName || name == "EasyWork" || name.hasPrefix("EasyWork device-") {
       if let candidate = candidates.first(where: { $0.transportId == "lan-wss" && $0.peerFingerprint != nil }),
         let host = try? await EasyWorkPairing.readHost(endpoint: candidate.endpoint, fingerprint: candidate.peerFingerprint, target: binding.target, publicKey: binding.desktopPublicKey) {
         displayName = host.displayName
       }
     }
+    if let existing { displayName = existing.name }
     let ref = existing?.agentConnection?.credentialRef ?? "agent-" + id
     let migrated = existing?.migrationNeedsVerification == true
     var credential = (migrated ? nil : try? JSONDecoder().decode(EasyWorkCredential.self, from: Data(CredentialVault.token(ref).utf8))) ?? EasyWorkCredential(binding: binding, privateKey: identity.privateKey)
@@ -342,97 +343,43 @@ extension SessionStore {
 }
 
 struct EasyWorkConnectionForm: View {
-  @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
+  enum Mode { case edit, relay }
+
   @ObservedObject var store: SessionStore
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-  var clientToEdit: Client?
-  @State private var name = "EasyWork"
-  @State private var pairingURI = ""
+  let clientToEdit: Client?
+  let mode: Mode
+  @Binding var busy: Bool
+  @State private var name = ""
   @State private var relayURL = ""
   @State private var code = ""
   @State private var pairingStatus: String?
   @State private var token = ""
-  @StateObject private var discovery = EasyWorkDiscovery()
-  @ObservedObject private var officeDiscovery = OfficeHostDiscovery.shared
-  @State private var scanning = false
-  @State private var manualAddress = ""
-  @State private var busy = false
   @State private var error: String?
-  private enum ConnectionMethod: String, CaseIterable {
-    case discovery = "自动发现"
-    case qr = "扫码连接"
-    case manual = "手动连接"
-    case relay = "通过中继连接"
 
-  var title: String {
-    switch self {
-    case .discovery: return L10n.tr("自动发现")
-    case .qr: return L10n.tr("扫码连接")
-    case .manual: return L10n.tr("手动连接")
-    case .relay: return L10n.tr("通过中继连接")
-    }
+  init(store: SessionStore, clientToEdit: Client?, mode: Mode, busy: Binding<Bool>) {
+    self.store = store
+    self.clientToEdit = clientToEdit
+    self.mode = mode
+    self._busy = busy
+    self._name = State(initialValue: clientToEdit?.displayName ?? "")
   }
-}
-  @State private var connectionMethod = ConnectionMethod.discovery
+
   var body: some View {
     Group {
-      Section("EasyWork") {
-        TextField(L10n.tr("名称"), text: $name).accessibilityIdentifier("easywork-name")
-          .onChange(of: name) { _, value in if let clientToEdit { store.renameAgentClient(clientToEdit.id, name: value) } }
-        if let clientToEdit, let connection = clientToEdit.agentConnection {
-          Picker(L10n.tr("连接偏好"), selection: Binding(get: { store.saved.clients.first(where: { $0.id == clientToEdit.id })?.agentConnection?.preference ?? connection.preference }, set: { store.setConnectionPreference(clientToEdit, $0) })) {
+      if mode == .edit, let clientToEdit, let connection = clientToEdit.agentConnection {
+        Section(L10n.tr("客户端")) {
+          TextField(L10n.tr("名称"), text: $name).accessibilityIdentifier("easywork-name")
+            .onChange(of: name) { _, value in
+              store.renameAgentClient(clientToEdit.id, name: value)
+            }
+          Picker(L10n.tr("连接偏好"), selection: Binding(get: {
+            store.saved.clients.first(where: { $0.id == clientToEdit.id })?.agentConnection?.preference ?? connection.preference
+          }, set: { store.setConnectionPreference(clientToEdit, $0) })) {
             ForEach(AgentConnectionPreference.allCases, id: \.self) { Text($0.title).tag($0) }
           }.accessibilityIdentifier("connection-preference")
         }
-        if dynamicTypeSize.isAccessibilitySize {
-          VStack(alignment: .leading, spacing: 8) {
-            Text(L10n.tr("连接方式")).fixedSize(horizontal: false, vertical: true)
-            Menu {
-              Picker(L10n.tr("连接方式"), selection: $connectionMethod) {
-                ForEach(ConnectionMethod.allCases, id: \.self) { Text($0.title).tag($0) }
-              }
-            } label: {
-              HStack(alignment: .firstTextBaseline) {
-                Text(connectionMethod.title).fixedSize(horizontal: false, vertical: true)
-                Image(systemName: "chevron.up.chevron.down").font(.body)
-              }.frame(maxWidth: .infinity, alignment: .leading)
-            }.accessibilityLabel(L10n.tr("连接方式"))
-              .accessibilityValue(connectionMethod.title)
-              .accessibilityIdentifier("easywork-connection-method")
-          }
-        } else {
-          Picker(L10n.tr("连接方式"), selection: $connectionMethod) {
-            ForEach(ConnectionMethod.allCases, id: \.self) { Text($0.title).tag($0) }
-          }.pickerStyle(.menu).accessibilityIdentifier("easywork-connection-method")
-        }
-        if let error {
-          Text(error).foregroundStyle(.red).accessibilityIdentifier("easywork-pair-error")
-          if connectionMethod == .discovery || connectionMethod == .manual {
-            Button(L10n.tr("改用扫码连接")) { connectionMethod = .qr }.accessibilityIdentifier("easywork-use-qr")
-          }
-        }
-      }
-      if busy, let pairingStatus { Section { ProgressView(pairingStatus).accessibilityIdentifier("easywork-connecting") } }
-      switch connectionMethod {
-      case .discovery: discoveredHosts
-      case .qr:
-        Section {
-          Button(L10n.tr("扫描电脑二维码"), systemImage: "qrcode.viewfinder") {
-            if DataScannerViewController.isSupported && DataScannerViewController.isAvailable { scanning = true }
-            else { error = L10n.tr("当前设备无法使用相机，请粘贴电脑提供的连接链接。") }
-          }.accessibilityIdentifier("easywork-scan")
-          TextField(L10n.tr("或粘贴连接二维码内容"), text: $pairingURI)
-            .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("easywork-qr-description")
-          Button(L10n.tr("连接电脑")) { connectLink() }.disabled(pairingURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .accessibilityIdentifier("easywork-pair-lan")
-        } header: { Text(L10n.tr("扫码连接")) } footer: { Text(L10n.tr("首次连接扫描电脑二维码，之后自动发现局域网与 VPN 入口。")) }
-      case .manual:
-        Section {
-          TextField(L10n.tr("电脑地址"), text: $manualAddress).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("easywork-manual-address")
-          Button(L10n.tr("连接已保存的电脑")) { connectKnown(manualAddress) }.disabled(manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).accessibilityIdentifier("easywork-manual-connect")
-        } header: { Text(L10n.tr("手动连接")) } footer: { Text(L10n.tr("填写已配对电脑的地址；首次接入请使用电脑提供的连接二维码。")) }
-      case .relay:
+      } else {
         Section(L10n.tr("通过中继连接")) {
           TextField(L10n.tr("中继服务地址"), text: $relayURL).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("easywork-relay-url")
           #if DEBUG
@@ -450,125 +397,43 @@ struct EasyWorkConnectionForm: View {
           #endif
           connectionCodeField
           Button(L10n.tr("连接电脑")) { connectDeviceCode() }.disabled(code.isEmpty || relayURL.isEmpty).accessibilityIdentifier("easywork-pair-relay")
+          if busy { ProgressView(pairingStatus ?? L10n.tr("正在连接…")).accessibilityIdentifier("easywork-connecting") }
+          if let error { Text(error).foregroundStyle(.red).accessibilityIdentifier("easywork-pair-error") }
           Text(L10n.tr("输入电脑显示的连接码，再在已登录的电脑上确认此设备。手机无需登录账号。")).font(.caption).foregroundStyle(.secondary)
         }
       }
-      if busy && pairingStatus == nil { ProgressView(L10n.tr("正在连接…")).accessibilityIdentifier("easywork-connecting") }
-    }.disabled(busy).interactiveDismissDisabled(busy)
-      .sheet(isPresented: $scanning) { EasyWorkQRScanner { pairingURI = $0; scanning = false; connectLink() }.ignoresSafeArea() }
+    }.disabled(busy)
       .onAppear {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-easywork-local-dev") {
-          pairingURI = ProcessInfo.processInfo.environment["EASYWORK_DEV_LAN_OFFER"] ?? pairingURI
           relayURL = ProcessInfo.processInfo.environment["EASYWORK_DEV_RELAY_URL"] ?? relayURL
           code = ProcessInfo.processInfo.environment["EASYWORK_DEV_RELAY_CODE"] ?? code
         }
         #endif
-        applyIncomingLink(); discovery.start(); Task { await EasyWorkKnownHosts.shared.scan(store); await VPNHostDiscovery.shared.scan(store) }
-        name = clientToEdit?.name ?? "EasyWork"
-        relayURL = clientToEdit?.agentConnection?.candidates.first(where: { $0.transportId == "relay-http" })?.endpoint ?? relayURL
-        if relayURL.isEmpty { relayURL = "https://51easyai.com" }
-      }.onDisappear { discovery.stop() }
-      .onChange(of: store.pendingConnection?.presentation) { _, _ in applyIncomingLink() }
-      .onChange(of: connectionMethod) { _, _ in
-        error = nil
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if relayURL.isEmpty {
+          relayURL = clientToEdit?.agentConnection?.candidates.first(where: { $0.transportId == "relay-http" })?.endpoint ?? "https://51easyai.com"
+        }
       }
   }
-  private var discoveryRows: [EasyWorkDiscovery.Host] {
-    let saved = store.saved.clients.filter { !$0.isDemo && $0.agentConnection?.target.agentId == "easywork" }
-    let office = officeDiscovery.easyworkHosts
-    let foundHosts = office + discovery.hosts.filter { host in
-      !office.contains { $0.endpoint == host.endpoint || host.deviceId != nil && $0.deviceId == host.deviceId }
-    }
-    return saved.map { client in
-      let found = foundHosts.first { $0.knownClientId == client.id || $0.deviceId == client.agentConnection?.target.hostId }
-      let observed = office.contains { $0.deviceId == client.agentConnection?.target.hostId && $0.endpoint == found?.endpoint }
-      let connection = client.online ? L10n.tr("已连接") : L10n.tr("未连接 · ") + store.connectionLabel(for: client)
-      return EasyWorkDiscovery.Host(id: client.id, name: client.name,
-        endpoint: found?.endpoint ?? client.endpoint ?? "", knownClientId: client.id,
-        detail: observed ? L10n.tr("本轮已发现") + " · " + connection : connection,
-        deviceId: client.agentConnection?.target.hostId, observedDescriptor: found?.observedDescriptor)
-    } + foundHosts.filter { host in !saved.contains { $0.id == host.knownClientId || $0.agentConnection?.target.hostId == host.deviceId } }
-  }
-  @ViewBuilder private var discoveredHosts: some View {
-    OfficeDiscoverySection(store: store)
-    Section(L10n.tr("自动发现")) {
-      if discoveryRows.isEmpty { Text(L10n.tr("正在查找同一网络的电脑…")).foregroundStyle(.secondary) }
-      ForEach(discoveryRows) { host in
-        Button {
-          if let id = host.knownClientId {
-            if store.saved.clients.first(where: { $0.id == id })?.online == true { store.selectClient(id); dismiss() }
-            else { perform { store.selectClient(id, refreshAutomatically: false); await store.refresh(); guard store.client?.online == true else { throw HostServiceError.unavailable }; dismiss() } }
-          } else { perform {
-            let (binding, candidates) = try await EasyWorkPairing.connectDiscovered(endpoint: host.endpoint, name: UIDevice.current.name, expectedDeviceId: host.deviceId, observed: host.observedDescriptor)
-            try await store.saveEasyWork(name: name == "EasyWork" ? host.name : name, binding: binding, candidates: candidates)
-            dismiss()
-          } }
-        } label: {
-          HStack {
-            Image(systemName: "desktopcomputer")
-            VStack(alignment: .leading, spacing: 4) {
-              Text(host.name)
-              Text(host.detail ?? L10n.tr("未连接 · 点选连接")).font(.caption).foregroundStyle(.secondary)
-              Text(host.address).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if store.saved.clients.first(where: { $0.id == host.knownClientId })?.online == true { Image(systemName: "checkmark").foregroundStyle(.green) }
-          }
-        }.buttonStyle(.plain).foregroundStyle(Color.primary).disabled(busy)
-          .accessibilityIdentifier("easywork-discovered-" + host.id).accessibilityValue(host.endpoint)
-      }
-      Button(L10n.tr("重新查找"), systemImage: "arrow.clockwise") { Task { await EasyWorkKnownHosts.shared.scan(store); await VPNHostDiscovery.shared.scan(store) } }
-    }
-  }
-  private func applyIncomingLink() {
-    guard let pending = store.pendingConnection, pending.agentId == "easywork" else { return }
-    pairingURI = pending.payload
-    connectionMethod = .qr
-  }
-  private func connectKnown(_ endpoint: String) {
-    perform {
-      let normalized = try EasyWorkPairing.localEndpoint(endpoint).absoluteString
-      if let known = store.saved.clients.first(where: { client in
-        client.agentConnection?.target.agentId == "easywork" && client.agentConnection?.candidates.contains(where: { $0.transportId == "lan-wss" && (try? EasyWorkPairing.localEndpoint($0.endpoint).absoluteString) == normalized }) == true
-      }) {
-        store.selectClient(known.id, refreshAutomatically: false); await store.refresh()
-      } else {
-        let (binding, candidates) = try await EasyWorkPairing.connectDiscovered(endpoint: normalized, name: UIDevice.current.name)
-        try await store.saveEasyWork(name: name, binding: binding, candidates: candidates)
-      }
-      guard store.client?.online == true else { throw HostServiceError.unavailable }
-      dismiss()
-    }
-  }
-  private func connectLink() {
-    perform {
-      if URLComponents(string: pairingURI)?.scheme == "easywork" {
-        let offer = try EasyWorkDeviceOffer.parse(pairingURI)
-        try await pairDevice(offer)
-        dismiss(); return
-      }
-      let (binding, candidates) = try await EasyWorkPairing.lan(pairingURI, name: UIDevice.current.name)
-      try await store.saveEasyWork(name: name, binding: binding, candidates: candidates)
-      dismiss()
-    }
-  }
+
   private func connectDeviceCode() {
     perform {
       #if DEBUG
       #if targetEnvironment(simulator)
       if ProcessInfo.processInfo.arguments.contains("-easywork-local-dev"), !token.isEmpty {
         let binding = try await EasyWorkPairing.relay(endpoint: relayURL, code: code, token: token)
-        try await store.saveEasyWork(name: name, binding: binding, candidates: [AgentConnectionCandidate(id: "relay", transportId: "relay-http", endpoint: relayURL)], token: token)
+        try await store.saveEasyWork(name: L10n.tr("电脑"), binding: binding,
+          candidates: [AgentConnectionCandidate(id: "relay", transportId: "relay-http", endpoint: relayURL)], token: token)
         dismiss(); return
       }
       #endif
       #endif
       let offer = EasyWorkDeviceOffer(origin: try EasyWorkDeviceOffer.origin(relayURL), code: try EasyWorkDeviceOffer.code(code))
-      try await pairDevice(offer); dismiss()
+      try await store.pairDesktopWithCode(offer) { pairingStatus = $0 }
+      dismiss()
     }
   }
+
   @ViewBuilder private var connectionCodeField: some View {
     #if DEBUG
     #if targetEnvironment(simulator)
@@ -584,11 +449,134 @@ struct EasyWorkConnectionForm: View {
     TextField(L10n.tr("电脑连接码"), text: $code).textInputAutocapitalization(.characters).autocorrectionDisabled().accessibilityIdentifier("easywork-relay-code")
     #endif
   }
-  private func pairDevice(_ offer: EasyWorkDeviceOffer) async throws {
-    let (binding, ref) = try await EasyWorkDeviceAuthorization.shared.pair(offer, deviceName: UIDevice.current.name) { pairingStatus = $0 }
-    try await store.saveEasyWork(name: name, binding: binding, candidates: [AgentConnectionCandidate(id: "relay", transportId: "relay-http", endpoint: offer.origin)], grantRef: ref)
+  private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+    guard !busy else { return }
+    busy = true
+    error = nil
+    pairingStatus = nil
+    Task {
+      defer { busy = false }
+      do { try await work() }
+      catch { self.error = error.userFacingDescription }
+    }
   }
-  private func perform(_ work: @escaping @MainActor () async throws -> Void) { guard !busy else { return }; busy = true; error = nil; pairingStatus = nil; Task { do { try await work() } catch { self.error = error.localizedDescription }; busy = false } }
+}
+
+extension SessionStore {
+  func connectObservedDesktop(_ descriptor: EasyWorkHostDescriptor, endpoint: String, name: String = "") async throws {
+    let matches = saved.clients.filter { client in
+      guard let target = client.agentConnection?.target else { return false }
+      return target.agentId == "easywork" && target.hostId == descriptor.target.desktopDeviceId &&
+        target.workspaceId == descriptor.target.workspaceId && target.runtimeId == descriptor.target.runtimeId &&
+        target.account == descriptor.target.account
+    }
+    if let match = matches.first {
+      guard matches.count == 1, let connection = match.agentConnection,
+        let credential = try? JSONDecoder().decode(EasyWorkCredential.self, from: Data(CredentialVault.token(connection.credentialRef).utf8)),
+        credential.binding.target == descriptor.target, credential.binding.desktopPublicKey == descriptor.publicKey,
+        connection.candidates.contains(where: { $0.peerFingerprint?.lowercased() == descriptor.fingerprint.lowercased() })
+      else { throw HostServiceError.message(L10n.tr("请扫描电脑上的配对二维码以确认连接目标。")) }
+      selectClient(match.id, refreshAutomatically: false)
+      await refresh()
+      guard client?.id == match.id, client?.online == true else {
+        throw connectionFailure(for: match.id) ?? HostServiceError.unavailable
+      }
+      return
+    }
+    let (binding, candidates) = try await EasyWorkPairing.connectDiscovered(
+      endpoint: endpoint, name: UIDevice.current.name, observed: descriptor)
+    let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    try await saveEasyWork(name: label.isEmpty ? descriptor.displayName : label, binding: binding, candidates: candidates)
+  }
+
+  func pairDesktopWithCode(_ offer: EasyWorkDeviceOffer, progress: @escaping @MainActor @Sendable (String) -> Void) async throws {
+    let (binding, ref) = try await EasyWorkDeviceAuthorization.shared.pair(offer, deviceName: UIDevice.current.name, onPending: progress)
+    try await saveEasyWork(name: L10n.tr("电脑"), binding: binding,
+      candidates: [AgentConnectionCandidate(id: "relay", transportId: "relay-http", endpoint: offer.origin)], grantRef: ref)
+  }
+}
+
+struct EasyWorkDiscoveredClients: View {
+  @ObservedObject var store: SessionStore
+  @ObservedObject var discovery: EasyWorkDiscovery
+  @Environment(\.dismiss) private var dismiss
+  @Binding var busy: Bool
+  let useQR: () -> Void
+  @State private var error: String?
+
+  private var rows: [EasyWorkDiscovery.Host] {
+    let saved = store.saved.clients.filter { !$0.isDemo && $0.agentConnection?.target.agentId == "easywork" }
+    let discovered = discovery.hosts
+    return saved.map { client in
+      let observed = discovered.first { $0.knownClientId == client.id }
+      return EasyWorkDiscovery.Host(id: client.id, name: client.displayName,
+        endpoint: observed?.endpoint ?? client.endpoint ?? "", knownClientId: client.id,
+        detail: client.online ? L10n.tr("已连接") : (observed?.detail ?? store.connectionLabel(for: client)))
+    } + discovered.filter { host in
+      guard let knownId = host.knownClientId else { return true }
+      return !saved.contains { $0.id == knownId }
+    }
+  }
+
+  var body: some View {
+    let rows = rows
+    let repeatedNames = Set(Dictionary(grouping: rows, by: \.name).filter { $0.value.count > 1 }.keys)
+    Group {
+      ForEach(rows) { host in
+        Button { connect(host) } label: {
+          HStack {
+            Image(systemName: "desktopcomputer")
+            VStack(alignment: .leading, spacing: 4) {
+              Text(host.name)
+              if repeatedNames.contains(host.name) {
+                Text(L10n.tr("连接标识 \(String(host.id.suffix(8)))"))
+                  .font(.caption).foregroundStyle(.secondary)
+              }
+              Text(host.detail ?? L10n.tr("未连接 · 点选连接")).font(.caption).foregroundStyle(.secondary)
+              if !host.address.isEmpty { Text(host.address).font(.caption).foregroundStyle(.secondary) }
+            }
+            Spacer()
+            if store.saved.clients.first(where: { $0.id == host.knownClientId })?.online == true {
+              Image(systemName: "checkmark").foregroundStyle(.green)
+            }
+          }
+        }.buttonStyle(.plain).foregroundStyle(Color.primary)
+          .accessibilityIdentifier("easywork-discovered-" + host.id).accessibilityValue(host.endpoint)
+      }
+      if let error {
+        Text(error).foregroundStyle(.red).accessibilityIdentifier("easywork-pair-error")
+        Button(L10n.tr("改用扫码连接"), action: useQR).accessibilityIdentifier("easywork-use-qr")
+      }
+    }.disabled(busy)
+  }
+
+  private func connect(_ host: EasyWorkDiscovery.Host) {
+    guard !busy else { return }
+    error = nil
+    busy = true
+    Task {
+      defer { busy = false }
+      do {
+        if let id = host.knownClientId {
+          store.selectClient(id, refreshAutomatically: false)
+          await store.refresh()
+          guard store.client?.id == id, store.client?.online == true else {
+            throw store.connectionFailure(for: id) ?? HostServiceError.unavailable
+          }
+        } else {
+          let descriptor: EasyWorkHostDescriptor
+          if let observed = host.observedDescriptor { descriptor = observed }
+          else { descriptor = try await EasyWorkPairing.readHost(endpoint: host.endpoint) }
+          if let deviceId = host.deviceId, descriptor.target.desktopDeviceId != deviceId {
+            throw HostServiceError.wrongHost
+          }
+          if descriptor.connectionMode != "automatic" { useQR(); return }
+          try await store.connectObservedDesktop(descriptor, endpoint: host.endpoint)
+        }
+        dismiss()
+      } catch { self.error = error.userFacingDescription }
+    }
+  }
 }
 
 #if DEBUG

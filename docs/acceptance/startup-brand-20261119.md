@@ -4,6 +4,12 @@
 
 实现位于 `apps/ios/Sources/CodexManageApp.swift`、`apps/ios/Resources/LaunchScreen.storyboard` 与 `StartupLogo.imageset`，Debug／Release 均配置系统启动 storyboard。未改 Host／wire、存储格式、配对与外部文件入口、不可变输入或恢复策略。仅 Debug 显式 `-startup-brand-acceptance` 将已恢复快照延迟发布 12 秒供视觉验收；常规启动和 Release 没有该等待。
 
+## 2026-12-03 冷启动 Logo 圆角
+
+系统启动屏和资料恢复页共用带透明圆角的 `StartupLogo`，恢复页直接使用素材轮廓。像素检查确认四角透明，完全不透明区域与原图颜色一致。编译后的应用包含启动 storyboard，素材目录中的 `StartupLogo` 保留透明通道。
+
+独立 iPhone 17／iOS 26.0 模拟器中，浅色和深色冷启动录屏的首个可辨 Logo 已显示圆角，抽查切入资料恢复页的画面未见方角跳变。现有 `StartupBrandUITests/testBrandAndNormalRestart` 通过（1 项、0 失败），覆盖恢复完成后进入首页和普通重启。本次范围为 iOS 模拟器，未执行真机验收。
+
 ## 修订2：收小品牌元素
 
 用户看过首版实际截图后反馈图标和文字偏大。修订2将 Logo 从 112 pt 收为 80 pt，标题由 22 pt 圆体半粗改为系统正文 medium（默认 17 pt），间距由 24 pt 改为 18 pt；系统静态启动屏同步。光晕从 224 pt 收为 168 pt、颜色透明度减半，减弱阴影；呼吸单程改为 2.2 秒、Logo 最大缩放 1.025。恢复／输入路径和正常启动的等待规则保持。

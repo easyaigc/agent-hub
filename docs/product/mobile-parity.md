@@ -907,6 +907,10 @@ A3 推送前已合并最新 main 提交 7d1e62f，新增连接方式、阅读／
 | F66 | 原生任务列表看板筛选、反馈响应、冻结候选验收返修及最终交付与同一业务状态一致，返回保留原聊天草稿 | TaskHub、UI、AndroidMainIntegration；[历史来源记录](mobile-parity.manifest.json)               | A8           | S02、S04、S09、S10、S11、S18 | UI14、UI15、UI16、UI17、UI18 |
 | F67 | 业务通知独立域与聊天未读隔离，撤销及旧轮点击核对权限，接受与实际到达分别记证                     | TaskHub、Notice、Contract、AndroidMainIntegration；[历史来源记录](mobile-parity.manifest.json) | A7           | S12、S15、S16、S18           | UI09、UI19                   |
 
+## Antigravity 原桌面 v1
+
+关联 F02、F05、F29、F43、F44、F52、F61。iOS 与 Android 从已认证 Host 的设置页进入，使用相同会话 UUID、系统消息角色及稳定操作 ID。断线查询原回执。系统通知沿用当前电脑订阅，源码和真机结果按 [验收说明](../integrations/antigravity-desktop-v1.md#验收) 分开核实。
+
 ## 每次变更与验收的登记模板
 
 从本次规划开始，功能变更应附下列信息，并更新对应行；历史基线和既有失败记录保留。

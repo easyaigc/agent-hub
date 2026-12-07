@@ -56,6 +56,10 @@ internal data class NativeChatNotificationEvent(
     val operationId: String? = null, val threadTitle: String? = null, val taskSummary: String? = null,
     val readTarget: NativeChatNoticeTarget? = null, val readPosition: NativeChatNoticeReadPosition? = null,
 ) {
+    val isAntigravityDesktop: Boolean get() = threadId == null &&
+        operationId != null && runId == "antigravity-" + operationId &&
+        kind in listOf(NativeChatNoticeKind.COMPLETED, NativeChatNoticeKind.FAILED, NativeChatNoticeKind.INTERRUPTED)
+
     init {
         require(chatNoticeHash(id)); Instant.parse(occurredAt)
         require(listOfNotNull(threadId, runId, requestId, operationId).all(::chatNoticeId))

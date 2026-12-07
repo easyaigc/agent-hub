@@ -8965,6 +8965,32 @@
   ],
   "changes": [
     {
+      "id": "antigravity-desktop-v1-20261206",
+      "baseCommit": "8342933e625c543039f6a566502ea278711cc2b6",
+      "features": ["F02", "F05", "F29", "F43", "F44", "F52", "F61"],
+      "summary": "Antigravity 原桌面固定会话、系统消息、终态和移动通知。两端共用权限与原操作恢复；真机验收单列。",
+      "files": {
+        "apps/android/src/androidTest/assets/localization-catalog.json": "f8884447ed19bbdb802844f3c32892b086c5244ab4885ade2c7d22ef9f069ab0",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityDesktopPage.kt": "2a06d1c54712f0a4fce48b39b3accc0efb7dfda415923c7e333bf02a395007ff",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "a0cfb3a0d81e954c97b882e0e7c66f55b5ee6f33fb6823ace0ac6f862dffe64a",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeChatNotificationModels.kt": "96a0bd7dafd6ff19afc718feefee049b9526c00becffc8308733df5b80aa63a8",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeChatNotificationPushReceiver.kt": "06eec667b8a36bbe087879c87781b25c3ea697209ffa312cca22d31cfe7e2b08",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeCodexCommands.kt": "1fd2433f52409f8a1b636ac49aa2e4f7a3c19adbe96f91b0120fc93de2d88129",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeSheets.kt": "9c90baae0f092c34962c30362029300cdcd17c820480e6223f19dae5da4b1e99",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "fd04579348c8d0ef08b1c5f18dc5996007b4583893f59be801ff1a8055d964c6",
+        "apps/android/src/main/res/values/product_strings.xml": "1c10ef4740e19967939b681ff46e9c88f17cc60746f8bc1730f43939d34fcb3e",
+        "apps/host-agent/src/antigravity/bridge.ts": "e2d2b38f947cbbbdafef77cd3f601d6ef67eea41a9a0b28b3d2cc837663e7698",
+        "apps/host-agent/src/antigravity/hook-entry.ts": "47e60d9efd1d5dc2d8374c20d629f43cb8ee9cbc1a609ffb910b82e55d254437",
+        "apps/host-agent/src/antigravity/routes.ts": "b6413e9163b5ba7395f4312c0744127a044db2de8b8dded9dce42777051f61f8",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "71110be84e9254ec70cf929dbe6eb2f3a17cf740ea6e9c639d5ef83a729fe477",
+        "apps/host-agent/src/runtime-server.ts": "45c6d6613dd1afafbb62ae7e649cb4edd790a4675cfc8f1e73a6809c15dfb052",
+        "apps/ios/Resources/en.lproj/Localizable.strings": "ff8ac8e37adec5d4017ef4a2a175b2ddd8772c4f52cbca9e40d1300ec678fb29",
+        "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "49a491a7a747590c9d2e7213a1d00cb742b4fd2cde1dcde910c121df7a170dfe",
+        "apps/ios/Sources/Sheets.swift": "a21b775801a1d1bf6eea51d521e0f1a38e70fc84aac643d3179731f3bde96822",
+        "packages/protocol/schemas/codex-mobile-http-v1.schema.json": "217819d94c8aae8ab2d5021678dbf981fbb1db477a56a1c5880c466295fa2f5c"
+      }
+    },
+    {
       "id": "A2-public-state",
       "baseCommit": "595deca",
       "features": [

@@ -1913,6 +1913,9 @@
     <string name="product_37509ded680318725d28e096" formatted="false">"项目创建已被拒绝，请检查后重新创建。"</string>
     <string name="product_e722825da8157371e1421c23" formatted="false">"待确认的项目创建"</string>
     <string name="product_ffcd0668e97cc20fb1092d24" formatted="false">"查询创建结果"</string>
+    <string name="product_a410452649b38b31e9df0e8b" formatted="false">"输入消息"</string>
+    <string name="product_96e1e26776403667715f71de" formatted="false">"发送系统消息"</string>
+    <string name="product_88cf2dc00c34d3d48c286f06" formatted="false">"已中断"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"原有连接、草稿和聊天已保留。请重试读取，恢复前不会保存空数据。"</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"开始一段新对话"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"从侧栏选择项目或继续对话。"</string>

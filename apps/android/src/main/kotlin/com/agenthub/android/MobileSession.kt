@@ -459,14 +459,14 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                     phoneReading.awaitReconciliation()
                     val original=chatNotificationReadingEvent(event)
                     if(original==null)return withContext(Dispatchers.Main.immediate) {
-                        NativeChatNoticeReadingResult(event.kind==NativeChatNoticeKind.CONNECTION,phoneReading.snapshot.count)
+                        NativeChatNoticeReadingResult(event.kind==NativeChatNoticeKind.CONNECTION || event.isAntigravityDesktop,phoneReading.snapshot.count)
                     }
                     val value=withContext(Dispatchers.IO) {ledger.receive(original)}
                     withContext(Dispatchers.Main.immediate) {phoneReading.publish(value)}
                     return NativeChatNoticeReadingResult(withContext(Dispatchers.IO) {ledger.mayPresent(original)},value.count)
                 }
                 override fun mayPresent(event:NativeChatNotificationEvent):Boolean =
-                    chatNotificationReadingEvent(event)?.let(ledger::mayPresent) ?: (event.kind==NativeChatNoticeKind.CONNECTION && phoneReading.ready)
+                    chatNotificationReadingEvent(event)?.let(ledger::mayPresent) ?: ((event.kind==NativeChatNoticeKind.CONNECTION || event.isAntigravityDesktop) && phoneReading.ready)
             }
             override fun state()=NativeChatNotificationSessionState(localReady,foreground,
                 "$clientNavigationRevision:$selectionRevision:$phoneReadingEpoch",phoneReadingUncovered,

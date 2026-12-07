@@ -66,8 +66,8 @@ import androidx.compose.foundation.text.KeyboardOptions
         BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compactConnectionKeyboard=page=="add"&&(maxHeight<480.dp||WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current)>0)
         Column(Modifier.fillMaxWidth().fillMaxHeight(if(compactConnectionKeyboard)1f else .9f).testTag("sheet-$page")) {
-            val title=t.tr(when(page) { "file-transfers"->"文件互传"; "migration"->"安全迁移"; "chat-notifications"->"通知"; "voice"->"语音输入"; "ai-sharing", "ai-sharing-settings"->"AI 数据共享"; "settings"->"设置"; "language"->"语言"; "clients"->"客户端"; "add"->if(editing==null) "添加客户端" else "编辑客户端"; "add-project"->"添加项目"; "projects"->"选择项目"; "generation"->"模型、推理与权限"; "reply-records"->"发送记录"; "chat-search"->"在聊天中查找"; "archived-chats"->"已归档对话"; "workspace-archive"->"批量归档对话"; "external-attachments"->"来自其他应用的附件"; else->"外观" })
-            val back=page in listOf("appearance","language","ai-sharing-settings","voice","chat-notifications","migration")
+            val title=t.tr(when(page) { "antigravity"->"Antigravity"; "file-transfers"->"文件互传"; "migration"->"安全迁移"; "chat-notifications"->"通知"; "voice"->"语音输入"; "ai-sharing", "ai-sharing-settings"->"AI 数据共享"; "settings"->"设置"; "language"->"语言"; "clients"->"客户端"; "add"->if(editing==null) "添加客户端" else "编辑客户端"; "add-project"->"添加项目"; "projects"->"选择项目"; "generation"->"模型、推理与权限"; "reply-records"->"发送记录"; "chat-search"->"在聊天中查找"; "archived-chats"->"已归档对话"; "workspace-archive"->"批量归档对话"; "external-attachments"->"来自其他应用的附件"; else->"外观" })
+            val back=page in listOf("antigravity","appearance","language","ai-sharing-settings","voice","chat-notifications","migration")
             val action=t.tr(if(page=="external-attachments") "稍后添加" else if(page=="ai-sharing" || page=="projects" || page=="add" && editing==null) "取消" else "完成")
             val titleStyle=LocalTextStyle.current.copy(fontSize=17.sp,lineHeight=24.sp,fontWeight=FontWeight.SemiBold)
             val measure=androidx.compose.ui.text.rememberTextMeasurer();val density=androidx.compose.ui.platform.LocalDensity.current
@@ -99,6 +99,7 @@ import androidx.compose.foundation.text.KeyboardOptions
                 "ai-sharing" -> AISharingPage(session)
                 "ai-sharing-settings" -> AISharingPage(session,settings=true)
                 "settings" -> SettingsPage(session,navigate,uri::openUri)
+                "antigravity" -> key(session.selectedClient.id) { AntigravityDesktopPage(session, session.selectedClient) }
                 "clients" -> ClientsPage(session,navigate,edit,close)
                 "add" -> key(editing?.id) { ConnectionPage(session,editing,header=if(compactConnectionKeyboard)header else null) { navigate("clients") } }
                 "projects" -> ProjectsPage(session,close,navigate)
@@ -131,6 +132,9 @@ import androidx.compose.foundation.text.KeyboardOptions
         GroupCard {
             SettingsRow(t.tr("客户端"),t.tr("%@ 个",session.clients.size),"settings-clients",icon="laptop") { navigate("clients") }
             SettingsRow(t.tr("添加客户端"),"","settings-add-client",icon="plus") { navigate("add") }
+            if (!session.selectedClient.isDemo && session.workspace?.capabilities?.contains("antigravity:desktop:v1") == true) {
+                SettingsRow("Antigravity", "", "settings-antigravity-desktop", icon="laptop") { navigate("antigravity") }
+            }
         }
         GroupTitle(t.tr("外观"))
         GroupCard { SettingsRow(t.tr("外观"),t.tr(when(session.appearance) { "light"->"浅色"; "dark"->"深色"; else->"跟随系统" }),"settings-appearance") { navigate("appearance") } }

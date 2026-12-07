@@ -1913,6 +1913,9 @@
     <string name="product_37509ded680318725d28e096" formatted="false">"The project creation was rejected. Check the details and create it again."</string>
     <string name="product_e722825da8157371e1421c23" formatted="false">"Project creations awaiting confirmation"</string>
     <string name="product_ffcd0668e97cc20fb1092d24" formatted="false">"Check creation result"</string>
+    <string name="product_a410452649b38b31e9df0e8b" formatted="false">"Enter a message"</string>
+    <string name="product_96e1e26776403667715f71de" formatted="false">"Send system message"</string>
+    <string name="product_88cf2dc00c34d3d48c286f06" formatted="false">"Interrupted"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"Your connections, drafts, and conversations are preserved. Retry reading. Empty data will not be saved before recovery."</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"Start a new conversation"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"Choose a project or continue a conversation from the sidebar."</string>

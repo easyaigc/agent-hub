@@ -762,6 +762,10 @@ HTTPS/WSS 提供传输保护；内容端到端加密另行设计与验证。选�
 
 2026-10-09 生成设置以模型标识、推理强度和权限预设组成领域输入，版本相关 permissions／approvalPolicy／approvalsReviewer 留在 Codex Adapter。原桌面的模型目录由已有只读 reader 获取，执行依然仅通过该 Thread 的有效 owner。手机按 Host／Thread 保存覆盖项，回复和创建首条持久固定设置；当前设置从 owner 快照投影，不凭缓存认定已应用。
 
+## Antigravity 原桌面（v1 源码候选）
+
+Host 通过私有配置绑定一个原 Antigravity App 会话和工作区。Host 保存不可变操作，原桌面 Sidecar 唯一提交，Hooks 按准确会话读取日志和终态。iOS 与 Android 沿用已认证电脑连接和任务通知订阅，通过独立 Antigravity 目标收发。见 [接入和验收](integrations/antigravity-desktop-v1.md)。
+
 ## 通用 Agent 管理与双通道接入
 
 EasyWork 原生局域网接收帧显式限制为 32 MiB，容纳分页历史及工具输出加密、Base64 编码后的信封。Foundation 的默认 1 MiB 会在有效历史超过上限时抛出“信息太长”并中断连接；该修改只调整手机接收边界，保留 Host 的输入限制、证书固定、加密和目标校验。逐项真机标准与结果见 [远程验收清单](acceptance/remote-access-checklist.md) 和 EasyWork iPhone 验收（本地文件 `docs/acceptance/easywork-iphone.md`）。

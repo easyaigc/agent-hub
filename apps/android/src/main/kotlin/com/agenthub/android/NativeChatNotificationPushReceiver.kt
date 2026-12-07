@@ -43,10 +43,10 @@ internal class NativeChatNotificationPushReceiver(private val context: Context, 
                 val source = original(event)
                 val snapshot = if (source == null) ledger.snapshot() else ledger.receive(source)
                 return NativeChatNoticeReadingResult(!envelope.badgeOnly && (source?.let(ledger::mayPresent)
-                    ?: (event.kind == NativeChatNoticeKind.CONNECTION)), snapshot.count)
+                    ?: (event.kind == NativeChatNoticeKind.CONNECTION || event.isAntigravityDesktop)), snapshot.count)
             }
             override fun mayPresent(event: NativeChatNotificationEvent) = current() && !envelope.badgeOnly &&
-                (original(event)?.let(ledger::mayPresent) ?: (event.kind == NativeChatNoticeKind.CONNECTION))
+                (original(event)?.let(ledger::mayPresent) ?: (event.kind == NativeChatNoticeKind.CONNECTION || event.isAntigravityDesktop))
         }
         val platform = NativeChatNotificationPlatform(context, NativeL10n(context, "system"), NativeChatNotificationSoundLibrary(context, storage))
         val process = android.app.ActivityManager.RunningAppProcessInfo().also { android.app.ActivityManager.getMyMemoryState(it) }

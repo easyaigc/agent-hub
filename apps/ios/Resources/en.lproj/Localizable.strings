@@ -1935,3 +1935,6 @@
 "待确认的项目创建" = "Project creations awaiting confirmation";
 
 "查询创建结果" = "Check creation result";
+"输入消息" = "Enter a message";
+"发送系统消息" = "Send system message";
+"已中断" = "Interrupted";

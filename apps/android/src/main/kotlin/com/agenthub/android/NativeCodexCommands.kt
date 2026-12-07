@@ -37,7 +37,7 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands {
             else CodexCommandCodec.validate(body,definition)
         }
         val base=NativeHostReads.baseAddress(client.endpoint ?: throw CodexCommandError("尚未配置电脑地址")).toString().trimEnd('/')
-        val parameters=if(path=="v1/usage")query else mapOf("hostId" to client.id)+query+if(path in setOf("v1/file-transfers","v1/file-transfers/content") || path.startsWith("v1/voice/") || !post&&path in RESOURCE_QUERYLESS_ROUTES) emptyMap() else mapOf("target" to CodexCommandCodec.target(client.scope!!).toString())
+        val parameters=if(path=="v1/usage")query else mapOf("hostId" to client.id)+query+if(path in setOf("v1/file-transfers","v1/file-transfers/content") || path.startsWith("v1/voice/") || !post&&path in RESOURCE_QUERYLESS_ROUTES || path=="v1/antigravity") emptyMap() else mapOf("target" to CodexCommandCodec.target(client.scope!!).toString())
         val encoded=parameters.entries.joinToString("&") { (k,v)->URLEncoder.encode(k,"UTF-8")+"="+URLEncoder.encode(v,"UTF-8") }
         val url=URI("$base/$path?$encoded").toURL()
         return suspendCancellableCoroutine { continuation ->
@@ -165,6 +165,19 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands {
         require(it.request.hostId==client.id && it.request.threadId==threadId && it.request.operationId==operationId) { "分支回执目标不匹配" }
     }
     override suspend fun usage(client: MobileClient)=request(client,"v1/usage",mapOf("target" to usageTarget(client).toString())).toString()
+    internal suspend fun antigravityDesktop(client: MobileClient, operationId: String? = null): AntigravityDesktopSnapshot =
+        AntigravityDesktopSnapshot.decode(request(client, "v1/antigravity",
+            operationId?.let { mapOf("operationId" to it) }.orEmpty()), client.id)
+
+    internal suspend fun antigravitySend(client: MobileClient, snapshot: AntigravityDesktopSnapshot,
+        id: String, text: String): AntigravityDesktopReceipt {
+        val body = JSONObject().put("version", 1).put("hostId", client.id)
+            .put("target", CodexCommandCodec.target(snapshot.target)).put("conversationId", snapshot.conversationId)
+            .put("operationId", id).put("text", text)
+        return AntigravityDesktopReceipt.decode(request(client, "v1/antigravity", body = body,
+            definition = "antigravityMessage"), snapshot.conversationId)
+    }
+
     override suspend fun models(client: MobileClient) = CodexCommandCodec.models(request(client,"v1/models"))
     override suspend fun events(client: MobileClient,threadId: String,epoch: String,cursor: Long): EventBatch {
         require(threadId.isNotBlank() && cursor in 0..9007199254740991L)
@@ -293,7 +306,7 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands {
 
 }
 private fun hash(bytes: ByteArray)=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-private val POST_ROUTES=setOf("v1/uploads","v1/uploads/chunk","v1/uploads/complete","v1/uploads/cancel","v1/file-transfers","v1/file-transfers/content","v1/threads/read","v1/workspace-management","v1/threads/actions","v1/replies","v1/threads/fork","v1/threads","v1/desktop/creations","v1/desktop/creations/submit","v1/desktop/creations/detach","v1/desktop/open","v1/stop","v1/queue/execute","v1/queue/cancel","v1/approvals","v1/attachments","v1/desktop/creation-attachments","v1/voice/transcriptions","v1/voice/transcriptions/audio")
+private val POST_ROUTES=setOf("v1/antigravity","v1/uploads","v1/uploads/chunk","v1/uploads/complete","v1/uploads/cancel","v1/file-transfers","v1/file-transfers/content","v1/threads/read","v1/workspace-management","v1/threads/actions","v1/replies","v1/threads/fork","v1/threads","v1/desktop/creations","v1/desktop/creations/submit","v1/desktop/creations/detach","v1/desktop/open","v1/stop","v1/queue/execute","v1/queue/cancel","v1/approvals","v1/attachments","v1/desktop/creation-attachments","v1/voice/transcriptions","v1/voice/transcriptions/audio")
 private val RESOURCE_QUERYLESS_ROUTES=setOf("v1/attachments/resolve","v1/attachments/resolve-link","v1/attachments/resolve-document-link")
 private val RESOURCE_READ_ROUTES=setOf("v1/uploads","v1/uploads/capabilities","v1/attachments","v1/attachments/resolve","v1/attachments/resolve-link","v1/attachments/resolve-document-link")
 private val ROUTES=POST_ROUTES+RESOURCE_READ_ROUTES+setOf("v1/threads/fork-options","v1/models","v1/usage","v1/events","v1/receipts","v1/replies/status","v1/desktop/creation-receipts","v1/desktop/open-status","v1/voice/readiness")

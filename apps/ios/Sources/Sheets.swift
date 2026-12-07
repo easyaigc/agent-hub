@@ -784,6 +784,11 @@ struct SettingsView: View {
                         Label(L10n.tr("添加客户端"), systemImage: "plus")
                     }
                     .accessibilityIdentifier("settings-add-client")
+                    if let host = store.client, host.isDemo == false,
+                       store.saved.workspaces[host.id]?.capabilities?.contains("antigravity:desktop:v1") == true {
+                        NavigationLink("Antigravity") { AntigravityDesktopView(host: host) }
+                            .accessibilityIdentifier("settings-antigravity-desktop")
+                    }
                 }
                 Section(L10n.tr("管理")) {
                     NavigationLink { WorkspaceManagementView(store: store) } label: {
@@ -1225,4 +1230,135 @@ struct OfficeDiscoverySection: View {
             if phase == .active { discovery.activate(store) } else { discovery.deactivate() }
         }
     }
+}
+
+private struct AntigravityDesktopReceipt: Decodable, Identifiable {
+  struct Completion: Decodable { let reply: String }
+  let operationId: String
+  let conversationId: String
+  let state: String
+  let completion: Completion?
+  var id: String { operationId }
+}
+private struct AntigravityDesktopSnapshot: Decodable {
+  let version: Int
+  let target: AgentRuntimeTarget
+  let conversationId: String
+  let ready: Bool
+  let phase: String
+  let pending: Bool
+  let notificationReady: Bool
+  let operations: [AntigravityDesktopReceipt]
+}
+
+private struct AntigravityDesktopView: View {
+  let host: Client
+  @State private var snapshot: AntigravityDesktopSnapshot?
+  @State private var message = ""
+  @State private var failure: String?
+  @State private var sending = false
+
+  private func waitingKey(_ value: AntigravityDesktopSnapshot) -> String {
+    "antigravity.pending.\(value.target.hostId).\(value.target.runtimeId).\(value.conversationId)"
+  }
+
+  var body: some View {
+    Form {
+      if let value = snapshot {
+        Section {
+          Text(value.conversationId).font(.footnote.monospaced()).textSelection(.enabled)
+          Text(value.ready ? (value.phase == "idle" ? L10n.tr("空闲") :
+            value.phase == "running" ? L10n.tr("运行中") : L10n.tr("结果未知")) : L10n.tr("连接中"))
+        }
+        Section {
+          TextField(L10n.tr("输入消息"), text: $message, axis: .vertical)
+            .accessibilityIdentifier("antigravity-message")
+          Button(L10n.tr("发送系统消息")) { Task { await send(to: value) } }
+            .accessibilityIdentifier("antigravity-send")
+            .disabled(sending || value.pending || !value.ready || value.phase != "idle"
+              || UserDefaults.standard.string(forKey: waitingKey(value)) != nil
+              || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || message.utf16.count > 4000)
+          if let id = UserDefaults.standard.string(forKey: waitingKey(value)),
+             !value.operations.contains(where: { $0.operationId == id }) {
+            Text(L10n.tr("结果未知"))
+            Button(L10n.tr("结束等待"), role: .cancel) {
+              UserDefaults.standard.removeObject(forKey: waitingKey(value))
+              Task { await refresh() }
+            }
+          }
+        }
+        Section(L10n.tr("发送记录")) {
+          ForEach(value.operations) { receipt in
+            VStack(alignment: .leading, spacing: 8) {
+              Text(receipt.state == "completed" ? L10n.tr("已完成") :
+                    receipt.state == "uncertain" ? L10n.tr("结果未知") :
+                    receipt.state == "failed" ? L10n.tr("失败") :
+                    receipt.state == "interrupted" ? L10n.tr("已中断") : L10n.tr("运行中"))
+              if let reply = receipt.completion?.reply, !reply.isEmpty { Text(reply).textSelection(.enabled) }
+            }.accessibilityIdentifier("antigravity-receipt")
+          }
+        }
+      }
+      if let failure { Text(failure).foregroundStyle(.secondary) }
+    }
+    .navigationTitle("Antigravity")
+    .refreshable { await refresh() }
+    .task {
+      while !Task.isCancelled {
+        await refresh()
+        try? await Task.sleep(for: .seconds(2))
+      }
+    }
+  }
+
+  private func refresh() async {
+    do {
+      let token = CredentialVault.token(host.id)
+      let value: AntigravityDesktopSnapshot = try await HostService.load(
+        HostService.request(try HostService.url(host, "v1/antigravity"), token: token))
+      guard value.version == 1, value.target.agentId == "antigravity", value.target.hostId == host.id,
+        UUID(uuidString: value.conversationId) != nil,
+        value.operations.allSatisfy({ $0.conversationId == value.conversationId }) else {
+        throw HostServiceError.wrongHost
+      }
+      let key = waitingKey(value)
+      if let id = UserDefaults.standard.string(forKey: key) {
+        let record: AntigravityDesktopSnapshot = try await HostService.load(
+          HostService.request(try HostService.url(host, "v1/antigravity", ["operationId": id]), token: token))
+        guard record.target == value.target, record.conversationId == value.conversationId else {
+          throw HostServiceError.wrongHost
+        }
+        if record.operations.first?.id == id { UserDefaults.standard.removeObject(forKey: key) }
+      }
+      snapshot = value
+      failure = nil
+    } catch is CancellationError {
+      return
+    } catch {
+      failure = error.localizedDescription
+    }
+  }
+
+  private func send(to value: AntigravityDesktopSnapshot) async {
+    guard !sending, UserDefaults.standard.string(forKey: waitingKey(value)) == nil else { return }
+    sending = true
+    defer { sending = false }
+    let operationId = UUID().uuidString.lowercased()
+    let original = message
+    UserDefaults.standard.set(operationId, forKey: waitingKey(value))
+    do {
+      let target = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value.target))
+      let receipt: AntigravityDesktopReceipt = try await HostService.post(host, "v1/antigravity", [
+        "version": 1, "target": target, "conversationId": value.conversationId,
+        "operationId": operationId, "text": original,
+      ])
+      guard receipt.id == operationId, receipt.conversationId == value.conversationId else {
+        throw HostServiceError.wrongHost
+      }
+      if message == original { message = "" }
+    } catch {
+      failure = error.localizedDescription
+    }
+    await refresh()
+  }
 }

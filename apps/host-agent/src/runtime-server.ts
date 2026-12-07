@@ -1,4 +1,6 @@
 import { startOptionalCpuProfile } from './cpu-profile-control.js';
+import { antigravityDesktop } from './antigravity/routes.js';
+import { ANTIGRAVITY_CAPABILITY, BridgeError } from './antigravity/bridge.js';
 import { parseUsageTarget, usageTargetKey, usageTarget } from '@codex-manage/protocol';
 import { createServer as httpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
@@ -390,6 +392,20 @@ export async function startRuntimeServer() {
     createPrivateFile: (path) => notificationFile(path, () => openPrivateFileSync(path, 'wx')),
     makePrivateDirectory: makePrivateDirectorySync,
   });
+  let antigravity: ReturnType<typeof antigravityDesktop> | undefined;
+  if (process.env.HOST_ANTIGRAVITY_BINDING_FILE) {
+    try {
+      antigravity = antigravityDesktop(
+        resolve(process.env.HOST_ANTIGRAVITY_BINDING_FILE),
+        session.notificationTarget(),
+        notifications,
+      );
+    } catch {
+      process.stderr.write(
+        JSON.stringify({ diagnostic: 'antigravity-binding-unavailable' }) + '\n',
+      );
+    }
+  }
   const observer = new NotificationObserver(
     session.notificationTarget(),
     notifications.observations,
@@ -512,6 +528,7 @@ export async function startRuntimeServer() {
       ...(chatActions ? ['threads:manage'] : []),
       ...(workspaceView ? ['workspace:refresh:v1', 'projects:create:receipts:v1'] : []),
       'notifications',
+      ...(antigravity ? [ANTIGRAVITY_CAPABILITY] : []),
       'files:upload',
       UPLOAD_CAPABILITY,
       ...(rangeReadsEnabled ? [ATTACHMENT_READ_CAPABILITY] : []),
@@ -567,6 +584,16 @@ export async function startRuntimeServer() {
         }))
       )
         return;
+      if (url.pathname === '/v1/antigravity') {
+        if (!antigravity) throw new RuntimeError(404, 'Antigravity desktop is not configured');
+        try {
+          json(response, 200, await antigravity.respond(request, url, body));
+        } catch (error) {
+          if (!(error instanceof BridgeError)) throw error;
+          throw new RuntimeError(error.status, error.message);
+        }
+        return;
+      }
       if (await devPreviews.control(request, response, url)) return;
       if (url.pathname === '/v1/project-git' || url.pathname === '/v1/project-git/files') {
         if (request.method !== 'GET') {
@@ -1891,6 +1918,7 @@ export async function startRuntimeServer() {
     devPreviews.close();
     unsubscribeNotifications();
     suggestionObserver.close();
+    antigravity?.close();
     notifications.close();
     workspaceView?.close();
     chatActions?.close();
@@ -1975,6 +2003,7 @@ export async function startRuntimeServer() {
       () => projectGit.close(),
       () => devPreviews.close(),
       unsubscribeNotifications,
+      () => antigravity?.close(),
       () => notifications.close(),
       () => directRecovery?.close(),
       () => workspaceView?.close(),

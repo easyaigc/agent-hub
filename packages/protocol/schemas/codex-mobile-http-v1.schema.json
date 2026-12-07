@@ -3,6 +3,35 @@
   "$id": "https://codex-manage.example/contracts/codex-mobile-http/v1",
   "title": "Implemented Codex HTTP v1 reads and named command contracts; distinct from management v1",
   "definitions": {
+    "antigravityMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "hostId", "target", "conversationId", "operationId", "text"],
+      "properties": {
+        "version": { "const": 1 },
+        "hostId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["agentId", "hostId", "workspaceId", "runtimeId"],
+          "properties": {
+            "agentId": { "const": "antigravity" },
+            "hostId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "workspaceId": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+            "runtimeId": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          }
+        },
+        "conversationId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+        },
+        "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+      }
+    },
     "account": {
       "type": "object",
       "additionalProperties": false,

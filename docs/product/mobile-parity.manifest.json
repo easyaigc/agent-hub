@@ -26825,6 +26825,15 @@
         "packages/codex-adapter/src/runtime.ts": "9bc5287f7dbb68ee19137595d6ff6823be7687ec28b6a8bcb030efff41c3d14a",
         "scripts/desktop-shared-control.test.mjs": "ead0b1f9c51c98662b18d9f07862cf817066bc8b04f7099be3248536ac8ac138"
       }
+    },
+    {
+      "id": "android-antigravity-receipt-recovery-20261207",
+      "baseCommit": "de705de4e6b182eb8992bc3aed917197b95388ff",
+      "features": ["F05", "F44", "F61"],
+      "summary": "Match independently decoded Android Antigravity receipt targets by runtime identity and keep the same conversation ID. Recover the original operation without resending.",
+      "files": {
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityDesktopPage.kt": "e0e2bd14401f49865f73e68a26d0149e6dfbbd3342eed26aec86f6e80ca92824"
+      }
     }
   ]
 }

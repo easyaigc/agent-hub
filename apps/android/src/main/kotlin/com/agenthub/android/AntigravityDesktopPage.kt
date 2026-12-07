@@ -85,7 +85,7 @@ internal data class AntigravityDesktopReceipt(val operationId: String, val state
             val id = prefs.getString(value.waitingKey, null)
             if (id != null) {
                 val queried = transport.antigravityDesktop(host, id)
-                require(queried.target == value.target && queried.conversationId == value.conversationId)
+                require(sameScope(queried.target, value.target) && queried.conversationId == value.conversationId)
                 if (queried.operations.firstOrNull()?.operationId == id) {
                     prefs.edit().remove(value.waitingKey).apply()
                 }

@@ -2002,6 +2002,7 @@ export async function startRuntimeServer() {
             upgrade: (server, admit) => devPreviews.attach(server, admit),
             peers: () => vpnDirectory.peers(),
             claim: (input) => privateConnections.claim(input, session.readingTarget()),
+            supportsAntigravity: () => Boolean(antigravity),
           }),
         (value) => {
           direct = value;

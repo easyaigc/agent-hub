@@ -160,8 +160,6 @@ export async function probeHttpsHostDescriptor(
         });
         res.on('end', () => {
           try {
-            const agyHeader = String(res.headers['x-agent-hub-antigravity'] ?? '').trim();
-            const supportsAntigravity = agyHeader === '1' || agyHeader.toLowerCase() === 'true';
             const raw = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
               version?: unknown;
               agentId?: unknown;
@@ -177,7 +175,16 @@ export async function probeHttpsHostDescriptor(
               fingerprint?: unknown;
               endpoints?: unknown;
               connectionMode?: unknown;
+              supportedAgents?: unknown;
             };
+            const agyHeader = String(res.headers['x-agent-hub-antigravity'] ?? '').trim();
+            const supportsAntigravity =
+              agyHeader === '1' ||
+              agyHeader.toLowerCase() === 'true' ||
+              (Array.isArray(raw.supportedAgents) &&
+                raw.supportedAgents.some(
+                  (entry) => typeof entry === 'string' && entry.toLowerCase() === 'antigravity',
+                ));
 
             const isCodex =
               raw.version === 1 &&
@@ -579,8 +586,82 @@ export class LanDiscoveryController {
   }
 
   /**
+   * Collects live private-LAN neighbor IPs from the OS ARP table (bounded 1s timeout, read-only)
+   * so active Windows/macOS peers (even when mDNS multicast is filtered) are probed in <300ms.
+   */
+  private async readArpNeighborIps(signal: AbortSignal): Promise<string[]> {
+    if (this.options.allowLoopback || signal.aborted) return [];
+    const cmd = process.platform === 'win32' ? 'arp' : '/usr/sbin/arp';
+    const args = process.platform === 'win32' ? ['-a'] : ['-an'];
+    return await new Promise<string[]>((resolveArp) => {
+      let stdout = '';
+      let settled = false;
+      const done = (ips: string[]) => {
+        if (settled) return;
+        settled = true;
+        resolveArp(ips);
+      };
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      } catch {
+        done([]);
+        return;
+      }
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        done([]);
+      }, 1_000);
+      const onAbort = () => {
+        clearTimeout(timer);
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        done([]);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stdout.length < 65_536) stdout += chunk.toString('utf8');
+      });
+      child.on('error', () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        done([]);
+      });
+      child.on('close', () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        const ips = new Set<string>();
+        for (const line of stdout.split(/\r?\n/)) {
+          if (line.includes('(incomplete)') || line.includes('ff:ff:ff:ff:ff:ff')) continue;
+          const matches = line.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/g) ?? [];
+          for (const ip of matches) {
+            if (ip.endsWith('.255') || ip.endsWith('.0')) continue;
+            if (
+              isAllowedPrivateHostAddress(ip, false) &&
+              (ip.startsWith('192.168.') ||
+                ip.startsWith('10.') ||
+                /^172\.(1[6-9]|2\d|3[01])\./.test(ip))
+            ) {
+              ips.add(ip);
+            }
+          }
+        }
+        done([...ips]);
+      });
+    });
+  }
+
+  /**
    * Bounded RFC1918 local `/24` LAN sweep for Codex/Antigravity (:8796) and EasyWork (:4319)
-   * matching iOS OfficeHostDiscovery, so hosts are discovered even if multicast mDNS is filtered.
+   * matching iOS OfficeHostDiscovery, prioritizing local IPs and active OS ARP neighbors first,
+   * then sweeping all `:8796` peers at high concurrency before `:4319`.
    */
   private async runBoundedLanSubnetSweep(
     signal: AbortSignal,
@@ -608,21 +689,37 @@ export class LanDiscoveryController {
       }
     }
 
-    const targets: string[] = [];
-    // Prioritize this machine's own private IP first so local Host shows immediately
+    const arpIps = await this.readArpNeighborIps(signal);
+    if (signal.aborted) return;
+
+    const orderedSet = new Set<string>();
+    const addTarget = (ep: string) => {
+      if (!orderedSet.has(ep)) orderedSet.add(ep);
+    };
+
+    // Priority 1: this machine's own private IPs
     for (const ip of localIps) {
-      targets.push(`https://${ip}:8796`, `https://${ip}:4319`);
+      addTarget(`https://${ip}:8796`);
+      addTarget(`https://${ip}:4319`);
     }
-    for (const prefix of subnetPrefixes) {
-      for (let hostOctet = 1; hostOctet <= 254; hostOctet += 1) {
-        const ip = `${prefix}.${hostOctet}`;
-        if (localIps.includes(ip)) continue;
-        targets.push(`https://${ip}:8796`, `https://${ip}:4319`);
+    // Priority 2: live ARP neighbors on LAN (finds Windows/macOS peers in <300ms)
+    for (const ip of arpIps) {
+      addTarget(`https://${ip}:8796`);
+      addTarget(`https://${ip}:4319`);
+    }
+    // Priority 3: sweep all remaining /24 on :8796 first (Codex + Antigravity), then :4319 (EasyWork)
+    for (const port of [8796, 4319]) {
+      for (const prefix of subnetPrefixes) {
+        for (let hostOctet = 1; hostOctet <= 254; hostOctet += 1) {
+          const ip = `${prefix}.${hostOctet}`;
+          addTarget(`https://${ip}:${port}`);
+        }
       }
     }
 
+    const targets = [...orderedSet];
     let cursor = 0;
-    const concurrency = 24;
+    const concurrency = 64;
     const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
       while (!signal.aborted) {
         const idx = cursor++;
@@ -709,7 +806,7 @@ export class LanDiscoveryController {
       probeEndpoint(ep, hintAgy, true),
     );
     const subnetPromise = this.runBoundedLanSubnetSweep(controller.signal, (ep) =>
-      probeEndpointAsync(ep, false, 1_100, false),
+      probeEndpointAsync(ep, false, 650, false),
     );
 
     await new Promise<void>((resolveWait) => {

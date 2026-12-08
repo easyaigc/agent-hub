@@ -762,3 +762,50 @@ test('Diagnostic redaction strips Bearer tokens, private keys, QR payloads, Host
   assert.equal(safeRecord.token, '[REDACTED]');
   assert.equal(safeRecord.status, 200);
 });
+
+test('Direct discovery advertises Antigravity support on /host and probeHttpsHostDescriptor recognizes it', async () => {
+  const { startDirectDiscovery } = await import('../apps/host-agent/dist/direct-discovery.js');
+  const prevBonjour = process.env.HOST_AGENT_DISCOVERY_BONJOUR;
+  process.env.HOST_AGENT_DISCOVERY_BONJOUR = '0';
+  const dir = makeTempPrivateDir('host-agy-adv-');
+  const target = {
+    agentId: 'codex',
+    hostId: 'agy-host-001',
+    workspaceId: 'ws-agy',
+    runtimeId: 'desktop-runtime',
+  };
+  let antigravityReady = true;
+  let direct;
+  try {
+    direct = await startDirectDiscovery({
+      directory: dir,
+      name: 'Antigravity Test Mac',
+      token: 'test-token-1234567890',
+      target: () => target,
+      handler: async (_req, res) => {
+        res.writeHead(404);
+        res.end();
+      },
+      supportsAntigravity: () => antigravityReady,
+      port: 0,
+      bind: '127.0.0.1',
+    });
+    const port = direct.server.address().port;
+    const probedWithAgy = await probeHttpsHostDescriptor(`https://127.0.0.1:${port}`, {
+      allowLoopback: true,
+    });
+    assert.equal(probedWithAgy.supportsAntigravity, true);
+    assert.equal(probedWithAgy.target.hostId, target.hostId);
+
+    antigravityReady = false;
+    const probedWithoutAgy = await probeHttpsHostDescriptor(`https://127.0.0.1:${port}`, {
+      allowLoopback: true,
+    });
+    assert.equal(probedWithoutAgy.supportsAntigravity, undefined);
+  } finally {
+    if (direct) await direct.close();
+    if (prevBonjour === undefined) delete process.env.HOST_AGENT_DISCOVERY_BONJOUR;
+    else process.env.HOST_AGENT_DISCOVERY_BONJOUR = prevBonjour;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

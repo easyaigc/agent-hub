@@ -44,6 +44,7 @@ export type CodexHostDescriptor = {
   endpoints: string[];
   endpointHints: DirectEndpoint[];
   connectionMode?: 'host-key';
+  supportedAgents?: ('codex' | 'antigravity')[];
 };
 const execute = promisify(execFile);
 
@@ -57,6 +58,7 @@ export async function startDirectDiscovery(options: {
   upgrade?: (server: Server, admit: (request: IncomingMessage) => boolean) => void;
   peers?: () => Promise<VPNDiscoveryPeer[]>;
   claim?: (input: unknown) => unknown;
+  supportsAntigravity?: () => boolean;
   registry?: DirectEndpointRegistry;
   port?: number;
   bind?: string;
@@ -178,16 +180,20 @@ export async function startDirectDiscovery(options: {
     key = await readFile(keyPath);
   const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase();
   let endpoints: DirectEndpoint[] = [];
-  const descriptor = (): CodexHostDescriptor => ({
-    version: 1,
-    agentId: 'codex',
-    name: options.name,
-    target: options.target(),
-    fingerprint,
-    endpoints: endpoints.map((item) => item.endpoint),
-    endpointHints: endpoints,
-    ...(options.claim ? { connectionMode: 'host-key' as const } : {}),
-  });
+  const descriptor = (): CodexHostDescriptor => {
+    const antigravityEnabled = Boolean(options.supportsAntigravity?.());
+    return {
+      version: 1,
+      agentId: 'codex',
+      name: options.name,
+      target: options.target(),
+      fingerprint,
+      endpoints: endpoints.map((item) => item.endpoint),
+      endpointHints: endpoints,
+      ...(options.claim ? { connectionMode: 'host-key' as const } : {}),
+      ...(antigravityEnabled ? { supportedAgents: ['codex', 'antigravity'] as const } : {}),
+    };
+  };
   const server = createServer({ cert, key }, (request, response) => {
     if (!isLocalLanAddress(request.socket.remoteAddress ?? '') || request.headers.origin) {
       response.writeHead(403);
@@ -195,8 +201,16 @@ export async function startDirectDiscovery(options: {
       return;
     }
     if (request.method === 'GET' && request.url === '/host') {
-      response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      response.end(JSON.stringify(descriptor()));
+      const desc = descriptor();
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+      };
+      if (desc.supportedAgents?.includes('antigravity')) {
+        headers['x-agent-hub-antigravity'] = '1';
+      }
+      response.writeHead(200, headers);
+      response.end(JSON.stringify(desc));
       return;
     }
     let url: URL;

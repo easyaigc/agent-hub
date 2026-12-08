@@ -18,7 +18,7 @@ const execute = promisify(execFile);
 
 export const DESKTOP_SHARED_LISTENER_TIMEOUT = 'DESKTOP_SHARED_LISTENER_TIMEOUT';
 
-function isListenerTimeout(error: unknown): boolean {
+export function isDesktopSharedListenerTimeout(error: unknown): boolean {
   return (
     error instanceof DesktopCommandNotSubmitted &&
     'listenerProbeFailure' in error &&
@@ -315,7 +315,7 @@ export class DesktopSharedControl {
         return current;
       } catch (error) {
         if (generation === this.generation) {
-          if (this.ready && isListenerTimeout(error)) {
+          if (this.ready && isDesktopSharedListenerTimeout(error)) {
             // Keep the established socket and the last verified snapshot.
             // The caller still needs a successful check to publish or write.
             diagnosticEvent({
@@ -416,7 +416,7 @@ export class DesktopSharedControl {
       await this.follow(id);
     } catch (error) {
       // History and event reads can still use the last snapshot during a slow probe.
-      if (!this.ready || !isListenerTimeout(error)) throw error;
+      if (!this.ready || !isDesktopSharedListenerTimeout(error)) throw error;
     }
   }
   observation(_id: string): DesktopLiveObservation | undefined {
@@ -430,7 +430,7 @@ export class DesktopSharedControl {
     void this.follow(id, 1500, force).catch((error) => this.readFailed(id, error));
   }
   private readFailed(id: string, error: unknown): void {
-    if (!isListenerTimeout(error)) this.onUnavailable(id);
+    if (!isDesktopSharedListenerTimeout(error)) this.onUnavailable(id);
   }
   refreshUnarchivedThread(id: string): void {
     this.checked.delete(id);

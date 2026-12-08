@@ -60,6 +60,7 @@ import {
   desktopProposedPlan,
   type ProposedPlan,
 } from './desktop-ipc.js';
+import { isDesktopSharedListenerTimeout } from './desktop-shared-control.js';
 import { codexClientType } from './history-reader.js';
 import { historyIdentity, retainedDesktopHistory } from './desktop-history-identity.js';
 import { approvalRequest } from './approval-requests.js';
@@ -2395,10 +2396,14 @@ export class RuntimeSession {
       // Browsing a known chat must not spend the command discovery budget on
       // an unloaded owner before returning fresh history. Commands and unknown
       // targets retain full discovery and all owner checks.
-      const discoveryTimeoutMs =
-        windowed && !target && this.state.threads.some((thread) => thread.id === threadId)
-          ? 1000
-          : 15_000;
+      const knownRead = !target && this.state.threads.some((thread) => thread.id === threadId);
+      const discoveryTimeoutMs = windowed && knownRead ? 1000 : 15_000;
+      const canReadAfterListenerTimeout = (error: unknown) =>
+        knownRead &&
+        !this.closed &&
+        this.runtime === runtime &&
+        runtime.ready &&
+        isDesktopSharedListenerTimeout(error);
       const state = await this.readWithReplyFence(target, async () => {
         const discovery = runtime.ipc.follow(threadId, discoveryTimeoutMs);
         if (discoveryTimeoutMs !== 1000) return discovery;
@@ -2416,6 +2421,7 @@ export class RuntimeSession {
           if (timer) clearTimeout(timer);
         }
       }).catch((error: unknown) => {
+        if (canReadAfterListenerTimeout(error)) return undefined;
         if (windowed && error instanceof RuntimeError && error.status === 503) return undefined;
         throw error;
       });
@@ -2508,7 +2514,11 @@ export class RuntimeSession {
         if (page.directory) thread.historyDirectory = page.directory;
         const previous = thread.messages;
         runtime.ipc.bindObservation(threadId, page.messages);
-        if (!state) await runtime.ipc.refreshObservation(threadId);
+        if (!state) {
+          await runtime.ipc.refreshObservation(threadId).catch((error: unknown) => {
+            if (!canReadAfterListenerTimeout(error)) throw error;
+          });
+        }
         const observation = runtime.ipc.observation(threadId);
         const continuousLegacy =
           !cursor &&

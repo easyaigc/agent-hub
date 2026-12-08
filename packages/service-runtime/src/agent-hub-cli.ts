@@ -1,0 +1,282 @@
+import { readFileSync } from 'node:fs';
+import { parseArgs } from 'node:util';
+import { UnifiedPeerRegistry } from './peer-registry.js';
+import {
+  fetchPeerAntigravityStatus,
+  fetchPeerCodexHistory,
+  fetchPeerCodexWorkspace,
+  probeUnifiedPeer,
+  sendPeerAntigravityMessage,
+  sendPeerCodexMessage,
+} from './peer-transport.js';
+
+const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
+
+function redactValue(value: unknown, secrets: readonly string[]): unknown {
+  if (typeof value === 'string') {
+    let out = value;
+    for (const secret of secrets) {
+      if (secret && out.includes(secret)) {
+        out = out.split(secret).join('[REDACTED]');
+      }
+    }
+    return out;
+  }
+  if (Array.isArray(value)) return value.map((v) => redactValue(v, secrets));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/token|key|secret|password|private/i.test(k) && typeof v === 'string') {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = redactValue(v, secrets);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function readMessageInput(textArg?: string, textFileArg?: string): string {
+  if (textArg !== undefined && textFileArg !== undefined) {
+    throw Object.assign(new Error('Specify either --text or --text-file, not both'), {
+      code: 'AMBIGUOUS_TEXT_INPUT',
+    });
+  }
+  if (textFileArg !== undefined) {
+    return readFileSync(textFileArg, 'utf8');
+  }
+  if (textArg !== undefined) {
+    return textArg;
+  }
+  throw Object.assign(new Error('Either --text or --text-file is required'), {
+    code: 'TEXT_INPUT_REQUIRED',
+  });
+}
+
+function printBoundedJson(
+  payload: unknown,
+  secrets: readonly string[],
+  write: (line: string) => void,
+): void {
+  const safe = redactValue(payload, secrets);
+  let serialized = JSON.stringify(safe, null, 2);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_CLI_OUTPUT_BYTES) {
+    serialized = JSON.stringify(safe);
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_CLI_OUTPUT_BYTES) {
+    throw Object.assign(new Error('CLI_OUTPUT_EXCEEDS_16KIB_BUDGET'), {
+      code: 'CONTEXT_OUTPUT_TOO_LARGE',
+    });
+  }
+  write(serialized);
+}
+
+const USAGE = [
+  'Agent Hub Unified CLI (reads ~/.config/agent-hub/peers-v2.json + credentials-v2.json, zero Keychain prompts)',
+  '',
+  'Commands:',
+  '  agent-hub peers',
+  '  agent-hub probe --peer <name|alias|hostId>',
+  '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
+  '  agent-hub antigravity send --peer <name|alias|hostId> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
+  '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
+  '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
+  '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]',
+].join('\n');
+
+export async function runAgentHubCli(
+  argv: string[],
+  options: {
+    configDir?: string;
+    stdout?: (line: string) => void;
+  } = {},
+): Promise<number> {
+  const stdout = options.stdout ?? ((line: string) => console.log(line));
+  const registry = new UnifiedPeerRegistry(options.configDir);
+  const secrets = registry.collectKnownSecrets();
+
+  try {
+    const { values, positionals } = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        peer: { type: 'string' },
+        'host-id': { type: 'string' },
+        'thread-id': { type: 'string' },
+        'operation-id': { type: 'string' },
+        text: { type: 'string' },
+        'text-file': { type: 'string' },
+        mode: { type: 'string' },
+        'expected-turn-id': { type: 'string' },
+        'permission-mode': { type: 'string' },
+        effort: { type: 'string' },
+        limit: { type: 'string' },
+        offset: { type: 'string' },
+        wait: { type: 'boolean', default: false },
+        'timeout-ms': { type: 'string' },
+        'config-dir': { type: 'string' },
+        help: { type: 'boolean', default: false },
+      },
+    });
+
+    const activeRegistry = values['config-dir']
+      ? new UnifiedPeerRegistry(values['config-dir'])
+      : registry;
+    const activeSecrets = activeRegistry.collectKnownSecrets();
+
+    if (values.help || positionals.length === 0) {
+      stdout(USAGE);
+      return 0;
+    }
+
+    const cmd = positionals[0];
+    const sub = positionals[1];
+    const peerSelector = values.peer ?? values['host-id'];
+
+    if (cmd === 'peers') {
+      const peers = activeRegistry.listPeers().map((p) => ({
+        id: p.id,
+        hostId: p.target.hostId,
+        name: p.name,
+        ...(p.alias ? { alias: p.alias } : {}),
+        agentId: p.agentId,
+        supportsAntigravity:
+          p.supportsAntigravity === true || p.capabilities.includes('antigravity:desktop:v1'),
+        ...(p.antigravity ? { antigravity: p.antigravity } : {}),
+        authorizationStatus: p.authorizationStatus,
+        authKind: p.authKind,
+        routes: p.routes.map((r) => ({ kind: r.kind, endpoint: r.endpoint, active: r.active })),
+        source: p.source,
+        lastVerifiedAt: p.lastVerifiedAt,
+      }));
+      printBoundedJson(
+        { configDir: activeRegistry.configDir, count: peers.length, peers },
+        activeSecrets,
+        stdout,
+      );
+      return 0;
+    }
+
+    if (cmd === 'probe') {
+      if (!peerSelector)
+        throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
+      const res = await probeUnifiedPeer(activeRegistry, peerSelector);
+      printBoundedJson(
+        {
+          operation: 'probe',
+          hostId: res.peer.target.hostId,
+          name: res.peer.name,
+          endpointUsed: res.endpointUsed,
+          authKind: res.authKind,
+          supportsAntigravity: res.capabilities.includes('antigravity:desktop:v1'),
+          capabilityCount: res.capabilities.length,
+          ...(res.antigravity
+            ? {
+                antigravity: {
+                  conversationId: res.antigravity.conversationId,
+                  ready: res.antigravity.ready,
+                  phase: res.antigravity.phase,
+                  pending: res.antigravity.pending,
+                },
+              }
+            : {}),
+        },
+        activeSecrets,
+        stdout,
+      );
+      return 0;
+    }
+
+    if (cmd === 'antigravity') {
+      if (!peerSelector)
+        throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
+      if (sub === 'status') {
+        const res = await fetchPeerAntigravityStatus(
+          activeRegistry,
+          peerSelector,
+          values['operation-id'],
+        );
+        printBoundedJson({ operation: 'antigravity:status', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'send') {
+        const text = readMessageInput(values.text, values['text-file']);
+        const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
+        const res = await sendPeerAntigravityMessage(activeRegistry, peerSelector, {
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+          text,
+          waitForCompletion: values.wait === true,
+          ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+        });
+        printBoundedJson({ operation: 'antigravity:send', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      throw Object.assign(new Error('Expected antigravity subcommand: status | send'), {
+        code: 'UNKNOWN_SUBCOMMAND',
+      });
+    }
+
+    if (cmd === 'codex') {
+      if (!peerSelector)
+        throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
+      if (sub === 'workspace') {
+        const res = await fetchPeerCodexWorkspace(activeRegistry, peerSelector, {
+          ...(values.limit ? { limit: Number(values.limit) } : {}),
+          ...(values.offset ? { offset: Number(values.offset) } : {}),
+        });
+        printBoundedJson({ operation: 'codex:workspace', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'history') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const res = await fetchPeerCodexHistory(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          ...(values.limit ? { limit: Number(values.limit) } : {}),
+        });
+        printBoundedJson({ operation: 'codex:history', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'send') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const text = readMessageInput(values.text, values['text-file']);
+        const mode = (values.mode ?? 'auto') as 'auto' | 'next-turn' | 'queue' | 'steer';
+        const permissionMode = (values['permission-mode'] ?? 'full-access') as
+          'read-only' | 'guardian-approvals' | 'full-access';
+        const res = await sendPeerCodexMessage(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+          text,
+          mode,
+          ...(values['expected-turn-id'] ? { expectedTurnId: values['expected-turn-id'] } : {}),
+          ...(values.effort ? { effort: values.effort } : {}),
+          permissionMode,
+        });
+        printBoundedJson({ operation: 'codex:send', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      throw Object.assign(new Error('Expected codex subcommand: workspace | history | send'), {
+        code: 'UNKNOWN_SUBCOMMAND',
+      });
+    }
+
+    throw Object.assign(new Error(`Unknown command: ${cmd}`), { code: 'UNKNOWN_COMMAND' });
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    printBoundedJson(
+      {
+        status: 'failed',
+        error: err.code ?? 'CLI_ERROR',
+        message: err.message,
+      },
+      secrets,
+      stdout,
+    );
+    return 1;
+  }
+}

@@ -14,6 +14,7 @@ import {
   machineRuntimeTargetKey,
   type CodexPrivateConnectionReply,
 } from '@codex-manage/protocol';
+import type { UnifiedPeerRegistry } from '@codex-manage/service-runtime';
 import type { PairHostInput, PeerComputerDto } from '../shared/ipc-contract.js';
 import { probeHttpsHostDescriptor } from './discovery.js';
 import type { DesktopManagerStore, StoredPeerRecord } from './store.js';
@@ -77,7 +78,12 @@ async function pinnedHttpsJsonRequest(options: {
   authorization?: string;
   body?: string;
   timeoutMs?: number;
-}): Promise<{ statusCode: number; bodyText: string; peerFingerprint: string }> {
+}): Promise<{
+  statusCode: number;
+  bodyText: string;
+  peerFingerprint: string;
+  peerCertPem: string;
+}> {
   const parsed = new URL(options.endpointUrl);
   const expectedFp = options.expectedFingerprint.toLowerCase();
   const timeoutMs = options.timeoutMs ?? 8_000;
@@ -118,6 +124,7 @@ async function pinnedHttpsJsonRequest(options: {
           return;
         }
         const peerFp = x509.fingerprint256.replaceAll(':', '').toLowerCase();
+        const peerCertPem = x509.toString();
         if (peerFp !== expectedFp) {
           req.destroy();
           finish(
@@ -143,13 +150,14 @@ async function pinnedHttpsJsonRequest(options: {
             statusCode: res.statusCode ?? 0,
             bodyText: Buffer.concat(chunks).toString('utf8'),
             peerFingerprint: peerFp,
+            peerCertPem,
           });
         });
       },
     );
     const finish = (
       err?: Error,
-      val?: { statusCode: number; bodyText: string; peerFingerprint: string },
+      val?: { statusCode: number; bodyText: string; peerFingerprint: string; peerCertPem: string },
     ) => {
       if (settled) return;
       settled = true;
@@ -169,8 +177,79 @@ async function pinnedHttpsJsonRequest(options: {
 export class PeerConnectionManager {
   constructor(
     private readonly store: DesktopManagerStore,
-    private readonly options: { allowLoopback?: boolean; onUpdate?: () => void } = {},
+    private readonly options: {
+      allowLoopback?: boolean;
+      unifiedRegistry?: UnifiedPeerRegistry;
+      onUpdate?: () => void;
+    } = {},
   ) {}
+
+  private syncPeerToUnifiedRegistry(
+    record: StoredPeerRecord,
+    extras?: {
+      peerCertPem?: string;
+      deviceToken?: string;
+      x25519PrivateKeyPem?: string;
+      x25519PublicKeyBase64Url?: string;
+      clearCredential?: boolean;
+    },
+  ): void {
+    const registry = this.options.unifiedRegistry;
+    if (!registry) return;
+    try {
+      const certPath = extras?.peerCertPem
+        ? registry.saveCertificatePem(record.target.hostId, extras.peerCertPem)
+        : undefined;
+      const revealedToken =
+        extras?.deviceToken ??
+        (extras?.clearCredential
+          ? undefined
+          : (this.store.revealSecret(record.secrets.deviceTokenEnc) ?? undefined));
+      const revealedPriv =
+        extras?.x25519PrivateKeyPem ??
+        (extras?.clearCredential
+          ? undefined
+          : (this.store.revealSecret(record.secrets.x25519PrivateKeyPemEnc) ?? undefined));
+      const pubKey = extras?.x25519PublicKeyBase64Url ?? record.secrets.x25519PublicKeyBase64Url;
+
+      registry.upsertPeer(
+        {
+          id: record.id,
+          agentId: record.agentId,
+          name: record.name,
+          ...(record.alias ? { alias: record.alias } : {}),
+          target: record.target,
+          connectionMode: record.connectionMode,
+          fingerprint: record.fingerprint,
+          ...(record.trustedFingerprint ? { trustedFingerprint: record.trustedFingerprint } : {}),
+          ...(certPath ? { certificatePath: certPath } : {}),
+          certificateChanged: record.certificateChanged,
+          routes: record.routes,
+          ...(record.capabilities.includes('antigravity:desktop:v1')
+            ? { supportsAntigravity: true }
+            : {}),
+          capabilities: record.capabilities,
+          authorizationStatus: record.authorizationStatus,
+          authKind: revealedToken ? 'device-token-v1' : 'none',
+          ...(record.devicePublicKeySha256
+            ? { devicePublicKeySha256: record.devicePublicKeySha256 }
+            : {}),
+          ...(record.lastVerifiedAt ? { lastVerifiedAt: record.lastVerifiedAt } : {}),
+        },
+        extras?.clearCredential
+          ? { clearCredential: true }
+          : revealedToken || revealedPriv
+            ? {
+                ...(revealedToken ? { deviceToken: revealedToken } : {}),
+                ...(revealedPriv ? { x25519PrivateKeyPem: revealedPriv } : {}),
+                ...(pubKey ? { x25519PublicKeyBase64Url: pubKey } : {}),
+              }
+            : undefined,
+      );
+    } catch {
+      /* Unified sync failure must not corrupt primary desktop store state. */
+    }
+  }
 
   /**
    * Pairs with a target Host using v1 X25519 + Host Key.
@@ -400,6 +479,12 @@ export class PeerConnectionManager {
       delete completedRecord.lastError;
       delete completedRecord.lastErrorCode;
       this.store.upsertPeer(completedRecord);
+      this.syncPeerToUnifiedRegistry(completedRecord, {
+        peerCertPem: res.peerCertPem,
+        deviceToken,
+        x25519PrivateKeyPem: privateKeyPem,
+        x25519PublicKeyBase64Url: publicKeyBase64Url,
+      });
       this.store.addDiagnostic({
         scope: 'peer-pairing',
         stage: 'confirmed',
@@ -472,6 +557,7 @@ export class PeerConnectionManager {
       }
     }
 
+    let verifiedCertPem: string | undefined;
     try {
       const res = await pinnedHttpsJsonRequest({
         endpointUrl: activeRoute.endpoint,
@@ -481,6 +567,7 @@ export class PeerConnectionManager {
         ...(deviceToken ? { authorization: `Bearer ${deviceToken}` } : {}),
         timeoutMs: 5_000,
       });
+      verifiedCertPem = res.peerCertPem;
 
       const now = new Date().toISOString();
       if (res.statusCode === 200) {
@@ -547,6 +634,10 @@ export class PeerConnectionManager {
     }
 
     this.store.upsertPeer(existing);
+    this.syncPeerToUnifiedRegistry(existing, {
+      ...(verifiedCertPem ? { peerCertPem: verifiedCertPem } : {}),
+      ...(existing.authorizationStatus === 'revoked' ? { clearCredential: true } : {}),
+    });
     this.options.onUpdate?.();
     return this.store.toPeerDto(existing);
   }
@@ -565,6 +656,11 @@ export class PeerConnectionManager {
 
   forgetPeer(peerId: string): { removed: boolean } {
     const removed = this.store.removePeer(peerId);
+    try {
+      this.options.unifiedRegistry?.removePeer(peerId);
+    } catch {
+      /* Ignore secondary unified cleanup error. */
+    }
     if (removed) this.options.onUpdate?.();
     return { removed };
   }
@@ -576,6 +672,7 @@ export class PeerConnectionManager {
     if (trimmed) existing.alias = trimmed;
     else delete existing.alias;
     this.store.upsertPeer(existing);
+    this.syncPeerToUnifiedRegistry(existing);
     this.options.onUpdate?.();
     return this.store.toPeerDto(existing);
   }

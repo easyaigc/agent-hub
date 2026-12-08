@@ -295,15 +295,78 @@ export async function main(args = process.argv.slice(2), options = {}) {
   requireValue(values['host-id'], 'EXPLICIT_HOST_ID_REQUIRED');
   await privatePath(root, true);
   const registryPath = join(root, 'hosts.json');
-  await privatePath(registryPath);
-  const registry = JSON.parse(await readFile(registryPath, 'utf8'));
-  requireValue(
-    registry.schemaVersion === 1 && Array.isArray(registry.hosts),
-    'INCOMPATIBLE_REGISTRY',
-  );
-  secrets = registry.hosts
-    .map((item) => item.clientKey)
-    .filter((key) => typeof key === 'string' && key.length > 0);
+  const v2PeersPath = join(root, 'peers-v2.json');
+  const v2CredsPath = join(root, 'credentials-v2.json');
+  const unifiedHosts = [];
+  let hasV2 = false;
+  try {
+    await privatePath(v2PeersPath);
+    const v2Peers = JSON.parse(await readFile(v2PeersPath, 'utf8'));
+    requireValue(
+      v2Peers.schemaVersion === 2 && v2Peers.peers && typeof v2Peers.peers === 'object',
+      'INCOMPATIBLE_REGISTRY',
+    );
+    hasV2 = true;
+    let v2Creds = { credentials: {} };
+    try {
+      await privatePath(v2CredsPath);
+      const parsedCreds = JSON.parse(await readFile(v2CredsPath, 'utf8'));
+      requireValue(
+        parsedCreds.schemaVersion === 2 &&
+          parsedCreds.credentials &&
+          typeof parsedCreds.credentials === 'object',
+        'INCOMPATIBLE_REGISTRY',
+      );
+      v2Creds = parsedCreds;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    for (const peer of Object.values(v2Peers.peers)) {
+      const hostId = peer?.target?.hostId;
+      if (typeof hostId !== 'string' || !hostId) continue;
+      const cred =
+        v2Creds.credentials[peer.id] ??
+        Object.values(v2Creds.credentials).find((c) => c?.hostId === hostId);
+      const activeRoute =
+        (Array.isArray(peer.routes) ? peer.routes.find((r) => r?.active) : undefined) ??
+        (Array.isArray(peer.routes) ? peer.routes[0] : undefined);
+      if (!activeRoute?.endpoint || !cred?.deviceToken) continue;
+      const pinSha = peer.trustedFingerprint ?? peer.fingerprint;
+      unifiedHosts.push({
+        name: peer.alias || peer.name || hostId,
+        hostId,
+        endpoint: activeRoute.endpoint,
+        clientKey: cred.deviceToken,
+        ...(pinSha && peer.certificatePath
+          ? { tlsPin: { sha256: pinSha, certificatePath: peer.certificatePath } }
+          : {}),
+      });
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+
+  let legacyHosts = [];
+  try {
+    await privatePath(registryPath);
+    const registry = JSON.parse(await readFile(registryPath, 'utf8'));
+    requireValue(
+      registry.schemaVersion === 1 && Array.isArray(registry.hosts),
+      'INCOMPATIBLE_REGISTRY',
+    );
+    legacyHosts = registry.hosts;
+  } catch (error) {
+    if (!hasV2 || error?.code !== 'ENOENT') throw error;
+  }
+
+  const mergedHosts = [
+    ...unifiedHosts,
+    ...legacyHosts.filter((item) => !unifiedHosts.some((u) => u.hostId === item.hostId)),
+  ];
+  secrets = [
+    ...unifiedHosts.map((item) => item.clientKey),
+    ...legacyHosts.map((item) => item.clientKey),
+  ].filter((key) => typeof key === 'string' && key.length > 0);
   const limit = Number(values.limit),
     offset = Number(values.offset);
   requireValue(
@@ -314,7 +377,7 @@ export async function main(args = process.argv.slice(2), options = {}) {
       offset >= 0,
     'INVALID_CATALOG_PAGE',
   );
-  const matches = registry.hosts.filter((host) => host.hostId === values['host-id']);
+  const matches = mergedHosts.filter((host) => host.hostId === values['host-id']);
   requireValue(matches.length === 1, 'HOST_ID_NOT_UNIQUE_OR_UNKNOWN');
   const host = matches[0];
   requireValue(

@@ -17,6 +17,7 @@ import {
   LegacyHostAdminUnavailableError,
   readLifecycleOperation,
   resolveHostAutostartPlan,
+  UnifiedPeerRegistry,
   verifySignedReleaseManifest,
   writeHostLifecycleIntent,
   type HostInstallationSnapshot,
@@ -48,6 +49,8 @@ import { HostDesktopUpdater } from './updater.js';
 
 export interface ServiceControllerOptions {
   hostStateDir?: string;
+  /** Unified `~/.config/agent-hub` directory shared between Desktop Manager and agent-hub CLI. */
+  unifiedConfigDir?: string;
   serviceLabel?: string;
   loginAgentsDir?: string;
   localAdminEndpointOverride?: string;
@@ -190,6 +193,9 @@ export class HostDesktopServiceController {
     });
     this.peers = new PeerConnectionManager(this.store, {
       allowLoopback,
+      ...(options.unifiedConfigDir !== undefined
+        ? { unifiedRegistry: new UnifiedPeerRegistry(options.unifiedConfigDir) }
+        : {}),
       onUpdate: () => this.options.onStateChanged?.(),
     });
 

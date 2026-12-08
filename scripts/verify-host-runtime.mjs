@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, readdir, realpath } from 'node:fs/promises';
+import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -22,6 +22,19 @@ console.log(JSON.stringify(requests.map(({name,parent})=>{
  catch(error){return {name,error:error.code??'RESOLUTION_FAILED'};}
 })));`;
 
+async function walkCompiledJs(directory, prefix = '') {
+  const names = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const rel = prefix ? prefix + '/' + entry.name : entry.name;
+    const full = join(directory, entry.name);
+    const stat = await lstat(full);
+    if (stat.isSymbolicLink()) throw new Error('Unexpected symlink in runtime dist: ' + rel);
+    if (stat.isDirectory()) names.push(...(await walkCompiledJs(full, rel)));
+    else if (stat.isFile() && entry.name.endsWith('.js')) names.push(rel);
+  }
+  return names;
+}
+
 async function packageAt(entry, expectedName) {
   entry = await realpath(entry);
   const directory = dirname(entry);
@@ -30,7 +43,7 @@ async function packageAt(entry, expectedName) {
   if (manifest.name !== expectedName || relative(root, directory) !== 'dist')
     throw new Error('Unexpected runtime package layout: ' + expectedName);
   const files = {};
-  for (const name of (await readdir(directory)).filter((name) => name.endsWith('.js')).sort())
+  for (const name of (await walkCompiledJs(directory)).sort())
     files[name] = sha256(await readFile(join(directory, name)));
   if (!Object.keys(files).length) throw new Error('Empty runtime package: ' + expectedName);
   return { entry, root, manifest, fingerprint: sha256(JSON.stringify(files)) };

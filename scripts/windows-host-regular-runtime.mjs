@@ -57,17 +57,13 @@ function walk(directory, prefix = '') {
   return result.sort();
 }
 
-// Match the existing distribution gate: these five projects emit one flat JS
-// module per non-declaration TS source. Never freeze stale or missing output.
+// Match the existing distribution gate: each non-declaration TS source under src/
+// emits a matching JS module at the same relative path under dist/.
 export function regularCompiledFiles(repository, component) {
-  const sources = readdirSync(join(repository, component, 'src'), { withFileTypes: true });
-  if (sources.some((entry) => entry.isDirectory())) fail('HOST_RUNTIME_SOURCE_LAYOUT_CHANGED');
+  const sources = walk(join(repository, component, 'src'));
   const expected = sources
-    .filter((entry) => entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts'))
-    .map((entry) => {
-      if (!entry.isFile()) fail('HOST_RUNTIME_SOURCE_LAYOUT_CHANGED');
-      return entry.name.slice(0, -3) + '.js';
-    })
+    .filter((name) => name.endsWith('.ts') && !name.endsWith('.d.ts'))
+    .map((name) => name.slice(0, -3) + '.js')
     .sort();
   const compiled = walk(join(repository, component, 'dist'));
   const modules = compiled.filter((name) => name.endsWith('.js'));

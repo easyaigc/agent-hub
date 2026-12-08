@@ -130,9 +130,15 @@ test('frozen runtime refuses stale, missing and nested emitted modules before co
     rejected();
     rmSync(join(output, 'nested'), { recursive: true });
     mkdirSync(join(source, 'nested'));
-    assert.throws(() => regularCompiledFiles(root, component), {
-      code: 'HOST_RUNTIME_SOURCE_LAYOUT_CHANGED',
-    });
+    writeFileSync(join(source, 'nested', 'index.ts'), 'export const nested = 1;');
+    rejected();
+    mkdirSync(join(output, 'nested'));
+    writeFileSync(join(output, 'nested', 'index.js'), 'export const nested = 1;');
+    assert.deepEqual(regularCompiledFiles(root, component), [
+      'index.d.ts',
+      'index.js',
+      'nested/index.js',
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

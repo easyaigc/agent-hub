@@ -1,0 +1,556 @@
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { machineRuntimeTargetKey, type RuntimeTarget } from '@codex-manage/protocol';
+import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
+
+export interface UnifiedPeerRoute {
+  kind: 'lan' | 'tailscale' | 'manual' | 'bonjour';
+  endpoint: string;
+  lastVerifiedAt?: string;
+  active: boolean;
+}
+
+export interface UnifiedAntigravitySummary {
+  conversationId?: string;
+  target?: RuntimeTarget;
+  ready?: boolean;
+  phase?: string;
+  checkedAt?: string;
+}
+
+export type UnifiedAuthorizationStatus =
+  | 'unpaired'
+  | 'pending_verification'
+  | 'authorized'
+  | 'credentials_rejected'
+  | 'revoked'
+  | 'forbidden';
+
+export type UnifiedAuthKind = 'device-token-v1' | 'legacy-client-key' | 'none';
+
+export interface UnifiedPeerEntry {
+  id: string;
+  agentId: 'codex' | 'easywork';
+  name: string;
+  alias?: string;
+  target: RuntimeTarget;
+  connectionMode: 'host-key' | 'automatic' | 'easywork-native';
+  fingerprint: string;
+  trustedFingerprint?: string;
+  certificatePath?: string;
+  certificateChanged: boolean;
+  routes: UnifiedPeerRoute[];
+  supportsAntigravity?: boolean;
+  antigravity?: UnifiedAntigravitySummary;
+  capabilities: string[];
+  authorizationStatus: UnifiedAuthorizationStatus;
+  authKind: UnifiedAuthKind;
+  devicePublicKeySha256?: string;
+  lastVerifiedAt?: string;
+  updatedAt: string;
+  source?: 'unified-v2' | 'legacy-hosts-json';
+}
+
+export interface UnifiedPeerCredential {
+  peerId: string;
+  hostId: string;
+  authKind: 'device-token-v1' | 'legacy-client-key';
+  deviceToken?: string;
+  x25519PrivateKeyPem?: string;
+  x25519PublicKeyBase64Url?: string;
+  updatedAt: string;
+}
+
+interface PersistedPeerRegistryV2 {
+  schemaVersion: 2;
+  updatedAt: string;
+  peers: Record<string, UnifiedPeerEntry>;
+}
+
+interface PersistedCredentialsV2 {
+  schemaVersion: 2;
+  updatedAt: string;
+  /** Strictly revocable per-device credentials (never stores remote Host Key). */
+  credentials: Record<string, UnifiedPeerCredential>;
+}
+
+interface LegacyHostsJsonEntry {
+  name?: unknown;
+  hostId?: unknown;
+  endpoint?: unknown;
+  lanEndpoint?: unknown;
+  tailscaleIp?: unknown;
+  tlsPort?: unknown;
+  connectionMode?: unknown;
+  clientKey?: unknown;
+  tlsPin?: {
+    sha256?: unknown;
+    certificatePath?: unknown;
+  };
+  verification?: {
+    capabilities?: unknown;
+    checkedAt?: unknown;
+  };
+}
+
+interface LegacyHostsJson {
+  schemaVersion?: unknown;
+  hosts?: unknown;
+}
+
+export function resolveAgentHubConfigDir(explicitDir?: string): string {
+  const raw = explicitDir?.trim() || process.env.AGENT_HUB_CONFIG_DIR?.trim();
+  if (raw) return resolve(raw);
+  return join(homedir(), '.config', 'agent-hub');
+}
+
+export function assertSafePrivateRead(filePath: string, expectDirectory = false): void {
+  const stat = lstatSync(filePath);
+  if (stat.isSymbolicLink() || (expectDirectory ? !stat.isDirectory() : !stat.isFile())) {
+    throw Object.assign(new Error(`UNSAFE_PRIVATE_PATH: ${filePath}`), {
+      code: 'UNSAFE_PRIVATE_PATH',
+    });
+  }
+  if (process.platform !== 'win32') {
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      throw Object.assign(new Error(`UNSAFE_PRIVATE_OWNER: ${filePath}`), {
+        code: 'UNSAFE_PRIVATE_PERMISSIONS',
+      });
+    }
+    if (stat.mode & 0o077) {
+      throw Object.assign(new Error(`UNSAFE_PRIVATE_PERMISSIONS: ${filePath}`), {
+        code: 'UNSAFE_PRIVATE_PERMISSIONS',
+      });
+    }
+  }
+}
+
+function classifyRouteKind(endpoint: string): UnifiedPeerRoute['kind'] {
+  try {
+    const host = new URL(endpoint).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (host.startsWith('100.') || host.startsWith('fd7a:115c:a1e0:') || host.endsWith('.ts.net')) {
+      return 'tailscale';
+    }
+    if (host.endsWith('.local')) return 'bonjour';
+    return 'lan';
+  } catch {
+    return 'manual';
+  }
+}
+
+function sanitizeSafeFileToken(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96);
+  return cleaned || createHash('sha256').update(raw).digest('hex').slice(0, 24);
+}
+
+function mergeRoutes(
+  primary: readonly UnifiedPeerRoute[],
+  secondary: readonly UnifiedPeerRoute[],
+): UnifiedPeerRoute[] {
+  const byEndpoint = new Map<string, UnifiedPeerRoute>();
+  for (const r of primary) {
+    if (r.endpoint) byEndpoint.set(r.endpoint, { ...r });
+  }
+  for (const r of secondary) {
+    if (r.endpoint && !byEndpoint.has(r.endpoint)) {
+      byEndpoint.set(r.endpoint, { ...r, active: false });
+    }
+  }
+  const merged = [...byEndpoint.values()];
+  if (merged.length > 0 && !merged.some((r) => r.active)) {
+    merged[0]!.active = true;
+  }
+  return merged;
+}
+
+/**
+ * Single source of truth for Agent Hub peer configurations and revocable per-device
+ * credentials under `~/.config/agent-hub/` (zero Keychain prompts, strictly private
+ * 0600 POSIX / single-user Windows DACL files, backward-compatible with legacy `hosts.json`).
+ */
+export class UnifiedPeerRegistry {
+  readonly configDir: string;
+  readonly peersPath: string;
+  readonly credentialsPath: string;
+  readonly certsDir: string;
+  readonly operationsDir: string;
+  readonly legacyHostsPath: string;
+
+  constructor(explicitDir?: string) {
+    this.configDir = resolveAgentHubConfigDir(explicitDir);
+    this.peersPath = join(this.configDir, 'peers-v2.json');
+    this.credentialsPath = join(this.configDir, 'credentials-v2.json');
+    this.certsDir = join(this.configDir, 'certs');
+    this.operationsDir = join(this.configDir, 'operations');
+    this.legacyHostsPath = join(this.configDir, 'hosts.json');
+  }
+
+  private readV2Peers(): PersistedPeerRegistryV2 {
+    if (!existsSync(this.peersPath)) {
+      return { schemaVersion: 2, updatedAt: new Date(0).toISOString(), peers: {} };
+    }
+    assertSafePrivateRead(this.peersPath);
+    const parsed = JSON.parse(
+      readFileSync(this.peersPath, 'utf8'),
+    ) as Partial<PersistedPeerRegistryV2>;
+    if (parsed.schemaVersion !== 2 || !parsed.peers || typeof parsed.peers !== 'object') {
+      throw Object.assign(new Error('INCOMPATIBLE_PEERS_V2_REGISTRY'), {
+        code: 'INCOMPATIBLE_REGISTRY',
+      });
+    }
+    return {
+      schemaVersion: 2,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      peers: parsed.peers,
+    };
+  }
+
+  private readV2Credentials(): PersistedCredentialsV2 {
+    if (!existsSync(this.credentialsPath)) {
+      return { schemaVersion: 2, updatedAt: new Date(0).toISOString(), credentials: {} };
+    }
+    assertSafePrivateRead(this.credentialsPath);
+    const parsed = JSON.parse(
+      readFileSync(this.credentialsPath, 'utf8'),
+    ) as Partial<PersistedCredentialsV2>;
+    if (
+      parsed.schemaVersion !== 2 ||
+      !parsed.credentials ||
+      typeof parsed.credentials !== 'object'
+    ) {
+      throw Object.assign(new Error('INCOMPATIBLE_CREDENTIALS_V2_STORE'), {
+        code: 'INCOMPATIBLE_CREDENTIALS',
+      });
+    }
+    return {
+      schemaVersion: 2,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      credentials: parsed.credentials,
+    };
+  }
+
+  private readLegacyHosts(): Array<{
+    peer: UnifiedPeerEntry;
+    legacyClientKey?: string;
+  }> {
+    if (!existsSync(this.legacyHostsPath)) return [];
+    try {
+      assertSafePrivateRead(this.legacyHostsPath);
+      const parsed = JSON.parse(readFileSync(this.legacyHostsPath, 'utf8')) as LegacyHostsJson;
+      if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.hosts)) return [];
+      const out: Array<{ peer: UnifiedPeerEntry; legacyClientKey?: string }> = [];
+      for (const raw of parsed.hosts as LegacyHostsJsonEntry[]) {
+        if (typeof raw.hostId !== 'string' || !raw.hostId.trim()) continue;
+        const hostId = raw.hostId.trim();
+        const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : hostId;
+        const target: RuntimeTarget = {
+          agentId: 'codex',
+          hostId,
+          workspaceId: hostId,
+          runtimeId: 'desktop-runtime',
+        };
+        const id = machineRuntimeTargetKey(target);
+        const routes: UnifiedPeerRoute[] = [];
+        const addUrl = (u: unknown) => {
+          if (typeof u !== 'string' || !u.startsWith('https://')) return;
+          if (!routes.some((r) => r.endpoint === u)) {
+            routes.push({
+              kind: classifyRouteKind(u),
+              endpoint: u,
+              active: routes.length === 0,
+            });
+          }
+        };
+        addUrl(raw.lanEndpoint);
+        addUrl(raw.endpoint);
+        if (typeof raw.tailscaleIp === 'string' && raw.tailscaleIp.trim()) {
+          const port =
+            typeof raw.tlsPort === 'number' && Number.isInteger(raw.tlsPort) ? raw.tlsPort : 8796;
+          addUrl(`https://${raw.tailscaleIp.trim()}:${port}`);
+        }
+        const sha =
+          typeof raw.tlsPin?.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(raw.tlsPin.sha256)
+            ? raw.tlsPin.sha256.toLowerCase()
+            : '';
+        const certPath =
+          typeof raw.tlsPin?.certificatePath === 'string' && isAbsolute(raw.tlsPin.certificatePath)
+            ? raw.tlsPin.certificatePath
+            : undefined;
+        const caps = Array.isArray(raw.verification?.capabilities)
+          ? raw.verification.capabilities.filter((c): c is string => typeof c === 'string')
+          : [];
+        const clientKey =
+          typeof raw.clientKey === 'string' && raw.clientKey.trim()
+            ? raw.clientKey.trim()
+            : undefined;
+        out.push({
+          peer: {
+            id,
+            agentId: 'codex',
+            name,
+            target,
+            connectionMode: 'host-key',
+            fingerprint: sha,
+            ...(sha ? { trustedFingerprint: sha } : {}),
+            ...(certPath ? { certificatePath: certPath } : {}),
+            certificateChanged: false,
+            routes,
+            ...(caps.includes('antigravity:desktop:v1') ? { supportsAntigravity: true } : {}),
+            capabilities: caps,
+            authorizationStatus: clientKey ? 'authorized' : 'unpaired',
+            authKind: clientKey ? 'legacy-client-key' : 'none',
+            ...(typeof raw.verification?.checkedAt === 'string'
+              ? { lastVerifiedAt: raw.verification.checkedAt }
+              : {}),
+            updatedAt:
+              typeof raw.verification?.checkedAt === 'string'
+                ? raw.verification.checkedAt
+                : new Date(0).toISOString(),
+            source: 'legacy-hosts-json',
+          },
+          ...(clientKey ? { legacyClientKey: clientKey } : {}),
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Lists all peers from `peers-v2.json` merged with backward-compatible legacy `hosts.json`.
+   * V2 entries take precedence over legacy entries for the same `hostId`, while inheriting
+   * missing secondary routes or TLS certificate paths from legacy entries.
+   */
+  listPeers(): UnifiedPeerEntry[] {
+    const v2 = this.readV2Peers();
+    const creds = this.readV2Credentials();
+    const byHostId = new Map<string, UnifiedPeerEntry>();
+
+    for (const peer of Object.values(v2.peers)) {
+      const hasV2Token = Boolean(creds.credentials[peer.id]?.deviceToken);
+      byHostId.set(peer.target.hostId, {
+        ...peer,
+        source: 'unified-v2',
+        ...(hasV2Token ? { authKind: 'device-token-v1' as const } : {}),
+      });
+    }
+
+    for (const { peer: legacy } of this.readLegacyHosts()) {
+      const existing = byHostId.get(legacy.target.hostId);
+      if (existing) {
+        existing.routes = mergeRoutes(existing.routes, legacy.routes);
+        if (!existing.certificatePath && legacy.certificatePath) {
+          existing.certificatePath = legacy.certificatePath;
+        }
+        if (!existing.trustedFingerprint && legacy.trustedFingerprint) {
+          existing.trustedFingerprint = legacy.trustedFingerprint;
+          if (!existing.fingerprint) existing.fingerprint = legacy.trustedFingerprint;
+        }
+      } else {
+        byHostId.set(legacy.target.hostId, legacy);
+      }
+    }
+
+    return [...byHostId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * Resolves a peer by exact `id`, exact `hostId`, exact `alias`, exact `name`,
+   * or unique case-insensitive substring of `alias`/`name`.
+   */
+  resolvePeer(selector: string): UnifiedPeerEntry {
+    const trimmed = selector.trim();
+    if (!trimmed) {
+      throw Object.assign(new Error('PEER_SELECTOR_REQUIRED'), { code: 'PEER_SELECTOR_REQUIRED' });
+    }
+    const peers = this.listPeers();
+    const exactId = peers.find((p) => p.id === trimmed || p.target.hostId === trimmed);
+    if (exactId) return exactId;
+
+    const lower = trimmed.toLowerCase();
+    const exactName = peers.filter(
+      (p) => p.alias?.toLowerCase() === lower || p.name.toLowerCase() === lower,
+    );
+    if (exactName.length === 1) return exactName[0]!;
+    if (exactName.length > 1) {
+      throw Object.assign(new Error(`AMBIGUOUS_PEER_SELECTOR: ${trimmed}`), {
+        code: 'AMBIGUOUS_PEER_SELECTOR',
+      });
+    }
+
+    const fuzzy = peers.filter(
+      (p) =>
+        p.alias?.toLowerCase().includes(lower) ||
+        p.name.toLowerCase().includes(lower) ||
+        p.target.hostId.toLowerCase().startsWith(lower),
+    );
+    if (fuzzy.length === 1) return fuzzy[0]!;
+    if (fuzzy.length > 1) {
+      throw Object.assign(
+        new Error(
+          `AMBIGUOUS_PEER_SELECTOR: ${trimmed} matched ${fuzzy.map((p) => `${p.name} (${p.target.hostId})`).join(', ')}`,
+        ),
+        { code: 'AMBIGUOUS_PEER_SELECTOR' },
+      );
+    }
+    throw Object.assign(new Error(`PEER_NOT_FOUND: ${trimmed}`), { code: 'PEER_NOT_FOUND' });
+  }
+
+  /**
+   * Resolves the usable Bearer credential for a peer without any OS Keychain prompt.
+   * Prefers revocable v1 `deviceToken` from `credentials-v2.json`, falling back to legacy
+   * `hosts.json` `clientKey` only when no v1 device token is stored.
+   */
+  resolveCredential(peer: UnifiedPeerEntry): {
+    token: string;
+    authKind: 'device-token-v1' | 'legacy-client-key';
+    x25519PrivateKeyPem?: string;
+    x25519PublicKeyBase64Url?: string;
+  } | null {
+    const creds = this.readV2Credentials();
+    const direct =
+      creds.credentials[peer.id] ??
+      Object.values(creds.credentials).find((c) => c.hostId === peer.target.hostId);
+    if (direct?.deviceToken) {
+      return {
+        token: direct.deviceToken,
+        authKind: 'device-token-v1',
+        ...(direct.x25519PrivateKeyPem ? { x25519PrivateKeyPem: direct.x25519PrivateKeyPem } : {}),
+        ...(direct.x25519PublicKeyBase64Url
+          ? { x25519PublicKeyBase64Url: direct.x25519PublicKeyBase64Url }
+          : {}),
+      };
+    }
+    const legacy = this.readLegacyHosts().find(
+      (item) => item.peer.target.hostId === peer.target.hostId && item.legacyClientKey,
+    );
+    if (legacy?.legacyClientKey) {
+      return {
+        token: legacy.legacyClientKey,
+        authKind: 'legacy-client-key',
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Returns all known secret strings so callers/CLI can guarantee redaction in output.
+   */
+  collectKnownSecrets(): string[] {
+    const secrets = new Set<string>();
+    try {
+      const creds = this.readV2Credentials();
+      for (const c of Object.values(creds.credentials)) {
+        if (c.deviceToken) secrets.add(c.deviceToken);
+        if (c.x25519PrivateKeyPem) secrets.add(c.x25519PrivateKeyPem);
+      }
+    } catch {
+      /* ignore */
+    }
+    for (const item of this.readLegacyHosts()) {
+      if (item.legacyClientKey) secrets.add(item.legacyClientKey);
+    }
+    return [...secrets];
+  }
+
+  saveCertificatePem(hostId: string, pem: string): string {
+    if (!pem.includes('-----BEGIN CERTIFICATE-----')) {
+      throw new Error('INVALID_CERTIFICATE_PEM');
+    }
+    ensurePrivateDirectory(this.configDir);
+    ensurePrivateDirectory(this.certsDir);
+    const certPath = join(this.certsDir, `${sanitizeSafeFileToken(hostId)}.pem`);
+    writeAtomicPrivateFile(certPath, pem.trim() + '\n');
+    return certPath;
+  }
+
+  upsertPeer(
+    peer: Omit<UnifiedPeerEntry, 'updatedAt' | 'source'> & { updatedAt?: string },
+    credentialUpdate?: {
+      deviceToken?: string;
+      x25519PrivateKeyPem?: string;
+      x25519PublicKeyBase64Url?: string;
+      clearCredential?: boolean;
+    },
+  ): UnifiedPeerEntry {
+    ensurePrivateDirectory(this.configDir);
+    const now = new Date().toISOString();
+    const v2 = this.readV2Peers();
+    const existing = v2.peers[peer.id];
+
+    const normalized: UnifiedPeerEntry = {
+      ...existing,
+      ...peer,
+      routes: mergeRoutes(peer.routes, existing?.routes ?? []),
+      updatedAt: peer.updatedAt ?? now,
+      source: 'unified-v2',
+    };
+
+    if (credentialUpdate) {
+      const creds = this.readV2Credentials();
+      if (credentialUpdate.clearCredential) {
+        delete creds.credentials[peer.id];
+      } else {
+        const prev = creds.credentials[peer.id];
+        const nextDeviceToken = credentialUpdate.deviceToken ?? prev?.deviceToken;
+        const nextPriv = credentialUpdate.x25519PrivateKeyPem ?? prev?.x25519PrivateKeyPem;
+        const nextPub = credentialUpdate.x25519PublicKeyBase64Url ?? prev?.x25519PublicKeyBase64Url;
+        if (nextDeviceToken || nextPriv) {
+          creds.credentials[peer.id] = {
+            peerId: peer.id,
+            hostId: peer.target.hostId,
+            authKind: 'device-token-v1',
+            ...(nextDeviceToken ? { deviceToken: nextDeviceToken } : {}),
+            ...(nextPriv ? { x25519PrivateKeyPem: nextPriv } : {}),
+            ...(nextPub ? { x25519PublicKeyBase64Url: nextPub } : {}),
+            updatedAt: now,
+          };
+          if (nextDeviceToken) {
+            normalized.authKind = 'device-token-v1';
+          }
+        }
+      }
+      creds.updatedAt = now;
+      writeAtomicPrivateFile(this.credentialsPath, JSON.stringify(creds, null, 2) + '\n');
+    }
+
+    v2.peers[peer.id] = normalized;
+    v2.updatedAt = now;
+    writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
+    return normalized;
+  }
+
+  removePeer(peerId: string): boolean {
+    let removed = false;
+    const now = new Date().toISOString();
+    if (existsSync(this.peersPath)) {
+      const v2 = this.readV2Peers();
+      const target = v2.peers[peerId];
+      if (target) {
+        delete v2.peers[peerId];
+        v2.updatedAt = now;
+        writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
+        removed = true;
+        if (
+          target.certificatePath?.startsWith(this.certsDir) &&
+          existsSync(target.certificatePath)
+        ) {
+          rmSync(target.certificatePath, { force: true });
+        }
+      }
+    }
+    if (existsSync(this.credentialsPath)) {
+      const creds = this.readV2Credentials();
+      if (creds.credentials[peerId]) {
+        delete creds.credentials[peerId];
+        creds.updatedAt = now;
+        writeAtomicPrivateFile(this.credentialsPath, JSON.stringify(creds, null, 2) + '\n');
+        removed = true;
+      }
+    }
+    return removed;
+  }
+}

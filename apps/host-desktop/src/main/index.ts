@@ -1,8 +1,14 @@
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
 import { execFile } from 'node:child_process';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { TrustAnchorKey } from '@codex-manage/service-runtime';
+import {
+  ensurePrivateDirectory,
+  resolveAgentHubConfigDir,
+  writeAtomicPrivateFile,
+  type TrustAnchorKey,
+} from '@codex-manage/service-runtime';
 import { IPC_CHANNELS, type PairHostInput } from '../shared/ipc-contract.js';
 import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
 import { HostDesktopServiceController } from './service-controller.js';
@@ -183,12 +189,43 @@ async function runPrereleasePackagedE2e(
   app.quit();
 }
 
-function createElectronSecretProtector(): SecretProtector {
+/**
+ * Strictly-private local AES-256-GCM secret protector backed by a `0600` (POSIX) / single-user DACL
+ * key file in `storeDir`, avoiding macOS Keychain authorization popups during autonomous Agent/CLI use.
+ */
+function createPrivateFileSecretProtector(storeDir: string): SecretProtector {
+  ensurePrivateDirectory(storeDir);
+  const keyPath = join(storeDir, '.local-vault.key');
+  const getKey = (): Buffer => {
+    if (existsSync(keyPath)) {
+      const raw = Buffer.from(readFileSync(keyPath, 'utf8').trim(), 'base64');
+      if (raw.length === 32) return raw;
+    }
+    const generated = randomBytes(32);
+    writeAtomicPrivateFile(keyPath, generated.toString('base64') + '\n');
+    return generated;
+  };
   return {
-    isAvailable: () => safeStorage.isEncryptionAvailable(),
-    encrypt: (plainUtf8: string) => safeStorage.encryptString(plainUtf8).toString('base64'),
-    decrypt: (cipherBase64: string) =>
-      safeStorage.decryptString(Buffer.from(cipherBase64, 'base64')),
+    isAvailable: () => true,
+    encrypt: (plainUtf8: string) => {
+      const key = getKey();
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', key, iv);
+      const encrypted = Buffer.concat([cipher.update(plainUtf8, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return Buffer.concat([iv, tag, encrypted]).toString('base64');
+    },
+    decrypt: (cipherBase64: string) => {
+      const key = getKey();
+      const raw = Buffer.from(cipherBase64, 'base64');
+      if (raw.length < 28) throw new Error('Invalid local vault ciphertext');
+      const iv = raw.subarray(0, 12);
+      const tag = raw.subarray(12, 28);
+      const body = raw.subarray(28);
+      const decipher = createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
+    },
   };
 }
 
@@ -695,10 +732,17 @@ if (!squirrelEvent.handled) {
         storeDir,
         prereleaseE2eConfig
           ? { isAvailable: () => false, encrypt: (s) => s, decrypt: (s) => s }
-          : createElectronSecretProtector(),
+          : createPrivateFileSecretProtector(storeDir),
       );
+      const unifiedConfigDir =
+        prereleaseE2eConfig || acceptanceCaptureDir
+          ? join(storeDir, 'unified-config')
+          : allowTestOverrides && process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
+            ? process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
+            : resolveAgentHubConfigDir();
       const controller = new HostDesktopServiceController(store, {
         appVersion: app.getVersion(),
+        unifiedConfigDir,
         allowTestOverrides,
         requireSignedUpdateBundle: prereleaseE2eConfig ? false : app.isPackaged,
         deferUpdateReconciliation: true,

@@ -1,0 +1,430 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  compareSemver,
+  ensurePrivateDirectory,
+  writeAtomicPrivateFile,
+} from '@codex-manage/service-runtime';
+import type {
+  DiagnosticEntryDto,
+  InboundBindingViewDto,
+  PeerComputerDto,
+  PeerRouteDto,
+} from '../shared/ipc-contract.js';
+import { redactDiagnosticText } from '../shared/redaction.js';
+
+export interface SecretProtector {
+  isAvailable: () => boolean;
+  encrypt: (plainUtf8: string) => string;
+  decrypt: (cipherBase64: string) => string;
+}
+
+export interface StoredPeerSecret {
+  /** Protected base64 ciphertext via Electron safeStorage */
+  x25519PrivateKeyPemEnc?: string;
+  x25519PublicKeyBase64Url?: string;
+  deviceTokenEnc?: string;
+}
+
+export interface StoredPeerRecord {
+  id: string;
+  agentId: 'codex' | 'easywork';
+  name: string;
+  alias?: string;
+  target: PeerComputerDto['target'];
+  connectionMode: PeerComputerDto['connectionMode'];
+  fingerprint: string;
+  trustedFingerprint?: string;
+  certificateChanged: boolean;
+  routes: PeerRouteDto[];
+  discoveryStatus: PeerComputerDto['discoveryStatus'];
+  reachabilityStatus: PeerComputerDto['reachabilityStatus'];
+  connectionStatus: PeerComputerDto['connectionStatus'];
+  authorizationStatus: PeerComputerDto['authorizationStatus'];
+  devicePublicKeySha256?: string;
+  pendingClaim?: PeerComputerDto['pendingClaim'];
+  capabilities: string[];
+  lastVerifiedAt?: string;
+  lastError?: string;
+  lastErrorCode?: string;
+  secrets: StoredPeerSecret;
+}
+
+export interface DesktopManagerPersistedState {
+  version: 1;
+  peers: Record<string, StoredPeerRecord>;
+  inboundAliases: Record<string, string>;
+  lastInboundSnapshot: {
+    checkedAt: string | null;
+    bindings: InboundBindingViewDto[];
+    legacyNotice?: string;
+  };
+  manifestPolicy: {
+    channel: 'stable' | 'beta';
+    minAcceptedSequence: number;
+    minSecurityVersion?: string;
+  };
+  diagnostics: DiagnosticEntryDto[];
+}
+
+const MAX_DIAGNOSTICS = 200;
+
+function defaultState(): DesktopManagerPersistedState {
+  return {
+    version: 1,
+    peers: {},
+    inboundAliases: {},
+    lastInboundSnapshot: {
+      checkedAt: null,
+      bindings: [],
+    },
+    manifestPolicy: {
+      channel: 'stable',
+      minAcceptedSequence: 1,
+    },
+    diagnostics: [],
+  };
+}
+
+/**
+ * Atomic versioned desktop manager store.
+ * Sensitive secrets (X25519 private keys & device tokens) are encrypted with
+ * Electron safeStorage (Keychain on macOS, DPAPI on Windows) and committed
+ * atomically alongside the target's metadata.
+ */
+export class DesktopManagerStore {
+  private readonly filePath: string;
+  private state: DesktopManagerPersistedState;
+  private corruptedBackupNote?: string;
+  private sequencePersistenceUncertain = false;
+
+  constructor(
+    private readonly directory: string,
+    private readonly secrets: SecretProtector,
+  ) {
+    ensurePrivateDirectory(directory);
+    this.filePath = join(directory, 'desktop-manager-state-v1.json');
+    this.state = this.load();
+  }
+
+  private parseStrictPersistedState(raw: string): DesktopManagerPersistedState {
+    const parsed = JSON.parse(raw) as Partial<DesktopManagerPersistedState>;
+    if (
+      parsed.version !== 1 ||
+      !parsed.peers ||
+      typeof parsed.peers !== 'object' ||
+      Array.isArray(parsed.peers)
+    ) {
+      throw new Error('Unsupported desktop manager state schema version');
+    }
+    const seq = parsed.manifestPolicy?.minAcceptedSequence;
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1) {
+      throw new Error('Invalid persisted manifestPolicy.minAcceptedSequence');
+    }
+    const channel = parsed.manifestPolicy?.channel;
+    if (channel !== 'stable' && channel !== 'beta') {
+      throw new Error('Invalid persisted manifestPolicy.channel');
+    }
+    let minSecurityVersion: string | undefined;
+    if (parsed.manifestPolicy?.minSecurityVersion !== undefined) {
+      if (typeof parsed.manifestPolicy.minSecurityVersion !== 'string') {
+        throw new Error('Invalid persisted manifestPolicy.minSecurityVersion');
+      }
+      // Validate strict semver syntax (throws if malformed)
+      compareSemver(parsed.manifestPolicy.minSecurityVersion, '0.0.0');
+      minSecurityVersion = parsed.manifestPolicy.minSecurityVersion.trim();
+    }
+    return {
+      version: 1,
+      peers: parsed.peers,
+      inboundAliases: parsed.inboundAliases ?? {},
+      lastInboundSnapshot: parsed.lastInboundSnapshot ?? { checkedAt: null, bindings: [] },
+      manifestPolicy: {
+        channel,
+        minAcceptedSequence: seq,
+        ...(minSecurityVersion ? { minSecurityVersion } : {}),
+      },
+      diagnostics: Array.isArray(parsed.diagnostics)
+        ? parsed.diagnostics.slice(0, MAX_DIAGNOSTICS)
+        : [],
+    };
+  }
+
+  private load(): DesktopManagerPersistedState {
+    let raw: string;
+    try {
+      raw = readFileSync(this.filePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return defaultState();
+      }
+      this.corruptedBackupNote =
+        error instanceof Error ? redactDiagnosticText(error.message) : '状态文件不可读';
+      this.sequencePersistenceUncertain = true;
+      return defaultState();
+    }
+    try {
+      return this.parseStrictPersistedState(raw);
+    } catch (error) {
+      // Preserve corrupted file on disk and freeze anti-replay candidate publication until floor is confirmed!
+      this.corruptedBackupNote =
+        error instanceof Error ? redactDiagnosticText(error.message) : '状态文件损坏';
+      this.sequencePersistenceUncertain = true;
+      return defaultState();
+    }
+  }
+
+  private persist(): void {
+    if (this.corruptedBackupNote) {
+      // Do not overwrite an unrecovered corrupted state file automatically.
+      throw new Error(
+        `本机配置状态文件存在异常（${this.corruptedBackupNote}），已保留原文件现场，请先备份或重置后再写入`,
+      );
+    }
+    if (this.sequencePersistenceUncertain) {
+      throw new Error('防重放序号落盘状态待确认，已暂停全量写入以避免覆盖更高的已落盘下限');
+    }
+    writeAtomicPrivateFile(this.filePath, JSON.stringify(this.state, null, 2) + '\n');
+  }
+
+  getCorruptedNote(): string | undefined {
+    return this.corruptedBackupNote;
+  }
+
+  protectSecret(plain: string): string {
+    if (!this.secrets.isAvailable()) {
+      throw Object.assign(new Error('操作系统安全凭据存储当前已锁定或不可用，已暂停敏感写入'), {
+        code: 'SAFE_STORAGE_UNAVAILABLE',
+      });
+    }
+    return this.secrets.encrypt(plain);
+  }
+
+  revealSecret(cipherBase64: string | undefined): string | null {
+    if (!cipherBase64) return null;
+    if (!this.secrets.isAvailable()) {
+      throw Object.assign(new Error('操作系统安全凭据存储已锁定，原密文已保留，请解锁后重试'), {
+        code: 'SAFE_STORAGE_LOCKED',
+      });
+    }
+    return this.secrets.decrypt(cipherBase64);
+  }
+
+  listPeers(): StoredPeerRecord[] {
+    return Object.values(this.state.peers);
+  }
+
+  getPeer(id: string): StoredPeerRecord | undefined {
+    return this.state.peers[id];
+  }
+
+  upsertPeer(record: StoredPeerRecord): StoredPeerRecord {
+    this.state.peers[record.id] = record;
+    this.persist();
+    return record;
+  }
+
+  removePeer(id: string): boolean {
+    if (!this.state.peers[id]) return false;
+    delete this.state.peers[id];
+    this.persist();
+    return true;
+  }
+
+  toPeerDto(record: StoredPeerRecord): PeerComputerDto {
+    return {
+      id: record.id,
+      agentId: record.agentId,
+      name: record.name,
+      ...(record.alias ? { alias: record.alias } : {}),
+      target: record.target,
+      connectionMode: record.connectionMode,
+      fingerprint: record.fingerprint,
+      ...(record.trustedFingerprint ? { trustedFingerprint: record.trustedFingerprint } : {}),
+      certificateChanged: record.certificateChanged,
+      routes: record.routes,
+      discoveryStatus: record.discoveryStatus,
+      reachabilityStatus: record.reachabilityStatus,
+      connectionStatus: record.connectionStatus,
+      authorizationStatus: record.authorizationStatus,
+      ...(record.devicePublicKeySha256
+        ? { devicePublicKeySha256: record.devicePublicKeySha256 }
+        : {}),
+      ...(record.pendingClaim ? { pendingClaim: record.pendingClaim } : {}),
+      capabilities: record.capabilities,
+      ...(record.lastVerifiedAt ? { lastVerifiedAt: record.lastVerifiedAt } : {}),
+      ...(record.lastError ? { lastError: redactDiagnosticText(record.lastError) } : {}),
+      ...(record.lastErrorCode ? { lastErrorCode: record.lastErrorCode } : {}),
+    };
+  }
+
+  getInboundAliases(): Record<string, string> {
+    return { ...this.state.inboundAliases };
+  }
+
+  setInboundAlias(publicKeySha256: string, alias: string): void {
+    const trimmed = alias.trim().slice(0, 64);
+    if (!trimmed) delete this.state.inboundAliases[publicKeySha256];
+    else this.state.inboundAliases[publicKeySha256] = trimmed;
+    this.persist();
+  }
+
+  saveLastInboundSnapshot(snapshot: {
+    checkedAt: string | null;
+    bindings: InboundBindingViewDto[];
+    legacyNotice?: string;
+  }): void {
+    this.state.lastInboundSnapshot = snapshot;
+    this.persist();
+  }
+
+  getLastInboundSnapshot(): DesktopManagerPersistedState['lastInboundSnapshot'] {
+    return this.state.lastInboundSnapshot;
+  }
+
+  getManifestPolicy(): DesktopManagerPersistedState['manifestPolicy'] {
+    return { ...this.state.manifestPolicy };
+  }
+
+  private readStrictPersistedState(): DesktopManagerPersistedState | null {
+    try {
+      const raw = readFileSync(this.filePath, 'utf8');
+      return this.parseStrictPersistedState(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  isSequencePersistenceUncertain(): boolean {
+    return this.sequencePersistenceUncertain;
+  }
+
+  private static maxSemver(a?: string, b?: string): string | undefined {
+    if (!a) return b;
+    if (!b) return a;
+    return compareSemver(a, b) >= 0 ? a : b;
+  }
+
+  confirmPersistedSequenceFloor(): boolean {
+    if (!this.sequencePersistenceUncertain) return true;
+    const strictState = this.readStrictPersistedState();
+    if (!strictState) return false;
+    const mergedMinSec = DesktopManagerStore.maxSemver(
+      this.state.manifestPolicy.minSecurityVersion,
+      strictState.manifestPolicy.minSecurityVersion,
+    );
+    this.state = {
+      ...strictState,
+      manifestPolicy: {
+        channel: strictState.manifestPolicy.channel,
+        minAcceptedSequence: Math.max(
+          this.state.manifestPolicy.minAcceptedSequence,
+          strictState.manifestPolicy.minAcceptedSequence,
+        ),
+        ...(mergedMinSec ? { minSecurityVersion: mergedMinSec } : {}),
+      },
+    };
+    delete this.corruptedBackupNote;
+    this.sequencePersistenceUncertain = false;
+    return true;
+  }
+
+  updateMinAcceptedSequence(seq: number, candidateMinSecurityVersion?: string): void {
+    const prevSeq = this.state.manifestPolicy.minAcceptedSequence;
+    const prevMinSec = this.state.manifestPolicy.minSecurityVersion;
+    const nextSeq = Math.max(prevSeq, seq);
+    const nextMinSec = candidateMinSecurityVersion
+      ? DesktopManagerStore.maxSemver(prevMinSec, candidateMinSecurityVersion)
+      : prevMinSec;
+    if (nextSeq > prevSeq || nextMinSec !== prevMinSec) {
+      this.state.manifestPolicy.minAcceptedSequence = nextSeq;
+      if (nextMinSec) {
+        this.state.manifestPolicy.minSecurityVersion = nextMinSec;
+      }
+      try {
+        this.persist();
+        this.sequencePersistenceUncertain = false;
+      } catch (error) {
+        const strictState = this.readStrictPersistedState();
+        if (strictState) {
+          this.state.manifestPolicy.minAcceptedSequence = Math.max(
+            prevSeq,
+            strictState.manifestPolicy.minAcceptedSequence,
+          );
+          const restoredMinSec = DesktopManagerStore.maxSemver(
+            prevMinSec,
+            strictState.manifestPolicy.minSecurityVersion,
+          );
+          if (restoredMinSec) {
+            this.state.manifestPolicy.minSecurityVersion = restoredMinSec;
+          } else {
+            delete this.state.manifestPolicy.minSecurityVersion;
+          }
+          this.sequencePersistenceUncertain = false;
+        } else {
+          // Disk state could not be strictly confirmed: freeze all full-store writes (including diagnostics)
+          // so a later write can NEVER clobber a potentially higher already-committed floor!
+          this.state.manifestPolicy.minAcceptedSequence = prevSeq;
+          if (prevMinSec) {
+            this.state.manifestPolicy.minSecurityVersion = prevMinSec;
+          } else {
+            delete this.state.manifestPolicy.minSecurityVersion;
+          }
+          this.sequencePersistenceUncertain = true;
+        }
+        throw error;
+      }
+    }
+  }
+
+  addDiagnostic(entry: Omit<DiagnosticEntryDto, 'id' | 'timestamp'>): DiagnosticEntryDto {
+    const safe: DiagnosticEntryDto = {
+      id: randomUUID(),
+      timestamp: new Date().toISOString(),
+      scope: entry.scope,
+      stage: entry.stage,
+      level: entry.level,
+      message: redactDiagnosticText(entry.message),
+      ...(entry.targetHostId ? { targetHostId: entry.targetHostId } : {}),
+      ...(entry.operationId ? { operationId: entry.operationId } : {}),
+    };
+    this.state.diagnostics = [safe, ...this.state.diagnostics].slice(0, MAX_DIAGNOSTICS);
+    try {
+      this.persist();
+    } catch {
+      /* Diagnostics must not throw when storage is locked/corrupted. */
+    }
+    return safe;
+  }
+
+  getDiagnostics(): readonly DiagnosticEntryDto[] {
+    return this.state.diagnostics;
+  }
+
+  exportRedactedDiagnostics(): { filename: string; count: number; bytes: number } {
+    const exportsDir = join(this.directory, 'diagnostic-exports');
+    ensurePrivateDirectory(exportsDir);
+    const stamp = new Date()
+      .toISOString()
+      .replaceAll(':', '-')
+      .replace(/\.\d+Z$/, 'Z');
+    const filename = `host-manager-diagnostics-${stamp}.json`;
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      redacted: true,
+      entries: this.state.diagnostics.map((entry) => ({
+        ...entry,
+        message: redactDiagnosticText(entry.message),
+      })),
+    };
+    const content = JSON.stringify(payload, null, 2) + '\n';
+    writeAtomicPrivateFile(join(exportsDir, filename), content);
+    return {
+      filename,
+      count: payload.entries.length,
+      bytes: Buffer.byteLength(content, 'utf8'),
+    };
+  }
+}

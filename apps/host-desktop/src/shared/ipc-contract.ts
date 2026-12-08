@@ -1,0 +1,357 @@
+import type {
+  HostLocalAdminBindingSummary,
+  HostLocalAdminMachineTarget,
+  HostLocalAdminRevokeReceipt,
+  HostLocalAdminUnknownReceipt,
+  HostLifecycleIntent,
+  HostLifecycleOperationReceipt,
+  HostServiceState,
+} from '@codex-manage/protocol';
+
+export const IPC_CHANNELS = {
+  inspectInstallation: 'hostDesktop:inspectInstallation',
+  planInstall: 'hostDesktop:planInstall',
+  applyInstall: 'hostDesktop:applyInstall',
+  setListening: 'hostDesktop:setListening',
+  setLoginAutostart: 'hostDesktop:setLoginAutostart',
+  getOperation: 'hostDesktop:getOperation',
+  discoverHosts: 'hostDesktop:discoverHosts',
+  stopDiscovery: 'hostDesktop:stopDiscovery',
+  probeManualHost: 'hostDesktop:probeManualHost',
+  getPeersSnapshot: 'hostDesktop:getPeersSnapshot',
+  pairHost: 'hostDesktop:pairHost',
+  recoverPendingClaim: 'hostDesktop:recoverPendingClaim',
+  verifyPeer: 'hostDesktop:verifyPeer',
+  closePeerConnection: 'hostDesktop:closePeerConnection',
+  forgetPeer: 'hostDesktop:forgetPeer',
+  setPeerAlias: 'hostDesktop:setPeerAlias',
+  listInboundBindings: 'hostDesktop:listInboundBindings',
+  revokeInboundBinding: 'hostDesktop:revokeInboundBinding',
+  getInboundRevokeReceipt: 'hostDesktop:getInboundRevokeReceipt',
+  setInboundBindingAlias: 'hostDesktop:setInboundBindingAlias',
+  getDiagnostics: 'hostDesktop:getDiagnostics',
+  exportDiagnostics: 'hostDesktop:exportDiagnostics',
+  getDownloadsSnapshot: 'hostDesktop:getDownloadsSnapshot',
+  openTrustedReleaseUrl: 'hostDesktop:openTrustedReleaseUrl',
+  getUpdateState: 'hostDesktop:getUpdateState',
+  checkForUpdates: 'hostDesktop:checkForUpdates',
+  downloadUpdate: 'hostDesktop:downloadUpdate',
+  cancelUpdateDownload: 'hostDesktop:cancelUpdateDownload',
+  installDownloadedUpdate: 'hostDesktop:installDownloadedUpdate',
+  confirmRendererReady: 'hostDesktop:confirmRendererReady',
+  onUpdateStateChanged: 'hostDesktop:onUpdateStateChanged',
+  onOpenDownloadsFocus: 'hostDesktop:onOpenDownloadsFocus',
+  openEasyWorkEntry: 'hostDesktop:openEasyWorkEntry',
+  getAntigravityGuide: 'hostDesktop:getAntigravityGuide',
+  onStateChanged: 'hostDesktop:onStateChanged',
+} as const;
+
+export type PeerDiscoveryStatus = 'discovered' | 'manual' | 'saved';
+export type PeerReachabilityStatus =
+  | 'reachable'
+  | 'unreachable'
+  | 'timeout'
+  | 'permission_denied'
+  | 'tls_mismatch'
+  | 'target_mismatch'
+  | 'unknown';
+export type PeerConnectionStatus = 'connected' | 'disconnected' | 'connecting' | 'error';
+export type PeerAuthorizationStatus =
+  | 'unpaired'
+  | 'pending_verification'
+  | 'authorized'
+  | 'credentials_rejected'
+  | 'forbidden'
+  | 'revoked';
+
+export interface PeerRouteDto {
+  kind: 'lan' | 'tailscale' | 'manual';
+  endpoint: string;
+  interfaceName?: string;
+  lastVerifiedAt?: string;
+  active: boolean;
+}
+
+export interface PeerComputerDto {
+  id: string;
+  agentId: 'codex' | 'easywork';
+  name: string;
+  alias?: string;
+  target: HostLocalAdminMachineTarget;
+  connectionMode: 'host-key' | 'automatic' | 'easywork-native';
+  fingerprint: string;
+  trustedFingerprint?: string;
+  certificateChanged: boolean;
+  routes: readonly PeerRouteDto[];
+  discoveryStatus: PeerDiscoveryStatus;
+  reachabilityStatus: PeerReachabilityStatus;
+  connectionStatus: PeerConnectionStatus;
+  authorizationStatus: PeerAuthorizationStatus;
+  devicePublicKeySha256?: string;
+  pendingClaim?: {
+    publicKeySha256: string;
+    startedAt: string;
+    reason: string;
+  };
+  capabilities: readonly string[];
+  lastVerifiedAt?: string;
+  lastError?: string;
+  lastErrorCode?: string;
+}
+
+export interface DiscoverySessionDto {
+  scanning: boolean;
+  generation: number;
+  permissionStatus: 'granted' | 'policy_denied' | 'unknown';
+  startedAt?: string;
+  finishedAt?: string;
+  message?: string;
+  candidates: readonly PeerComputerDto[];
+}
+
+export interface LocalInstallationDto {
+  platform: string;
+  arch: string;
+  serviceLabel: string;
+  state: HostServiceState;
+  installed: boolean;
+  running: boolean;
+  pid: number | null;
+  hostId: string | null;
+  hostName: string;
+  httpPort: number;
+  discoveryPort: number | null;
+  discoveryFingerprint: string | null;
+  certificateStatus: 'valid' | 'missing' | 'incomplete';
+  localAdminAvailable: boolean;
+  loginAutostartRegistered: boolean;
+  intent: HostLifecycleIntent;
+  autostartMode:
+    'system-managed-autostart' | 'session-only' | 'stopped-autostart-suspended' | 'stopped';
+  httpsEndpoints: readonly string[];
+  f74ResponsesProxy: {
+    enabled: boolean;
+    port: number | null;
+  };
+  readiness: {
+    codexDesktop: { ready: boolean; detail: string };
+    easyWork: { detected: boolean; detail: string };
+    antigravity: { configured: boolean; sidecarReady: boolean; detail: string };
+  };
+  bonjourPhase: string | null;
+  warnings: readonly string[];
+  checkedAt: string;
+}
+
+export interface InboundBindingViewDto extends HostLocalAdminBindingSummary {
+  alias?: string;
+}
+
+export interface InboundBindingsSnapshotDto {
+  supported: boolean;
+  stale: boolean;
+  legacyNotice?: string;
+  checkedAt: string | null;
+  bindings: readonly InboundBindingViewDto[];
+  error?: string;
+}
+
+export interface DiagnosticEntryDto {
+  id: string;
+  timestamp: string;
+  scope: string;
+  stage: string;
+  level: 'info' | 'warn' | 'error';
+  message: string;
+  targetHostId?: string;
+  operationId?: string;
+}
+
+export interface DownloadAssetCardDto {
+  id: string;
+  platform: 'darwin' | 'win32';
+  arch: 'arm64' | 'x64';
+  label: string;
+  kind: 'dmg' | 'setup-exe' | 'host-connect-zip';
+  filename: string;
+  url: string;
+  sizeBytes: number;
+  sha256: string;
+  verified: boolean;
+  currentPlatformMatch: boolean;
+}
+
+export type DesktopUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'canceling'
+  | 'verifying'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export type DesktopUpdateDeliveryMode = 'in_app' | 'manual_only' | 'unsupported_platform';
+
+export interface DesktopUpdateProgressDto {
+  percent: number;
+  transferredBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number;
+}
+
+export interface DesktopUpdateAvailableDto {
+  version: string;
+  tag: string;
+  channel: 'stable' | 'beta';
+  sequence: number;
+  publishedAt: string;
+  expiresAt: string;
+  releaseNotes: string;
+  deliveryMode: DesktopUpdateDeliveryMode;
+  assetFilename?: string;
+  assetKind?: 'dmg' | 'darwin-zip' | 'setup-exe' | 'host-connect-zip';
+  assetSizeBytes?: number;
+  assetSha256?: string;
+  releasePageUrl: string;
+  manualFallbackUrl?: string;
+  signedByIdentity?: string;
+}
+
+export interface DesktopUpdateTransactionNoticeDto {
+  outcome: 'succeeded' | 'failed' | 'outcome-unknown';
+  fromVersion: string;
+  targetVersion: string;
+  observedAt: string;
+  message: string;
+}
+
+export interface DesktopUpdateStateDto {
+  status: DesktopUpdateStatus;
+  currentVersion: string;
+  channel: 'stable' | 'beta';
+  feedConfigured: boolean;
+  checkedAt?: string;
+  lastVerifiedAt?: string;
+  available?: DesktopUpdateAvailableDto;
+  progress?: DesktopUpdateProgressDto;
+  installReady: boolean;
+  stagedFileVerified: boolean;
+  /** Independently computed SHA-256 of the actual bytes staged on disk by this app. */
+  stagedFileSha256?: string;
+  installBlockedReason?: string;
+  errorCode?: string;
+  errorKind?: 'transient' | 'trust' | 'integrity' | 'environment' | 'install';
+  errorMessage?: string;
+  releasePageUrl?: string;
+  manualFallbackUrl?: string;
+  reconciledNotice?: DesktopUpdateTransactionNoticeDto;
+}
+
+export interface DownloadsSnapshotDto {
+  appVersion: string;
+  channel: 'stable' | 'beta';
+  manifestVerified: boolean;
+  manifestTag: string;
+  manifestSequence: number;
+  manifestKeyId: string;
+  publishedAt: string;
+  expiresAt: string;
+  lastVerifiedAt?: string;
+  releasePageUrl?: string;
+  releaseNotes: string;
+  assets: readonly DownloadAssetCardDto[];
+  hostBundleStatus: {
+    installed: boolean;
+    currentVersion: string;
+    rollbackAvailable: boolean;
+    rollbackNote: string;
+  };
+  verificationError?: string;
+}
+
+export interface PairHostInput {
+  peerId: string;
+  endpoint: string;
+  expectedFingerprint: string;
+  hostKey?: string;
+  mode: 'host-key' | 'automatic';
+  alias?: string;
+}
+
+export interface InstallPlanDto {
+  action: 'takeover' | 'fresh-install';
+  platform: string;
+  arch: string;
+  summary: string;
+  steps: readonly string[];
+  preservesExistingIdentity: boolean;
+  warnings: readonly string[];
+}
+
+export interface HostDesktopApi {
+  inspectInstallation: () => Promise<LocalInstallationDto>;
+  planInstall: () => Promise<InstallPlanDto>;
+  applyInstall: (options: {
+    hostName?: string;
+    loginAutostartPreference: boolean;
+  }) => Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }>;
+  setListening: (
+    enabled: boolean,
+  ) => Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }>;
+  setLoginAutostart: (
+    enabled: boolean,
+  ) => Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }>;
+  getOperation: (operationId: string) => Promise<HostLifecycleOperationReceipt | null>;
+  discoverHosts: (options?: { durationMs?: number }) => Promise<DiscoverySessionDto>;
+  stopDiscovery: () => Promise<DiscoverySessionDto>;
+  probeManualHost: (httpsUrl: string) => Promise<PeerComputerDto>;
+  getPeersSnapshot: () => Promise<{
+    discovery: DiscoverySessionDto;
+    peers: readonly PeerComputerDto[];
+  }>;
+  pairHost: (input: PairHostInput) => Promise<PeerComputerDto>;
+  recoverPendingClaim: (input: { peerId: string; hostKey: string }) => Promise<PeerComputerDto>;
+  verifyPeer: (peerId: string) => Promise<PeerComputerDto>;
+  closePeerConnection: (peerId: string) => Promise<PeerComputerDto>;
+  forgetPeer: (peerId: string) => Promise<{ removed: boolean }>;
+  setPeerAlias: (peerId: string, alias: string) => Promise<PeerComputerDto>;
+  listInboundBindings: () => Promise<InboundBindingsSnapshotDto>;
+  revokeInboundBinding: (input: {
+    publicKeySha256: string;
+    clientOperationId: string;
+  }) => Promise<{ receipt: HostLocalAdminRevokeReceipt; snapshot: InboundBindingsSnapshotDto }>;
+  getInboundRevokeReceipt: (
+    clientOperationId: string,
+  ) => Promise<HostLocalAdminRevokeReceipt | HostLocalAdminUnknownReceipt>;
+  setInboundBindingAlias: (
+    publicKeySha256: string,
+    alias: string,
+  ) => Promise<InboundBindingsSnapshotDto>;
+  getDiagnostics: () => Promise<readonly DiagnosticEntryDto[]>;
+  exportDiagnostics: () => Promise<{
+    exported: boolean;
+    count: number;
+    redacted: true;
+    filename: string;
+  }>;
+  getDownloadsSnapshot: () => Promise<DownloadsSnapshotDto>;
+  openTrustedReleaseUrl: (url: string) => Promise<{ opened: boolean }>;
+  getUpdateState: () => Promise<DesktopUpdateStateDto>;
+  checkForUpdates: () => Promise<DesktopUpdateStateDto>;
+  downloadUpdate: () => Promise<DesktopUpdateStateDto>;
+  cancelUpdateDownload: () => Promise<DesktopUpdateStateDto>;
+  installDownloadedUpdate: () => Promise<{ accepted: boolean; state: DesktopUpdateStateDto }>;
+  confirmRendererReady: () => Promise<{ confirmed: boolean }>;
+  onUpdateStateChanged: (listener: (state: DesktopUpdateStateDto) => void) => () => void;
+  onOpenDownloadsFocus: (listener: () => void) => () => void;
+  openEasyWorkEntry: () => Promise<{ opened: boolean; message: string }>;
+  getAntigravityGuide: () => Promise<{
+    configured: boolean;
+    sidecarReady: boolean;
+    steps: readonly string[];
+  }>;
+  onStateChanged: (listener: () => void) => () => void;
+}

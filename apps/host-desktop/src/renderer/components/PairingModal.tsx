@@ -1,0 +1,160 @@
+import { useState } from 'react';
+import type { PairHostInput, PeerComputerDto } from '../../shared/ipc-contract.js';
+import { formatUserVisibleError } from '../../shared/redaction.js';
+import { FingerprintGroups } from './HostDetailDrawer.js';
+
+interface Props {
+  peer: PeerComputerDto;
+  onClose: () => void;
+  onSubmit: (input: PairHostInput) => Promise<void>;
+}
+
+export function PairingModal({ peer, onClose, onSubmit }: Props) {
+  const defaultEndpoint =
+    peer.routes.find((r) => r.active)?.endpoint ?? peer.routes[0]?.endpoint ?? '';
+  const [endpoint, setEndpoint] = useState(defaultEndpoint);
+  const [hostKey, setHostKey] = useState('');
+  const [alias, setAlias] = useState(peer.alias ?? '');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const isLegacyAuto = peer.connectionMode === 'automatic';
+  const isRevoked = peer.authorizationStatus === 'revoked';
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await onSubmit({
+        peerId: peer.id,
+        endpoint,
+        expectedFingerprint: peer.fingerprint,
+        mode: isLegacyAuto ? 'automatic' : 'host-key',
+        ...(isLegacyAuto ? {} : { hostKey }),
+        ...(alias.trim() ? { alias: alias.trim() } : {}),
+      });
+      setHostKey('');
+      onClose();
+    } catch (err) {
+      setError(formatUserVisibleError(err, '配对失败'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-card"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="modal-scroll">
+          <h2 className="modal-title">
+            {isRevoked
+              ? '重新授权配对'
+              : peer.pendingClaim
+                ? '恢复待核对配对'
+                : '核验并配对目标 Host'}
+          </h2>
+          <p className="modal-desc">
+            {isRevoked
+              ? '原设备公钥已在目标机撤销。请确认已获目标所有者重新授权，本次将使用新公钥建立独立设备绑定。'
+              : '提交前将在固定 TLS 路线上无凭据重读目标描述，核对完整机器身份与证书指纹。'}
+          </p>
+
+          {error && (
+            <div className="banner banner-danger" style={{ marginBottom: 12 }}>
+              <div>{error}</div>
+            </div>
+          )}
+
+          <form onSubmit={(e) => void handleSubmit(e)}>
+            <div className="form-field">
+              <label className="form-label">目标电脑与完整 Host ID</label>
+              <div className="card" style={{ padding: '8px 10px', marginBottom: 0 }}>
+                <div className="cell-primary">{peer.name}</div>
+                <div className="mono cell-sub">{peer.target.hostId}</div>
+              </div>
+            </div>
+
+            <div className="form-field">
+              <label className="form-label">核验 TLS 证书指纹（SHA-256）</label>
+              <div className="card" style={{ padding: '8px 10px', marginBottom: 0 }}>
+                <FingerprintGroups fingerprint={peer.fingerprint} />
+              </div>
+            </div>
+
+            <div className="form-field">
+              <label className="form-label" htmlFor="pair-endpoint">
+                连接地址（HTTPS）
+              </label>
+              <input
+                id="pair-endpoint"
+                className="input"
+                style={{ width: '100%' }}
+                value={endpoint}
+                onChange={(e) => setEndpoint(e.target.value)}
+                required
+              />
+            </div>
+
+            {!isLegacyAuto && (
+              <div className="form-field">
+                <label className="form-label" htmlFor="pair-host-key">
+                  目标 Host 管理密钥
+                </label>
+                <input
+                  id="pair-host-key"
+                  type="password"
+                  className="input"
+                  style={{ width: '100%' }}
+                  placeholder="由目标机所有者在核验指纹后输入"
+                  value={hostKey}
+                  onChange={(e) => setHostKey(e.target.value)}
+                  autoComplete="off"
+                  required
+                />
+                <div className="form-hint">
+                  高权限管理密钥仅在本次 v1 X25519
+                  配对期间短暂持有，完成后立即清空内存，仅持久化本机独立设备凭据。
+                </div>
+              </div>
+            )}
+
+            <div className="form-field">
+              <label className="form-label" htmlFor="pair-alias">
+                本机显示别名（可选）
+              </label>
+              <input
+                id="pair-alias"
+                className="input"
+                style={{ width: '100%' }}
+                placeholder="例如：办公室 Mac Mini"
+                value={alias}
+                onChange={(e) => setAlias(e.target.value)}
+              />
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                data-testid="modal-close-btn"
+                onClick={onClose}
+                disabled={submitting}
+              >
+                取消
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={submitting}>
+                {submitting ? '正在核验并配对...' : '确认配对'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}

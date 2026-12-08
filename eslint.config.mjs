@@ -3,7 +3,17 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
 export default [
-  { ignores: ['**/dist/**', '**/node_modules/**', '.turbo/**', '.build/**', '.local/**'] },
+  {
+    ignores: [
+      '**/dist/**',
+      '**/dist-preload/**',
+      '**/out/**',
+      '**/node_modules/**',
+      '.turbo/**',
+      '.build/**',
+      '.local/**',
+    ],
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
@@ -17,6 +27,16 @@ export default [
   {
     files: ['**/*.{ts,mjs}'],
     languageOptions: { globals: globals.node },
+    rules: {
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { varsIgnorePattern: '^_', argsIgnorePattern: '^_' },
+      ],
+    },
+  },
+  {
+    files: ['apps/host-desktop/src/renderer/**/*.{ts,tsx}'],
+    languageOptions: { globals: { ...globals.browser, ...globals.es2023 } },
     rules: {
       '@typescript-eslint/no-unused-vars': [
         'error',

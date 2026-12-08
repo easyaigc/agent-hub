@@ -1,0 +1,63 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import { IPC_CHANNELS, type HostDesktopApi } from '../shared/ipc-contract.js';
+
+const api: HostDesktopApi = {
+  inspectInstallation: () => ipcRenderer.invoke(IPC_CHANNELS.inspectInstallation),
+  planInstall: () => ipcRenderer.invoke(IPC_CHANNELS.planInstall),
+  applyInstall: (options) => ipcRenderer.invoke(IPC_CHANNELS.applyInstall, options),
+  setListening: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.setListening, enabled),
+  setLoginAutostart: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.setLoginAutostart, enabled),
+  getOperation: (operationId) => ipcRenderer.invoke(IPC_CHANNELS.getOperation, operationId),
+  discoverHosts: (options) => ipcRenderer.invoke(IPC_CHANNELS.discoverHosts, options),
+  stopDiscovery: () => ipcRenderer.invoke(IPC_CHANNELS.stopDiscovery),
+  probeManualHost: (httpsUrl) => ipcRenderer.invoke(IPC_CHANNELS.probeManualHost, httpsUrl),
+  getPeersSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.getPeersSnapshot),
+  pairHost: (input) => ipcRenderer.invoke(IPC_CHANNELS.pairHost, input),
+  recoverPendingClaim: (input) => ipcRenderer.invoke(IPC_CHANNELS.recoverPendingClaim, input),
+  verifyPeer: (peerId) => ipcRenderer.invoke(IPC_CHANNELS.verifyPeer, peerId),
+  closePeerConnection: (peerId) => ipcRenderer.invoke(IPC_CHANNELS.closePeerConnection, peerId),
+  forgetPeer: (peerId) => ipcRenderer.invoke(IPC_CHANNELS.forgetPeer, peerId),
+  setPeerAlias: (peerId, alias) => ipcRenderer.invoke(IPC_CHANNELS.setPeerAlias, peerId, alias),
+  listInboundBindings: () => ipcRenderer.invoke(IPC_CHANNELS.listInboundBindings),
+  revokeInboundBinding: (input) => ipcRenderer.invoke(IPC_CHANNELS.revokeInboundBinding, input),
+  getInboundRevokeReceipt: (clientOperationId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getInboundRevokeReceipt, clientOperationId),
+  setInboundBindingAlias: (publicKeySha256, alias) =>
+    ipcRenderer.invoke(IPC_CHANNELS.setInboundBindingAlias, publicKeySha256, alias),
+  getDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.getDiagnostics),
+  exportDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.exportDiagnostics),
+  getDownloadsSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.getDownloadsSnapshot),
+  openTrustedReleaseUrl: (url) => ipcRenderer.invoke(IPC_CHANNELS.openTrustedReleaseUrl, url),
+  getUpdateState: () => ipcRenderer.invoke(IPC_CHANNELS.getUpdateState),
+  checkForUpdates: () => ipcRenderer.invoke(IPC_CHANNELS.checkForUpdates),
+  downloadUpdate: () => ipcRenderer.invoke(IPC_CHANNELS.downloadUpdate),
+  cancelUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.cancelUpdateDownload),
+  installDownloadedUpdate: () => ipcRenderer.invoke(IPC_CHANNELS.installDownloadedUpdate),
+  confirmRendererReady: () => ipcRenderer.invoke(IPC_CHANNELS.confirmRendererReady),
+  onUpdateStateChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
+      listener(state);
+    ipcRenderer.on(IPC_CHANNELS.onUpdateStateChanged, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.onUpdateStateChanged, handler);
+    };
+  },
+  onOpenDownloadsFocus: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on(IPC_CHANNELS.onOpenDownloadsFocus, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.onOpenDownloadsFocus, handler);
+    };
+  },
+  openEasyWorkEntry: () => ipcRenderer.invoke(IPC_CHANNELS.openEasyWorkEntry),
+  getAntigravityGuide: () => ipcRenderer.invoke(IPC_CHANNELS.getAntigravityGuide),
+  onStateChanged: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on(IPC_CHANNELS.onStateChanged, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.onStateChanged, handler);
+    };
+  },
+};
+
+contextBridge.exposeInMainWorld('hostDesktop', api);

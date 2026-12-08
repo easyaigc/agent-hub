@@ -1,6 +1,10 @@
 import { createServer } from 'node:http';
 import { PROTOCOL_VERSION, type HealthResponse, type ServiceName } from '@codex-manage/protocol';
 
+export * from './host-lifecycle.js';
+export * from './host-local-admin-client.js';
+export * from './release-manifest.js';
+
 interface ServiceOptions {
   service: ServiceName;
   portVariable: string;

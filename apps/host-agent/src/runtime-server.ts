@@ -42,6 +42,7 @@ import {
   privateConnectionHostKeyAuthorized,
   privateConnectionManagementRoute,
 } from './private-connection-routes.js';
+import { startHostLocalAdminServer, type HostLocalAdminServerHandle } from './local-admin-ipc.js';
 import { FileTransfers } from './file-transfers.js';
 import { AttachmentReads, attachmentReadScope } from './attachment-reads.js';
 import { ATTACHMENT_READ_CAPABILITY, ATTACHMENT_READ_MODE } from '@codex-manage/protocol';
@@ -454,19 +455,48 @@ export async function startRuntimeServer() {
   let direct: Awaited<ReturnType<typeof startDirectDiscovery>> | undefined;
   const vpnDirectory = new VPNPeerDirectory();
   const privateConnections = new PrivateConnections(directory);
+  const activeDeviceChannels = new Map<string, Set<() => void>>();
+  const trackDeviceChannel = (publicKeySha256: string, teardown: () => void): (() => void) => {
+    let entries = activeDeviceChannels.get(publicKeySha256);
+    if (!entries) {
+      entries = new Set();
+      activeDeviceChannels.set(publicKeySha256, entries);
+    }
+    entries.add(teardown);
+    return () => {
+      entries?.delete(teardown);
+      if (entries && entries.size === 0) activeDeviceChannels.delete(publicKeySha256);
+    };
+  };
+  const unsubscribePrivateRevocations = privateConnections.onRevoked((publicKeySha256) => {
+    const entries = activeDeviceChannels.get(publicKeySha256);
+    if (!entries) return;
+    activeDeviceChannels.delete(publicKeySha256);
+    for (const teardown of entries) {
+      try {
+        teardown();
+      } catch {
+        /* Best-effort channel termination on revocation. */
+      }
+    }
+  });
   const previewAuthorize = (request: IncomingMessage): string => {
     const value = request.headers.authorization ?? '';
     const supplied = Buffer.from(value.replace(/^Bearer /, ''));
     const expected = Buffer.from(token);
-    if (
-      request.headers.origin ||
-      !value.startsWith('Bearer ') ||
-      !(
-        (supplied.length === expected.length && timingSafeEqual(supplied, expected)) ||
-        privateConnections.accepts(supplied, session.readingTarget())
-      )
-    )
+    const hostKeyMatch = supplied.length === expected.length && timingSafeEqual(supplied, expected);
+    const deviceKeySha = hostKeyMatch
+      ? null
+      : privateConnections.identify(supplied, session.readingTarget());
+    if (request.headers.origin || !value.startsWith('Bearer ') || (!hostKeyMatch && !deviceKeySha))
       throw new RuntimeError(401, '客户端密钥无效或已撤销');
+    if (deviceKeySha && request.socket) {
+      const sock = request.socket;
+      const untrack = trackDeviceChannel(deviceKeySha, () => {
+        if (!sock.destroyed) sock.destroy();
+      });
+      sock.once('close', untrack);
+    }
     return value;
   };
   const devPreviews = new DevPreviews({
@@ -559,14 +589,22 @@ export async function startRuntimeServer() {
       const supplied = Buffer.from((request.headers.authorization ?? '').replace(/^Bearer /, ''));
       const expected = Buffer.from(token);
       const hostAccessKeyAuthenticated = privateConnectionHostKeyAuthorized(supplied, expected);
+      const authenticatedDeviceSha = hostAccessKeyAuthenticated
+        ? null
+        : privateConnections.identify(supplied, session.readingTarget());
       if (
         !request.headers.authorization?.startsWith('Bearer ') ||
-        !(
-          hostAccessKeyAuthenticated ||
-          privateConnections.accepts(supplied, session.readingTarget())
-        )
+        !(hostAccessKeyAuthenticated || authenticatedDeviceSha !== null)
       )
         throw new RuntimeError(401, '客户端密钥无效或已撤销');
+      if (authenticatedDeviceSha) {
+        const untrack = trackDeviceChannel(authenticatedDeviceSha, () => {
+          if (!response.destroyed) response.destroy();
+          if (request.socket && !request.socket.destroyed) request.socket.destroy();
+        });
+        response.once('close', untrack);
+        response.once('finish', untrack);
+      }
       try {
         requestURL = new URL(request.url ?? '/', 'http://localhost');
       } catch {
@@ -1907,12 +1945,23 @@ export async function startRuntimeServer() {
   server.requestTimeout = 120_000;
   devPreviews.attach(server);
   server.headersTimeout = 10_000;
+  let localAdmin: HostLocalAdminServerHandle | undefined;
   try {
     await new Promise<void>((done, reject) => {
       server.once('error', reject);
       server.listen(Number(process.env.HOST_AGENT_PORT ?? 8788), bind, done);
     });
+    if (process.env.HOST_AGENT_LOCAL_ADMIN !== '0') {
+      localAdmin = await startHostLocalAdminServer({
+        directory,
+        connections: privateConnections,
+        target: () => session.readingTarget(),
+        endpoint: process.env.HOST_AGENT_LOCAL_ADMIN_ENDPOINT,
+      });
+    }
   } catch (error) {
+    localAdmin?.close();
+    unsubscribePrivateRevocations();
     clearInterval(notificationTimer);
     projectGit.close();
     devPreviews.close();
@@ -1997,6 +2046,8 @@ export async function startRuntimeServer() {
     clearInterval(voiceExpiryTimer);
     for (const dispose of [
       closeCpuProfile,
+      () => localAdmin?.close(),
+      unsubscribePrivateRevocations,
       () => {
         void attachmentReads.close().catch(() => {});
       },
@@ -2034,6 +2085,9 @@ export async function startRuntimeServer() {
     close,
     diagnostics,
     attachmentReads,
+    get adminEndpoint() {
+      return localAdmin?.endpoint;
+    },
     get direct() {
       return direct;
     },

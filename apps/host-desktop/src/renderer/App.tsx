@@ -1,0 +1,575 @@
+import { useCallback, useEffect, useState } from 'react';
+import type {
+  DesktopUpdateStateDto,
+  DiagnosticEntryDto,
+  DiscoverySessionDto,
+  DownloadsSnapshotDto,
+  InboundBindingsSnapshotDto,
+  InstallPlanDto,
+  LocalInstallationDto,
+  PairHostInput,
+  PeerComputerDto,
+} from '../shared/ipc-contract.js';
+import { formatUserVisibleError } from '../shared/redaction.js';
+import { AuthorizationPage } from './components/AuthorizationPage.js';
+import { DiscoveryPage } from './components/DiscoveryPage.js';
+import { DownloadsPage } from './components/DownloadsPage.js';
+import { HostDetailDrawer } from './components/HostDetailDrawer.js';
+import { LocalServicePage } from './components/LocalServicePage.js';
+import { OverviewPage } from './components/OverviewPage.js';
+import { PairingModal } from './components/PairingModal.js';
+
+type NavTab = 'overview' | 'service' | 'discovery' | 'authorization' | 'downloads';
+
+const INITIAL_DISCOVERY: DiscoverySessionDto = {
+  scanning: false,
+  generation: 0,
+  permissionStatus: 'unknown',
+  candidates: [],
+};
+
+const INITIAL_INBOUND: InboundBindingsSnapshotDto = {
+  supported: true,
+  stale: false,
+  checkedAt: null,
+  bindings: [],
+};
+
+export function App() {
+  const [tab, setTab] = useState<NavTab>('overview');
+  const [installation, setInstallation] = useState<LocalInstallationDto | null>(null);
+  const [discovery, setDiscovery] = useState<DiscoverySessionDto>(INITIAL_DISCOVERY);
+  const [peers, setPeers] = useState<readonly PeerComputerDto[]>([]);
+  const [inbound, setInbound] = useState<InboundBindingsSnapshotDto>(INITIAL_INBOUND);
+  const [diagnostics, setDiagnostics] = useState<readonly DiagnosticEntryDto[]>([]);
+  const [downloads, setDownloads] = useState<DownloadsSnapshotDto | null>(null);
+  const [updateState, setUpdateState] = useState<DesktopUpdateStateDto | null>(null);
+  const [focusUpdateRequest, setFocusUpdateRequest] = useState(0);
+  const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
+  const [pairingPeer, setPairingPeer] = useState<PeerComputerDto | null>(null);
+  const [installPlan, setInstallPlan] = useState<InstallPlanDto | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    text: string;
+    tone: 'success' | 'danger' | 'neutral';
+  } | null>(null);
+
+  const showToast = useCallback(
+    (text: string, tone: 'success' | 'danger' | 'neutral' = 'success') => {
+      setToast({ text, tone });
+      setTimeout(() => {
+        setToast((prev) => (prev?.text === text ? null : prev));
+      }, 3500);
+    },
+    [],
+  );
+
+  const refreshAll = useCallback(async () => {
+    const [inst, peersSnap, inboundSnap, diagSnap, dlSnap, updSnap] = await Promise.all([
+      window.hostDesktop.inspectInstallation(),
+      window.hostDesktop.getPeersSnapshot(),
+      window.hostDesktop.listInboundBindings(),
+      window.hostDesktop.getDiagnostics(),
+      window.hostDesktop.getDownloadsSnapshot(),
+      window.hostDesktop.getUpdateState(),
+    ]);
+    setInstallation(inst);
+    setDiscovery(peersSnap.discovery);
+    setPeers(peersSnap.peers);
+    setInbound(inboundSnap);
+    setDiagnostics(diagSnap);
+    setDownloads(dlSnap);
+    setUpdateState(updSnap);
+  }, []);
+
+  useEffect(() => {
+    void refreshAll().then(() => {
+      void window.hostDesktop.confirmRendererReady();
+    });
+    const unsubscribeState = window.hostDesktop.onStateChanged(() => {
+      void refreshAll();
+    });
+    const unsubscribeUpdate = window.hostDesktop.onUpdateStateChanged((nextState) => {
+      setUpdateState(nextState);
+    });
+    const unsubscribeFocusDownloads = window.hostDesktop.onOpenDownloadsFocus(() => {
+      setTab('downloads');
+      setFocusUpdateRequest((n) => n + 1);
+    });
+    return () => {
+      unsubscribeState();
+      unsubscribeUpdate();
+      unsubscribeFocusDownloads();
+    };
+  }, [refreshAll]);
+
+  const handleToggleListening = async (enabled: boolean) => {
+    setBusyAction('listening');
+    try {
+      const res = await window.hostDesktop.setListening(enabled);
+      setInstallation(res.installation);
+      showToast(enabled ? '本机 Host 已开始监听' : '本机 Host 已停止监听（已保留配置与授权）');
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '操作失败'), 'danger');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleToggleAutostart = async (enabled: boolean) => {
+    setBusyAction('autostart');
+    try {
+      const res = await window.hostDesktop.setLoginAutostart(enabled);
+      setInstallation(res.installation);
+      showToast(enabled ? '已开启登录自动启动偏好' : '已切换为仅当前会话模式（关闭登录自启）');
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '切换登录自启失败'), 'danger');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStartScan = async () => {
+    const snap = await window.hostDesktop.discoverHosts({ durationMs: 6000 });
+    setDiscovery(snap);
+    await refreshAll();
+  };
+
+  const handleStopScan = async () => {
+    const snap = await window.hostDesktop.stopDiscovery();
+    setDiscovery(snap);
+    await refreshAll();
+  };
+
+  const handleProbeManual = async (url: string) => {
+    const peer = await window.hostDesktop.probeManualHost(url);
+    await refreshAll();
+    setSelectedPeerId(peer.id);
+    showToast(`已核验 ${peer.name} 的真实 TLS 证书与机器身份`);
+  };
+
+  const handlePairSubmit = async (input: PairHostInput) => {
+    await window.hostDesktop.pairHost(input);
+    await refreshAll();
+    showToast('配对成功，已保存独立设备凭据并完成连接核验');
+  };
+
+  const handleVerifyPeer = async (peerId: string) => {
+    await window.hostDesktop.verifyPeer(peerId);
+    await refreshAll();
+  };
+
+  const handleDisconnectPeer = async (peerId: string) => {
+    await window.hostDesktop.closePeerConnection(peerId);
+    await refreshAll();
+    showToast('已断开连接（保留本机配置与设备凭据）');
+  };
+
+  const handleForgetPeer = async (peerId: string) => {
+    await window.hostDesktop.forgetPeer(peerId);
+    if (selectedPeerId === peerId) setSelectedPeerId(null);
+    await refreshAll();
+    showToast('已移除本机连接记录与设备密钥');
+  };
+
+  const handleRevokeInbound = async (publicKeySha256: string) => {
+    const opId = crypto.randomUUID();
+    const res = await window.hostDesktop.revokeInboundBinding({
+      publicKeySha256,
+      clientOperationId: opId,
+    });
+    setInbound(res.snapshot);
+  };
+
+  const handleSetInboundAlias = async (publicKeySha256: string, alias: string) => {
+    const snap = await window.hostDesktop.setInboundBindingAlias(publicKeySha256, alias);
+    setInbound(snap);
+  };
+
+  const handleOpenInstall = async () => {
+    const plan = await window.hostDesktop.planInstall();
+    setInstallPlan(plan);
+  };
+
+  const handleApplyInstall = async (loginAutostartPreference: boolean) => {
+    const res = await window.hostDesktop.applyInstall({ loginAutostartPreference });
+    setInstallation(res.installation);
+    setInstallPlan(null);
+    showToast('已保存本机安装与接管配置');
+  };
+
+  const handleOpenEasyWork = async () => {
+    const res = await window.hostDesktop.openEasyWorkEntry();
+    showToast(res.message);
+  };
+
+  const handleExportDiagnostics = async () => {
+    const res = await window.hostDesktop.exportDiagnostics();
+    showToast(`已导出脱敏诊断文件 ${res.filename}（共 ${res.count} 条）`);
+  };
+
+  const handleOpenReleaseUrl = async (url: string) => {
+    try {
+      await window.hostDesktop.openTrustedReleaseUrl(url);
+      showToast('已在系统浏览器打开受信链接', 'neutral');
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '打开链接被拒绝'), 'danger');
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    setToast(null);
+    try {
+      const next = await window.hostDesktop.checkForUpdates();
+      setUpdateState(next);
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '检查更新失败'), 'danger');
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    setToast(null);
+    try {
+      const next = await window.hostDesktop.downloadUpdate();
+      setUpdateState(next);
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '下载更新失败'), 'danger');
+    }
+  };
+
+  const handleCancelUpdate = async () => {
+    setToast(null);
+    try {
+      const next = await window.hostDesktop.cancelUpdateDownload();
+      setUpdateState(next);
+      if (next.status === 'available') {
+        showToast('已取消下载并确认清理临时文件', 'neutral');
+      }
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '取消下载失败'), 'danger');
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setToast(null);
+    try {
+      const res = await window.hostDesktop.installDownloadedUpdate();
+      setUpdateState(res.state);
+      if (!res.accepted) {
+        setTab('downloads');
+      }
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '启动安装更新失败'), 'danger');
+    }
+  };
+
+  const selectedPeer = peers.find((p) => p.id === selectedPeerId) ?? null;
+  const savedPeers = peers.filter((p) => p.discoveryStatus === 'saved');
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar" aria-label="主导航">
+        <div className="sidebar-drag-region" />
+        <div className="sidebar-brand">
+          <div className="sidebar-brand-title">Agent Hub Host</div>
+          <div className="sidebar-brand-sub">桌面管理器</div>
+        </div>
+
+        <nav className="sidebar-nav">
+          <button
+            type="button"
+            data-nav="overview"
+            className={`nav-item ${tab === 'overview' ? 'active' : ''}`}
+            onClick={() => setTab('overview')}
+          >
+            <span>总览</span>
+            {peers.length > 0 && <span className="nav-badge">{peers.length}</span>}
+          </button>
+          <button
+            type="button"
+            data-nav="service"
+            className={`nav-item ${tab === 'service' ? 'active' : ''}`}
+            onClick={() => setTab('service')}
+          >
+            <span>本机服务</span>
+          </button>
+          <button
+            type="button"
+            data-nav="discovery"
+            className={`nav-item ${tab === 'discovery' ? 'active' : ''}`}
+            onClick={() => setTab('discovery')}
+          >
+            <span>局域网发现</span>
+            {discovery.candidates.length > 0 && (
+              <span className="nav-badge">{discovery.candidates.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            data-nav="authorization"
+            className={`nav-item ${tab === 'authorization' ? 'active' : ''}`}
+            onClick={() => setTab('authorization')}
+          >
+            <span>授权管理</span>
+            {inbound.bindings.filter((b) => !b.revoked).length > 0 && (
+              <span className="nav-badge">{inbound.bindings.filter((b) => !b.revoked).length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            data-nav="downloads"
+            className={`nav-item ${tab === 'downloads' ? 'active' : ''}`}
+            onClick={() => setTab('downloads')}
+          >
+            <span>下载与更新</span>
+            {updateState?.status === 'downloaded' && updateState.installReady && (
+              <span className="nav-badge nav-badge-success">就绪</span>
+            )}
+            {(updateState?.status === 'available' ||
+              (updateState?.status === 'downloaded' && !updateState.installReady)) && (
+              <span className="nav-badge nav-badge-accent">新</span>
+            )}
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <div className="sidebar-status-row">
+            <span
+              className={`dot ${
+                installation?.running
+                  ? 'dot-success'
+                  : installation?.state === 'needs_attention'
+                    ? 'dot-danger'
+                    : 'dot-neutral'
+              }`}
+            />
+            <span>
+              {installation?.running ? '监听中' : installation?.installed ? '已停止' : '未安装'}
+            </span>
+          </div>
+          <div className="sidebar-status-meta">
+            {installation?.hostName ?? '本机 Host'}
+            {installation?.installed ? ` · :${installation.httpPort}` : ''}
+            <br />
+            关闭窗口保持后台运行
+          </div>
+        </div>
+      </aside>
+
+      <main className="main-area">
+        <div className="topbar">
+          <div className="topbar-actions">
+            {toast && (
+              <span
+                className={`pill ${
+                  toast.tone === 'danger'
+                    ? 'pill-danger'
+                    : toast.tone === 'neutral'
+                      ? 'pill-neutral'
+                      : 'pill-success'
+                }`}
+              >
+                {toast.text}
+              </span>
+            )}
+            {tab !== 'downloads' &&
+              updateState?.status === 'available' &&
+              updateState.available && (
+                <button
+                  type="button"
+                  data-action="topbar-update-available"
+                  className="topbar-update-btn"
+                  onClick={() => setTab('downloads')}
+                >
+                  <span className="dot" style={{ background: 'var(--accent)' }} />
+                  <span>发现新版本 v{updateState.available.version}</span>
+                </button>
+              )}
+            {tab !== 'downloads' &&
+              (updateState?.status === 'downloading' || updateState?.status === 'canceling') && (
+                <button
+                  type="button"
+                  data-action="topbar-update-downloading"
+                  className="topbar-update-btn topbar-update-btn-neutral"
+                  onClick={() => setTab('downloads')}
+                >
+                  <span>
+                    {updateState.status === 'canceling'
+                      ? '正在取消下载…'
+                      : `下载更新 ${Math.round(updateState.progress?.percent ?? 0)}%`}
+                  </span>
+                </button>
+              )}
+            {tab !== 'downloads' && updateState?.status === 'verifying' && (
+              <button
+                type="button"
+                data-action="topbar-update-verifying"
+                className="topbar-update-btn topbar-update-btn-neutral"
+                onClick={() => setTab('downloads')}
+              >
+                <span>正在校验更新…</span>
+              </button>
+            )}
+            {tab !== 'downloads' &&
+              updateState?.status === 'downloaded' &&
+              updateState.available && (
+                <button
+                  type="button"
+                  data-action="topbar-update-ready"
+                  className={`topbar-update-btn ${
+                    updateState.installReady ? 'topbar-update-btn-ready' : ''
+                  }`}
+                  onClick={() => {
+                    setTab('downloads');
+                    setFocusUpdateRequest((n) => n + 1);
+                  }}
+                >
+                  <span
+                    className={`dot ${updateState.installReady ? 'dot-success' : 'dot-warn'}`}
+                  />
+                  <span>
+                    {updateState.installReady
+                      ? `新版本 v${updateState.available.version} 就绪，前往安装`
+                      : `新版本 v${updateState.available.version} 需手动安装`}
+                  </span>
+                </button>
+              )}
+            <button type="button" className="btn btn-sm" onClick={() => void refreshAll()}>
+              刷新状态
+            </button>
+          </div>
+        </div>
+
+        <div className="content-scroll">
+          {tab === 'overview' && (
+            <OverviewPage
+              installation={installation}
+              discovery={discovery}
+              peers={peers}
+              busyAction={busyAction}
+              onToggleListening={(enabled) => void handleToggleListening(enabled)}
+              onStartScan={() => void handleStartScan()}
+              onStopScan={() => void handleStopScan()}
+              onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
+              onPairPeer={(peer) => setPairingPeer(peer)}
+              onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
+              onOpenInstall={() => void handleOpenInstall()}
+            />
+          )}
+
+          {tab === 'service' && (
+            <LocalServicePage
+              installation={installation}
+              diagnostics={diagnostics}
+              busyAction={busyAction}
+              onToggleListening={(enabled) => void handleToggleListening(enabled)}
+              onToggleAutostart={(enabled) => void handleToggleAutostart(enabled)}
+              onOpenEasyWork={() => void handleOpenEasyWork()}
+              onExportDiagnostics={() => void handleExportDiagnostics()}
+            />
+          )}
+
+          {tab === 'discovery' && (
+            <DiscoveryPage
+              discovery={discovery}
+              onStartScan={() => void handleStartScan()}
+              onStopScan={() => void handleStopScan()}
+              onProbeManual={handleProbeManual}
+              onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
+              onPairPeer={(peer) => setPairingPeer(peer)}
+            />
+          )}
+
+          {tab === 'authorization' && (
+            <AuthorizationPage
+              inbound={inbound}
+              savedPeers={savedPeers}
+              onRefreshInbound={() => void refreshAll()}
+              onRevokeInbound={handleRevokeInbound}
+              onSetInboundAlias={handleSetInboundAlias}
+              onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
+              onDisconnectPeer={(peerId) => void handleDisconnectPeer(peerId)}
+              onForgetPeer={(peerId) => void handleForgetPeer(peerId)}
+              onPairPeer={(peer) => setPairingPeer(peer)}
+              onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
+            />
+          )}
+
+          {tab === 'downloads' && (
+            <DownloadsPage
+              downloads={downloads}
+              updateState={updateState}
+              focusUpdateRequest={focusUpdateRequest}
+              onOpenReleaseUrl={(url) => void handleOpenReleaseUrl(url)}
+              onCheckUpdates={() => void handleCheckUpdates()}
+              onDownloadUpdate={() => void handleDownloadUpdate()}
+              onCancelUpdate={() => void handleCancelUpdate()}
+              onInstallUpdate={() => void handleInstallUpdate()}
+            />
+          )}
+        </div>
+      </main>
+
+      {selectedPeer && (
+        <HostDetailDrawer
+          peer={selectedPeer}
+          onClose={() => setSelectedPeerId(null)}
+          onPair={(peer) => {
+            setSelectedPeerId(null);
+            setPairingPeer(peer);
+          }}
+          onVerify={(peerId) => void handleVerifyPeer(peerId)}
+          onDisconnect={(peerId) => void handleDisconnectPeer(peerId)}
+          onForget={(peerId) => void handleForgetPeer(peerId)}
+        />
+      )}
+
+      {pairingPeer && (
+        <PairingModal
+          peer={pairingPeer}
+          onClose={() => setPairingPeer(null)}
+          onSubmit={handlePairSubmit}
+        />
+      )}
+
+      {installPlan && (
+        <div className="modal-backdrop" onClick={() => setInstallPlan(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} role="dialog">
+            <div className="modal-scroll">
+              <h2 className="modal-title">
+                {installPlan.action === 'takeover' ? '接管已有本机 Host' : '首次安装本机 Host'}
+              </h2>
+              <p className="modal-desc">{installPlan.summary}</p>
+              <ul style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: 12 }}>
+                {installPlan.steps.map((s) => (
+                  <li key={s} style={{ marginBottom: 4 }}>
+                    {s}
+                  </li>
+                ))}
+              </ul>
+              <div className="modal-footer">
+                <button type="button" className="btn" onClick={() => setInstallPlan(null)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleApplyInstall(false)}
+                >
+                  仅当前会话启用
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void handleApplyInstall(true)}
+                >
+                  启用并登录自启
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

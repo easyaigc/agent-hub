@@ -125,3 +125,8 @@ apps/ios/FilePreviewKit/.swiftpm/
 
 # Sanitized fork receipt/project membership regression summary.
 !/docs/acceptance/fork-project-drift-20261104.md
+
+# Sanitized Host Desktop Manager acceptance summary & build artifacts.
+!/docs/acceptance/host-desktop-manager.md
+apps/host-desktop/dist-preload/
+apps/host-desktop/out/

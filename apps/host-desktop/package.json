@@ -1,0 +1,44 @@
+{
+  "name": "@codex-manage/host-desktop",
+  "productName": "Agent Hub Host Manager",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent Hub Host Desktop Manager for macOS and Windows",
+  "author": "Hefei Bocui Artificial Intelligence Technology Co., Ltd.",
+  "main": "./dist/main/index.js",
+  "scripts": {
+    "build:main": "tsc -p tsconfig.json",
+    "build:preload": "node scripts/build-preload.mjs",
+    "build:renderer": "vite build",
+    "build": "pnpm run build:main && pnpm run build:preload && pnpm run build:renderer",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "dev": "vite",
+    "start": "pnpm build && electron .",
+    "package": "pnpm build && node scripts/package-desktop.mjs",
+    "make": "pnpm build && node scripts/package-desktop.mjs --make"
+  },
+  "dependencies": {
+    "@codex-manage/protocol": "workspace:*",
+    "@codex-manage/service-runtime": "workspace:*",
+    "bonjour-service": "1.4.4",
+    "qrcode": "1.5.4",
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  },
+  "devDependencies": {
+    "@codex-manage/tsconfig": "workspace:*",
+    "@electron-forge/cli": "catalog:",
+    "@electron-forge/maker-dmg": "catalog:",
+    "@electron-forge/maker-squirrel": "catalog:",
+    "@electron-forge/maker-zip": "catalog:",
+    "@types/node": "catalog:",
+    "@types/qrcode": "1.5.6",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vitejs/plugin-react": "catalog:",
+    "electron": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:"
+  }
+}

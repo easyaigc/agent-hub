@@ -1,0 +1,221 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, lstatSync } from 'node:fs';
+import { createConnection } from 'node:net';
+import { dirname } from 'node:path';
+import {
+  HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES,
+  HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+  type HostLocalAdminBindingSummary,
+  type HostLocalAdminHealthResult,
+  type HostLocalAdminMachineTarget,
+  type HostLocalAdminRequest,
+  type HostLocalAdminResponse,
+  type HostLocalAdminRevokeReceipt,
+  type HostLocalAdminUnknownReceipt,
+} from '@codex-manage/protocol';
+
+export class LegacyHostAdminUnavailableError extends Error {
+  readonly code = 'LEGACY_HOST_ADMIN_UNAVAILABLE' as const;
+  constructor(message = '此 Host 版本不提供本机授权列表') {
+    super(message);
+    this.name = 'LegacyHostAdminUnavailableError';
+  }
+}
+
+function assertClientPosixEndpoint(endpoint: string): void {
+  if (process.platform === 'win32') return;
+  if (!existsSync(endpoint)) {
+    throw new LegacyHostAdminUnavailableError();
+  }
+  const dirStat = lstatSync(dirname(endpoint));
+  const sockStat = lstatSync(endpoint);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+  if (
+    !dirStat.isDirectory() ||
+    dirStat.isSymbolicLink() ||
+    (uid >= 0 && dirStat.uid !== uid) ||
+    (dirStat.mode & 0o077) !== 0
+  ) {
+    throw new Error('本机管理 IPC 目录归属或权限不符合安全要求');
+  }
+  if (
+    !sockStat.isSocket() ||
+    sockStat.isSymbolicLink() ||
+    (uid >= 0 && sockStat.uid !== uid) ||
+    (sockStat.mode & 0o077) !== 0
+  ) {
+    throw new Error('本机管理 IPC 端点类型或权限不符合安全要求');
+  }
+}
+
+export async function sendHostLocalAdminRequest(
+  endpoint: string,
+  request: HostLocalAdminRequest,
+  timeoutMs = 5_000,
+): Promise<HostLocalAdminResponse> {
+  assertClientPosixEndpoint(endpoint);
+  const payload = JSON.stringify(request) + '\n';
+  if (Buffer.byteLength(payload, 'utf8') > HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES) {
+    throw new Error('本机管理请求超出大小限制');
+  }
+
+  return await new Promise<HostLocalAdminResponse>((resolveResponse, rejectResponse) => {
+    let settled = false;
+    const socket = createConnection(endpoint);
+    let buffer = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      rejectResponse(
+        Object.assign(new Error('本机管理 IPC 响应超时'), { code: 'LOCAL_ADMIN_TIMEOUT' }),
+      );
+    }, timeoutMs);
+
+    const finish = (err?: Error, res?: HostLocalAdminResponse) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) rejectResponse(err);
+      else resolveResponse(res!);
+    };
+
+    socket.on('connect', () => socket.write(payload));
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (buffer.length > HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES) {
+        finish(new Error('本机管理响应超出大小限制'));
+        return;
+      }
+      const nl = buffer.indexOf(0x0a);
+      if (nl === -1) return;
+      try {
+        const parsed = JSON.parse(
+          buffer.subarray(0, nl).toString('utf8'),
+        ) as HostLocalAdminResponse;
+        finish(undefined, parsed);
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error('本机管理响应 JSON 无效'));
+      }
+    });
+    socket.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT' || err.code === 'ECONNREFUSED') {
+        finish(new LegacyHostAdminUnavailableError());
+        return;
+      }
+      finish(err);
+    });
+    socket.on('end', () => {
+      if (!settled) finish(new Error('本机管理连接在返回响应前已关闭'));
+    });
+  });
+}
+
+export class HostLocalAdminClient {
+  constructor(
+    private readonly endpoint: string,
+    private readonly timeoutMs = 5_000,
+  ) {}
+
+  async health(): Promise<HostLocalAdminHealthResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'health',
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminHealthResult;
+  }
+
+  async listBindings(target: HostLocalAdminMachineTarget): Promise<{
+    target: HostLocalAdminMachineTarget;
+    bindings: readonly HostLocalAdminBindingSummary[];
+    checkedAt: string;
+  }> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listBindings',
+        target,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as {
+      target: HostLocalAdminMachineTarget;
+      bindings: readonly HostLocalAdminBindingSummary[];
+      checkedAt: string;
+    };
+  }
+
+  async getBinding(
+    target: HostLocalAdminMachineTarget,
+    publicKeySha256: string,
+  ): Promise<HostLocalAdminBindingSummary> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getBinding',
+        target,
+        publicKeySha256,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminBindingSummary;
+  }
+
+  async revokeBinding(
+    target: HostLocalAdminMachineTarget,
+    publicKeySha256: string,
+    clientOperationId: string,
+  ): Promise<HostLocalAdminRevokeReceipt> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'revokeBinding',
+        target,
+        publicKeySha256,
+        clientOperationId,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminRevokeReceipt;
+  }
+
+  async getRevokeReceipt(
+    target: HostLocalAdminMachineTarget,
+    clientOperationId: string,
+  ): Promise<HostLocalAdminRevokeReceipt | HostLocalAdminUnknownReceipt> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getRevokeReceipt',
+        target,
+        clientOperationId,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminRevokeReceipt | HostLocalAdminUnknownReceipt;
+  }
+}

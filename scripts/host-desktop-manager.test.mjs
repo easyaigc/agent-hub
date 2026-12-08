@@ -1,0 +1,764 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  randomUUID,
+  sign,
+  X509Certificate,
+} from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpsServer } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { PrivateConnections } from '../apps/host-agent/dist/private-connections.js';
+import { startHostLocalAdminServer } from '../apps/host-agent/dist/local-admin-ipc.js';
+import {
+  acquireLifecycleLock,
+  applyMacOsHostLifecycle,
+  canonicalReleaseManifestBytes,
+  executeHostUpgradeWithSafeRollback,
+  HostLocalAdminClient,
+  inspectHostInstallation,
+  LegacyHostAdminUnavailableError,
+  readHostLifecycleIntent,
+  readLifecycleOperation,
+  resolveHostAutostartPlan,
+  stageHostUpgradeTransaction,
+  verifySignedReleaseManifest,
+} from '../packages/service-runtime/dist/index.js';
+import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
+import {
+  isAllowedPrivateHostAddress,
+  probeHttpsHostDescriptor,
+} from '../apps/host-desktop/dist/main/discovery.js';
+import { PeerConnectionManager } from '../apps/host-desktop/dist/main/peer-client.js';
+import {
+  redactDiagnosticText,
+  sanitizeDiagnosticRecord,
+} from '../apps/host-desktop/dist/shared/redaction.js';
+
+function makeTempPrivateDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  chmodSync(dir, 0o700);
+  return dir;
+}
+
+function makeSelfSignedCert(dir, cn = 'Agent Hub Test Host') {
+  const keyPath = join(dir, 'key.pem');
+  const certPath = join(dir, 'cert.pem');
+  execFileSync('/usr/bin/openssl', [
+    'req',
+    '-x509',
+    '-newkey',
+    'rsa:2048',
+    '-nodes',
+    '-keyout',
+    keyPath,
+    '-out',
+    certPath,
+    '-days',
+    '10',
+    '-subj',
+    `/CN=${cn}`,
+  ]);
+  const cert = readFileSync(certPath);
+  const key = readFileSync(keyPath);
+  const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase();
+  return { cert, key, fingerprint, certPath, keyPath };
+}
+
+function makeTestSecretProtector() {
+  return {
+    isAvailable: () => true,
+    encrypt: (plain) => Buffer.from(`enc:${plain}`, 'utf8').toString('base64'),
+    decrypt: (cipher) => {
+      const text = Buffer.from(cipher, 'base64').toString('utf8');
+      assert.ok(text.startsWith('enc:'));
+      return text.slice(4);
+    },
+  };
+}
+
+function makeDeviceKeypair() {
+  const pair = generateKeyPairSync('x25519');
+  const pub = pair.publicKey
+    .export({ format: 'der', type: 'spki' })
+    .subarray(-32)
+    .toString('base64url');
+  const sha = createHash('sha256').update(Buffer.from(pub, 'base64url')).digest('hex');
+  return { pub, sha };
+}
+
+test('Local Admin IPC lists sanitized bindings, revokes single device, evicts only revoked channel, and detects legacy Host', async () => {
+  const dir = makeTempPrivateDir('host-admin-ipc-');
+  try {
+    const target = {
+      agentId: 'codex',
+      hostId: 'host-ipc-test-1',
+      workspaceId: 'ws-default',
+      runtimeId: 'desktop-runtime',
+    };
+    const connections = new PrivateConnections(dir);
+    const devA = makeDeviceKeypair();
+    const devB = makeDeviceKeypair();
+    connections.claim({ version: 1, target, publicKey: devA.pub }, target);
+    connections.claim({ version: 1, target, publicKey: devB.pub }, target);
+
+    const evicted = [];
+    connections.onRevoked((sha) => evicted.push(sha));
+
+    const server = await startHostLocalAdminServer({
+      directory: dir,
+      connections,
+      target: () => target,
+    });
+
+    try {
+      const client = new HostLocalAdminClient(server.endpoint);
+      const health = await client.health();
+      assert.equal(health.protocolVersion, 1);
+      assert.equal(health.hostId, target.hostId);
+      assert.equal(health.pid, process.pid);
+
+      const listBefore = await client.listBindings(target);
+      assert.equal(listBefore.bindings.length, 2);
+      // Verify zero credential leakage
+      for (const b of listBefore.bindings) {
+        assert.equal('token' in b, false);
+        assert.equal('publicKey' in b, false);
+        assert.equal(b.revoked, false);
+      }
+
+      const opId = randomUUID();
+      const receipt = await client.revokeBinding(target, devA.sha, opId);
+      assert.equal(receipt.state, 'confirmed');
+      assert.equal(receipt.binding.publicKeySha256, devA.sha);
+      assert.equal(receipt.binding.revoked, true);
+      assert.deepEqual(evicted, [devA.sha]);
+
+      // Query receipt by original operation ID
+      const queried = await client.getRevokeReceipt(target, opId);
+      assert.equal(queried.state, 'confirmed');
+      assert.equal(queried.clientOperationId, opId);
+
+      // Reusing same opId with different target device must fail 409
+      await assert.rejects(() => client.revokeBinding(target, devB.sha, opId), /输入已改变/);
+
+      // Device B remains active while Device A is revoked
+      const statusB = await client.getBinding(target, devB.sha);
+      assert.equal(statusB.revoked, false);
+      const statusA = await client.getBinding(target, devA.sha);
+      assert.equal(statusA.revoked, true);
+
+      // Insecure socket permissions (0644) must be rejected by client
+      chmodSync(server.endpoint, 0o644);
+      await assert.rejects(() => client.health(), /权限不符合安全要求/);
+      chmodSync(server.endpoint, 0o600);
+    } finally {
+      server.close();
+    }
+
+    // Missing socket reports legacy Host unavailability explicitly
+    const legacyClient = new HostLocalAdminClient(join(dir, 'nonexistent.sock'));
+    await assert.rejects(
+      () => legacyClient.health(),
+      (err) =>
+        err instanceof LegacyHostAdminUnavailableError &&
+        err.message.includes('此 Host 版本不提供本机授权列表'),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Host lifecycle 4-state matrix (listening x autostart), exclusive write lock, and operation receipt', () => {
+  const dir = makeTempPrivateDir('host-lifecycle-4state-');
+  const loginDir = makeTempPrivateDir('host-login-agents-');
+  try {
+    // Plan table checks for all 4 combinations
+    assert.equal(resolveHostAutostartPlan(true, true).mode, 'system-managed-autostart');
+    assert.equal(resolveHostAutostartPlan(true, false).mode, 'session-only');
+    assert.equal(resolveHostAutostartPlan(false, true).mode, 'stopped-autostart-suspended');
+    assert.equal(resolveHostAutostartPlan(false, false).mode, 'stopped');
+
+    const label = 'com.codexmanage.host.test-4state';
+    const privatePlist = join(dir, 'host-agent.plist');
+    const loginPlist = join(loginDir, `${label}.plist`);
+    const samplePlist =
+      '<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>test</string></dict></plist>';
+    writeFileSync(privatePlist, samplePlist, { mode: 0o600 });
+
+    let loaded = false;
+    const calls = [];
+    const fakeLaunchctl = {
+      run: (args) => {
+        calls.push([...args]);
+        if (args[0] === 'print') {
+          if (!loaded) throw new Error('Could not find service');
+          return 'state = running\npid = 42424\n';
+        }
+        if (args[0] === 'bootstrap') loaded = true;
+        if (args[0] === 'bootout') loaded = false;
+        return '';
+      },
+      plutilJson: () => ({
+        ProgramArguments: ['/usr/local/bin/node', '/app/runtime-entry.js'],
+        EnvironmentVariables: { HOST_AGENT_NAME: 'Test Mac', HOST_AGENT_PORT: '8794' },
+      }),
+    };
+
+    // State 1: listening=true, autostart=true -> login plist written & bootstrapped
+    const r1 = applyMacOsHostLifecycle({
+      stateDir: dir,
+      serviceLabel: label,
+      loginAgentsDir: loginDir,
+      desiredListening: true,
+      loginAutostartPreference: true,
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(r1.receipt.state, 'confirmed');
+    assert.equal(existsSync(loginPlist), true);
+    assert.equal(loaded, true);
+
+    // State 2: listening=true, autostart=false (session-only) -> login plist removed, job stays/loads from private plist
+    loaded = false;
+    const r2 = applyMacOsHostLifecycle({
+      stateDir: dir,
+      serviceLabel: label,
+      loginAgentsDir: loginDir,
+      desiredListening: true,
+      loginAutostartPreference: false,
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(r2.plan.mode, 'session-only');
+    assert.equal(existsSync(loginPlist), false);
+    assert.equal(loaded, true);
+    assert.ok(calls.some((c) => c[0] === 'bootstrap' && c[2] === privatePlist));
+
+    // State 3: listening=false, autostart=true -> stopped, login plist removed, autostart preference PRESERVED
+    const r3 = applyMacOsHostLifecycle({
+      stateDir: dir,
+      serviceLabel: label,
+      loginAgentsDir: loginDir,
+      desiredListening: false,
+      loginAutostartPreference: true,
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(r3.plan.mode, 'stopped-autostart-suspended');
+    assert.equal(existsSync(loginPlist), false);
+    assert.equal(loaded, false);
+    const persistedIntent = readHostLifecycleIntent(dir);
+    assert.equal(persistedIntent?.desiredListening, false);
+    assert.equal(persistedIntent?.loginAutostartPreference, true);
+
+    // Operation receipt is durably queryable by original ID
+    const storedReceipt = readLifecycleOperation(dir, r3.receipt.operationId);
+    assert.equal(storedReceipt?.state, 'confirmed');
+
+    // Exclusive lock prevents concurrent writers while active
+    const lock = acquireLifecycleLock(dir, 'op-lock-1', 'desktop-manager');
+    try {
+      assert.throws(
+        () => acquireLifecycleLock(dir, 'op-lock-2', 'cli'),
+        (err) => err.code === 'LIFECYCLE_LOCK_BUSY',
+      );
+    } finally {
+      lock.release();
+    }
+
+    // Incomplete TLS certificate detection sets state to needs_attention
+    const ddDir = join(dir, 'direct-discovery');
+    execFileSync('/bin/mkdir', ['-p', ddDir]);
+    writeFileSync(join(ddDir, 'cert.pem'), 'partial-only', { mode: 0o600 });
+    const inspected = inspectHostInstallation({
+      stateDir: dir,
+      serviceLabel: label,
+      loginAgentsDir: loginDir,
+      platform: 'darwin',
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(inspected.certificateStatus, 'incomplete');
+    assert.equal(inspected.state, 'needs_attention');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(loginDir, { recursive: true, force: true });
+  }
+});
+
+test('Upgrade rollback restores ONLY program/config pointers and preserves concurrent revocation & receipt', () => {
+  const dir = makeTempPrivateDir('host-upgrade-rollback-');
+  try {
+    const target = {
+      agentId: 'codex',
+      hostId: 'host-rollback-1',
+      workspaceId: 'ws-default',
+      runtimeId: 'desktop-runtime',
+    };
+    const plistPath = join(dir, 'host-agent.plist');
+    writeFileSync(plistPath, '<plist>OLD-PROGRAM-V1</plist>', { mode: 0o600 });
+
+    // Authoritative PrivateConnections with 2 paired devices
+    const connections = new PrivateConnections(dir);
+    const devA = makeDeviceKeypair();
+    const devB = makeDeviceKeypair();
+    connections.claim({ version: 1, target, publicKey: devA.pub }, target);
+    connections.claim({ version: 1, target, publicKey: devB.pub }, target);
+
+    // Refuses to include authoritative security state in rollback transaction
+    assert.throws(
+      () =>
+        stageHostUpgradeTransaction({
+          stateDir: dir,
+          fromProgramPath: '/opt/v1',
+          toProgramPath: '/opt/v2',
+          managedRelativeFiles: ['host-agent.plist', 'private-connections-v1.json'],
+        }),
+      /Refusing to include authoritative state file/,
+    );
+
+    // Stage upgrade ONLY on managed config pointer
+    const tx = stageHostUpgradeTransaction({
+      stateDir: dir,
+      fromProgramPath: '/opt/v1',
+      toProgramPath: '/opt/v2',
+      managedRelativeFiles: ['host-agent.plist'],
+    });
+
+    // AFTER staging upgrade, revoke Device A and persist receipt!
+    const revokeOpId = randomUUID();
+    const revokeReceipt = connections.revoke(
+      { target, publicKeySha256: devA.sha, clientOperationId: revokeOpId },
+      target,
+    );
+    assert.equal(revokeReceipt.state, 'confirmed');
+
+    // Execute upgrade switch and inject verification failure -> triggers safe rollback!
+    const outcome = executeHostUpgradeWithSafeRollback({
+      stateDir: dir,
+      transaction: tx,
+      applyManagedWrites: () => {
+        writeFileSync(plistPath, '<plist>NEW-PROGRAM-V2</plist>', { mode: 0o600 });
+      },
+      verifySwitchedHost: () => {
+        throw new Error('Injected switch healthcheck failure');
+      },
+    });
+
+    assert.equal(outcome.status, 'rolled_back');
+    assert.equal(readFileSync(plistPath, 'utf8'), '<plist>OLD-PROGRAM-V1</plist>');
+
+    // Reload PrivateConnections from disk after rollback:
+    // Device A MUST STILL be revoked, receipt MUST STILL be queryable, Device B MUST STILL be active!
+    const reloaded = new PrivateConnections(dir);
+    assert.equal(reloaded.status({ target, publicKeySha256: devA.sha }, target).revoked, true);
+    assert.equal(reloaded.status({ target, publicKeySha256: devB.sha }, target).revoked, false);
+    const receiptAfterRollback = reloaded.operation(
+      { target, clientOperationId: revokeOpId },
+      target,
+    );
+    assert.equal(receiptAfterRollback.state, 'confirmed');
+    assert.equal(receiptAfterRollback.clientOperationId, revokeOpId);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HTTPS discovery, v1 X25519 Host Key pairing, no-downgrade, cert-change detection, and lost-response recovery', async () => {
+  const hostDir = makeTempPrivateDir('host-peer-server-');
+  const certDir1 = makeTempPrivateDir('host-peer-cert1-');
+  const certDir2 = makeTempPrivateDir('host-peer-cert2-');
+  const storeDir = makeTempPrivateDir('host-desktop-store-');
+
+  try {
+    // Private address filter validation
+    assert.equal(isAllowedPrivateHostAddress('192.168.1.50', false), true);
+    assert.equal(isAllowedPrivateHostAddress('10.0.0.5', false), true);
+    assert.equal(isAllowedPrivateHostAddress('100.80.1.2', false), true);
+    assert.equal(isAllowedPrivateHostAddress('8.8.8.8', false), false);
+    assert.equal(isAllowedPrivateHostAddress('127.0.0.1', false), false);
+    assert.equal(isAllowedPrivateHostAddress('127.0.0.1', true), true);
+
+    const cert1 = makeSelfSignedCert(certDir1, 'Host-V1');
+    const hostKey = randomBytes(24).toString('base64url');
+    const target = {
+      agentId: 'codex',
+      hostId: 'remote-mac-001',
+      workspaceId: 'ws-main',
+      runtimeId: 'desktop-runtime',
+    };
+    const connections = new PrivateConnections(hostDir);
+    let dropNextClaimResponse = false;
+
+    const server = createHttpsServer({ cert: cert1.cert, key: cert1.key }, (req, res) => {
+      if (req.method === 'GET' && req.url === '/host') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            version: 1,
+            agentId: 'codex',
+            name: 'Peer Mac Studio',
+            target,
+            fingerprint: cert1.fingerprint,
+            endpoints: [`https://127.0.0.1:${server.address().port}`],
+            connectionMode: 'host-key',
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/connection/claim') {
+        if (req.headers.authorization !== `Bearer ${hostKey}`) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const reply = connections.claim(
+            JSON.parse(Buffer.concat(chunks).toString('utf8')),
+            target,
+          );
+          if (dropNextClaimResponse) {
+            dropNextClaimResponse = false;
+            // Host already persisted binding, but network drops response before client receives it!
+            req.socket.destroy();
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(reply));
+        });
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/v1/workspace') {
+        const supplied = Buffer.from((req.headers.authorization ?? '').replace(/^Bearer /, ''));
+        if (!connections.accepts(supplied, target)) {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({ capabilities: ['threads:manage', 'files:upload', 'local-admin:v1'] }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const endpoint = `https://127.0.0.1:${port}`;
+
+    try {
+      // Probe extracts real TLS fingerprint
+      const probed = await probeHttpsHostDescriptor(endpoint, { allowLoopback: true });
+      assert.equal(probed.tlsPeerFingerprint, cert1.fingerprint);
+      assert.equal(probed.connectionMode, 'host-key');
+
+      const store = new DesktopManagerStore(storeDir, makeTestSecretProtector());
+      const manager = new PeerConnectionManager(store, { allowLoopback: true });
+
+      // Must reject downgrade to automatic mode
+      await assert.rejects(
+        () =>
+          manager.pairHost({
+            peerId: 'unused',
+            endpoint,
+            expectedFingerprint: cert1.fingerprint,
+            mode: 'automatic',
+          }),
+        (err) => err.code === 'DOWNGRADE_FORBIDDEN',
+      );
+
+      // Must reject wrong Host Key
+      await assert.rejects(
+        () =>
+          manager.pairHost({
+            peerId: 'unused',
+            endpoint,
+            expectedFingerprint: cert1.fingerprint,
+            hostKey: 'wrong-key-value',
+            mode: 'host-key',
+          }),
+        (err) => err.code === 'HOST_KEY_REJECTED',
+      );
+
+      // Simulate lost response on first valid claim -> recovers with SAME public key!
+      dropNextClaimResponse = true;
+      await assert.rejects(() =>
+        manager.pairHost({
+          peerId: 'unused',
+          endpoint,
+          expectedFingerprint: cert1.fingerprint,
+          hostKey,
+          mode: 'host-key',
+        }),
+      );
+      const pendingPeer = store.listPeers()[0];
+      assert.ok(pendingPeer?.devicePublicKeySha256);
+      const originalPubSha = pendingPeer.devicePublicKeySha256;
+
+      // Recover pending claim with Host Key -> reuses exact same public key & succeeds!
+      const paired = await manager.recoverPendingClaim(pendingPeer.id, hostKey);
+      assert.equal(paired.devicePublicKeySha256, originalPubSha);
+      assert.equal(paired.connectionStatus, 'connected');
+      assert.equal(paired.authorizationStatus, 'authorized');
+      assert.ok(paired.capabilities.includes('threads:manage'));
+      // Host still has ONLY 1 binding (idempotent recovery, zero duplicate keys)
+      assert.equal(connections.list(target).length, 1);
+
+      // Disconnect preserves credentials; verifyPeer reconnects cleanly
+      const disconnected = manager.closePeerConnection(paired.id);
+      assert.equal(disconnected.connectionStatus, 'disconnected');
+      const reconnected = await manager.verifyPeer(paired.id);
+      assert.equal(reconnected.connectionStatus, 'connected');
+      assert.equal(reconnected.authorizationStatus, 'authorized');
+
+      // Rotate server TLS cert -> verifyPeer detects TLS_CERT_CHANGED & disables route!
+      const cert2 = makeSelfSignedCert(certDir2, 'Host-V2-Rotated');
+      server.setSecureContext({ cert: cert2.cert, key: cert2.key });
+      const afterCertChange = await manager.verifyPeer(paired.id);
+      assert.equal(afterCertChange.certificateChanged, true);
+      assert.equal(afterCertChange.reachabilityStatus, 'tls_mismatch');
+      assert.equal(afterCertChange.routes[0]?.active, false);
+    } finally {
+      server.close();
+    }
+  } finally {
+    rmSync(hostDir, { recursive: true, force: true });
+    rmSync(certDir1, { recursive: true, force: true });
+    rmSync(certDir2, { recursive: true, force: true });
+    rmSync(storeDir, { recursive: true, force: true });
+  }
+});
+
+test('Signed Release Manifest verification rejects tamper, expiry, wrong channel, replay downgrade, untrusted URL, and supports key rotation', () => {
+  const key1 = generateKeyPairSync('ed25519');
+  const key2 = generateKeyPairSync('ed25519');
+  const pub1Pem = key1.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const pub2Pem = key2.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+
+  const payload = {
+    version: 1,
+    tag: 'v0.1.0',
+    channel: 'stable',
+    sequence: 10,
+    minSecurityVersion: '0.1.0',
+    appVersion: '0.1.0',
+    publishedAt: '2026-12-07T00:00:00Z',
+    expiresAt: '2027-01-07T00:00:00Z',
+    frozenInputs: {
+      mainCommit: 'bdc0752b5438386e97c3ed95d525ee3798784167',
+      pnpmLockSha256: 'a'.repeat(64),
+      hostConnectZipSha256: 'b'.repeat(64),
+    },
+    compatibility: {
+      minHostProtocolVersion: '0.1',
+      supportedOs: ['darwin-arm64', 'win32-x64'],
+    },
+    releaseNotes: 'Initial verified release',
+    assets: [
+      {
+        id: 'macos-arm64-dmg',
+        platform: 'darwin',
+        arch: 'arm64',
+        kind: 'dmg',
+        filename: 'AgentHubHostManager-0.1.0-arm64.dmg',
+        url: 'https://github.com/easyaigc/agent-hub/releases/download/v0.1.0/AgentHubHostManager-0.1.0-arm64.dmg',
+        sizeBytes: 98_000_000,
+        sha256: 'c'.repeat(64),
+      },
+    ],
+  };
+
+  const makeSigned = (p, keyId, privKey) => ({
+    keyId,
+    algorithm: 'ed25519',
+    payload: p,
+    signatureBase64: sign(null, canonicalReleaseManifestBytes(p), privKey).toString('base64'),
+  });
+
+  const policy = {
+    trustAnchors: [
+      { keyId: 'key-2026-v1', publicKeyPem: pub1Pem, validUntil: '2027-03-01T00:00:00Z' },
+      { keyId: 'key-2026-v2', publicKeyPem: pub2Pem, validFrom: '2026-12-01T00:00:00Z' },
+    ],
+    expectedChannel: 'stable',
+    minAcceptedSequence: 5,
+    minSecurityVersion: '0.1.0',
+    nowMs: Date.parse('2026-12-07T12:00:00Z'),
+  };
+
+  // Valid key-1 & rotated key-2 both succeed during overlap window
+  const ok1 = verifySignedReleaseManifest(
+    makeSigned(payload, 'key-2026-v1', key1.privateKey),
+    policy,
+  );
+  assert.equal(ok1.sequence, 10);
+  const ok2 = verifySignedReleaseManifest(
+    makeSigned(payload, 'key-2026-v2', key2.privateKey),
+    policy,
+  );
+  assert.equal(ok2.tag, 'v0.1.0');
+
+  // Tampered payload rejected
+  const tampered = makeSigned(payload, 'key-2026-v1', key1.privateKey);
+  tampered.payload = { ...payload, releaseNotes: 'Tampered!' };
+  assert.throws(
+    () => verifySignedReleaseManifest(tampered, policy),
+    (e) => e.code === 'INVALID_SIGNATURE',
+  );
+
+  // Expired manifest rejected
+  assert.throws(
+    () =>
+      verifySignedReleaseManifest(makeSigned(payload, 'key-2026-v1', key1.privateKey), {
+        ...policy,
+        nowMs: Date.parse('2027-02-01T00:00:00Z'),
+      }),
+    (e) => e.code === 'EXPIRED',
+  );
+
+  // Replay downgrade rejected
+  assert.throws(
+    () =>
+      verifySignedReleaseManifest(
+        makeSigned({ ...payload, sequence: 4 }, 'key-2026-v1', key1.privateKey),
+        policy,
+      ),
+    (e) => e.code === 'REPLAY_DOWNGRADE',
+  );
+
+  // Wrong channel rejected
+  assert.throws(
+    () =>
+      verifySignedReleaseManifest(
+        makeSigned({ ...payload, channel: 'beta' }, 'key-2026-v1', key1.privateKey),
+        policy,
+      ),
+    (e) => e.code === 'WRONG_CHANNEL',
+  );
+
+  // Untrusted asset URL rejected
+  const evilPayload = {
+    ...payload,
+    assets: [{ ...payload.assets[0], url: 'https://evil.example.com/payload.dmg' }],
+  };
+  assert.throws(
+    () =>
+      verifySignedReleaseManifest(makeSigned(evilPayload, 'key-2026-v1', key1.privateKey), policy),
+    (e) => e.code === 'UNTRUSTED_ASSET_URL',
+  );
+
+  // All-zero placeholder SHA-256 must be rejected even if validly signed
+  const zeroDigestPayload = {
+    ...payload,
+    assets: [{ ...payload.assets[0], sha256: '0'.repeat(64) }],
+  };
+  assert.throws(
+    () =>
+      verifySignedReleaseManifest(
+        makeSigned(zeroDigestPayload, 'key-2026-v1', key1.privateKey),
+        policy,
+      ),
+    (e) => e.code === 'INVALID_ASSET_DIGEST',
+  );
+
+  // Non-Ed25519 key (e.g. Ed448) must be rejected when algorithm is ed25519
+  const ed448 = generateKeyPairSync('ed448');
+  const ed448PubPem = ed448.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const ed448Signed = makeSigned(payload, 'key-ed448', ed448.privateKey);
+  assert.throws(
+    () =>
+      verifySignedReleaseManifest(ed448Signed, {
+        ...policy,
+        trustAnchors: [{ keyId: 'key-ed448', publicKeyPem: ed448PubPem }],
+      }),
+    (e) => e.code === 'INVALID_SIGNATURE',
+  );
+});
+
+test('Diagnostic redaction strips Bearer tokens, private keys, QR payloads, Host Keys, and local POSIX/Windows paths (including spaces and parentheses)', () => {
+  const dirty =
+    'Authorization: Bearer superSecretToken1234567890 at /Users/alice/Project Folder (2026)/secret-app and /tmp/demo-project/file and /opt/demo/cfg and C:\\work\\demo project\\secret.key and C:/Test Folder/probe.txt qr=agenthub://pair?k=abc123 -----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----';
+  const cleaned = redactDiagnosticText(dirty);
+  assert.equal(cleaned.includes('superSecretToken'), false);
+  assert.equal(cleaned.includes('/Users/alice'), false);
+  assert.equal(cleaned.includes('Project Folder'), false);
+  assert.equal(cleaned.includes('2026'), false);
+  assert.equal(cleaned.includes('/tmp/demo-project'), false);
+  assert.equal(cleaned.includes('/opt/demo'), false);
+  assert.equal(cleaned.includes('C:\\work'), false);
+  assert.equal(cleaned.includes('C:/Test Folder'), false);
+  assert.equal(cleaned.includes('probe.txt'), false);
+  assert.equal(cleaned.includes('agenthub://pair'), false);
+  assert.equal(cleaned.includes('BEGIN PRIVATE KEY'), false);
+
+  const exportDir = makeTempPrivateDir('host-diag-export-');
+  try {
+    const store = new DesktopManagerStore(exportDir, makeTestSecretProtector());
+    const samples = [
+      'C:/Test Folder/probe.txt',
+      '/workspace/Project (Dev)/trace.txt',
+      '/Users/test/Project (Dev, QA)/trace.txt',
+      '/data (Team, QA)/secret.log',
+      '/团队/项目/secret.log',
+      '/workspace',
+      '/host',
+      '/host/private.log',
+      '/v1/private.log',
+    ];
+    for (const sample of samples) {
+      store.addDiagnostic({
+        scope: 'test',
+        stage: 'export',
+        level: 'info',
+        message: `opened ${sample}`,
+      });
+    }
+    const exported = store.exportRedactedDiagnostics();
+    assert.equal(exported.count, samples.length);
+    const written = JSON.parse(
+      readFileSync(join(exportDir, 'diagnostic-exports', exported.filename), 'utf8'),
+    );
+    assert.equal(written.redacted, true);
+    assert.equal(written.entries.length, samples.length);
+    for (const entry of written.entries) {
+      assert.equal(entry.message, 'opened [REDACTED]');
+    }
+    // Preserve prose slashes and HTTPS URLs cleanly — including mixed path + URL lines!
+    assert.equal(
+      redactDiagnosticText('Windows / LAPTOP-01 via https://192.168.1.5:8795/host'),
+      'Windows / LAPTOP-01 via https://192.168.1.5:8795/host',
+    );
+    assert.equal(
+      redactDiagnosticText('opened /workspace via https://example.test/v1/status'),
+      'opened [REDACTED] via https://example.test/v1/status',
+    );
+    assert.equal(
+      redactDiagnosticText('仅允许使用 HTTPS 地址探测 Host，请将地址改为以 https:// 开头'),
+      '仅允许使用 HTTPS 地址探测 Host，请将地址改为以 https:// 开头',
+    );
+    assert.equal(
+      redactDiagnosticText('opened C:/work/file.log via https://example.test/v1/status'),
+      'opened [REDACTED] via https://example.test/v1/status',
+    );
+  } finally {
+    rmSync(exportDir, { recursive: true, force: true });
+  }
+
+  const safeRecord = sanitizeDiagnosticRecord({
+    scope: 'pairing',
+    hostKey: 'top-secret-key-9999',
+    token: 'secret-token-1234',
+    status: 200,
+  });
+  assert.equal(safeRecord.hostKey, '[REDACTED]');
+  assert.equal(safeRecord.token, '[REDACTED]');
+  assert.equal(safeRecord.status, 200);
+});

@@ -64,6 +64,7 @@ export class PrivateConnections {
   private operations: CodexPrivateConnectionRevokeReceipt[] = [];
   private uncertain: CodexPrivateConnectionRevoke | undefined;
   private unavailable = false;
+  private readonly revokeListeners = new Set<(publicKeySha256: string) => void>();
   private static readonly maximumBytes = 1024 * 1024;
   private static readonly maximumOperations = 1024;
   constructor(directory: string) {
@@ -116,6 +117,28 @@ export class PrivateConnections {
     } catch {
       throw new RuntimeError(400, '无效私有设备绑定请求');
     }
+  }
+  onRevoked(listener: (publicKeySha256: string) => void): () => void {
+    this.revokeListeners.add(listener);
+    return () => {
+      this.revokeListeners.delete(listener);
+    };
+  }
+  private notifyRevoked(publicKeySha256: string): void {
+    for (const listener of this.revokeListeners) {
+      try {
+        listener(publicKeySha256);
+      } catch {
+        /* Eviction listeners must never corrupt committed revocation receipts. */
+      }
+    }
+  }
+  list(target: RuntimeTarget): CodexPrivateConnectionStatus[] {
+    this.certain();
+    const expectedKey = machineRuntimeTargetKey(target);
+    return this.bindings
+      .filter((binding) => machineRuntimeTargetKey(binding.target) === expectedKey)
+      .map((binding) => this.projection(binding));
   }
   status(input: unknown, target: RuntimeTarget): CodexPrivateConnectionStatus {
     const selector = this.parse(() => parseCodexPrivateConnectionSelector(input));
@@ -172,6 +195,7 @@ export class PrivateConnections {
     );
     if (prior) {
       if (prior.inputSha256 !== inputSha256) throw new RuntimeError(409, '原操作标识的输入已改变');
+      this.notifyRevoked(prior.binding.publicKeySha256);
       return structuredClone(prior);
     }
     const binding = this.selected(intent.publicKeySha256, intent.target);
@@ -187,6 +211,7 @@ export class PrivateConnections {
     if (this.operations.length >= PrivateConnections.maximumOperations)
       throw new RuntimeError(429, '撤销回执数量已满；保留原回执');
     this.save(next, [...this.operations, receipt], intent);
+    this.notifyRevoked(receipt.binding.publicKeySha256);
     return structuredClone(receipt);
   }
   private load(sync = false): void {
@@ -383,21 +408,26 @@ export class PrivateConnections {
       }
     }
   }
-  accepts(token: Buffer, target: RuntimeTarget): boolean {
+  identify(token: Buffer, target: RuntimeTarget): string | null {
     this.certain(); // 503 is transient; an uncertain save does not invalidate a normal device credential.
-    return this.bindings.some((binding) => {
+    for (const binding of this.bindings) {
       const expected = Buffer.from(binding.token);
-      return (
+      const sha = this.keySha(binding.publicKey);
+      if (
         !binding.revoked &&
-        this.bindings.filter(
-          (value) => this.keySha(value.publicKey) === this.keySha(binding.publicKey),
-        ).length === 1 &&
+        this.bindings.filter((value) => this.keySha(value.publicKey) === sha).length === 1 &&
         binding.hostKeyAuthorized === true &&
         token.length === expected.length &&
         timingSafeEqual(token, expected) &&
         machineRuntimeTargetKey(target) === machineRuntimeTargetKey(binding.target)
-      );
-    });
+      ) {
+        return sha;
+      }
+    }
+    return null;
+  }
+  accepts(token: Buffer, target: RuntimeTarget): boolean {
+    return this.identify(token, target) !== null;
   }
   claim(input: unknown, target: RuntimeTarget): CodexPrivateConnectionReply {
     this.certain();

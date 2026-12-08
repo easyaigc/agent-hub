@@ -1,6 +1,8 @@
 pnpm-lock.yaml
 node_modules
 dist
+dist-preload
+apps/host-desktop/out
 .turbo
 .build
 .local

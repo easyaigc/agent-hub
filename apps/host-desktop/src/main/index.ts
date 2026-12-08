@@ -1,0 +1,861 @@
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from 'electron';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import type { TrustAnchorKey } from '@codex-manage/service-runtime';
+import { IPC_CHANNELS, type PairHostInput } from '../shared/ipc-contract.js';
+import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
+import { HostDesktopServiceController } from './service-controller.js';
+import { handleWindowsSquirrelEvents } from './squirrel-events.js';
+import { DesktopManagerStore, type SecretProtector } from './store.js';
+
+// Handle Windows Squirrel lifecycle flags FIRST so install/update/uninstall never touch independent Host
+// and strictly exit with Update.exe's status code without executing normal app startup.
+const squirrelEvent = handleWindowsSquirrelEvents();
+if (squirrelEvent.handled) {
+  app.exit(squirrelEvent.exitCode);
+}
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+const allowTestOverrides = !app.isPackaged;
+const acceptanceCaptureDir = allowTestOverrides
+  ? process.env.HOST_DESKTOP_ACCEPTANCE_CAPTURE_DIR
+  : undefined;
+const acceptanceOpenedUrls: string[] = [];
+
+interface PrereleasePackagedE2eConfig {
+  hostStateDir: string;
+  storeDir: string;
+  localAdminEndpoint: string;
+  feedUrl: string;
+  allowedHostnames: string[];
+  trustAnchors: TrustAnchorKey[];
+  testCaCertPem: string;
+  modeFile: string;
+}
+
+/**
+ * Strictly pre-GA-only packaged E2E config sealed inside a temporary test `.app` copy's
+ * `Contents/Resources/prerelease-e2e-config.json`.
+ * Completely disabled once formal `PRODUCTION_TRUST_ANCHORS` are compiled in, and never reads env vars.
+ */
+function loadPrereleasePackagedE2eConfig(): PrereleasePackagedE2eConfig | null {
+  if (!app.isPackaged || PRODUCTION_TRUST_ANCHORS.length > 0) {
+    return null;
+  }
+  const cfgPath = join(process.resourcesPath, 'prerelease-e2e-config.json');
+  if (!existsSync(cfgPath)) {
+    return null;
+  }
+  try {
+    return JSON.parse(readFileSync(cfgPath, 'utf8')) as PrereleasePackagedE2eConfig;
+  } catch {
+    return null;
+  }
+}
+
+const prereleaseE2eConfig = loadPrereleasePackagedE2eConfig();
+
+async function runPrereleasePackagedE2e(
+  win: BrowserWindow,
+  controller: HostDesktopServiceController,
+  cfg: PrereleasePackagedE2eConfig,
+): Promise<void> {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const waitForSelector = async (selector: string, timeoutMs = 15_000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const ok = await win.webContents.executeJavaScript(
+        `Boolean(document.querySelector(${JSON.stringify(selector)}))`,
+      );
+      if (ok) return true;
+      await wait(120);
+    }
+    return false;
+  };
+  let mode: {
+    action: 'upgrade' | 'reconcile';
+    expectedOutcome?: string;
+    receiptPath: string;
+    screenshotPath?: string;
+    nextMode?: {
+      action: 'reconcile';
+      receiptPath: string;
+      screenshotPath?: string;
+    };
+  };
+  try {
+    mode = JSON.parse(readFileSync(cfg.modeFile, 'utf8')) as typeof mode;
+  } catch {
+    return;
+  }
+  await wait(800);
+  if (mode.action === 'upgrade') {
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-nav="downloads"]')?.click()`,
+    );
+    await waitForSelector('[data-action="check-updates"]');
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="check-updates"]')?.click()`,
+    );
+    const hasAvail = await waitForSelector('[data-action="download-update"]', 15_000);
+    if (!hasAvail) {
+      throw new Error('Packaged E2E: check-updates did not reach available state');
+    }
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="download-update"]')?.click()`,
+    );
+    const isReady = await waitForSelector('[data-action="install-update"]', 20_000);
+    if (!isReady) {
+      throw new Error('Packaged E2E: download-update did not reach downloaded/ready state');
+    }
+    writeFileSync(
+      mode.receiptPath,
+      JSON.stringify(
+        {
+          phase: 'install-requested',
+          appVersion: app.getVersion(),
+          isPackaged: app.isPackaged,
+          appBundlePath: resolve(process.execPath, '../../..'),
+          updateState: await controller.getUpdateState(),
+          requestedAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    if (mode.nextMode) {
+      writeFileSync(cfg.modeFile, JSON.stringify(mode.nextMode, null, 2) + '\n');
+    }
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="install-update"]')?.click()`,
+    );
+    return;
+  }
+
+  // mode.action === 'reconcile': wait for renderer-confirmed reconciledNotice in real packaged app!
+  const start = Date.now();
+  let updateSnapshot = await controller.getUpdateState();
+  while (Date.now() - start < 15_000) {
+    updateSnapshot = await controller.getUpdateState();
+    if (updateSnapshot.reconciledNotice) break;
+    await wait(150);
+  }
+  await win.webContents.executeJavaScript(
+    `document.querySelector('[data-nav="downloads"]')?.click()`,
+  );
+  await waitForSelector('[data-banner="reconciled-notice"]', 8_000);
+  await wait(300);
+  if (mode.screenshotPath) {
+    const img = await win.webContents.capturePage();
+    writeFileSync(mode.screenshotPath, img.toPNG());
+  }
+  const localInstall = await controller.inspectInstallation();
+  const inboundBindings = await controller.listInboundBindings();
+  const renderedNoticeText = await win.webContents.executeJavaScript(
+    `document.querySelector('[data-banner="reconciled-notice"]')?.textContent?.trim() ?? ''`,
+  );
+  const txFile = join(cfg.hostStateDir, 'desktop-updates', 'desktop-update-transaction-v1.json');
+  const txRecord = existsSync(txFile)
+    ? (JSON.parse(readFileSync(txFile, 'utf8')) as Record<string, unknown>)
+    : null;
+  writeFileSync(
+    mode.receiptPath,
+    JSON.stringify(
+      {
+        phase: 'reconciled',
+        appVersion: app.getVersion(),
+        isPackaged: app.isPackaged,
+        appBundlePath: resolve(process.execPath, '../../..'),
+        reconciledNotice: updateSnapshot.reconciledNotice ?? null,
+        renderedNoticeText,
+        persistedTransaction: txRecord,
+        localHost: {
+          installed: localInstall.installed,
+          localAdminAvailable: localInstall.localAdminAvailable,
+          hostId: localInstall.hostId,
+          httpPort: localInstall.httpPort,
+        },
+        inboundBindingsCount: inboundBindings.bindings.length,
+        recordedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+  isQuitting = true;
+  app.quit();
+}
+
+function createElectronSecretProtector(): SecretProtector {
+  return {
+    isAvailable: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (plainUtf8: string) => safeStorage.encryptString(plainUtf8).toString('base64'),
+    decrypt: (cipherBase64: string) =>
+      safeStorage.decryptString(Buffer.from(cipherBase64, 'base64')),
+  };
+}
+
+/** Crisp 16x16 monochrome template PNG for macOS menu bar / Windows tray (no external file dependency). */
+function createTrayIcon(): Electron.NativeImage {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
+    <rect x="2" y="2.5" width="14" height="10" rx="2.2" fill="none" stroke="black" stroke-width="1.6"/>
+    <circle cx="6.2" cy="7.5" r="1.4" fill="black"/>
+    <path d="M9.5 7.5h3.5M6 15.5h6" stroke="black" stroke-width="1.6" stroke-linecap="round"/>
+  </svg>`;
+  const img = nativeImage.createFromDataURL(
+    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`,
+  );
+  if (process.platform === 'darwin') img.setTemplateImage(true);
+  return img;
+}
+
+function createMainWindow(): BrowserWindow {
+  const preloadPath = resolve(import.meta.dirname, '../../dist-preload/preload/index.cjs');
+  const win = new BrowserWindow({
+    width: 1080,
+    height: 700,
+    minWidth: 880,
+    minHeight: 560,
+    title: 'Agent Hub Host Manager',
+    backgroundColor: '#f5f5f7',
+    ...(process.platform === 'darwin'
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: { x: 14, y: 14 },
+          vibrancy: 'sidebar' as const,
+        }
+      : {}),
+    webPreferences: {
+      preload: preloadPath,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
+    },
+  });
+
+  // Security hardening (§3): deny arbitrary navigation, window.open, and webview attachment.
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!targetUrl.startsWith('file://')) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+
+  // Closing window hides to tray rather than stopping the independent Host service (§2, §6.2).
+  win.on('close', (event) => {
+    if (!isQuitting && !acceptanceCaptureDir) {
+      event.preventDefault();
+      win.hide();
+    }
+  });
+
+  const rendererHtml = resolve(import.meta.dirname, '../renderer/index.html');
+  void win.loadFile(rendererHtml);
+  return win;
+}
+
+function registerSecureIpc(controller: HostDesktopServiceController): void {
+  const handle = <Args extends unknown[], Result>(
+    channel: string,
+    fn: (...args: Args) => Promise<Result>,
+  ) => {
+    ipcMain.handle(channel, async (event, ...args) => {
+      if (!mainWindow || event.sender !== mainWindow.webContents) {
+        throw new Error('Unauthorized IPC sender');
+      }
+      if (event.senderFrame !== mainWindow.webContents.mainFrame) {
+        throw new Error('Unauthorized IPC frame');
+      }
+      return await fn(...(args as Args));
+    });
+  };
+
+  handle(IPC_CHANNELS.inspectInstallation, () => controller.inspectInstallation());
+  handle(IPC_CHANNELS.planInstall, () => controller.planInstall());
+  handle(
+    IPC_CHANNELS.applyInstall,
+    (opts: { hostName?: string; loginAutostartPreference: boolean }) =>
+      controller.applyInstall(opts),
+  );
+  handle(IPC_CHANNELS.setListening, (enabled: boolean) =>
+    controller.setListening(Boolean(enabled)),
+  );
+  handle(IPC_CHANNELS.setLoginAutostart, (enabled: boolean) =>
+    controller.setLoginAutostart(Boolean(enabled)),
+  );
+  handle(IPC_CHANNELS.getOperation, (operationId: string) =>
+    controller.getOperation(String(operationId)),
+  );
+  handle(IPC_CHANNELS.discoverHosts, (opts?: { durationMs?: number }) =>
+    controller.discoverHosts(opts),
+  );
+  handle(IPC_CHANNELS.stopDiscovery, () => controller.stopDiscovery());
+  handle(IPC_CHANNELS.probeManualHost, (httpsUrl: string) =>
+    controller.probeManualHost(String(httpsUrl)),
+  );
+  handle(IPC_CHANNELS.getPeersSnapshot, () => controller.getPeersSnapshot());
+  handle(IPC_CHANNELS.pairHost, (input: PairHostInput) => controller.pairHost(input));
+  handle(IPC_CHANNELS.recoverPendingClaim, (input: { peerId: string; hostKey: string }) =>
+    controller.recoverPendingClaim(input),
+  );
+  handle(IPC_CHANNELS.verifyPeer, (peerId: string) => controller.verifyPeer(String(peerId)));
+  handle(IPC_CHANNELS.closePeerConnection, (peerId: string) =>
+    controller.closePeerConnection(String(peerId)),
+  );
+  handle(IPC_CHANNELS.forgetPeer, (peerId: string) => controller.forgetPeer(String(peerId)));
+  handle(IPC_CHANNELS.setPeerAlias, (peerId: string, alias: string) =>
+    controller.setPeerAlias(String(peerId), String(alias)),
+  );
+  handle(IPC_CHANNELS.listInboundBindings, () => controller.listInboundBindings());
+  handle(
+    IPC_CHANNELS.revokeInboundBinding,
+    (input: { publicKeySha256: string; clientOperationId: string }) =>
+      controller.revokeInboundBinding(input),
+  );
+  handle(IPC_CHANNELS.getInboundRevokeReceipt, (clientOperationId: string) =>
+    controller.getInboundRevokeReceipt(String(clientOperationId)),
+  );
+  handle(IPC_CHANNELS.setInboundBindingAlias, (publicKeySha256: string, alias: string) =>
+    controller.setInboundBindingAlias(String(publicKeySha256), String(alias)),
+  );
+  handle(IPC_CHANNELS.getDiagnostics, () => controller.getDiagnostics());
+  handle(IPC_CHANNELS.exportDiagnostics, () => controller.exportDiagnostics());
+  handle(IPC_CHANNELS.getDownloadsSnapshot, () => controller.getDownloadsSnapshot());
+  handle(IPC_CHANNELS.openTrustedReleaseUrl, (url: string) =>
+    controller.openTrustedReleaseUrl(String(url)),
+  );
+  let confirmedReadyOnce = false;
+  handle(IPC_CHANNELS.getUpdateState, () => controller.getUpdateState());
+  handle(IPC_CHANNELS.confirmRendererReady, async () => {
+    if (!confirmedReadyOnce) {
+      confirmedReadyOnce = true;
+      // Confirm update transaction readiness ONLY after renderer finishes its full initial refreshAll() bootstrap
+      controller.confirmAppReadyForReconciliation();
+    }
+    return { confirmed: true };
+  });
+  handle(IPC_CHANNELS.checkForUpdates, () => controller.checkForUpdates());
+  handle(IPC_CHANNELS.downloadUpdate, () => controller.downloadUpdate());
+  handle(IPC_CHANNELS.cancelUpdateDownload, () => controller.cancelUpdateDownload());
+  handle(IPC_CHANNELS.installDownloadedUpdate, () => controller.installDownloadedUpdate());
+  handle(IPC_CHANNELS.openEasyWorkEntry, () => controller.openEasyWorkEntry());
+  handle(IPC_CHANNELS.getAntigravityGuide, () => controller.getAntigravityGuide());
+}
+
+async function updateTrayMenu(controller: HostDesktopServiceController): Promise<void> {
+  if (!tray) return;
+  const [inst, updateState] = await Promise.all([
+    controller.inspectInstallation(),
+    controller.getUpdateState(),
+  ]);
+  const statusLabel = inst.running
+    ? `本机 Host：监听中（端口 ${inst.httpPort}）`
+    : inst.installed
+      ? '本机 Host：已停止'
+      : '本机 Host：未安装';
+  const focusDownloadsView = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send(IPC_CHANNELS.onOpenDownloadsFocus);
+  };
+  const updateItems: Electron.MenuItemConstructorOptions[] =
+    updateState.status === 'downloaded' && updateState.installReady && updateState.available
+      ? [
+          {
+            label: `新版本 v${updateState.available.version} 就绪（前往确认安装）`,
+            click: () => {
+              focusDownloadsView();
+            },
+          },
+        ]
+      : updateState.status === 'available' && updateState.available
+        ? updateState.available.deliveryMode === 'in_app'
+          ? [
+              {
+                label: `发现新版本 v${updateState.available.version}（点击下载）`,
+                click: () => {
+                  focusDownloadsView();
+                  void controller.downloadUpdate().catch(() => {
+                    /* Failure state is emitted to UI via onUpdateStateChanged before rejection. */
+                  });
+                },
+              },
+            ]
+          : [
+              {
+                label: `发现新版本 v${updateState.available.version}（查看手动安装说明）`,
+                click: () => {
+                  focusDownloadsView();
+                },
+              },
+            ]
+        : [
+            {
+              label: '检查桌面管理器更新',
+              click: () => {
+                focusDownloadsView();
+                void controller.checkForUpdates().catch(() => {
+                  /* Failure state is emitted to UI via onUpdateStateChanged. */
+                });
+              },
+            },
+          ];
+  const menu = Menu.buildFromTemplate([
+    { label: statusLabel, enabled: false },
+    { type: 'separator' },
+    {
+      label: '打开 Agent Hub Host Manager',
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.focus();
+      },
+    },
+    {
+      label: inst.running ? '停止本机监听' : '启动本机监听',
+      enabled: inst.installed,
+      click: () => {
+        void controller.setListening(!inst.running);
+      },
+    },
+    ...updateItems,
+    { type: 'separator' },
+    {
+      label: '退出桌面管理器（保留后台 Host 运行）',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  tray.setToolTip(`Agent Hub Host Manager — ${statusLabel}`);
+}
+
+/**
+ * Optional deterministic visual capture runner used ONLY when
+ * HOST_DESKTOP_ACCEPTANCE_CAPTURE_DIR is set, rendering the REAL Electron
+ * BrowserWindow and capturing real PNG screenshots of every view for Codex visual acceptance.
+ */
+async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): Promise<void> {
+  mkdirSync(outDir, { recursive: true });
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  await wait(1200);
+
+  const capture = async (filename: string) => {
+    await wait(450);
+    const img = await win.webContents.capturePage();
+    writeFileSync(join(outDir, filename), img.toPNG());
+  };
+
+  if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_PENDING_RECOVERY_ONLY === '1') {
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-nav="downloads"]')?.click()`,
+    );
+    const deadline = Date.now() + 8_000;
+    let noticeText = '';
+    while (Date.now() < deadline) {
+      noticeText = (await win.webContents.executeJavaScript(
+        `document.querySelector('[data-banner="reconciled-notice"]')?.textContent ?? ''`,
+      )) as string;
+      if (noticeText.includes('recover-swap.sh') && noticeText.includes('recover-desktop-update')) {
+        break;
+      }
+      await wait(120);
+    }
+    if (!noticeText.includes('recover-swap.sh') || !noticeText.includes('recover-desktop-update')) {
+      throw new Error(
+        `Pending recovery banner missing expected recovery entrypoints: ${noticeText}`,
+      );
+    }
+    await capture('10b-update-pending-recovery.png');
+    isQuitting = true;
+    app.quit();
+    return;
+  }
+
+  // 1. Overview
+  await capture('01-overview.png');
+
+  // Click first peer row if present to open detail drawer
+  const openedDetail = await win.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-testid="peer-detail-btn"]');
+    if (btn) { btn.click(); return true; }
+    return false;
+  })()`);
+  if (openedDetail) {
+    await capture('02-overview-detail-drawer.png');
+    await win.webContents.executeJavaScript(`(() => {
+      const close = document.querySelector('[data-testid="drawer-close-btn"]');
+      if (close) close.click();
+    })()`);
+    await wait(250);
+  }
+
+  // Click pair modal button on Overview if an unpaired peer is present
+  const openedPair = await win.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-testid="open-pair-modal-btn"]');
+    if (btn) { btn.click(); return true; }
+    return false;
+  })()`);
+  if (openedPair) {
+    await capture('05-pairing-modal.png');
+    // Test minimum window height (880 x 560) with a real validation/error banner & scrolling to action buttons!
+    win.setContentSize(880, 560);
+    await wait(300);
+    await win.webContents.executeJavaScript(`(() => {
+      const endpointInput = document.querySelector('#pair-endpoint');
+      const keyInput = document.querySelector('#pair-host-key');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      if (endpointInput && setter) {
+        setter.call(endpointInput, 'http://192.168.8.105:8795');
+        endpointInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      if (keyInput && setter) {
+        setter.call(keyInput, 'invalid-key-for-error-state-check');
+        keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      const submitBtn = document.querySelector('.modal-card button[type="submit"]');
+      if (submitBtn) submitBtn.click();
+    })()`);
+    await wait(450);
+    await capture('05b-pairing-modal-560-error-top.png');
+    await win.webContents.executeJavaScript(`(() => {
+      const modal = document.querySelector('.modal-scroll') || document.querySelector('.modal-card');
+      if (modal) modal.scrollTop = modal.scrollHeight;
+    })()`);
+    await capture('05c-pairing-modal-560-error-bottom.png');
+    win.setContentSize(1080, 700);
+    await wait(250);
+    await win.webContents.executeJavaScript(`(() => {
+      const close = document.querySelector('[data-testid="modal-close-btn"]');
+      if (close) close.click();
+    })()`);
+    await wait(250);
+  }
+
+  // 2. Local Service (top view + scrolled diagnostics view + session-only toggle check)
+  await win.webContents.executeJavaScript(
+    `document.querySelector('[data-nav="service"]')?.click()`,
+  );
+  await capture('03-local-service.png');
+
+  await win.webContents.executeJavaScript(`(() => {
+    const scroller = document.querySelector('.content-scroll');
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  })()`);
+  await capture('03b-local-service-diagnostics.png');
+
+  // 3. LAN Discovery (trigger real manual probe if HOST_DESKTOP_ACCEPTANCE_PROBE_URL is set)
+  await win.webContents.executeJavaScript(
+    `document.querySelector('[data-nav="discovery"]')?.click()`,
+  );
+  if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_PROBE_URL) {
+    const probeUrl = JSON.stringify(process.env.HOST_DESKTOP_ACCEPTANCE_PROBE_URL);
+    await win.webContents.executeJavaScript(`window.hostDesktop.probeManualHost(${probeUrl})`);
+    await wait(350);
+    await win.webContents.executeJavaScript(`(() => {
+      const close = document.querySelector('[data-testid="drawer-close-btn"]');
+      if (close) close.click();
+    })()`);
+  }
+  await capture('04-lan-discovery.png');
+
+  // 4. Authorization Management + Revoke confirmation modal
+  await win.webContents.executeJavaScript(
+    `document.querySelector('[data-nav="authorization"]')?.click()`,
+  );
+  await capture('06-authorization.png');
+
+  const openedRevoke = await win.webContents.executeJavaScript(`(() => {
+    const btn = document.querySelector('[data-testid="revoke-inbound-btn"]:not(:disabled)');
+    if (btn) { btn.click(); return true; }
+    return false;
+  })()`);
+  if (openedRevoke) {
+    await capture('06b-authorization-revoke-modal.png');
+    await win.webContents.executeJavaScript(`(() => {
+      const cancel = document.querySelector('[data-testid="revoke-modal-cancel"]');
+      if (cancel) cancel.click();
+    })()`);
+    await wait(250);
+  }
+
+  // 5. Downloads & Updates
+  await win.webContents.executeJavaScript(
+    `document.querySelector('[data-nav="downloads"]')?.click()`,
+  );
+  await capture('07-downloads.png');
+
+  if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_UPDATE_SCENARIO === '1') {
+    const waitForSelector = async (selector: string, timeoutMs = 8_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const found = await win.webContents.executeJavaScript(
+          `Boolean(document.querySelector(${JSON.stringify(selector)}))`,
+        );
+        if (found) return true;
+        await wait(120);
+      }
+      return false;
+    };
+
+    // Trigger real HTTPS checkForUpdates -> available v0.1.1
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="check-updates"]')?.click()`,
+    );
+    await waitForSelector('[data-update-panel="available"]');
+    await capture('08-update-available-downloads.png');
+
+    // Switch to Overview to verify unobtrusive topbar pill + sidebar badge
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-nav="overview"]')?.click()`,
+    );
+    await waitForSelector('[data-action="topbar-update-available"]');
+    await capture('08b-update-available-topbar.png');
+
+    // Return to Downloads and trigger throttled HTTPS download -> capture live progress bar -> cancel & verify .part cleanup!
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-nav="downloads"]')?.click()`,
+    );
+    await waitForSelector('[data-action="download-update"]');
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="download-update"]')?.click()`,
+    );
+    const sawDownloading = await waitForSelector('[data-update-panel="downloading"]', 8_000);
+    if (!sawDownloading) {
+      throw new Error('Expected downloading progress panel during throttled first download');
+    }
+    await wait(350);
+    await capture('08c-update-downloading-progress.png');
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="cancel-update"]')?.click()`,
+    );
+    const returnedAvailable = await waitForSelector('[data-update-panel="available"]', 8_000);
+    if (!returnedAvailable) {
+      throw new Error('Expected return to available panel after canceling download');
+    }
+    if (process.env.HOST_DESKTOP_STATE_DIR) {
+      const updatesDir = join(process.env.HOST_DESKTOP_STATE_DIR, 'desktop-updates');
+      const cacheDir = join(updatesDir, 'cache');
+      const leftoverParts = [updatesDir, cacheDir].flatMap((dir) =>
+        existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.part')) : [],
+      );
+      if (leftoverParts.length > 0) {
+        throw new Error(`Leftover .part files after cancel: ${leftoverParts.join(', ')}`);
+      }
+    }
+
+    // Second download completes immediately and passes SHA-256 + bundle verification
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="download-update"]')?.click()`,
+    );
+    await waitForSelector('[data-update-panel="downloaded"]', 12_000);
+    await capture('09-update-downloaded-ready.png');
+
+    // Verify topbar ready pill on Overview navigates back via REAL native keyboard Return activation, scrolls & paints visible focus ring
+    win.show();
+    win.focus();
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-nav="overview"]')?.click()`,
+    );
+    await waitForSelector('[data-action="topbar-update-ready"]');
+    await capture('09b-update-ready-topbar.png');
+    const pillFocused = (await win.webContents.executeJavaScript(`(() => {
+      const btn = document.querySelector('[data-action="topbar-update-ready"]');
+      if (!btn) return false;
+      btn.focus();
+      return document.activeElement === btn;
+    })()`)) as boolean;
+    if (!pillFocused) {
+      throw new Error('Failed to focus topbar-update-ready button before native Return keypress');
+    }
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+    win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+    const landedOnReady = await waitForSelector('[data-focus-target="update-ready-heading"]');
+    if (!landedOnReady) {
+      throw new Error('Activating topbar ready pill did not navigate to Downloads ready panel');
+    }
+    const focusCheck = (await win.webContents.executeJavaScript(`(() => {
+      const heading = document.querySelector('[data-focus-target="update-ready-heading"]');
+      const rect = heading ? heading.getBoundingClientRect() : null;
+      return {
+        downloadsActive: Boolean(document.querySelector('[data-nav="downloads"]')?.classList.contains('active')),
+        focused: document.activeElement === heading,
+        hasVisualRing: Boolean(heading?.classList.contains('is-focused')),
+        inViewport: Boolean(rect && rect.top >= 0 && rect.bottom <= window.innerHeight),
+      };
+    })()`)) as {
+      downloadsActive: boolean;
+      focused: boolean;
+      hasVisualRing: boolean;
+      inViewport: boolean;
+    };
+    if (
+      !focusCheck.downloadsActive ||
+      !focusCheck.focused ||
+      !focusCheck.hasVisualRing ||
+      !focusCheck.inViewport
+    ) {
+      throw new Error(
+        `Ready pill navigation focus assertion failed: ${JSON.stringify(focusCheck)}`,
+      );
+    }
+    await capture('09c-update-ready-focused.png');
+
+    // Trigger second check against test server's simulated HTTP 503 failure -> verify clean error recovery UI
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="check-updates"]')?.click()`,
+    );
+    await waitForSelector('[data-update-panel="error"]');
+    await capture('10-update-error-recovery.png');
+
+    // Click manual fallback button on HTTP 503 error panel and verify it opens the verified HTTPS release page URL
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="error-manual-fallback"]')?.click()`,
+    );
+    await wait(300);
+    if (acceptanceOpenedUrls.length === 0) {
+      throw new Error(
+        'Clicking error-manual-fallback did not invoke openExternalUrl with verified release URL',
+      );
+    }
+    writeFileSync(
+      join(outDir, 'opened-urls.json'),
+      JSON.stringify({ openedUrls: acceptanceOpenedUrls }, null, 2) + '\n',
+    );
+  }
+
+  isQuitting = true;
+  app.quit();
+}
+
+if (!squirrelEvent.handled) {
+  const gotSingleInstanceLock = app.requestSingleInstanceLock();
+  if (!gotSingleInstanceLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+
+    app.on('before-quit', () => {
+      isQuitting = true;
+    });
+
+    void app.whenReady().then(async () => {
+      const storeDir =
+        prereleaseE2eConfig?.storeDir ??
+        (allowTestOverrides ? process.env.HOST_DESKTOP_STORE_DIR : undefined) ??
+        join(app.getPath('userData'), 'manager-state');
+      const store = new DesktopManagerStore(
+        storeDir,
+        prereleaseE2eConfig
+          ? { isAvailable: () => false, encrypt: (s) => s, decrypt: (s) => s }
+          : createElectronSecretProtector(),
+      );
+      const controller = new HostDesktopServiceController(store, {
+        appVersion: app.getVersion(),
+        allowTestOverrides,
+        requireSignedUpdateBundle: prereleaseE2eConfig ? false : app.isPackaged,
+        deferUpdateReconciliation: true,
+        ...(process.platform === 'darwin' && app.isPackaged
+          ? { appBundlePath: resolve(process.execPath, '../../..') }
+          : {}),
+        ...(prereleaseE2eConfig
+          ? {
+              hostStateDir: prereleaseE2eConfig.hostStateDir,
+              localAdminEndpointOverride: prereleaseE2eConfig.localAdminEndpoint,
+              updateFeedUrl: prereleaseE2eConfig.feedUrl,
+              updateAllowedHostnames: prereleaseE2eConfig.allowedHostnames,
+              trustAnchors: prereleaseE2eConfig.trustAnchors,
+              updateTestCaCertPem: prereleaseE2eConfig.testCaCertPem,
+              allowLoopbackDiscovery: true,
+            }
+          : {
+              ...(allowTestOverrides && process.env.HOST_DESKTOP_STATE_DIR
+                ? { hostStateDir: process.env.HOST_DESKTOP_STATE_DIR }
+                : {}),
+              ...(allowTestOverrides && process.env.HOST_DESKTOP_LOCAL_ADMIN_ENDPOINT
+                ? { localAdminEndpointOverride: process.env.HOST_DESKTOP_LOCAL_ADMIN_ENDPOINT }
+                : {}),
+              allowLoopbackDiscovery:
+                allowTestOverrides && process.env.HOST_DESKTOP_ALLOW_LOOPBACK === '1',
+            }),
+        openExternalUrl: async (url) => {
+          if (acceptanceCaptureDir) {
+            acceptanceOpenedUrls.push(url);
+            return;
+          }
+          await shell.openExternal(url);
+        },
+        requestAppQuit: () => {
+          isQuitting = true;
+          app.quit();
+        },
+        openEasyWorkApp: async () => {
+          if (process.platform === 'darwin' && existsSync('/Applications/EasyWork.app')) {
+            execFile('/usr/bin/open', ['-a', '/Applications/EasyWork.app']);
+            return { opened: true, message: '已打开 EasyWork 原桌面端' };
+          }
+          return {
+            opened: false,
+            message: '未在本机找到 EasyWork.app，请安装或手动打开 EasyWork 进行原配对授权',
+          };
+        },
+        onUpdateStateChanged: (updateState) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC_CHANNELS.onUpdateStateChanged, updateState);
+          }
+        },
+        onStateChanged: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC_CHANNELS.onStateChanged);
+          }
+          void updateTrayMenu(controller);
+        },
+      });
+
+      registerSecureIpc(controller);
+      mainWindow = createMainWindow();
+      mainWindow.webContents.once('did-finish-load', () => {
+        if (acceptanceCaptureDir) {
+          void runVisualAcceptanceCapture(mainWindow!, acceptanceCaptureDir);
+        } else if (prereleaseE2eConfig) {
+          void runPrereleasePackagedE2e(mainWindow!, controller, prereleaseE2eConfig);
+        }
+      });
+
+      if (!acceptanceCaptureDir && !prereleaseE2eConfig) {
+        controller.startBackgroundUpdateChecks();
+        tray = new Tray(createTrayIcon());
+        tray.on('click', () => {
+          mainWindow?.show();
+          mainWindow?.focus();
+        });
+        await updateTrayMenu(controller);
+      }
+
+      app.on('activate', () => {
+        if (mainWindow) {
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      });
+    });
+  }
+}

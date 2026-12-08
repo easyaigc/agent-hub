@@ -1,0 +1,316 @@
+import { useEffect, useState } from 'react';
+import type { DiagnosticEntryDto, LocalInstallationDto } from '../../shared/ipc-contract.js';
+import { FingerprintGroups } from './HostDetailDrawer.js';
+
+interface Props {
+  installation: LocalInstallationDto | null;
+  diagnostics: readonly DiagnosticEntryDto[];
+  busyAction: string | null;
+  onToggleListening: (enabled: boolean) => void;
+  onToggleAutostart: (enabled: boolean) => void;
+  onOpenEasyWork: () => void;
+  onExportDiagnostics: () => void;
+}
+
+function bonjourPhaseLabel(phase: string | null): string {
+  switch (phase) {
+    case 'announced-local':
+      return '局域网广播中';
+    case 'starting':
+      return '启动中';
+    case 'probing':
+      return '探测中';
+    case 'waiting-addresses':
+      return '等待私网地址';
+    case 'retry-wait':
+      return '重试等待中';
+    case 'closing':
+      return '正在停止';
+    case 'stop-unconfirmed':
+      return '停止待确认';
+    case 'closed':
+      return '已停止';
+    default:
+      return '未广播';
+  }
+}
+
+function autostartMatrixDescription(inst: LocalInstallationDto): {
+  sessionText: string;
+  nextLoginText: string;
+} {
+  switch (inst.autostartMode) {
+    case 'system-managed-autostart':
+      return {
+        sessionText: '系统托管运行，允许正常故障恢复',
+        nextLoginText: '自动启用',
+      };
+    case 'session-only':
+      return {
+        sessionText: '仅在当前主动开启的会话中运行',
+        nextLoginText: '等待手动开启',
+      };
+    case 'stopped-autostart-suspended':
+      return {
+        sessionText: '已停止，登录自启暂挂（偏好已保留）',
+        nextLoginText: '继续停止，手动开启后恢复自启',
+      };
+    default:
+      return {
+        sessionText: '已停止',
+        nextLoginText: '继续停止',
+      };
+  }
+}
+
+export function LocalServicePage({
+  installation,
+  diagnostics,
+  busyAction,
+  onToggleListening,
+  onToggleAutostart,
+  onOpenEasyWork,
+  onExportDiagnostics,
+}: Props) {
+  const [agyGuide, setAgyGuide] = useState<{
+    configured: boolean;
+    sidecarReady: boolean;
+    steps: readonly string[];
+  } | null>(null);
+  const [copiedFp, setCopiedFp] = useState(false);
+
+  useEffect(() => {
+    void window.hostDesktop.getAntigravityGuide().then(setAgyGuide);
+  }, [installation?.checkedAt]);
+
+  if (!installation) {
+    return <div className="empty-state">正在读取本机服务状态...</div>;
+  }
+
+  const matrix = autostartMatrixDescription(installation);
+
+  const copyFingerprint = () => {
+    if (!installation.discoveryFingerprint) return;
+    void navigator.clipboard?.writeText(installation.discoveryFingerprint);
+    setCopiedFp(true);
+    setTimeout(() => setCopiedFp(false), 1800);
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">本机服务</h1>
+          <p className="page-subtitle">
+            独立管理本机监听与登录自启偏好、局域网/远程路线、上游运行时就绪度及脱敏诊断。
+          </p>
+        </div>
+      </div>
+
+      {installation.warnings.length > 0 && (
+        <div className="banner banner-warn">
+          <div>
+            <strong>服务状态提示</strong>
+            {installation.warnings.map((w) => (
+              <div key={w}>{w}</div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Listening & Autostart 4-State Controls */}
+      <div className="card">
+        <div className="card-header">
+          <h2 className="card-title">监听与登录自启（独立意图）</h2>
+          <span className="pill pill-neutral">收起窗口不影响后台服务</span>
+        </div>
+
+        <div className="setting-row">
+          <div>
+            <div className="setting-label">本机监听服务</div>
+            <div className="setting-desc">本次会话：{matrix.sessionText}</div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={installation.intent.desiredListening}
+            aria-label="本机监听服务"
+            disabled={busyAction === 'listening'}
+            className={`switch ${installation.intent.desiredListening ? 'checked' : ''}`}
+            onClick={() => onToggleListening(!installation.intent.desiredListening)}
+          />
+        </div>
+
+        <div className="setting-row">
+          <div>
+            <div className="setting-label">登录时自动启动 Host</div>
+            <div className="setting-desc">下次登录：{matrix.nextLoginText}</div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={installation.intent.loginAutostartPreference}
+            aria-label="登录时自动启动 Host"
+            disabled={busyAction === 'autostart'}
+            className={`switch ${installation.intent.loginAutostartPreference ? 'checked' : ''}`}
+            onClick={() => onToggleAutostart(!installation.intent.loginAutostartPreference)}
+          />
+        </div>
+      </div>
+
+      {/* Routes & Pairing Identity */}
+      <div className="grid-2">
+        <div className="card">
+          <div className="card-header">
+            <h2 className="card-title">监听路线与设备配对身份</h2>
+            {installation.discoveryFingerprint && (
+              <button type="button" className="btn btn-sm" onClick={copyFingerprint}>
+                {copiedFp ? '已复制指纹' : '复制完整 SHA-256'}
+              </button>
+            )}
+          </div>
+          <div className="kv-grid">
+            <div className="kv-key">Host ID</div>
+            <div className="kv-val mono">{installation.hostId ?? '未生成'}</div>
+            <div className="kv-key">本地 HTTP / PID</div>
+            <div className="kv-val">
+              127.0.0.1:{installation.httpPort}{' '}
+              {installation.pid ? `· PID ${installation.pid}` : '· 未运行'}
+            </div>
+            <div className="kv-key">LAN HTTPS / Bonjour</div>
+            <div className="kv-val">
+              {installation.discoveryPort ? `端口 ${installation.discoveryPort}` : '未启用'} ·{' '}
+              {bonjourPhaseLabel(installation.bonjourPhase)}
+            </div>
+            <div className="kv-key">Tailscale / 远程路线</div>
+            <div className="kv-val mono-url">
+              {installation.httpsEndpoints.length > 0
+                ? installation.httpsEndpoints.join(', ')
+                : '未配置额外远程 HTTPS 路线'}
+            </div>
+            <div className="kv-key">F74 模型代理</div>
+            <div className="kv-val">
+              {installation.f74ResponsesProxy.enabled
+                ? `已开启（端口 ${installation.f74ResponsesProxy.port}，随 Host 启停）`
+                : '未开启（独立开关管理）'}
+            </div>
+            <div className="kv-key">TLS 证书指纹</div>
+            <div className="kv-val">
+              {installation.discoveryFingerprint ? (
+                <FingerprintGroups fingerprint={installation.discoveryFingerprint} />
+              ) : installation.certificateStatus === 'incomplete' ? (
+                '证书不完整（已停止覆盖）'
+              ) : (
+                '尚未生成'
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Upstream Readiness */}
+        <div className="card">
+          <div className="card-header">
+            <h2 className="card-title">上游运行时就绪度</h2>
+          </div>
+
+          <div className="setting-row">
+            <div>
+              <div className="setting-label">Codex 原桌面</div>
+              <div className="setting-desc">{installation.readiness.codexDesktop.detail}</div>
+            </div>
+            <span
+              className={`pill ${installation.readiness.codexDesktop.ready ? 'pill-success' : 'pill-warn'}`}
+            >
+              {installation.readiness.codexDesktop.ready ? '已就绪' : '待核对'}
+            </span>
+          </div>
+
+          <div className="setting-row">
+            <div>
+              <div className="setting-label">EasyWork 内置 Host</div>
+              <div className="setting-desc">{installation.readiness.easyWork.detail}</div>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={onOpenEasyWork}>
+              原配对入口
+            </button>
+          </div>
+
+          <div className="setting-row">
+            <div>
+              <div className="setting-label">Antigravity Sidecar</div>
+              <div className="setting-desc">{installation.readiness.antigravity.detail}</div>
+            </div>
+            <span
+              className={`pill ${installation.readiness.antigravity.sidecarReady ? 'pill-success' : 'pill-neutral'}`}
+            >
+              {installation.readiness.antigravity.sidecarReady ? '已绑定' : '单会话引导'}
+            </span>
+          </div>
+
+          {agyGuide && (
+            <div className="banner banner-info" style={{ marginTop: 10, marginBottom: 0 }}>
+              <div>
+                <strong>Antigravity 单会话绑定指引</strong>
+                {agyGuide.steps.map((step) => (
+                  <div key={step}>{step}</div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Redacted Diagnostics */}
+      <div className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">脱敏运行诊断</h2>
+            <div className="card-subtitle">
+              自动过滤 Host Key、设备 Token、私钥、二维码原文、项目路径与聊天内容。
+            </div>
+          </div>
+          <button type="button" className="btn btn-sm" onClick={onExportDiagnostics}>
+            校验并导出脱敏日志
+          </button>
+        </div>
+
+        {diagnostics.length === 0 ? (
+          <div className="empty-state">暂无最近诊断事件。</div>
+        ) : (
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>模块</th>
+                <th>级别</th>
+                <th>摘要</th>
+              </tr>
+            </thead>
+            <tbody>
+              {diagnostics.slice(0, 8).map((d) => (
+                <tr key={d.id}>
+                  <td>{new Date(d.timestamp).toLocaleTimeString()}</td>
+                  <td className="mono">{d.scope}</td>
+                  <td>
+                    <span
+                      className={`pill ${
+                        d.level === 'error'
+                          ? 'pill-danger'
+                          : d.level === 'warn'
+                            ? 'pill-warn'
+                            : 'pill-neutral'
+                      }`}
+                    >
+                      {d.level}
+                    </span>
+                  </td>
+                  <td>{d.message}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}

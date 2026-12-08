@@ -1,0 +1,921 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type {
+  HostLocalAdminMachineTarget,
+  HostLocalAdminRevokeReceipt,
+  HostLocalAdminUnknownReceipt,
+  HostLifecycleOperationReceipt,
+} from '@codex-manage/protocol';
+import {
+  applyMacOsHostLifecycle,
+  compareSemver,
+  DEFAULT_MACOS_HOST_LABEL,
+  HostLocalAdminClient,
+  inspectHostInstallation,
+  LegacyHostAdminUnavailableError,
+  readLifecycleOperation,
+  resolveHostAutostartPlan,
+  verifySignedReleaseManifest,
+  writeHostLifecycleIntent,
+  type HostInstallationSnapshot,
+  type SignedHostReleaseManifest,
+  type TrustAnchorKey,
+} from '@codex-manage/service-runtime';
+import type {
+  DesktopUpdateStateDto,
+  DiagnosticEntryDto,
+  DiscoverySessionDto,
+  DownloadsSnapshotDto,
+  InboundBindingsSnapshotDto,
+  InboundBindingViewDto,
+  InstallPlanDto,
+  LocalInstallationDto,
+  PairHostInput,
+  PeerComputerDto,
+} from '../shared/ipc-contract.js';
+import { LanDiscoveryController } from './discovery.js';
+import { PeerConnectionManager } from './peer-client.js';
+import {
+  buildTrustedReleasePageUrl,
+  PRODUCTION_ALLOWED_RELEASE_HOSTS,
+  PRODUCTION_RELEASE_FEED_URL,
+  PRODUCTION_TRUST_ANCHORS,
+} from './release-trust-config.js';
+import type { DesktopManagerStore } from './store.js';
+import { HostDesktopUpdater } from './updater.js';
+
+export interface ServiceControllerOptions {
+  hostStateDir?: string;
+  serviceLabel?: string;
+  loginAgentsDir?: string;
+  localAdminEndpointOverride?: string;
+  allowLoopbackDiscovery?: boolean;
+  /** True only in unpackaged dev/test builds; packaged production builds ignore env update overrides. */
+  allowTestOverrides?: boolean;
+  /** Enforce strict OS code signing on staged update packages (true in packaged production builds). */
+  requireSignedUpdateBundle?: boolean;
+  /** Defer update transaction reconciliation until mainWindow finishes loading. */
+  deferUpdateReconciliation?: boolean;
+  appVersion?: string;
+  appBundlePath?: string;
+  updateFeedUrl?: string;
+  updateAllowedHostnames?: readonly string[];
+  updateTestCaCertPem?: string | Buffer;
+  signedReleaseManifest?: SignedHostReleaseManifest;
+  trustAnchors?: readonly TrustAnchorKey[];
+  openExternalUrl?: (url: string) => Promise<void>;
+  openEasyWorkApp?: () => Promise<{ opened: boolean; message: string }>;
+  requestAppQuit?: () => void;
+  onStateChanged?: () => void;
+  onUpdateStateChanged?: (state: DesktopUpdateStateDto) => void;
+}
+
+function detectExistingMacHostStateDir(serviceLabel: string, loginAgentsDir: string): string {
+  const loginPlist = join(loginAgentsDir, `${serviceLabel}.plist`);
+  if (process.platform === 'darwin' && existsSync(loginPlist)) {
+    try {
+      const parsed = JSON.parse(
+        execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', loginPlist], {
+          encoding: 'utf8',
+        }),
+      ) as { EnvironmentVariables?: Record<string, string> };
+      const dir = parsed.EnvironmentVariables?.HOST_AGENT_STATE_DIR;
+      if (dir && existsSync(dir)) return dir;
+    } catch {
+      /* Fall back to default state path. */
+    }
+  }
+  return join(homedir(), '.local/share/agent-hub/host-runtime');
+}
+
+function toLocalInstallationDto(snap: HostInstallationSnapshot): LocalInstallationDto {
+  return {
+    platform: snap.platform,
+    arch: snap.arch,
+    serviceLabel: snap.serviceLabel,
+    state: snap.state,
+    installed: snap.installed,
+    running: snap.running,
+    pid: snap.pid,
+    hostId: snap.hostId,
+    hostName: snap.hostName,
+    httpPort: snap.httpPort,
+    discoveryPort: snap.discoveryPort,
+    discoveryFingerprint: snap.discoveryFingerprint,
+    certificateStatus: snap.certificateStatus,
+    localAdminAvailable: snap.localAdminAvailable,
+    loginAutostartRegistered: snap.loginAutostartRegistered,
+    intent: snap.intent,
+    autostartMode: snap.autostartPlan.mode,
+    httpsEndpoints: snap.httpsEndpoints,
+    f74ResponsesProxy: snap.f74ResponsesProxy,
+    readiness: snap.readiness,
+    bonjourPhase: snap.bonjourPhase,
+    warnings: snap.warnings,
+    checkedAt: snap.checkedAt,
+  };
+}
+
+function readInstalledHostVersion(programPath: string | null): string | null {
+  if (!programPath || !existsSync(programPath)) return null;
+  // Strictly bind version metadata to the verified @codex-manage/host-agent entry package.
+  const pkgPath = resolve(programPath, '../../package.json');
+  if (!existsSync(pkgPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      name?: unknown;
+      version?: unknown;
+    };
+    if (
+      parsed.name === '@codex-manage/host-agent' &&
+      typeof parsed.version === 'string' &&
+      parsed.version.trim().length > 0
+    ) {
+      return parsed.version.trim();
+    }
+  } catch {
+    /* Unreadable package metadata degrades safely to "版本待核对". */
+  }
+  return null;
+}
+
+export class HostDesktopServiceController {
+  private readonly hostStateDir: string;
+  private readonly serviceLabel: string;
+  private readonly loginAgentsDir: string;
+  private readonly discovery: LanDiscoveryController;
+  private readonly peers: PeerConnectionManager;
+  private readonly updater: HostDesktopUpdater;
+  private readonly appVersion: string;
+  private readonly allowTestOverrides: boolean;
+  private readonly allowedReleaseHostnames: Set<string>;
+  private readonly allowedTrustedUrls = new Set<string>();
+
+  constructor(
+    private readonly store: DesktopManagerStore,
+    private readonly options: ServiceControllerOptions = {},
+  ) {
+    this.allowTestOverrides = options.allowTestOverrides ?? false;
+    this.serviceLabel =
+      options.serviceLabel ??
+      (this.allowTestOverrides ? process.env.HOST_DESKTOP_SERVICE_LABEL : undefined) ??
+      DEFAULT_MACOS_HOST_LABEL;
+    this.loginAgentsDir =
+      options.loginAgentsDir ??
+      (this.allowTestOverrides ? process.env.HOST_DESKTOP_LOGIN_AGENTS_DIR : undefined) ??
+      join(homedir(), 'Library/LaunchAgents');
+    this.hostStateDir = resolve(
+      options.hostStateDir ??
+        (this.allowTestOverrides ? process.env.HOST_DESKTOP_STATE_DIR : undefined) ??
+        detectExistingMacHostStateDir(this.serviceLabel, this.loginAgentsDir),
+    );
+    this.appVersion = options.appVersion ?? '0.1.0';
+    const allowLoopback =
+      options.allowLoopbackDiscovery ??
+      (this.allowTestOverrides && process.env.HOST_DESKTOP_ALLOW_LOOPBACK === '1');
+
+    this.discovery = new LanDiscoveryController({
+      allowLoopback,
+      extraProbeEndpoints: () =>
+        this.store
+          .listPeers()
+          .flatMap((p) => p.routes.map((r) => r.endpoint))
+          .filter((ep) => ep.startsWith('https://')),
+      onUpdate: () => this.options.onStateChanged?.(),
+    });
+    this.peers = new PeerConnectionManager(this.store, {
+      allowLoopback,
+      onUpdate: () => this.options.onStateChanged?.(),
+    });
+
+    const loadedAnchors = this.resolveTrustAnchors();
+    const feedUrl =
+      options.updateFeedUrl ??
+      (this.allowTestOverrides ? process.env.HOST_DESKTOP_UPDATE_FEED_URL : undefined) ??
+      PRODUCTION_RELEASE_FEED_URL;
+    const extraHosts =
+      options.updateAllowedHostnames ??
+      (this.allowTestOverrides && process.env.HOST_DESKTOP_UPDATE_ALLOWED_HOSTS
+        ? process.env.HOST_DESKTOP_UPDATE_ALLOWED_HOSTS.split(',')
+            .map((h) => h.trim())
+            .filter(Boolean)
+        : undefined);
+    const caPem =
+      options.updateTestCaCertPem ??
+      (this.allowTestOverrides &&
+      process.env.HOST_DESKTOP_UPDATE_CA_FILE &&
+      existsSync(process.env.HOST_DESKTOP_UPDATE_CA_FILE)
+        ? readFileSync(process.env.HOST_DESKTOP_UPDATE_CA_FILE)
+        : undefined);
+    const manifestFile = this.allowTestOverrides
+      ? process.env.HOST_DESKTOP_RELEASE_MANIFEST_FILE
+      : undefined;
+    const loadManifestOverride =
+      !options.updateFeedUrl &&
+      !(this.allowTestOverrides && process.env.HOST_DESKTOP_UPDATE_FEED_URL) &&
+      (options.signedReleaseManifest || (manifestFile && existsSync(manifestFile)))
+        ? async () =>
+            options.signedReleaseManifest ??
+            (JSON.parse(readFileSync(manifestFile!, 'utf8')) as SignedHostReleaseManifest)
+        : undefined;
+    const manifestPolicy = this.store.getManifestPolicy();
+    this.allowedReleaseHostnames = new Set<string>(
+      extraHosts && this.allowTestOverrides
+        ? [...PRODUCTION_ALLOWED_RELEASE_HOSTS, ...extraHosts]
+        : [...PRODUCTION_ALLOWED_RELEASE_HOSTS],
+    );
+    this.updater = new HostDesktopUpdater({
+      currentVersion: this.appVersion,
+      channel: manifestPolicy.channel,
+      stateDir: this.hostStateDir,
+      minAcceptedSequence: manifestPolicy.minAcceptedSequence,
+      getMinAcceptedSequence: () => this.store.getManifestPolicy().minAcceptedSequence,
+      getMinSecurityVersion: () => this.getEffectiveMinSecurityVersion(),
+      getPersistedMinSecurityVersion: () => this.store.getManifestPolicy().minSecurityVersion,
+      isSequencePersistenceUncertain: () => this.store.isSequencePersistenceUncertain(),
+      confirmSequencePersistence: () => this.store.confirmPersistedSequenceFloor(),
+      minSecurityVersion: this.getEffectiveMinSecurityVersion(),
+      requireSignedBundle: options.requireSignedUpdateBundle ?? !this.allowTestOverrides,
+      deferReconciliation: options.deferUpdateReconciliation ?? false,
+      ...(options.appBundlePath ? { appBundlePath: options.appBundlePath } : {}),
+      ...(feedUrl ? { feedUrl } : {}),
+      ...(loadedAnchors && loadedAnchors.length > 0 ? { trustAnchors: loadedAnchors } : {}),
+      ...(extraHosts ? { allowedHostnames: extraHosts } : {}),
+      ...(caPem ? { testCaCertPem: caPem } : {}),
+      ...(loadManifestOverride ? { loadManifestOverride } : {}),
+      ...(options.requestAppQuit ? { requestAppQuit: options.requestAppQuit } : {}),
+      onSequenceAdvanced: (seq, minSec) => this.store.updateMinAcceptedSequence(seq, minSec),
+      onDiagnostic: (entry) => this.store.addDiagnostic(entry),
+      onStateChanged: (state) => {
+        this.options.onUpdateStateChanged?.(state);
+        this.options.onStateChanged?.();
+      },
+    });
+  }
+
+  private getEffectiveMinSecurityVersion(): string {
+    const stored = this.store.getManifestPolicy().minSecurityVersion;
+    if (!stored) return this.appVersion;
+    try {
+      return compareSemver(stored, this.appVersion) >= 0 ? stored : this.appVersion;
+    } catch {
+      return this.appVersion;
+    }
+  }
+
+  private resolveTrustAnchors(): readonly TrustAnchorKey[] {
+    if (this.options.trustAnchors) return this.options.trustAnchors;
+    if (
+      this.allowTestOverrides &&
+      process.env.HOST_DESKTOP_TRUST_ANCHORS_FILE &&
+      existsSync(process.env.HOST_DESKTOP_TRUST_ANCHORS_FILE)
+    ) {
+      try {
+        return JSON.parse(
+          readFileSync(process.env.HOST_DESKTOP_TRUST_ANCHORS_FILE, 'utf8'),
+        ) as TrustAnchorKey[];
+      } catch {
+        return PRODUCTION_TRUST_ANCHORS;
+      }
+    }
+    return PRODUCTION_TRUST_ANCHORS;
+  }
+
+  startBackgroundUpdateChecks(): void {
+    this.updater.startBackgroundChecks();
+  }
+
+  stopBackgroundUpdateChecks(): void {
+    this.updater.stopBackgroundChecks();
+  }
+
+  confirmAppReadyForReconciliation(): void {
+    this.updater.confirmAppReadyForReconciliation();
+  }
+
+  async getUpdateState(): Promise<DesktopUpdateStateDto> {
+    return this.updater.getState();
+  }
+
+  async checkForUpdates(): Promise<DesktopUpdateStateDto> {
+    return await this.updater.checkForUpdates();
+  }
+
+  async downloadUpdate(): Promise<DesktopUpdateStateDto> {
+    return await this.updater.downloadUpdate();
+  }
+
+  async cancelUpdateDownload(): Promise<DesktopUpdateStateDto> {
+    return await this.updater.cancelDownload();
+  }
+
+  async installDownloadedUpdate(): Promise<{ accepted: boolean; state: DesktopUpdateStateDto }> {
+    return await this.updater.installDownloadedUpdate();
+  }
+
+  private inspectRaw(): HostInstallationSnapshot {
+    const snap = inspectHostInstallation({
+      stateDir: this.hostStateDir,
+      serviceLabel: this.serviceLabel,
+      loginAgentsDir: this.loginAgentsDir,
+    });
+    if (this.options.localAdminEndpointOverride) {
+      return {
+        ...snap,
+        localAdminEndpoint: this.options.localAdminEndpointOverride,
+        localAdminAvailable: existsSync(this.options.localAdminEndpointOverride),
+        running: existsSync(this.options.localAdminEndpointOverride) ? true : snap.running,
+        state: existsSync(this.options.localAdminEndpointOverride) ? 'listening' : snap.state,
+      };
+    }
+    return snap;
+  }
+
+  async inspectInstallation(): Promise<LocalInstallationDto> {
+    const snap = this.inspectRaw();
+    // If local admin socket is live, query real in-process health to verify PID & hostId!
+    if (snap.localAdminEndpoint && snap.localAdminAvailable) {
+      try {
+        const client = new HostLocalAdminClient(snap.localAdminEndpoint, 2_500);
+        const health = await client.health();
+        return toLocalInstallationDto({
+          ...snap,
+          installed: true,
+          running: true,
+          state: snap.certificateStatus === 'incomplete' ? 'needs_attention' : 'listening',
+          pid: health.pid,
+          hostId: health.hostId,
+          localAdminAvailable: true,
+        });
+      } catch {
+        /* Socket might be stale or transitioning; keep raw inspection. */
+      }
+    }
+    return toLocalInstallationDto(snap);
+  }
+
+  async planInstall(): Promise<InstallPlanDto> {
+    const snap = await this.inspectInstallation();
+    if (snap.installed) {
+      return {
+        action: 'takeover',
+        platform: snap.platform,
+        arch: snap.arch,
+        summary: `检测到已有本机 Host 安装（${snap.hostName}），将原样接管并保留既有身份、证书与设备授权。`,
+        steps: [
+          '核对既有服务注册、实际 PID、端口与 runtime.json 中的 Host ID',
+          '保留原 TLS 证书、私钥与已授权手机绑定记录，不重建身份',
+          '同步写入独立的监听意图与登录自启偏好',
+        ],
+        preservesExistingIdentity: true,
+        warnings: [...snap.warnings],
+      };
+    }
+    return {
+      action: 'fresh-install',
+      platform: snap.platform,
+      arch: snap.arch,
+      summary: '当前用户尚未安装 Agent Hub Host，将使用随包冻结产物初始化私有目录与系统托管服务。',
+      steps: [
+        '创建当前用户私有运行目录（0700）与首次 TLS 身份证书',
+        '写入固定用途的独立 Node 运行配置与本机管理 IPC 入口',
+        '按所选登录自启偏好注册当前用户后台服务并核验监听可达',
+      ],
+      preservesExistingIdentity: false,
+      warnings: [...snap.warnings],
+    };
+  }
+
+  async applyInstall(options: {
+    hostName?: string;
+    loginAutostartPreference: boolean;
+  }): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
+    const intent = writeHostLifecycleIntent(this.hostStateDir, {
+      desiredListening: true,
+      loginAutostartPreference: options.loginAutostartPreference,
+      updatedBy: 'desktop-manager',
+    });
+    const receipt: HostLifecycleOperationReceipt = {
+      version: 1,
+      operationId: `install-${Date.now()}`,
+      kind: 'install',
+      state: 'confirmed',
+      startedAt: intent.updatedAt,
+      updatedAt: intent.updatedAt,
+      finishedAt: intent.updatedAt,
+      desiredListening: true,
+      loginAutostartPreference: options.loginAutostartPreference,
+    };
+    this.store.addDiagnostic({
+      scope: 'lifecycle',
+      stage: 'applyInstall',
+      level: 'info',
+      message: `已保存安装与接管意图（登录自启=${options.loginAutostartPreference ? '开启' : '关闭'}）`,
+      operationId: receipt.operationId,
+    });
+    this.options.onStateChanged?.();
+    return { installation: await this.inspectInstallation(), receipt };
+  }
+
+  async setListening(
+    enabled: boolean,
+  ): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
+    const current = this.inspectRaw();
+    const loginPref = current.intent.loginAutostartPreference;
+    if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
+      const { receipt } = applyMacOsHostLifecycle({
+        stateDir: this.hostStateDir,
+        serviceLabel: this.serviceLabel,
+        loginAgentsDir: this.loginAgentsDir,
+        desiredListening: enabled,
+        loginAutostartPreference: loginPref,
+        updatedBy: 'desktop-manager',
+      });
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: enabled ? 'start' : 'stop',
+        level: 'info',
+        message: enabled ? '已启动本机 Host 监听' : '已停止本机 Host 监听（保留配置与授权）',
+        operationId: receipt.operationId,
+      });
+      this.options.onStateChanged?.();
+      return { installation: await this.inspectInstallation(), receipt };
+    }
+    // Isolated acceptance / non-darwin fallback persists intent & returns structured receipt
+    const intent = writeHostLifecycleIntent(this.hostStateDir, {
+      desiredListening: enabled,
+      loginAutostartPreference: loginPref,
+      updatedBy: 'desktop-manager',
+    });
+    const plan = resolveHostAutostartPlan(enabled, loginPref);
+    const receipt: HostLifecycleOperationReceipt = {
+      version: 1,
+      operationId: `op-${Date.now()}`,
+      kind: enabled ? 'start' : 'stop',
+      state: 'confirmed',
+      startedAt: intent.updatedAt,
+      updatedAt: intent.updatedAt,
+      finishedAt: intent.updatedAt,
+      desiredListening: enabled,
+      loginAutostartPreference: loginPref,
+    };
+    this.store.addDiagnostic({
+      scope: 'lifecycle',
+      stage: plan.mode,
+      level: 'info',
+      message: `监听意图已更新为 ${enabled ? '开启' : '停止'}（模式：${plan.mode}）`,
+      operationId: receipt.operationId,
+    });
+    this.options.onStateChanged?.();
+    return { installation: await this.inspectInstallation(), receipt };
+  }
+
+  async setLoginAutostart(
+    enabled: boolean,
+  ): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
+    const current = this.inspectRaw();
+    const desiredListening = current.intent.desiredListening;
+    if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
+      const { receipt } = applyMacOsHostLifecycle({
+        stateDir: this.hostStateDir,
+        serviceLabel: this.serviceLabel,
+        loginAgentsDir: this.loginAgentsDir,
+        desiredListening,
+        loginAutostartPreference: enabled,
+        updatedBy: 'desktop-manager',
+      });
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: 'setAutostart',
+        level: 'info',
+        message: `登录自启偏好已切换为 ${enabled ? '开启' : '关闭'}`,
+        operationId: receipt.operationId,
+      });
+      this.options.onStateChanged?.();
+      return { installation: await this.inspectInstallation(), receipt };
+    }
+    const intent = writeHostLifecycleIntent(this.hostStateDir, {
+      desiredListening,
+      loginAutostartPreference: enabled,
+      updatedBy: 'desktop-manager',
+    });
+    const receipt: HostLifecycleOperationReceipt = {
+      version: 1,
+      operationId: `autostart-${Date.now()}`,
+      kind: 'setAutostart',
+      state: 'confirmed',
+      startedAt: intent.updatedAt,
+      updatedAt: intent.updatedAt,
+      finishedAt: intent.updatedAt,
+      desiredListening,
+      loginAutostartPreference: enabled,
+    };
+    this.store.addDiagnostic({
+      scope: 'lifecycle',
+      stage: 'setAutostart',
+      level: 'info',
+      message: `登录自启偏好已更新为 ${enabled ? '开启' : '关闭'}`,
+      operationId: receipt.operationId,
+    });
+    this.options.onStateChanged?.();
+    return { installation: await this.inspectInstallation(), receipt };
+  }
+
+  async getOperation(operationId: string): Promise<HostLifecycleOperationReceipt | null> {
+    return readLifecycleOperation(this.hostStateDir, operationId);
+  }
+
+  async discoverHosts(options?: { durationMs?: number }): Promise<DiscoverySessionDto> {
+    return await this.discovery.startScan(options?.durationMs ?? 6_000);
+  }
+
+  async stopDiscovery(): Promise<DiscoverySessionDto> {
+    return this.discovery.stopScan();
+  }
+
+  async probeManualHost(httpsUrl: string): Promise<PeerComputerDto> {
+    const dto = await this.discovery.probeManual(httpsUrl);
+    this.store.addDiagnostic({
+      scope: 'discovery',
+      stage: 'manual-probe',
+      level: 'info',
+      targetHostId: dto.target.hostId,
+      message: `手动核验 HTTPS Host 成功（${dto.name}）`,
+    });
+    return dto;
+  }
+
+  async getPeersSnapshot(): Promise<{
+    discovery: DiscoverySessionDto;
+    peers: readonly PeerComputerDto[];
+  }> {
+    const saved = this.store.listPeers().map((p) => this.store.toPeerDto(p));
+    const savedById = new Map(saved.map((p) => [p.id, p]));
+    const disc = this.discovery.snapshot();
+    // Merge discovered candidates with saved records without letting unverified discovery overwrite trusted saved metadata!
+    const merged: PeerComputerDto[] = [...saved];
+    for (const candidate of disc.candidates) {
+      if (!savedById.has(candidate.id)) {
+        merged.push(candidate);
+      }
+    }
+    return { discovery: disc, peers: merged };
+  }
+
+  async pairHost(input: PairHostInput): Promise<PeerComputerDto> {
+    const candidate = this.discovery.snapshot().candidates.find((c) => c.id === input.peerId);
+    return await this.peers.pairHost(input, candidate);
+  }
+
+  async recoverPendingClaim(input: { peerId: string; hostKey: string }): Promise<PeerComputerDto> {
+    return await this.peers.recoverPendingClaim(input.peerId, input.hostKey);
+  }
+
+  async verifyPeer(peerId: string): Promise<PeerComputerDto> {
+    return await this.peers.verifyPeer(peerId);
+  }
+
+  async closePeerConnection(peerId: string): Promise<PeerComputerDto> {
+    return this.peers.closePeerConnection(peerId);
+  }
+
+  async forgetPeer(peerId: string): Promise<{ removed: boolean }> {
+    return this.peers.forgetPeer(peerId);
+  }
+
+  async setPeerAlias(peerId: string, alias: string): Promise<PeerComputerDto> {
+    return this.peers.setPeerAlias(peerId, alias);
+  }
+
+  private async resolveLocalAdminTarget(): Promise<{
+    client: HostLocalAdminClient;
+    target: HostLocalAdminMachineTarget;
+  }> {
+    const snap = this.inspectRaw();
+    if (!snap.localAdminEndpoint) {
+      throw new LegacyHostAdminUnavailableError();
+    }
+    const client = new HostLocalAdminClient(snap.localAdminEndpoint, 5_000);
+    const health = await client.health();
+    return { client, target: health.target };
+  }
+
+  async listInboundBindings(): Promise<InboundBindingsSnapshotDto> {
+    const aliases = this.store.getInboundAliases();
+    const cached = this.store.getLastInboundSnapshot();
+    const attachAliases = (list: readonly InboundBindingViewDto[]): InboundBindingViewDto[] =>
+      list.map((b) => ({
+        ...b,
+        ...(aliases[b.publicKeySha256] ? { alias: aliases[b.publicKeySha256] } : {}),
+      }));
+
+    try {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const res = await client.listBindings(target);
+      const view = attachAliases(res.bindings);
+      this.store.saveLastInboundSnapshot({
+        checkedAt: res.checkedAt,
+        bindings: view,
+      });
+      return {
+        supported: true,
+        stale: false,
+        checkedAt: res.checkedAt,
+        bindings: view,
+      };
+    } catch (error) {
+      if (error instanceof LegacyHostAdminUnavailableError) {
+        const notice = '此 Host 版本不提供本机授权列表';
+        return {
+          supported: false,
+          stale: true,
+          legacyNotice: notice,
+          checkedAt: cached.checkedAt,
+          bindings: attachAliases(cached.bindings),
+        };
+      }
+      return {
+        supported: true,
+        stale: true,
+        checkedAt: cached.checkedAt,
+        bindings: attachAliases(cached.bindings),
+        error: error instanceof Error ? error.message : '无法读取本机授权列表',
+      };
+    }
+  }
+
+  async revokeInboundBinding(input: {
+    publicKeySha256: string;
+    clientOperationId: string;
+  }): Promise<{ receipt: HostLocalAdminRevokeReceipt; snapshot: InboundBindingsSnapshotDto }> {
+    const { client, target } = await this.resolveLocalAdminTarget();
+    const receipt = await client.revokeBinding(
+      target,
+      input.publicKeySha256,
+      input.clientOperationId,
+    );
+    // Re-read authoritative binding state right after durable receipt (§5.2)
+    await client.getBinding(target, input.publicKeySha256);
+    const snapshot = await this.listInboundBindings();
+    this.store.addDiagnostic({
+      scope: 'inbound-auth',
+      stage: 'revoke',
+      level: 'info',
+      targetHostId: target.hostId,
+      operationId: input.clientOperationId,
+      message: `已撤销入站设备绑定（公钥摘要 ${input.publicKeySha256.slice(0, 12)}）`,
+    });
+    this.options.onStateChanged?.();
+    return { receipt, snapshot };
+  }
+
+  async getInboundRevokeReceipt(
+    clientOperationId: string,
+  ): Promise<HostLocalAdminRevokeReceipt | HostLocalAdminUnknownReceipt> {
+    const { client, target } = await this.resolveLocalAdminTarget();
+    return await client.getRevokeReceipt(target, clientOperationId);
+  }
+
+  async setInboundBindingAlias(
+    publicKeySha256: string,
+    alias: string,
+  ): Promise<InboundBindingsSnapshotDto> {
+    this.store.setInboundAlias(publicKeySha256, alias);
+    this.options.onStateChanged?.();
+    return await this.listInboundBindings();
+  }
+
+  async getDiagnostics(): Promise<readonly DiagnosticEntryDto[]> {
+    return this.store.getDiagnostics();
+  }
+
+  async exportDiagnostics(): Promise<{
+    exported: boolean;
+    count: number;
+    redacted: true;
+    filename: string;
+  }> {
+    const result = this.store.exportRedactedDiagnostics();
+    return { exported: true, count: result.count, redacted: true, filename: result.filename };
+  }
+
+  async getDownloadsSnapshot(): Promise<DownloadsSnapshotDto> {
+    const policy = this.store.getManifestPolicy();
+    const currentPlatform = process.platform;
+    const currentArch = process.arch;
+    const rawSnap = this.inspectRaw();
+    const installedHostVersion = readInstalledHostVersion(rawSnap.programPath);
+    const hostBundleStatus = {
+      installed: existsSync(join(this.hostStateDir, 'runtime.json')),
+      currentVersion: installedHostVersion ?? '版本待核对',
+      rollbackAvailable: existsSync(join(this.hostStateDir, 'upgrade-transaction-v1.json')),
+      rollbackNote: '受控回退仅恢复事务内程序指针与静态配置，永不覆盖设备撤销记录与业务回执',
+    };
+
+    let signedManifest = this.options.signedReleaseManifest;
+    const trustAnchors = this.resolveTrustAnchors();
+    if (
+      !signedManifest &&
+      this.allowTestOverrides &&
+      process.env.HOST_DESKTOP_RELEASE_MANIFEST_FILE &&
+      existsSync(process.env.HOST_DESKTOP_RELEASE_MANIFEST_FILE)
+    ) {
+      try {
+        signedManifest = JSON.parse(
+          readFileSync(process.env.HOST_DESKTOP_RELEASE_MANIFEST_FILE, 'utf8'),
+        ) as SignedHostReleaseManifest;
+      } catch {
+        /* Handled below as unverified manifest. */
+      }
+    }
+
+    const buildVerifiedSnapshot = (
+      verified: NonNullable<ReturnType<HostDesktopUpdater['getVerifiedManifest']>>['payload'],
+      keyId: string,
+      verifiedAt: string,
+    ): DownloadsSnapshotDto => {
+      const releasePageUrl = buildTrustedReleasePageUrl(verified.tag);
+      this.allowedTrustedUrls.clear();
+      this.allowedTrustedUrls.add(releasePageUrl);
+      const visibleAssets = verified.assets
+        .filter((asset) => asset.kind !== 'darwin-zip')
+        .map((asset) => {
+          this.allowedTrustedUrls.add(asset.url);
+          return {
+            ...asset,
+            kind: asset.kind === 'darwin-zip' ? 'dmg' : asset.kind,
+            label:
+              asset.kind === 'dmg'
+                ? asset.signatureIdentity
+                  ? 'macOS (Apple Silicon) 签名公证 DMG'
+                  : 'macOS (Apple Silicon) DMG（本地验证候选）'
+                : asset.kind === 'setup-exe'
+                  ? asset.signatureIdentity
+                    ? 'Windows (x64) 用户级签名 Setup.exe'
+                    : 'Windows (x64) Setup.exe（本地验证候选）'
+                  : 'Agent Hub Host 冻结接入包 (ZIP)',
+            verified: true,
+            currentPlatformMatch: asset.platform === currentPlatform && asset.arch === currentArch,
+          };
+        });
+      return {
+        appVersion: this.appVersion,
+        channel: verified.channel,
+        manifestVerified: true,
+        manifestTag: verified.tag,
+        manifestSequence: verified.sequence,
+        manifestKeyId: keyId,
+        publishedAt: verified.publishedAt,
+        expiresAt: verified.expiresAt,
+        lastVerifiedAt: verifiedAt,
+        releasePageUrl,
+        releaseNotes: verified.releaseNotes,
+        assets: visibleAssets,
+        hostBundleStatus,
+      };
+    };
+
+    if (
+      this.store.isSequencePersistenceUncertain() &&
+      !this.store.confirmPersistedSequenceFloor()
+    ) {
+      this.allowedTrustedUrls.clear();
+      return {
+        appVersion: this.appVersion,
+        channel: policy.channel,
+        manifestVerified: false,
+        manifestTag: '策略待确认',
+        manifestSequence: policy.minAcceptedSequence,
+        manifestKeyId: '—',
+        publishedAt: '',
+        expiresAt: '',
+        releaseNotes:
+          '防重放序号落盘状态尚未确认，已暂停展示与放行下载链接，请排查本机配置目录写入权限后重试。',
+        assets: [],
+        hostBundleStatus,
+        verificationError: '防重放序号落盘状态待确认，已暂停放行下载源。',
+      };
+    }
+
+    const verifiedFromUpdater = this.updater.getVerifiedManifest();
+    if (verifiedFromUpdater) {
+      return buildVerifiedSnapshot(
+        verifiedFromUpdater.payload,
+        verifiedFromUpdater.keyId,
+        verifiedFromUpdater.verifiedAt,
+      );
+    }
+
+    if (!signedManifest || trustAnchors.length === 0) {
+      this.allowedTrustedUrls.clear();
+      return {
+        appVersion: this.appVersion,
+        channel: policy.channel,
+        manifestVerified: false,
+        manifestTag: '未加载签名清单',
+        manifestSequence: policy.minAcceptedSequence,
+        manifestKeyId: '—',
+        publishedAt: '',
+        expiresAt: '',
+        releaseNotes:
+          '当前尚未加载经信任锚公钥验签的有效发布清单。为防止篡改与降档重放，未验签前不展示下载链接。',
+        assets: [],
+        hostBundleStatus,
+        verificationError:
+          trustAnchors.length === 0
+            ? '当前预发布构建尚未内置正式发布信任锚公钥，暂不展示未验证下载资产。'
+            : '尚未加载已签名发布清单，暂不展示未验证的下载资产。',
+      };
+    }
+
+    try {
+      const verified = verifySignedReleaseManifest(signedManifest, {
+        trustAnchors,
+        expectedChannel: policy.channel,
+        minAcceptedSequence: policy.minAcceptedSequence,
+        minSecurityVersion: this.getEffectiveMinSecurityVersion(),
+      });
+      this.store.updateMinAcceptedSequence(verified.sequence, verified.minSecurityVersion);
+      return buildVerifiedSnapshot(verified, signedManifest.keyId, new Date().toISOString());
+    } catch (error) {
+      this.allowedTrustedUrls.clear();
+      return {
+        appVersion: this.appVersion,
+        channel: policy.channel,
+        manifestVerified: false,
+        manifestTag: '验签失败',
+        manifestSequence: policy.minAcceptedSequence,
+        manifestKeyId: signedManifest.keyId,
+        publishedAt: '',
+        expiresAt: '',
+        releaseNotes: '发布清单校验未通过，已拒绝加载未经验证的下载源。',
+        assets: [],
+        hostBundleStatus,
+        verificationError: error instanceof Error ? error.message : '清单验签失败',
+      };
+    }
+  }
+
+  async openTrustedReleaseUrl(url: string): Promise<{ opened: boolean }> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error('拒绝打开格式无效的发布链接');
+    }
+    if (parsed.protocol !== 'https:' || !this.allowedReleaseHostnames.has(parsed.hostname)) {
+      throw new Error(`拒绝打开非受信发布链接：${parsed.hostname}`);
+    }
+    // Always re-evaluate against the currently valid, non-expired verified manifest (fail-closed if empty!)
+    await this.getDownloadsSnapshot();
+    const normalized = parsed.toString();
+    if (this.allowedTrustedUrls.size === 0 || !this.allowedTrustedUrls.has(normalized)) {
+      throw new Error('拒绝打开不在当前已验签发布清单范围内的链接');
+    }
+    if (this.options.openExternalUrl) {
+      await this.options.openExternalUrl(normalized);
+    }
+    return { opened: true };
+  }
+
+  async openEasyWorkEntry(): Promise<{ opened: boolean; message: string }> {
+    if (this.options.openEasyWorkApp) {
+      return await this.options.openEasyWorkApp();
+    }
+    return {
+      opened: false,
+      message: '请直接打开 EasyWork 原桌面端，在其内置 Host 配对与设备授权面板中管理授权。',
+    };
+  }
+
+  async getAntigravityGuide(): Promise<{
+    configured: boolean;
+    sidecarReady: boolean;
+    steps: readonly string[];
+  }> {
+    const snap = await this.inspectInstallation();
+    const bindingFile = join(this.hostStateDir, 'antigravity-binding.json');
+    let boundSummary = '尚未检测到已绑定的单会话记录';
+    if (existsSync(bindingFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(bindingFile, 'utf8')) as { conversationId?: string };
+        if (parsed.conversationId) {
+          boundSummary = `当前已绑定会话：${parsed.conversationId.slice(0, 12)}...`;
+        }
+      } catch {
+        /* Ignore unreadable binding file. */
+      }
+    }
+    return {
+      configured: snap.readiness.antigravity.configured,
+      sidecarReady: snap.readiness.antigravity.sidecarReady,
+      steps: [
+        '1. 在目标工作区确认 Antigravity 原桌面 Sidecar 与 Hooks 正常运行。',
+        `2. 核对当前绑定状态（${boundSummary}），换绑前先核对原会话操作回执。`,
+        '3. 手机端沿原父 Host 鉴权接入，保持单会话文字、回复与完成事件能力。',
+      ],
+    };
+  }
+}

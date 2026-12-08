@@ -1,0 +1,1019 @@
+import { createHash, randomUUID, X509Certificate } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import {
+  HOST_LIFECYCLE_INTENT_VERSION,
+  type HostLifecycleIntent,
+  type HostLifecycleOperationKind,
+  type HostLifecycleOperationReceipt,
+  type HostServiceState,
+} from '@codex-manage/protocol';
+
+export const DEFAULT_MACOS_HOST_LABEL = 'com.codexmanage.host.desktop';
+export const HOST_INTENT_FILENAME = 'host-manager-intent-v1.json';
+export const HOST_LOCK_FILENAME = 'lifecycle.lock';
+export const HOST_OPERATIONS_DIRNAME = 'lifecycle-operations';
+export const HOST_UPGRADE_TX_FILENAME = 'upgrade-transaction-v1.json';
+
+/** Files that MUST NEVER be overwritten or restored during an upgrade rollback. */
+export const PROTECTED_AUTHORITATIVE_STATE_FILES = new Set([
+  'private-connections-v1.json',
+  'runtime.json',
+  'access-token',
+  'host-manager-intent-v1.json',
+  'direct-discovery/cert.pem',
+  'direct-discovery/key.pem',
+]);
+
+export interface HostAutostartPlan {
+  mode: 'system-managed-autostart' | 'session-only' | 'stopped-autostart-suspended' | 'stopped';
+  desiredListening: boolean;
+  loginAutostartPreference: boolean;
+  sessionRunning: boolean;
+  nextLoginAutostart: boolean;
+  installLoginRegistration: boolean;
+  bootstrapPrivateSessionJob: boolean;
+  windowsTriggers: {
+    logonTrigger: boolean;
+    periodicRecoveryTrigger: boolean;
+    startWhenAvailable: boolean;
+    taskFailureRestart: boolean;
+    supervisorChildRecovery: boolean;
+  };
+}
+
+/**
+ * Pure 4-combination policy table matching docs/design/host-desktop-manager.md §6.2.
+ */
+export function resolveHostAutostartPlan(
+  desiredListening: boolean,
+  loginAutostartPreference: boolean,
+): HostAutostartPlan {
+  if (desiredListening && loginAutostartPreference) {
+    return {
+      mode: 'system-managed-autostart',
+      desiredListening: true,
+      loginAutostartPreference: true,
+      sessionRunning: true,
+      nextLoginAutostart: true,
+      installLoginRegistration: true,
+      bootstrapPrivateSessionJob: false,
+      windowsTriggers: {
+        logonTrigger: true,
+        periodicRecoveryTrigger: true,
+        startWhenAvailable: true,
+        taskFailureRestart: true,
+        supervisorChildRecovery: true,
+      },
+    };
+  }
+  if (desiredListening && !loginAutostartPreference) {
+    return {
+      mode: 'session-only',
+      desiredListening: true,
+      loginAutostartPreference: false,
+      sessionRunning: true,
+      nextLoginAutostart: false,
+      installLoginRegistration: false,
+      bootstrapPrivateSessionJob: true,
+      windowsTriggers: {
+        logonTrigger: false,
+        periodicRecoveryTrigger: false,
+        startWhenAvailable: false,
+        taskFailureRestart: false,
+        supervisorChildRecovery: true,
+      },
+    };
+  }
+  if (!desiredListening && loginAutostartPreference) {
+    return {
+      mode: 'stopped-autostart-suspended',
+      desiredListening: false,
+      loginAutostartPreference: true,
+      sessionRunning: false,
+      nextLoginAutostart: false,
+      installLoginRegistration: false,
+      bootstrapPrivateSessionJob: false,
+      windowsTriggers: {
+        logonTrigger: false,
+        periodicRecoveryTrigger: false,
+        startWhenAvailable: false,
+        taskFailureRestart: false,
+        supervisorChildRecovery: false,
+      },
+    };
+  }
+  return {
+    mode: 'stopped',
+    desiredListening: false,
+    loginAutostartPreference: false,
+    sessionRunning: false,
+    nextLoginAutostart: false,
+    installLoginRegistration: false,
+    bootstrapPrivateSessionJob: false,
+    windowsTriggers: {
+      logonTrigger: false,
+      periodicRecoveryTrigger: false,
+      startWhenAvailable: false,
+      taskFailureRestart: false,
+      supervisorChildRecovery: false,
+    },
+  };
+}
+
+export function ensurePrivateDirectory(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(dirPath, 0o700);
+    } catch {
+      /* Existing directory permissions managed by owner. */
+    }
+  }
+}
+
+export function writeAtomicPrivateFile(filePath: string, content: string | Buffer): void {
+  const dir = dirname(filePath);
+  ensurePrivateDirectory(dir);
+  const tmp = join(dir, `.${randomUUID()}.tmp`);
+  const data = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
+    let offset = 0;
+    while (offset < data.length) {
+      offset += writeSync(fd, data, offset, data.length - offset);
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    if (process.platform !== 'win32') chmodSync(tmp, 0o600);
+    renameSync(tmp, filePath);
+  } catch (error) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* Best-effort cleanup. */
+    }
+    throw error;
+  }
+}
+
+export function readHostLifecycleIntent(stateDir: string): HostLifecycleIntent | null {
+  const filePath = join(stateDir, HOST_INTENT_FILENAME);
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<HostLifecycleIntent>;
+    if (
+      raw.version !== HOST_LIFECYCLE_INTENT_VERSION ||
+      typeof raw.desiredListening !== 'boolean' ||
+      typeof raw.loginAutostartPreference !== 'boolean' ||
+      typeof raw.updatedAt !== 'string' ||
+      (raw.updatedBy !== 'desktop-manager' && raw.updatedBy !== 'cli')
+    ) {
+      return null;
+    }
+    return raw as HostLifecycleIntent;
+  } catch {
+    return null;
+  }
+}
+
+export function writeHostLifecycleIntent(
+  stateDir: string,
+  intent: Omit<HostLifecycleIntent, 'version' | 'updatedAt'> & { updatedAt?: string },
+): HostLifecycleIntent {
+  const full: HostLifecycleIntent = {
+    version: HOST_LIFECYCLE_INTENT_VERSION,
+    desiredListening: intent.desiredListening,
+    loginAutostartPreference: intent.loginAutostartPreference,
+    updatedAt: intent.updatedAt ?? new Date().toISOString(),
+    updatedBy: intent.updatedBy,
+  };
+  writeAtomicPrivateFile(
+    join(stateDir, HOST_INTENT_FILENAME),
+    JSON.stringify(full, null, 2) + '\n',
+  );
+  return full;
+}
+
+export interface LifecycleLockRecord {
+  pid: number;
+  operationId: string;
+  acquiredAt: string;
+  owner: string;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'EPERM';
+  }
+}
+
+export function acquireLifecycleLock(
+  stateDir: string,
+  operationId: string,
+  owner = 'desktop-manager',
+  staleAfterMs = 120_000,
+): { release: () => void; record: LifecycleLockRecord } {
+  ensurePrivateDirectory(stateDir);
+  const lockPath = join(stateDir, HOST_LOCK_FILENAME);
+  const record: LifecycleLockRecord = {
+    pid: process.pid,
+    operationId,
+    acquiredAt: new Date().toISOString(),
+    owner,
+  };
+  const attemptAcquire = () => {
+    const fd = openSync(lockPath, 'wx', 0o600);
+    try {
+      writeSync(fd, JSON.stringify(record) + '\n');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  try {
+    attemptAcquire();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    let existing: Partial<LifecycleLockRecord> | undefined;
+    try {
+      existing = JSON.parse(readFileSync(lockPath, 'utf8')) as Partial<LifecycleLockRecord>;
+    } catch {
+      existing = undefined;
+    }
+    const existingPid = typeof existing?.pid === 'number' ? existing.pid : -1;
+    const ageMs = existing?.acquiredAt ? Date.now() - Date.parse(existing.acquiredAt) : Infinity;
+    const alive = isProcessAlive(existingPid);
+    if (alive && ageMs < staleAfterMs) {
+      throw Object.assign(
+        new Error(
+          `检测到另一写操作正在进行（PID ${existingPid}，操作 ${existing?.operationId ?? 'unknown'}）`,
+        ),
+        { code: 'LIFECYCLE_LOCK_BUSY', holder: existing },
+      );
+    }
+    // Stale lock from dead process; atomically replace.
+    rmSync(lockPath, { force: true });
+    attemptAcquire();
+  }
+  let released = false;
+  return {
+    record,
+    release: () => {
+      if (released) return;
+      released = true;
+      try {
+        const current = JSON.parse(readFileSync(lockPath, 'utf8')) as Partial<LifecycleLockRecord>;
+        if (current.operationId === operationId && current.pid === process.pid) {
+          unlinkSync(lockPath);
+        }
+      } catch {
+        /* Lock already gone or replaced. */
+      }
+    },
+  };
+}
+
+export function saveLifecycleOperation(
+  stateDir: string,
+  receipt: HostLifecycleOperationReceipt,
+): HostLifecycleOperationReceipt {
+  const opsDir = join(stateDir, HOST_OPERATIONS_DIRNAME);
+  ensurePrivateDirectory(opsDir);
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(receipt.operationId)) {
+    throw new Error('Invalid lifecycle operationId');
+  }
+  writeAtomicPrivateFile(
+    join(opsDir, `${receipt.operationId}.json`),
+    JSON.stringify(receipt, null, 2) + '\n',
+  );
+  return receipt;
+}
+
+export function readLifecycleOperation(
+  stateDir: string,
+  operationId: string,
+): HostLifecycleOperationReceipt | null {
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(operationId)) return null;
+  const filePath = join(stateDir, HOST_OPERATIONS_DIRNAME, `${operationId}.json`);
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8')) as HostLifecycleOperationReceipt;
+  } catch {
+    return null;
+  }
+}
+
+export function listLifecycleOperations(
+  stateDir: string,
+  limit = 20,
+): HostLifecycleOperationReceipt[] {
+  const opsDir = join(stateDir, HOST_OPERATIONS_DIRNAME);
+  if (!existsSync(opsDir)) return [];
+  const files = readdirSync(opsDir).filter((name) => name.endsWith('.json'));
+  const receipts: HostLifecycleOperationReceipt[] = [];
+  for (const file of files) {
+    try {
+      receipts.push(
+        JSON.parse(readFileSync(join(opsDir, file), 'utf8')) as HostLifecycleOperationReceipt,
+      );
+    } catch {
+      /* Ignore corrupted entry during listing; keep original file on disk. */
+    }
+  }
+  return receipts
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, Math.max(1, limit));
+}
+
+export function computeConfigDigest(paths: readonly string[]): string {
+  const hash = createHash('sha256');
+  for (const filePath of paths) {
+    hash.update(filePath);
+    hash.update('\0');
+    if (existsSync(filePath)) {
+      const stat = lstatSync(filePath);
+      if (stat.isFile()) {
+        hash.update(readFileSync(filePath));
+      } else {
+        hash.update('<non-file>');
+      }
+    } else {
+      hash.update('<missing>');
+    }
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+export interface HostInstallationSnapshot {
+  platform: NodeJS.Platform;
+  arch: string;
+  stateDir: string;
+  serviceLabel: string;
+  state: HostServiceState;
+  installed: boolean;
+  running: boolean;
+  pid: number | null;
+  hostId: string | null;
+  hostName: string;
+  httpPort: number;
+  discoveryPort: number | null;
+  discoveryFingerprint: string | null;
+  certificateStatus: 'valid' | 'missing' | 'incomplete';
+  localAdminEndpoint: string | null;
+  localAdminAvailable: boolean;
+  loginAutostartRegistered: boolean;
+  intent: HostLifecycleIntent;
+  autostartPlan: HostAutostartPlan;
+  programPath: string | null;
+  nodePath: string | null;
+  httpsEndpoints: string[];
+  f74ResponsesProxy: {
+    enabled: boolean;
+    port: number | null;
+  };
+  readiness: {
+    codexDesktop: { ready: boolean; detail: string };
+    easyWork: { detected: boolean; detail: string };
+    antigravity: { configured: boolean; sidecarReady: boolean; detail: string };
+  };
+  bonjourPhase: string | null;
+  warnings: string[];
+  checkedAt: string;
+}
+
+export interface LaunchctlExecutor {
+  run: (args: readonly string[]) => string;
+  plutilJson: (plistPath: string) => Record<string, unknown>;
+}
+
+const defaultLaunchctl: LaunchctlExecutor = {
+  run: (args) =>
+    execFileSync('/bin/launchctl', [...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }),
+  plutilJson: (plistPath) =>
+    JSON.parse(
+      execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], {
+        encoding: 'utf8',
+      }),
+    ) as Record<string, unknown>,
+};
+
+export interface InspectHostOptions {
+  stateDir: string;
+  serviceLabel?: string;
+  loginAgentsDir?: string;
+  platform?: NodeJS.Platform;
+  launchctl?: LaunchctlExecutor;
+}
+
+export function inspectHostInstallation(options: InspectHostOptions): HostInstallationSnapshot {
+  const platform = options.platform ?? process.platform;
+  const stateDir = resolve(options.stateDir);
+  const serviceLabel = options.serviceLabel ?? DEFAULT_MACOS_HOST_LABEL;
+  const loginAgentsDir = options.loginAgentsDir ?? join(homedir(), 'Library/LaunchAgents');
+  const loginPlist = join(loginAgentsDir, `${serviceLabel}.plist`);
+  const privatePlist = join(stateDir, 'host-agent.plist');
+  const launchctl = options.launchctl ?? defaultLaunchctl;
+  const warnings: string[] = [];
+
+  let launchInstalled = false;
+  let running = false;
+  let pid: number | null = null;
+  let env: Record<string, string> = {};
+  let programArgs: string[] = [];
+
+  if (platform === 'darwin') {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+    const target = `gui/${uid}/${serviceLabel}`;
+    try {
+      const output = launchctl.run(['print', target]);
+      launchInstalled = true;
+      running = /state = running/.test(output);
+      const pidMatch = output.match(/\bpid = (\d+)/);
+      pid = pidMatch ? Number(pidMatch[1]) : null;
+    } catch {
+      launchInstalled = false;
+      running = false;
+      pid = null;
+    }
+    const readablePlist = existsSync(privatePlist)
+      ? privatePlist
+      : existsSync(loginPlist)
+        ? loginPlist
+        : null;
+    if (readablePlist) {
+      try {
+        const parsed = launchctl.plutilJson(readablePlist);
+        if (parsed.EnvironmentVariables && typeof parsed.EnvironmentVariables === 'object') {
+          env = parsed.EnvironmentVariables as Record<string, string>;
+        }
+        if (Array.isArray(parsed.ProgramArguments)) {
+          programArgs = parsed.ProgramArguments.map(String);
+        }
+      } catch {
+        warnings.push('无法解析现有服务 plist 配置，请先核对文件权限与格式');
+      }
+    }
+  } else if (platform === 'win32') {
+    const windowsConfig = join(stateDir, 'windows-host.json');
+    if (existsSync(windowsConfig)) {
+      try {
+        const parsed = JSON.parse(readFileSync(windowsConfig, 'utf8')) as {
+          environment?: Record<string, string>;
+          program?: string;
+        };
+        env = parsed.environment ?? {};
+        if (parsed.program) programArgs = [process.execPath, parsed.program];
+        launchInstalled = true;
+      } catch {
+        warnings.push('无法解析 windows-host.json');
+      }
+    }
+  }
+
+  let hostId: string | null = null;
+  const runtimeJsonPath = join(stateDir, 'runtime.json');
+  if (existsSync(runtimeJsonPath)) {
+    try {
+      const rt = JSON.parse(readFileSync(runtimeJsonPath, 'utf8')) as { hostId?: string };
+      if (typeof rt.hostId === 'string' && rt.hostId.length > 0) hostId = rt.hostId;
+    } catch {
+      warnings.push('runtime.json 损坏或无法读取');
+    }
+  }
+
+  // TLS certificate inspection (detect incomplete identity!)
+  const certPath =
+    env.HOST_AGENT_DISCOVERY_TLS_CERT ?? join(stateDir, 'direct-discovery', 'cert.pem');
+  const keyPath = env.HOST_AGENT_DISCOVERY_TLS_KEY ?? join(stateDir, 'direct-discovery', 'key.pem');
+  const hasCert = existsSync(certPath);
+  const hasKey = existsSync(keyPath);
+  let certificateStatus: 'valid' | 'missing' | 'incomplete' = 'missing';
+  let discoveryFingerprint: string | null = null;
+  if (hasCert && hasKey) {
+    try {
+      const certPem = readFileSync(certPath);
+      discoveryFingerprint = new X509Certificate(certPem).fingerprint256
+        .replaceAll(':', '')
+        .toLowerCase();
+      certificateStatus = 'valid';
+    } catch {
+      certificateStatus = 'incomplete';
+      warnings.push('局域网 TLS 证书解析失败，已停止自动覆盖以保留原身份');
+    }
+  } else if (hasCert !== hasKey) {
+    certificateStatus = 'incomplete';
+    warnings.push('检测到不完整的 TLS 证书/私钥对，须按原事务恢复，禁止静默轮换');
+  }
+
+  // Bonjour state inspection
+  let bonjourPhase: string | null = null;
+  let discoveryPort: number | null = env.HOST_AGENT_DISCOVERY_PORT
+    ? Number(env.HOST_AGENT_DISCOVERY_PORT)
+    : null;
+  const bonjourPath = join(stateDir, 'direct-discovery', 'bonjour-state.json');
+  if (existsSync(bonjourPath)) {
+    try {
+      const bs = JSON.parse(readFileSync(bonjourPath, 'utf8')) as {
+        phase?: string;
+        port?: number;
+      };
+      bonjourPhase = typeof bs.phase === 'string' ? bs.phase : null;
+      if (typeof bs.port === 'number' && bs.port > 0) discoveryPort = bs.port;
+    } catch {
+      /* Optional diagnostic state. */
+    }
+  }
+
+  const loginAutostartRegistered = platform === 'darwin' ? existsSync(loginPlist) : false;
+  const savedIntent = readHostLifecycleIntent(stateDir);
+  const intent: HostLifecycleIntent = savedIntent ?? {
+    version: HOST_LIFECYCLE_INTENT_VERSION,
+    desiredListening: running || loginAutostartRegistered,
+    loginAutostartPreference: loginAutostartRegistered,
+    updatedAt: new Date().toISOString(),
+    updatedBy: 'cli',
+  };
+  const autostartPlan = resolveHostAutostartPlan(
+    intent.desiredListening,
+    intent.loginAutostartPreference,
+  );
+
+  const directSock = join(stateDir, 'local-admin-v1.sock');
+  const posixSock =
+    Buffer.byteLength(directSock, 'utf8') < 100
+      ? directSock
+      : join(
+          '/tmp',
+          `ah-${typeof process.getuid === 'function' ? process.getuid() : 0}-${createHash('sha256').update(stateDir).digest('hex').slice(0, 16)}`,
+          'a.sock',
+        );
+  const localAdminEndpoint =
+    platform === 'win32'
+      ? hostId
+        ? `\\\\.\\pipe\\agent-hub-host-admin-${createHash('sha256').update(hostId).digest('hex').slice(0, 24)}`
+        : null
+      : posixSock;
+  const localAdminAvailable =
+    platform === 'win32'
+      ? Boolean(localAdminEndpoint && running)
+      : Boolean(localAdminEndpoint && existsSync(localAdminEndpoint));
+
+  const installed =
+    launchInstalled || existsSync(privatePlist) || existsSync(loginPlist) || Boolean(hostId);
+  let state: HostServiceState;
+  if (!installed) {
+    state = 'uninstalled';
+  } else if (certificateStatus === 'incomplete') {
+    state = 'needs_attention';
+  } else if (running) {
+    state = 'listening';
+  } else if (intent.desiredListening && !running) {
+    state = 'needs_attention';
+    warnings.push('监听意图为开启，但 Host 进程当前未运行');
+  } else {
+    state = 'stopped';
+  }
+
+  let httpsEndpoints: string[] = [];
+  if (env.HOST_AGENT_HTTPS_ENDPOINTS) {
+    try {
+      const parsed = JSON.parse(env.HOST_AGENT_HTTPS_ENDPOINTS);
+      if (Array.isArray(parsed))
+        httpsEndpoints = parsed.filter((x): x is string => typeof x === 'string');
+    } catch {
+      /* Ignore invalid JSON env. */
+    }
+  }
+
+  const httpPort = Number(env.HOST_AGENT_PORT ?? 8794) || 8794;
+  const f74Enabled = env.HOST_RESPONSES_PROXY_ENABLED === '1';
+  const f74Port = f74Enabled ? Number(env.HOST_RESPONSES_PROXY_PORT ?? 8797) || 8797 : null;
+
+  // Readiness checks for Codex / EasyWork / Antigravity
+  const codexBin =
+    env.CODEX_EXECUTABLE ??
+    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+  const codexReady = existsSync(codexBin);
+  const easyWorkDetected =
+    platform === 'darwin'
+      ? existsSync('/Applications/EasyWork.app') ||
+        existsSync(join(homedir(), 'Applications/EasyWork.app'))
+      : false;
+  const agyBindingPath =
+    env.HOST_ANTIGRAVITY_BINDING_FILE ?? join(stateDir, 'antigravity-binding.json');
+  const agyConfigured = existsSync(agyBindingPath);
+
+  return {
+    platform,
+    arch: process.arch,
+    stateDir,
+    serviceLabel,
+    state,
+    installed,
+    running,
+    pid,
+    hostId,
+    hostName: env.HOST_AGENT_NAME ?? '本机 Host',
+    httpPort,
+    discoveryPort,
+    discoveryFingerprint,
+    certificateStatus,
+    localAdminEndpoint,
+    localAdminAvailable,
+    loginAutostartRegistered,
+    intent,
+    autostartPlan,
+    programPath: programArgs[1] ?? null,
+    nodePath: programArgs[0] ?? null,
+    httpsEndpoints,
+    f74ResponsesProxy: {
+      enabled: f74Enabled,
+      port: f74Port,
+    },
+    readiness: {
+      codexDesktop: {
+        ready: codexReady,
+        detail: codexReady ? '原桌面运行时与 Codex CLI 已就绪' : '未检测到 Codex CLI 可执行文件',
+      },
+      easyWork: {
+        detected: easyWorkDetected,
+        detail: easyWorkDetected
+          ? '已检测到 EasyWork，可使用原生配对与授权入口'
+          : '未检测到本机 EasyWork 安装',
+      },
+      antigravity: {
+        configured: agyConfigured,
+        sidecarReady: agyConfigured && running,
+        detail: agyConfigured
+          ? '已绑定 Antigravity 单会话目标'
+          : '尚未绑定会话，请在对应工作区完成单会话引导',
+      },
+    },
+    bonjourPhase,
+    warnings,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+export interface ApplyMacOsLifecycleOptions {
+  stateDir: string;
+  serviceLabel?: string;
+  loginAgentsDir?: string;
+  desiredListening: boolean;
+  loginAutostartPreference: boolean;
+  operationId?: string;
+  updatedBy?: 'desktop-manager' | 'cli';
+  plistContent?: string;
+  launchctl?: LaunchctlExecutor;
+}
+
+/**
+ * Applies the exact 4-state macOS LaunchAgent matrix under an exclusive write lock,
+ * checking config digest before/after mutation and persisting a queryable receipt.
+ */
+export function applyMacOsHostLifecycle(options: ApplyMacOsLifecycleOptions): {
+  receipt: HostLifecycleOperationReceipt;
+  plan: HostAutostartPlan;
+  intent: HostLifecycleIntent;
+} {
+  const stateDir = resolve(options.stateDir);
+  const serviceLabel = options.serviceLabel ?? DEFAULT_MACOS_HOST_LABEL;
+  const loginAgentsDir = options.loginAgentsDir ?? join(homedir(), 'Library/LaunchAgents');
+  const privatePlist = join(stateDir, 'host-agent.plist');
+  const loginPlist = join(loginAgentsDir, `${serviceLabel}.plist`);
+  const launchctl = options.launchctl ?? defaultLaunchctl;
+  const operationId = options.operationId ?? randomUUID();
+  const startedAt = new Date().toISOString();
+  const kind: HostLifecycleOperationKind = options.desiredListening ? 'start' : 'stop';
+
+  const lock = acquireLifecycleLock(stateDir, operationId, options.updatedBy ?? 'desktop-manager');
+  const watchedPaths = [privatePlist, loginPlist];
+  const beforeDigest = computeConfigDigest(watchedPaths);
+
+  let receipt: HostLifecycleOperationReceipt = saveLifecycleOperation(stateDir, {
+    version: 1,
+    operationId,
+    kind,
+    state: 'running',
+    startedAt,
+    updatedAt: startedAt,
+    beforeDigest,
+    desiredListening: options.desiredListening,
+    loginAutostartPreference: options.loginAutostartPreference,
+  });
+
+  try {
+    const plan = resolveHostAutostartPlan(
+      options.desiredListening,
+      options.loginAutostartPreference,
+    );
+
+    if (options.plistContent) {
+      writeAtomicPrivateFile(privatePlist, options.plistContent);
+    }
+
+    // Persist intent first so any crash or reboot obeys the user's explicit desire.
+    const intent = writeHostLifecycleIntent(stateDir, {
+      desiredListening: options.desiredListening,
+      loginAutostartPreference: options.loginAutostartPreference,
+      updatedBy: options.updatedBy ?? 'desktop-manager',
+    });
+
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+    const domain = `gui/${uid}`;
+    const target = `${domain}/${serviceLabel}`;
+
+    const isLoaded = () => {
+      try {
+        launchctl.run(['print', target]);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    if (!plan.sessionRunning) {
+      // Stop: suppress autostart registration first, then bootout active job.
+      if (existsSync(loginPlist)) {
+        rmSync(loginPlist, { force: true });
+      }
+      if (isLoaded()) {
+        try {
+          launchctl.run(['bootout', target]);
+        } catch {
+          /* Job may already have exited during stop. */
+        }
+      }
+    } else {
+      if (!existsSync(privatePlist)) {
+        throw Object.assign(
+          new Error('缺少私有服务定义 host-agent.plist，请先完成首次安装或配置'),
+          {
+            code: 'MISSING_PRIVATE_PLIST',
+          },
+        );
+      }
+      const plistBytes = readFileSync(privatePlist);
+      if (plan.installLoginRegistration) {
+        ensurePrivateDirectory(loginAgentsDir);
+        writeAtomicPrivateFile(loginPlist, plistBytes);
+        launchctl.run(['enable', target]);
+        if (!isLoaded()) {
+          launchctl.run(['bootstrap', domain, loginPlist]);
+        }
+      } else {
+        // Session-only mode: remove login plist, load private plist directly into gui/<uid>.
+        if (existsSync(loginPlist)) {
+          rmSync(loginPlist, { force: true });
+        }
+        launchctl.run(['enable', target]);
+        if (!isLoaded()) {
+          launchctl.run(['bootstrap', domain, privatePlist]);
+        }
+      }
+    }
+
+    const afterDigest = computeConfigDigest(watchedPaths);
+    receipt = saveLifecycleOperation(stateDir, {
+      ...receipt,
+      state: 'confirmed',
+      updatedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      afterDigest,
+    });
+
+    return { receipt, plan, intent };
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    saveLifecycleOperation(stateDir, {
+      ...receipt,
+      state: err.code === 'LIFECYCLE_CONFLICT' ? 'conflict' : 'failed',
+      updatedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      errorCode: err.code ?? 'LIFECYCLE_APPLY_FAILED',
+      errorMessage: err.message,
+    });
+    throw error;
+  } finally {
+    lock.release();
+  }
+}
+
+export interface UpgradeTransactionRecord {
+  version: 1;
+  operationId: string;
+  phase: 'staged' | 'switched' | 'confirmed' | 'rolled_back' | 'failed';
+  startedAt: string;
+  updatedAt: string;
+  fromProgramPath: string;
+  toProgramPath: string;
+  managedConfigFiles: Array<{
+    relativePath: string;
+    previousContentBase64: string | null;
+    previousDigest: string;
+  }>;
+  beforeConfigDigest: string;
+  errorMessage?: string;
+}
+
+/**
+ * Stages a Host upgrade transaction, recording ONLY managed program/config pointers
+ * (explicitly refusing to snapshot or ever roll back authoritative security/business state files).
+ */
+export function stageHostUpgradeTransaction(options: {
+  stateDir: string;
+  operationId?: string;
+  fromProgramPath: string;
+  toProgramPath: string;
+  managedRelativeFiles: readonly string[];
+}): UpgradeTransactionRecord {
+  const stateDir = resolve(options.stateDir);
+  const operationId = options.operationId ?? randomUUID();
+
+  for (const rel of options.managedRelativeFiles) {
+    const normalized = rel.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (
+      PROTECTED_AUTHORITATIVE_STATE_FILES.has(normalized) ||
+      normalized.startsWith('private-connections') ||
+      normalized.startsWith('lifecycle-operations') ||
+      normalized.includes('..')
+    ) {
+      throw new Error(
+        `Refusing to include authoritative state file in upgrade rollback set: ${rel}`,
+      );
+    }
+  }
+
+  const managedConfigFiles = options.managedRelativeFiles.map((relativePath) => {
+    const abs = join(stateDir, relativePath);
+    const exists = existsSync(abs);
+    const bytes = exists ? readFileSync(abs) : null;
+    return {
+      relativePath,
+      previousContentBase64: bytes ? bytes.toString('base64') : null,
+      previousDigest: computeConfigDigest([abs]),
+    };
+  });
+
+  const beforeConfigDigest = computeConfigDigest(
+    options.managedRelativeFiles.map((rel) => join(stateDir, rel)),
+  );
+
+  const tx: UpgradeTransactionRecord = {
+    version: 1,
+    operationId,
+    phase: 'staged',
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    fromProgramPath: options.fromProgramPath,
+    toProgramPath: options.toProgramPath,
+    managedConfigFiles,
+    beforeConfigDigest,
+  };
+
+  writeAtomicPrivateFile(
+    join(stateDir, HOST_UPGRADE_TX_FILENAME),
+    JSON.stringify(tx, null, 2) + '\n',
+  );
+  saveLifecycleOperation(stateDir, {
+    version: 1,
+    operationId,
+    kind: 'upgrade',
+    state: 'pending',
+    startedAt: tx.startedAt,
+    updatedAt: tx.updatedAt,
+    beforeDigest: beforeConfigDigest,
+  });
+  return tx;
+}
+
+/**
+ * Applies staged config updates under lock, verifying pre-switch digest to detect concurrent writers,
+ * and rolling back ONLY the managed program/config files if switch verification fails.
+ * Authoritative files (private-connections-v1.json, revocation tombstones, receipts) are NEVER touched.
+ */
+export function executeHostUpgradeWithSafeRollback(options: {
+  stateDir: string;
+  transaction: UpgradeTransactionRecord;
+  applyManagedWrites: () => void;
+  verifySwitchedHost: () => void;
+}): {
+  status: 'confirmed' | 'rolled_back';
+  transaction: UpgradeTransactionRecord;
+  error?: Error;
+} {
+  const stateDir = resolve(options.stateDir);
+  const txPath = join(stateDir, HOST_UPGRADE_TX_FILENAME);
+  const lock = acquireLifecycleLock(stateDir, options.transaction.operationId, 'desktop-manager');
+
+  try {
+    const currentDigest = computeConfigDigest(
+      options.transaction.managedConfigFiles.map((entry) => join(stateDir, entry.relativePath)),
+    );
+    if (currentDigest !== options.transaction.beforeConfigDigest) {
+      throw Object.assign(new Error('检测到并发配置修改，已保留原状态并中止切换'), {
+        code: 'UPGRADE_CONCURRENT_CONFLICT',
+      });
+    }
+
+    try {
+      options.applyManagedWrites();
+      const switched: UpgradeTransactionRecord = {
+        ...options.transaction,
+        phase: 'switched',
+        updatedAt: new Date().toISOString(),
+      };
+      writeAtomicPrivateFile(txPath, JSON.stringify(switched, null, 2) + '\n');
+
+      options.verifySwitchedHost();
+
+      const confirmed: UpgradeTransactionRecord = {
+        ...switched,
+        phase: 'confirmed',
+        updatedAt: new Date().toISOString(),
+      };
+      writeAtomicPrivateFile(txPath, JSON.stringify(confirmed, null, 2) + '\n');
+      saveLifecycleOperation(stateDir, {
+        version: 1,
+        operationId: confirmed.operationId,
+        kind: 'upgrade',
+        state: 'confirmed',
+        startedAt: confirmed.startedAt,
+        updatedAt: confirmed.updatedAt,
+        finishedAt: confirmed.updatedAt,
+        beforeDigest: confirmed.beforeConfigDigest,
+        afterDigest: computeConfigDigest(
+          confirmed.managedConfigFiles.map((entry) => join(stateDir, entry.relativePath)),
+        ),
+      });
+      return { status: 'confirmed', transaction: confirmed };
+    } catch (switchError) {
+      // Safe rollback: restore ONLY the transaction's managed program/config pointers.
+      // Never touch private-connections-v1.json, revocation tombstones, drafts, or receipts!
+      for (const entry of options.transaction.managedConfigFiles) {
+        const normalized = entry.relativePath.replaceAll('\\', '/').replace(/^\.\//, '');
+        if (PROTECTED_AUTHORITATIVE_STATE_FILES.has(normalized)) continue;
+        const abs = join(stateDir, entry.relativePath);
+        if (entry.previousContentBase64 === null) {
+          if (existsSync(abs)) rmSync(abs, { force: true });
+        } else {
+          writeAtomicPrivateFile(abs, Buffer.from(entry.previousContentBase64, 'base64'));
+        }
+      }
+      const err = switchError instanceof Error ? switchError : new Error(String(switchError));
+      const rolledBack: UpgradeTransactionRecord = {
+        ...options.transaction,
+        phase: 'rolled_back',
+        updatedAt: new Date().toISOString(),
+        errorMessage: err.message,
+      };
+      writeAtomicPrivateFile(txPath, JSON.stringify(rolledBack, null, 2) + '\n');
+      saveLifecycleOperation(stateDir, {
+        version: 1,
+        operationId: rolledBack.operationId,
+        kind: 'rollback',
+        state: 'confirmed',
+        startedAt: rolledBack.startedAt,
+        updatedAt: rolledBack.updatedAt,
+        finishedAt: rolledBack.updatedAt,
+        beforeDigest: rolledBack.beforeConfigDigest,
+        afterDigest: computeConfigDigest(
+          rolledBack.managedConfigFiles.map((entry) => join(stateDir, entry.relativePath)),
+        ),
+        errorMessage: err.message,
+      });
+      return { status: 'rolled_back', transaction: rolledBack, error: err };
+    }
+  } finally {
+    lock.release();
+  }
+}

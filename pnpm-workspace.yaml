@@ -5,9 +5,24 @@ packages:
 
 catalog:
   '@types/node': 24.19.1
+  '@types/react': 19.3.3
+  '@types/react-dom': 19.3.0
+  '@vitejs/plugin-react': 6.3.1
+  '@electron-forge/cli': 8.0.1
+  '@electron-forge/maker-dmg': 8.0.1
+  '@electron-forge/maker-squirrel': 8.0.1
+  '@electron-forge/maker-zip': 8.0.1
+  electron: 45.6.1
+  react: 19.3.1
+  react-dom: 19.3.1
   tsx: 4.23.15
   typescript: 6.0.3
   smol-toml: 1.9.1
+  vite: 8.4.1
 
 allowBuilds:
   esbuild: true
+  electron: true
+  electron-winstaller: true
+  fs-xattr: true
+  macos-alias: true

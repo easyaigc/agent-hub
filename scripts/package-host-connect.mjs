@@ -160,6 +160,8 @@ const runtimePackages = [
 const excluded = new Set([
   'node_modules',
   'dist',
+  'dist-preload',
+  'out',
   '.git',
   '.local',
   '.build',
@@ -178,6 +180,8 @@ const excluded = new Set([
 ]);
 const extensions = new Set([
   '.ts',
+  '.tsx',
+  '.mts',
   '.kt',
   '.kts',
   '.xml',
@@ -256,22 +260,33 @@ async function copyFiles(from, to, files) {
   }
 }
 
-async function compiledRuntimeFiles(repository, component) {
-  const sources = await readdir(join(repository, component, 'src'), { withFileTypes: true });
-  // These runtime projects emit one flat JS file per non-declaration TS source.
-  // A changed layout needs an explicit packaging strategy, never silent omission.
-  if (sources.some((entry) => entry.isDirectory()))
-    throw new Error('Runtime source layout must remain flat for packaging: ' + component);
-  const expected = [];
-  for (const entry of sources) {
-    if (!entry.name.endsWith('.ts') || entry.name.endsWith('.d.ts')) continue;
-    if (!entry.isFile()) throw new Error('Runtime source must be a regular file: ' + component);
-    expected.push(entry.name.slice(0, -3) + '.js');
+async function collectRuntimeFiles(directory, extension, prefix = '') {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const collected = [];
+  for (const entry of entries) {
+    const relative = prefix ? prefix + '/' + entry.name : entry.name;
+    const fullPath = join(directory, entry.name);
+    const stat = await lstat(fullPath);
+    if (stat.isSymbolicLink())
+      throw new Error('Runtime source/dist symlink cannot be distributed: ' + relative);
+    if (stat.isDirectory()) {
+      collected.push(...(await collectRuntimeFiles(fullPath, extension, relative)));
+      continue;
+    }
+    if (!stat.isFile()) throw new Error('Runtime entry must be a regular file: ' + relative);
+    if (extension === '.ts') {
+      if (!entry.name.endsWith('.ts') || entry.name.endsWith('.d.ts')) continue;
+      collected.push(relative.slice(0, -3) + '.js');
+    } else if (entry.name.endsWith(extension)) {
+      collected.push(relative);
+    }
   }
-  expected.sort();
-  const compiled = (await readdir(join(repository, component, 'dist')))
-    .filter((name) => name.endsWith('.js'))
-    .sort();
+  return collected;
+}
+
+async function compiledRuntimeFiles(repository, component) {
+  const expected = (await collectRuntimeFiles(join(repository, component, 'src'), '.ts')).sort();
+  const compiled = (await collectRuntimeFiles(join(repository, component, 'dist'), '.js')).sort();
   const unexpected = compiled.filter((name) => !expected.includes(name));
   const missing = expected.filter((name) => !compiled.includes(name));
   if (!expected.length || unexpected.length || missing.length)

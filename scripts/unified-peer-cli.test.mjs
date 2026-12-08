@@ -213,7 +213,7 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
       }
     }
 
-    if (req.method === 'POST' && url.pathname === '/v1/reply') {
+    if (req.method === 'POST' && url.pathname === '/v1/replies') {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
@@ -232,8 +232,8 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
       return;
     }
 
-    if (req.method === 'GET' && url.pathname === '/v1/reply/status') {
-      const cid = url.searchParams.get('clientMessageId');
+    if (req.method === 'GET' && url.pathname === '/v1/receipts') {
+      const cid = url.searchParams.get('id');
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(codexReplies.get(cid) ?? { state: 'unknown' }));
       return;

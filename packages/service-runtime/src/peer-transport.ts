@@ -823,11 +823,10 @@ export async function sendPeerCodexMessage(
     }
     const qs = new URLSearchParams({
       hostId: peer.target.hostId,
-      threadId: options.threadId,
-      clientMessageId: operationId,
+      id: operationId,
     });
     const receiptRes = await executeAuthenticatedPeerRequest(registry, peer, {
-      path: `/v1/reply/status?${qs.toString()}`,
+      path: `/v1/receipts?${qs.toString()}`,
       method: 'GET',
       timeoutMs: 8_000,
     });
@@ -877,7 +876,7 @@ export async function sendPeerCodexMessage(
   };
 
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
-    path: '/v1/reply',
+    path: '/v1/replies',
     method: 'POST',
     body: JSON.stringify(bodyObj),
     timeoutMs: 12_000,

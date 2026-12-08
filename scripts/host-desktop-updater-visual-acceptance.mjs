@@ -36,13 +36,10 @@ const EXPECTED_VISUAL_PNGS = [
   '03b-local-service-diagnostics.png',
   '04-lan-discovery.png',
   '06-authorization.png',
-  '07-downloads.png',
-  '08-update-available-downloads.png',
-  '08b-update-available-topbar.png',
+  '07-overview-inline-updater.png',
+  '08-update-available-sidebar.png',
   '08c-update-downloading-progress.png',
   '09-update-downloaded-ready.png',
-  '09b-update-ready-topbar.png',
-  '09c-update-ready-focused.png',
   '10-update-error-recovery.png',
   '10b-update-pending-recovery.png',
 ];
@@ -553,10 +550,10 @@ try {
     };
   });
   const readyPng = manifest.find((m) => m.file === '09-update-downloaded-ready.png');
-  const focusedPng = manifest.find((m) => m.file === '09c-update-ready-focused.png');
-  if (!readyPng || !focusedPng || readyPng.sha256 === focusedPng.sha256) {
+  const availPng = manifest.find((m) => m.file === '08-update-available-sidebar.png');
+  if (!readyPng || !availPng || readyPng.sha256 === availPng.sha256) {
     throw new Error(
-      'Expected 09c-update-ready-focused.png to render a visible focus distinction from 09-update-downloaded-ready.png',
+      'Expected 09-update-downloaded-ready.png to render a visible state transition from 08-update-available-sidebar.png',
     );
   }
   writeFileSync(

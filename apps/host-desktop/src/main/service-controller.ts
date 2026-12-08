@@ -67,6 +67,8 @@ export interface ServiceControllerOptions {
   trustAnchors?: readonly TrustAnchorKey[];
   openExternalUrl?: (url: string) => Promise<void>;
   openEasyWorkApp?: () => Promise<{ opened: boolean; message: string }>;
+  openAntigravityApp?: () => Promise<{ opened: boolean; message: string }>;
+  openLocalNetworkSettings?: () => Promise<{ opened: boolean; message: string }>;
   requestAppQuit?: () => void;
   onStateChanged?: () => void;
   onUpdateStateChanged?: (state: DesktopUpdateStateDto) => void;
@@ -178,6 +180,7 @@ export class HostDesktopServiceController {
 
     this.discovery = new LanDiscoveryController({
       allowLoopback,
+      getLocalHostId: () => this.inspectRaw().hostId,
       extraProbeEndpoints: () =>
         this.store
           .listPeers()
@@ -551,16 +554,36 @@ export class HostDesktopServiceController {
     discovery: DiscoverySessionDto;
     peers: readonly PeerComputerDto[];
   }> {
-    const saved = this.store.listPeers().map((p) => this.store.toPeerDto(p));
+    const rawLocal = this.inspectRaw();
+    const localHostId = rawLocal.hostId;
+    const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
+    const saved = this.store.listPeers().map((p) => {
+      const dto = this.store.toPeerDto(p);
+      return localHostId && dto.target.hostId === localHostId
+        ? {
+            ...dto,
+            isLocalMachine: true,
+            ...(localHasAntigravity ? { supportsAntigravity: true } : {}),
+          }
+        : dto;
+    });
     const savedById = new Map(saved.map((p) => [p.id, p]));
     const disc = this.discovery.snapshot();
     // Merge discovered candidates with saved records without letting unverified discovery overwrite trusted saved metadata!
-    const merged: PeerComputerDto[] = [...saved];
+    const merged: PeerComputerDto[] = saved.map((s) => {
+      const cand = disc.candidates.find((c) => c.id === s.id);
+      return cand?.supportsAntigravity ? { ...s, supportsAntigravity: true } : s;
+    });
     for (const candidate of disc.candidates) {
       if (!savedById.has(candidate.id)) {
-        merged.push(candidate);
+        merged.push(
+          candidate.isLocalMachine && localHasAntigravity
+            ? { ...candidate, supportsAntigravity: true }
+            : candidate,
+        );
       }
     }
+    merged.sort((a, b) => Number(Boolean(b.isLocalMachine)) - Number(Boolean(a.isLocalMachine)));
     return { discovery: disc, peers: merged };
   }
 
@@ -890,31 +913,61 @@ export class HostDesktopServiceController {
     };
   }
 
+  async openAntigravityApp(): Promise<{ opened: boolean; message: string }> {
+    if (this.options.openAntigravityApp) {
+      return await this.options.openAntigravityApp();
+    }
+    return {
+      opened: false,
+      message: '请手动打开 Antigravity 桌面客户端并粘贴已复制的配置提示词。',
+    };
+  }
+
+  async openLocalNetworkSettings(): Promise<{ opened: boolean; message: string }> {
+    if (this.options.openLocalNetworkSettings) {
+      return await this.options.openLocalNetworkSettings();
+    }
+    return {
+      opened: false,
+      message: '请在「系统设置 → 隐私与安全性 → 本地网络」中允许 Agent Hub Host Manager。',
+    };
+  }
+
   async getAntigravityGuide(): Promise<{
+    installed: boolean;
     configured: boolean;
     sidecarReady: boolean;
+    summary: string;
+    agentPrompt: string;
     steps: readonly string[];
   }> {
     const snap = await this.inspectInstallation();
-    const bindingFile = join(this.hostStateDir, 'antigravity-binding.json');
-    let boundSummary = '尚未检测到已绑定的单会话记录';
-    if (existsSync(bindingFile)) {
-      try {
-        const parsed = JSON.parse(readFileSync(bindingFile, 'utf8')) as { conversationId?: string };
-        if (parsed.conversationId) {
-          boundSummary = `当前已绑定会话：${parsed.conversationId.slice(0, 12)}...`;
-        }
-      } catch {
-        /* Ignore unreadable binding file. */
-      }
-    }
+    const installed =
+      process.platform === 'darwin'
+        ? existsSync('/Applications/Antigravity.app') ||
+          existsSync(join(homedir(), 'Applications/Antigravity.app')) ||
+          existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi'))
+        : existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat'));
+    const agentPrompt = [
+      '请帮我自动完成本机 Antigravity 与 Agent Hub Host 的桌面接入配置（参考仓库 docs/integrations/antigravity-desktop-v1.md）：',
+      '1. 使用当前工作区绝对路径与当前会话 UUID 创建本机用户私有绑定文件（0600 权限，包含 conversationId、workspace、directory、dataRoot）。',
+      '2. 为当前工作区配置 SessionStart、PreInvocation、PostInvocation、Stop 四个 Hook，调用本机 Node 执行 apps/host-agent/dist/antigravity/hook-entry.js 并传入该绑定文件。',
+      '3. 启用 Antigravity Sidecar，指向 apps/host-agent/dist/antigravity/sidecar-entry.js 与同一绑定文件并确认 heartbeat.json 正常刷新。',
+      '4. 将 HOST_ANTIGRAVITY_BINDING_FILE 写入本机 Host 服务配置并核验 GET /v1/antigravity 返回 ready: true。',
+    ].join('\n');
+    const summary = snap.readiness.antigravity.sidecarReady
+      ? 'Antigravity Sidecar 正在运行，已准备好通过本机 Host 联动手机端。'
+      : installed
+        ? '已检测到 Antigravity 客户端：一键复制下方 Agent 提示词并打开 Antigravity（或粘贴给 Codex），即可自动完成全部配置。'
+        : '未检测到本机 Antigravity 客户端：安装后可一键复制配置提示词交由 Agent 自动完成配置。';
     return {
+      installed,
       configured: snap.readiness.antigravity.configured,
       sidecarReady: snap.readiness.antigravity.sidecarReady,
+      summary,
+      agentPrompt,
       steps: [
-        '1. 在目标工作区确认 Antigravity 原桌面 Sidecar 与 Hooks 正常运行。',
-        `2. 核对当前绑定状态（${boundSummary}），换绑前先核对原会话操作回执。`,
-        '3. 手机端沿原父 Host 鉴权接入，保持单会话文字、回复与完成事件能力。',
+        '点击「复制提示词并打开 Antigravity」（或复制后粘贴给 Codex），直接发送即可由 Agent 自动完成绑定与 Sidecar 配置。',
       ],
     };
   }

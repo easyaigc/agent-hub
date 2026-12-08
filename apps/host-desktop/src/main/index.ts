@@ -93,9 +93,6 @@ async function runPrereleasePackagedE2e(
   }
   await wait(800);
   if (mode.action === 'upgrade') {
-    await win.webContents.executeJavaScript(
-      `document.querySelector('[data-nav="downloads"]')?.click()`,
-    );
     await waitForSelector('[data-action="check-updates"]');
     await win.webContents.executeJavaScript(
       `document.querySelector('[data-action="check-updates"]')?.click()`,
@@ -143,9 +140,6 @@ async function runPrereleasePackagedE2e(
     if (updateSnapshot.reconciledNotice) break;
     await wait(150);
   }
-  await win.webContents.executeJavaScript(
-    `document.querySelector('[data-nav="downloads"]')?.click()`,
-  );
   await waitForSelector('[data-banner="reconciled-notice"]', 8_000);
   await wait(300);
   if (mode.screenshotPath) {
@@ -348,6 +342,8 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.cancelUpdateDownload, () => controller.cancelUpdateDownload());
   handle(IPC_CHANNELS.installDownloadedUpdate, () => controller.installDownloadedUpdate());
   handle(IPC_CHANNELS.openEasyWorkEntry, () => controller.openEasyWorkEntry());
+  handle(IPC_CHANNELS.openAntigravityApp, () => controller.openAntigravityApp());
+  handle(IPC_CHANNELS.openLocalNetworkSettings, () => controller.openLocalNetworkSettings());
   handle(IPC_CHANNELS.getAntigravityGuide, () => controller.getAntigravityGuide());
 }
 
@@ -458,9 +454,6 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
   };
 
   if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_PENDING_RECOVERY_ONLY === '1') {
-    await win.webContents.executeJavaScript(
-      `document.querySelector('[data-nav="downloads"]')?.click()`,
-    );
     const deadline = Date.now() + 8_000;
     let noticeText = '';
     while (Date.now() < deadline) {
@@ -590,11 +583,11 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
     await wait(250);
   }
 
-  // 5. Downloads & Updates
+  // 5. Return to Overview for inline sidebar update control verification
   await win.webContents.executeJavaScript(
-    `document.querySelector('[data-nav="downloads"]')?.click()`,
+    `document.querySelector('[data-nav="overview"]')?.click()`,
   );
-  await capture('07-downloads.png');
+  await capture('07-overview-inline-updater.png');
 
   if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_UPDATE_SCENARIO === '1') {
     const waitForSelector = async (selector: string, timeoutMs = 8_000) => {
@@ -609,31 +602,20 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
       return false;
     };
 
-    // Trigger real HTTPS checkForUpdates -> available v0.1.1
+    // Trigger real HTTPS checkForUpdates -> available v0.1.1 in sidebar footer
     await win.webContents.executeJavaScript(
       `document.querySelector('[data-action="check-updates"]')?.click()`,
     );
     await waitForSelector('[data-update-panel="available"]');
-    await capture('08-update-available-downloads.png');
+    await capture('08-update-available-sidebar.png');
 
-    // Switch to Overview to verify unobtrusive topbar pill + sidebar badge
-    await win.webContents.executeJavaScript(
-      `document.querySelector('[data-nav="overview"]')?.click()`,
-    );
-    await waitForSelector('[data-action="topbar-update-available"]');
-    await capture('08b-update-available-topbar.png');
-
-    // Return to Downloads and trigger throttled HTTPS download -> capture live progress bar -> cancel & verify .part cleanup!
-    await win.webContents.executeJavaScript(
-      `document.querySelector('[data-nav="downloads"]')?.click()`,
-    );
-    await waitForSelector('[data-action="download-update"]');
+    // Trigger throttled HTTPS download -> capture live progress bar -> cancel & verify .part cleanup!
     await win.webContents.executeJavaScript(
       `document.querySelector('[data-action="download-update"]')?.click()`,
     );
     const sawDownloading = await waitForSelector('[data-update-panel="downloading"]', 8_000);
     if (!sawDownloading) {
-      throw new Error('Expected downloading progress panel during throttled first download');
+      throw new Error('Expected downloading progress control during throttled first download');
     }
     await wait(350);
     await capture('08c-update-downloading-progress.png');
@@ -642,7 +624,7 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
     );
     const returnedAvailable = await waitForSelector('[data-update-panel="available"]', 8_000);
     if (!returnedAvailable) {
-      throw new Error('Expected return to available panel after canceling download');
+      throw new Error('Expected return to available control after canceling download');
     }
     if (process.env.HOST_DESKTOP_STATE_DIR) {
       const updatesDir = join(process.env.HOST_DESKTOP_STATE_DIR, 'desktop-updates');
@@ -662,65 +644,12 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
     await waitForSelector('[data-update-panel="downloaded"]', 12_000);
     await capture('09-update-downloaded-ready.png');
 
-    // Verify topbar ready pill on Overview navigates back via REAL native keyboard Return activation, scrolls & paints visible focus ring
-    win.show();
-    win.focus();
-    await win.webContents.executeJavaScript(
-      `document.querySelector('[data-nav="overview"]')?.click()`,
-    );
-    await waitForSelector('[data-action="topbar-update-ready"]');
-    await capture('09b-update-ready-topbar.png');
-    const pillFocused = (await win.webContents.executeJavaScript(`(() => {
-      const btn = document.querySelector('[data-action="topbar-update-ready"]');
-      if (!btn) return false;
-      btn.focus();
-      return document.activeElement === btn;
-    })()`)) as boolean;
-    if (!pillFocused) {
-      throw new Error('Failed to focus topbar-update-ready button before native Return keypress');
-    }
-    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
-    win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
-    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
-    const landedOnReady = await waitForSelector('[data-focus-target="update-ready-heading"]');
-    if (!landedOnReady) {
-      throw new Error('Activating topbar ready pill did not navigate to Downloads ready panel');
-    }
-    const focusCheck = (await win.webContents.executeJavaScript(`(() => {
-      const heading = document.querySelector('[data-focus-target="update-ready-heading"]');
-      const rect = heading ? heading.getBoundingClientRect() : null;
-      return {
-        downloadsActive: Boolean(document.querySelector('[data-nav="downloads"]')?.classList.contains('active')),
-        focused: document.activeElement === heading,
-        hasVisualRing: Boolean(heading?.classList.contains('is-focused')),
-        inViewport: Boolean(rect && rect.top >= 0 && rect.bottom <= window.innerHeight),
-      };
-    })()`)) as {
-      downloadsActive: boolean;
-      focused: boolean;
-      hasVisualRing: boolean;
-      inViewport: boolean;
-    };
-    if (
-      !focusCheck.downloadsActive ||
-      !focusCheck.focused ||
-      !focusCheck.hasVisualRing ||
-      !focusCheck.inViewport
-    ) {
-      throw new Error(
-        `Ready pill navigation focus assertion failed: ${JSON.stringify(focusCheck)}`,
-      );
-    }
-    await capture('09c-update-ready-focused.png');
-
     // Trigger second check against test server's simulated HTTP 503 failure -> verify clean error recovery UI
-    await win.webContents.executeJavaScript(
-      `document.querySelector('[data-action="check-updates"]')?.click()`,
-    );
+    await win.webContents.executeJavaScript(`window.hostDesktop.checkForUpdates()`);
     await waitForSelector('[data-update-panel="error"]');
     await capture('10-update-error-recovery.png');
 
-    // Click manual fallback button on HTTP 503 error panel and verify it opens the verified HTTPS release page URL
+    // Click manual fallback button on HTTP 503 error control and verify it opens the verified HTTPS release page URL
     await win.webContents.executeJavaScript(
       `document.querySelector('[data-action="error-manual-fallback"]')?.click()`,
     );
@@ -817,6 +746,54 @@ if (!squirrelEvent.handled) {
             message: '未在本机找到 EasyWork.app，请安装或手动打开 EasyWork 进行原配对授权',
           };
         },
+        openAntigravityApp: async () => {
+          if (process.platform === 'darwin') {
+            const appPaths = [
+              '/Applications/Antigravity.app',
+              join(app.getPath('home'), 'Applications', 'Antigravity.app'),
+            ];
+            const found = appPaths.find((p) => existsSync(p));
+            if (found) {
+              execFile('/usr/bin/open', ['-a', found]);
+              return {
+                opened: true,
+                message: '已打开 Antigravity，直接粘贴提示词发送即可自动配置',
+              };
+            }
+          }
+          return {
+            opened: false,
+            message:
+              '未在本机找到 Antigravity 客户端，已保留复制好的配置提示词，可粘贴给 Codex 或安装后使用',
+          };
+        },
+        openLocalNetworkSettings: async () => {
+          if (process.platform === 'darwin') {
+            try {
+              await shell.openExternal(
+                'x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork',
+              );
+              return {
+                opened: true,
+                message: '已打开 macOS「本地网络」权限设置，请开启开关后点击重新扫描',
+              };
+            } catch {
+              try {
+                await shell.openExternal('x-apple.systempreferences:com.apple.preference.security');
+                return {
+                  opened: true,
+                  message: '已打开「隐私与安全性」，请进入「本地网络」开启权限',
+                };
+              } catch {
+                /* Fall through to manual guidance. */
+              }
+            }
+          }
+          return {
+            opened: false,
+            message: '请手动打开「系统设置 → 隐私与安全性 → 本地网络」开启权限',
+          };
+        },
         onUpdateStateChanged: (updateState) => {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send(IPC_CHANNELS.onUpdateStateChanged, updateState);
@@ -837,6 +814,9 @@ if (!squirrelEvent.handled) {
           void runVisualAcceptanceCapture(mainWindow!, acceptanceCaptureDir);
         } else if (prereleaseE2eConfig) {
           void runPrereleasePackagedE2e(mainWindow!, controller, prereleaseE2eConfig);
+        } else {
+          // Auto-discover local & LAN Codex / Antigravity / EasyWork hosts on startup
+          void controller.discoverHosts({ durationMs: 6_000 }).catch(() => {});
         }
       });
 

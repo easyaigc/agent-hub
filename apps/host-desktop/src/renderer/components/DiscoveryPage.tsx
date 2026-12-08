@@ -10,6 +10,8 @@ interface Props {
   onProbeManual: (url: string) => Promise<void>;
   onSelectPeer: (peer: PeerComputerDto) => void;
   onPairPeer: (peer: PeerComputerDto) => void;
+  onOpenPermissionGuide: () => void;
+  onOpenLocalNetworkSettings: () => void;
 }
 
 export function DiscoveryPage({
@@ -19,6 +21,8 @@ export function DiscoveryPage({
   onProbeManual,
   onSelectPeer,
   onPairPeer,
+  onOpenPermissionGuide,
+  onOpenLocalNetworkSettings,
 }: Props) {
   const [manualUrl, setManualUrl] = useState('');
   const [probing, setProbing] = useState(false);
@@ -64,15 +68,27 @@ export function DiscoveryPage({
       {discovery.permissionStatus === 'policy_denied' && (
         <div className="banner banner-warn">
           <div>
-            <strong>macOS 本地网络权限当前受限（PolicyDenied）</strong>
+            <strong>macOS 本地网络权限当前受限</strong>
             <div>
               请在「系统设置 → 隐私与安全性 → 本地网络」允许 Agent Hub Host Manager
               后重新点击扫描；也可以直接使用下方已知 HTTPS 地址复测。
             </div>
           </div>
-          <button type="button" className="btn btn-sm" onClick={onStartScan}>
-            重新核验
-          </button>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={onOpenLocalNetworkSettings}
+            >
+              打开系统设置
+            </button>
+            <button type="button" className="btn btn-sm" onClick={onOpenPermissionGuide}>
+              配置引导
+            </button>
+            <button type="button" className="btn btn-sm" onClick={onStartScan}>
+              重新核验
+            </button>
+          </div>
         </div>
       )}
 
@@ -143,7 +159,20 @@ export function DiscoveryPage({
               {discovery.candidates.map((cand) => (
                 <tr key={cand.id}>
                   <td>
-                    <div className="cell-primary">{cand.name}</div>
+                    <div
+                      className="cell-primary"
+                      style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                    >
+                      <span>{cand.name}</span>
+                      {cand.isLocalMachine && <span className="pill pill-neutral">本机</span>}
+                      <span className="pill pill-neutral">
+                        {cand.agentId === 'easywork'
+                          ? 'EasyWork'
+                          : cand.supportsAntigravity
+                            ? 'Codex · Antigravity'
+                            : 'Codex'}
+                      </span>
+                    </div>
                     <div className="mono cell-sub">{cand.target.hostId}</div>
                   </td>
                   <td className="mono">{cand.routes[0]?.endpoint ?? '—'}</td>

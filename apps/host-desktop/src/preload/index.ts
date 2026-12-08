@@ -50,6 +50,8 @@ const api: HostDesktopApi = {
     };
   },
   openEasyWorkEntry: () => ipcRenderer.invoke(IPC_CHANNELS.openEasyWorkEntry),
+  openAntigravityApp: () => ipcRenderer.invoke(IPC_CHANNELS.openAntigravityApp),
+  openLocalNetworkSettings: () => ipcRenderer.invoke(IPC_CHANNELS.openLocalNetworkSettings),
   getAntigravityGuide: () => ipcRenderer.invoke(IPC_CHANNELS.getAntigravityGuide),
   onStateChanged: (listener) => {
     const handler = () => listener();

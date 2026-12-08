@@ -16,6 +16,7 @@ interface Props {
   onPairPeer: (peer: PeerComputerDto) => void;
   onVerifyPeer: (peerId: string) => void;
   onOpenInstall: () => void;
+  onOpenPermissionGuide: () => void;
 }
 
 function serviceStatePill(state: LocalInstallationDto['state']): { label: string; cls: string } {
@@ -75,6 +76,7 @@ export function OverviewPage({
   onPairPeer,
   onVerifyPeer,
   onOpenInstall,
+  onOpenPermissionGuide,
 }: Props) {
   const pill = installation
     ? serviceStatePill(installation.state)
@@ -106,7 +108,7 @@ export function OverviewPage({
       <div className="card">
         <div className="card-header" style={{ marginBottom: 0 }}>
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="card-title" style={{ fontSize: 14 }}>
                 {installation?.hostName ?? '本机 Host'}
               </span>
@@ -120,8 +122,17 @@ export function OverviewPage({
                         : 'dot-neutral'
                   }`}
                 />
-                {pill.label}
+                Codex · {pill.label}
               </span>
+              {installation?.readiness.antigravity.sidecarReady && (
+                <span className="pill pill-success">
+                  <span className="dot dot-success" />
+                  Antigravity · 运行中
+                </span>
+              )}
+              {installation?.readiness.easyWork.detected && (
+                <span className="pill pill-neutral">EasyWork · 已安装</span>
+              )}
             </div>
             <div className="card-subtitle" style={{ marginTop: 4 }}>
               {installation?.installed
@@ -172,7 +183,17 @@ export function OverviewPage({
             </div>
           </div>
           {discovery.permissionStatus === 'policy_denied' && (
-            <span className="pill pill-warn">本地网络权限受限</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              <span className="pill pill-warn">本地网络权限受限</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                data-action="open-permission-guide"
+                onClick={onOpenPermissionGuide}
+              >
+                去开启权限
+              </button>
+            </div>
           )}
         </div>
 
@@ -198,9 +219,19 @@ export function OverviewPage({
                 return (
                   <tr key={peer.id}>
                     <td>
-                      <div className="cell-primary">{peer.alias || peer.name}</div>
+                      <div
+                        className="cell-primary"
+                        style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                      >
+                        <span>{peer.alias || peer.name}</span>
+                        {peer.isLocalMachine && <span className="pill pill-neutral">本机</span>}
+                      </div>
                       <div className="cell-sub">
-                        {peer.agentId === 'easywork' ? 'EasyWork' : 'Codex Host'}
+                        {peer.agentId === 'easywork'
+                          ? 'EasyWork'
+                          : peer.supportsAntigravity
+                            ? 'Codex · Antigravity'
+                            : 'Codex Host'}
                         {peer.lastVerifiedAt
                           ? ` · 核验于 ${new Date(peer.lastVerifiedAt).toLocaleTimeString()}`
                           : ''}

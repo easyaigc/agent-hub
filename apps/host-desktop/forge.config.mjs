@@ -21,21 +21,20 @@ export default {
     extendInfo: {
       NSLocalNetworkUsageDescription:
         'Agent Hub Host Manager 需要访问本地网络以发现并核验局域网内的 Agent Hub Host。',
-      NSBonjourServices: ['_codex-host._tcp', '_easywork._tcp'],
+      NSBonjourServices: ['_codex-host._tcp', '_easywork-host._tcp'],
       LSUIElement: false,
     },
     ...(signingIdentity
       ? {
           osxSign: {
             identity: signingIdentity,
-            hardenedRuntime: true,
-            entitlements: join(import.meta.dirname, 'build/entitlements.mac.plist'),
-            'entitlements-inherit': join(
-              import.meta.dirname,
-              'build/entitlements.mac.inherit.plist',
-            ),
             ...(process.env.CSC_KEYCHAIN ? { keychain: process.env.CSC_KEYCHAIN } : {}),
-            'gatekeeper-assess': false,
+            optionsForFile: (filePath) => ({
+              hardenedRuntime: true,
+              entitlements: filePath.includes('.app/')
+                ? join(import.meta.dirname, 'build/entitlements.mac.inherit.plist')
+                : join(import.meta.dirname, 'build/entitlements.mac.plist'),
+            }),
           },
         }
       : {}),

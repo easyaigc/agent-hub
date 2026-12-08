@@ -3,7 +3,6 @@ import type {
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
   DiscoverySessionDto,
-  DownloadsSnapshotDto,
   InboundBindingsSnapshotDto,
   InstallPlanDto,
   LocalInstallationDto,
@@ -13,13 +12,14 @@ import type {
 import { formatUserVisibleError } from '../shared/redaction.js';
 import { AuthorizationPage } from './components/AuthorizationPage.js';
 import { DiscoveryPage } from './components/DiscoveryPage.js';
-import { DownloadsPage } from './components/DownloadsPage.js';
 import { HostDetailDrawer } from './components/HostDetailDrawer.js';
+import { LocalNetworkPermissionModal } from './components/LocalNetworkPermissionModal.js';
 import { LocalServicePage } from './components/LocalServicePage.js';
 import { OverviewPage } from './components/OverviewPage.js';
 import { PairingModal } from './components/PairingModal.js';
+import { SidebarUpdateControl } from './components/SidebarUpdateControl.js';
 
-type NavTab = 'overview' | 'service' | 'discovery' | 'authorization' | 'downloads';
+type NavTab = 'overview' | 'service' | 'discovery' | 'authorization';
 
 const INITIAL_DISCOVERY: DiscoverySessionDto = {
   scanning: false,
@@ -42,12 +42,14 @@ export function App() {
   const [peers, setPeers] = useState<readonly PeerComputerDto[]>([]);
   const [inbound, setInbound] = useState<InboundBindingsSnapshotDto>(INITIAL_INBOUND);
   const [diagnostics, setDiagnostics] = useState<readonly DiagnosticEntryDto[]>([]);
-  const [downloads, setDownloads] = useState<DownloadsSnapshotDto | null>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateStateDto | null>(null);
+  const [dismissedNoticeAt, setDismissedNoticeAt] = useState<string | null>(null);
   const [focusUpdateRequest, setFocusUpdateRequest] = useState(0);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [pairingPeer, setPairingPeer] = useState<PeerComputerDto | null>(null);
   const [installPlan, setInstallPlan] = useState<InstallPlanDto | null>(null);
+  const [showPermissionModal, setShowPermissionModal] = useState(false);
+  const [autoPromptedPermission, setAutoPromptedPermission] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState<{
     text: string;
@@ -65,12 +67,11 @@ export function App() {
   );
 
   const refreshAll = useCallback(async () => {
-    const [inst, peersSnap, inboundSnap, diagSnap, dlSnap, updSnap] = await Promise.all([
+    const [inst, peersSnap, inboundSnap, diagSnap, updSnap] = await Promise.all([
       window.hostDesktop.inspectInstallation(),
       window.hostDesktop.getPeersSnapshot(),
       window.hostDesktop.listInboundBindings(),
       window.hostDesktop.getDiagnostics(),
-      window.hostDesktop.getDownloadsSnapshot(),
       window.hostDesktop.getUpdateState(),
     ]);
     setInstallation(inst);
@@ -78,7 +79,6 @@ export function App() {
     setPeers(peersSnap.peers);
     setInbound(inboundSnap);
     setDiagnostics(diagSnap);
-    setDownloads(dlSnap);
     setUpdateState(updSnap);
   }, []);
 
@@ -93,7 +93,6 @@ export function App() {
       setUpdateState(nextState);
     });
     const unsubscribeFocusDownloads = window.hostDesktop.onOpenDownloadsFocus(() => {
-      setTab('downloads');
       setFocusUpdateRequest((n) => n + 1);
     });
     return () => {
@@ -102,6 +101,15 @@ export function App() {
       unsubscribeFocusDownloads();
     };
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (discovery.permissionStatus === 'policy_denied' && !autoPromptedPermission) {
+      setShowPermissionModal(true);
+      setAutoPromptedPermission(true);
+    } else if (discovery.permissionStatus === 'granted' && showPermissionModal) {
+      setShowPermissionModal(false);
+    }
+  }, [discovery.permissionStatus, autoPromptedPermission, showPermissionModal]);
 
   const handleToggleListening = async (enabled: boolean) => {
     setBusyAction('listening');
@@ -203,6 +211,16 @@ export function App() {
     showToast(res.message);
   };
 
+  const handleOpenAntigravity = async () => {
+    const res = await window.hostDesktop.openAntigravityApp();
+    showToast(res.message, res.opened ? 'success' : 'neutral');
+  };
+
+  const handleOpenLocalNetworkSettings = async () => {
+    const res = await window.hostDesktop.openLocalNetworkSettings();
+    showToast(res.message, res.opened ? 'success' : 'neutral');
+  };
+
   const handleExportDiagnostics = async () => {
     const res = await window.hostDesktop.exportDiagnostics();
     showToast(`已导出脱敏诊断文件 ${res.filename}（共 ${res.count} 条）`);
@@ -256,7 +274,7 @@ export function App() {
       const res = await window.hostDesktop.installDownloadedUpdate();
       setUpdateState(res.state);
       if (!res.accepted) {
-        setTab('downloads');
+        showToast(res.state.errorMessage ?? '当前暂无法自动安装，请重试或手动下载', 'danger');
       }
     } catch (err) {
       showToast(formatUserVisibleError(err, '启动安装更新失败'), 'danger');
@@ -315,24 +333,19 @@ export function App() {
               <span className="nav-badge">{inbound.bindings.filter((b) => !b.revoked).length}</span>
             )}
           </button>
-          <button
-            type="button"
-            data-nav="downloads"
-            className={`nav-item ${tab === 'downloads' ? 'active' : ''}`}
-            onClick={() => setTab('downloads')}
-          >
-            <span>下载与更新</span>
-            {updateState?.status === 'downloaded' && updateState.installReady && (
-              <span className="nav-badge nav-badge-success">就绪</span>
-            )}
-            {(updateState?.status === 'available' ||
-              (updateState?.status === 'downloaded' && !updateState.installReady)) && (
-              <span className="nav-badge nav-badge-accent">新</span>
-            )}
-          </button>
         </nav>
 
         <div className="sidebar-footer">
+          <SidebarUpdateControl
+            updateState={updateState}
+            focusUpdateRequest={focusUpdateRequest}
+            onCheckUpdates={() => void handleCheckUpdates()}
+            onDownloadUpdate={() => void handleDownloadUpdate()}
+            onCancelUpdate={() => void handleCancelUpdate()}
+            onInstallUpdate={() => void handleInstallUpdate()}
+            onOpenManualUrl={(url) => void handleOpenReleaseUrl(url)}
+          />
+          <div className="sidebar-divider" />
           <div className="sidebar-status-row">
             <span
               className={`dot ${
@@ -372,68 +385,6 @@ export function App() {
                 {toast.text}
               </span>
             )}
-            {tab !== 'downloads' &&
-              updateState?.status === 'available' &&
-              updateState.available && (
-                <button
-                  type="button"
-                  data-action="topbar-update-available"
-                  className="topbar-update-btn"
-                  onClick={() => setTab('downloads')}
-                >
-                  <span className="dot" style={{ background: 'var(--accent)' }} />
-                  <span>发现新版本 v{updateState.available.version}</span>
-                </button>
-              )}
-            {tab !== 'downloads' &&
-              (updateState?.status === 'downloading' || updateState?.status === 'canceling') && (
-                <button
-                  type="button"
-                  data-action="topbar-update-downloading"
-                  className="topbar-update-btn topbar-update-btn-neutral"
-                  onClick={() => setTab('downloads')}
-                >
-                  <span>
-                    {updateState.status === 'canceling'
-                      ? '正在取消下载…'
-                      : `下载更新 ${Math.round(updateState.progress?.percent ?? 0)}%`}
-                  </span>
-                </button>
-              )}
-            {tab !== 'downloads' && updateState?.status === 'verifying' && (
-              <button
-                type="button"
-                data-action="topbar-update-verifying"
-                className="topbar-update-btn topbar-update-btn-neutral"
-                onClick={() => setTab('downloads')}
-              >
-                <span>正在校验更新…</span>
-              </button>
-            )}
-            {tab !== 'downloads' &&
-              updateState?.status === 'downloaded' &&
-              updateState.available && (
-                <button
-                  type="button"
-                  data-action="topbar-update-ready"
-                  className={`topbar-update-btn ${
-                    updateState.installReady ? 'topbar-update-btn-ready' : ''
-                  }`}
-                  onClick={() => {
-                    setTab('downloads');
-                    setFocusUpdateRequest((n) => n + 1);
-                  }}
-                >
-                  <span
-                    className={`dot ${updateState.installReady ? 'dot-success' : 'dot-warn'}`}
-                  />
-                  <span>
-                    {updateState.installReady
-                      ? `新版本 v${updateState.available.version} 就绪，前往安装`
-                      : `新版本 v${updateState.available.version} 需手动安装`}
-                  </span>
-                </button>
-              )}
             <button type="button" className="btn btn-sm" onClick={() => void refreshAll()}>
               刷新状态
             </button>
@@ -441,6 +392,46 @@ export function App() {
         </div>
 
         <div className="content-scroll">
+          {updateState?.reconciledNotice &&
+            dismissedNoticeAt !== updateState.reconciledNotice.observedAt && (
+              <div
+                data-banner="reconciled-notice"
+                className={`banner ${
+                  updateState.reconciledNotice.outcome === 'succeeded'
+                    ? 'banner-success'
+                    : 'banner-warn'
+                }`}
+              >
+                <div>
+                  <strong>
+                    {updateState.reconciledNotice.outcome === 'succeeded'
+                      ? `已完成升级（v${updateState.reconciledNotice.fromVersion} → v${updateState.reconciledNotice.targetVersion}）`
+                      : '上次更新未能完成'}
+                  </strong>
+                  <div>{updateState.reconciledNotice.message}</div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  {updateState.reconciledNotice.outcome !== 'succeeded' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void handleCheckUpdates()}
+                    >
+                      重试更新
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      setDismissedNoticeAt(updateState.reconciledNotice?.observedAt ?? null)
+                    }
+                  >
+                    知道了
+                  </button>
+                </div>
+              </div>
+            )}
           {tab === 'overview' && (
             <OverviewPage
               installation={installation}
@@ -454,6 +445,7 @@ export function App() {
               onPairPeer={(peer) => setPairingPeer(peer)}
               onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
               onOpenInstall={() => void handleOpenInstall()}
+              onOpenPermissionGuide={() => setShowPermissionModal(true)}
             />
           )}
 
@@ -465,6 +457,7 @@ export function App() {
               onToggleListening={(enabled) => void handleToggleListening(enabled)}
               onToggleAutostart={(enabled) => void handleToggleAutostart(enabled)}
               onOpenEasyWork={() => void handleOpenEasyWork()}
+              onOpenAntigravity={() => handleOpenAntigravity()}
               onExportDiagnostics={() => void handleExportDiagnostics()}
             />
           )}
@@ -477,6 +470,8 @@ export function App() {
               onProbeManual={handleProbeManual}
               onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
               onPairPeer={(peer) => setPairingPeer(peer)}
+              onOpenPermissionGuide={() => setShowPermissionModal(true)}
+              onOpenLocalNetworkSettings={() => void handleOpenLocalNetworkSettings()}
             />
           )}
 
@@ -492,19 +487,6 @@ export function App() {
               onForgetPeer={(peerId) => void handleForgetPeer(peerId)}
               onPairPeer={(peer) => setPairingPeer(peer)}
               onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
-            />
-          )}
-
-          {tab === 'downloads' && (
-            <DownloadsPage
-              downloads={downloads}
-              updateState={updateState}
-              focusUpdateRequest={focusUpdateRequest}
-              onOpenReleaseUrl={(url) => void handleOpenReleaseUrl(url)}
-              onCheckUpdates={() => void handleCheckUpdates()}
-              onDownloadUpdate={() => void handleDownloadUpdate()}
-              onCancelUpdate={() => void handleCancelUpdate()}
-              onInstallUpdate={() => void handleInstallUpdate()}
             />
           )}
         </div>
@@ -529,6 +511,16 @@ export function App() {
           peer={pairingPeer}
           onClose={() => setPairingPeer(null)}
           onSubmit={handlePairSubmit}
+        />
+      )}
+
+      {showPermissionModal && (
+        <LocalNetworkPermissionModal
+          scanning={discovery.scanning}
+          onOpenSystemSettings={() => void handleOpenLocalNetworkSettings()}
+          onRescan={() => void handleStartScan()}
+          onOpenManualDiscovery={() => setTab('discovery')}
+          onClose={() => setShowPermissionModal(false)}
         />
       )}
 

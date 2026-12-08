@@ -811,3 +811,223 @@ body,
   color: var(--text-muted);
   font-size: 12px;
 }
+
+/* Compact Inline Sidebar Update Control */
+.sidebar-divider {
+  height: 1px;
+  background: var(--border-hairline);
+  margin: 10px 0;
+}
+
+.sidebar-update-minimal {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.sidebar-version-text {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-link-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.sidebar-link-btn:hover:not(:disabled) {
+  background: rgba(0, 113, 227, 0.08);
+}
+
+.sidebar-link-btn:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.sidebar-update-card {
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sidebar-update-available {
+  border-color: rgba(0, 113, 227, 0.28);
+  background: rgba(0, 113, 227, 0.05);
+}
+
+.sidebar-update-ready {
+  border-color: rgba(22, 128, 60, 0.32);
+  background: rgba(22, 128, 60, 0.06);
+  outline: none;
+}
+
+.sidebar-update-ready.is-focused,
+.sidebar-update-ready:focus {
+  box-shadow: 0 0 0 2px rgba(22, 128, 60, 0.28);
+}
+
+.sidebar-update-error {
+  border-color: rgba(180, 83, 9, 0.24);
+  background: var(--warn-bg);
+}
+
+.sidebar-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sidebar-update-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.sidebar-update-title-sm {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.sidebar-update-full-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.sidebar-update-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sidebar-update-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.09);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+
+/* Antigravity Agent-Era Prompt Box */
+.agent-prompt-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(0, 113, 227, 0.18);
+  background: #f5f9ff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-prompt-summary {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+
+.agent-prompt-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agent-prompt-details {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.agent-prompt-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+}
+
+.agent-prompt-pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-family: 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Local Network Permission Guidance Steps */
+.permission-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+
+.permission-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.permission-step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.permission-step-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.permission-step-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.45;
+}

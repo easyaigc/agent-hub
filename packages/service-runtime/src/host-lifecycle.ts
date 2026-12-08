@@ -630,7 +630,42 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
       : false;
   const agyBindingPath =
     env.HOST_ANTIGRAVITY_BINDING_FILE ?? join(stateDir, 'antigravity-binding.json');
-  const agyConfigured = existsSync(agyBindingPath);
+  const agyAppInstalled =
+    platform === 'darwin'
+      ? existsSync('/Applications/Antigravity.app') ||
+        existsSync(join(homedir(), 'Applications/Antigravity.app')) ||
+        existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi'))
+      : existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat'));
+
+  let agySidecarRunning = false;
+  if (existsSync(agyBindingPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(agyBindingPath, 'utf8')) as { directory?: string };
+      if (parsed.directory) {
+        const hb = join(parsed.directory, 'heartbeat.json');
+        if (existsSync(hb)) {
+          const stat = lstatSync(hb);
+          if (Date.now() - stat.mtimeMs < 15_000) agySidecarRunning = true;
+        }
+      }
+    } catch {
+      /* Ignore unreadable binding file. */
+    }
+  }
+  if (!agySidecarRunning && platform === 'darwin') {
+    try {
+      const psOut = execFileSync('/bin/ps', ['-axww', '-o', 'command='], {
+        encoding: 'utf8',
+        timeout: 1_500,
+      });
+      if (/antigravity\/sidecar-entry\.js\b/.test(psOut)) {
+        agySidecarRunning = true;
+      }
+    } catch {
+      /* Best-effort process detection. */
+    }
+  }
+  const agyConfigured = existsSync(agyBindingPath) || agySidecarRunning;
 
   return {
     platform,
@@ -672,10 +707,14 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
       },
       antigravity: {
         configured: agyConfigured,
-        sidecarReady: agyConfigured && running,
-        detail: agyConfigured
-          ? '已绑定 Antigravity 单会话目标'
-          : '尚未绑定会话，请在对应工作区完成单会话引导',
+        sidecarReady: agySidecarRunning,
+        detail: agySidecarRunning
+          ? '检测到本机 Antigravity Sidecar 正在运行'
+          : agyConfigured
+            ? '已检测到绑定文件，等待 Antigravity 启动 Sidecar'
+            : agyAppInstalled
+              ? '已安装 Antigravity，可一键复制配置提示词交由 Agent 自动完成配置'
+              : '未检测到 Antigravity 客户端，安装后可交由 Agent 一键配置',
       },
     },
     bonjourPhase,

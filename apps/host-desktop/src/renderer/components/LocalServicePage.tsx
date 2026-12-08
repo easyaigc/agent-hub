@@ -9,6 +9,7 @@ interface Props {
   onToggleListening: (enabled: boolean) => void;
   onToggleAutostart: (enabled: boolean) => void;
   onOpenEasyWork: () => void;
+  onOpenAntigravity: () => Promise<void>;
   onExportDiagnostics: () => void;
 }
 
@@ -70,14 +71,19 @@ export function LocalServicePage({
   onToggleListening,
   onToggleAutostart,
   onOpenEasyWork,
+  onOpenAntigravity,
   onExportDiagnostics,
 }: Props) {
   const [agyGuide, setAgyGuide] = useState<{
+    installed: boolean;
     configured: boolean;
     sidecarReady: boolean;
+    summary: string;
+    agentPrompt: string;
     steps: readonly string[];
   } | null>(null);
   const [copiedFp, setCopiedFp] = useState(false);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
 
   useEffect(() => {
     void window.hostDesktop.getAntigravityGuide().then(setAgyGuide);
@@ -237,24 +243,52 @@ export function LocalServicePage({
 
           <div className="setting-row">
             <div>
-              <div className="setting-label">Antigravity Sidecar</div>
+              <div className="setting-label">Antigravity</div>
               <div className="setting-desc">{installation.readiness.antigravity.detail}</div>
             </div>
             <span
               className={`pill ${installation.readiness.antigravity.sidecarReady ? 'pill-success' : 'pill-neutral'}`}
             >
-              {installation.readiness.antigravity.sidecarReady ? '已绑定' : '单会话引导'}
+              {installation.readiness.antigravity.sidecarReady
+                ? '运行中'
+                : agyGuide?.installed
+                  ? '已安装'
+                  : '未安装'}
             </span>
           </div>
 
           {agyGuide && (
-            <div className="banner banner-info" style={{ marginTop: 10, marginBottom: 0 }}>
-              <div>
-                <strong>Antigravity 单会话绑定指引</strong>
-                {agyGuide.steps.map((step) => (
-                  <div key={step}>{step}</div>
-                ))}
+            <div className="agent-prompt-box">
+              <div className="agent-prompt-summary">{agyGuide.summary}</div>
+              <div className="agent-prompt-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(agyGuide.agentPrompt);
+                    setCopiedPrompt(true);
+                    setTimeout(() => setCopiedPrompt(false), 2500);
+                    void onOpenAntigravity();
+                  }}
+                >
+                  {agyGuide.installed ? '复制提示词并打开 Antigravity' : '复制 Agent 配置提示词'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(agyGuide.agentPrompt);
+                    setCopiedPrompt(true);
+                    setTimeout(() => setCopiedPrompt(false), 2000);
+                  }}
+                >
+                  {copiedPrompt ? '已复制提示词' : '仅复制给 Codex / Antigravity'}
+                </button>
               </div>
+              <details className="agent-prompt-details">
+                <summary>查看提示词内容</summary>
+                <pre className="agent-prompt-pre">{agyGuide.agentPrompt}</pre>
+              </details>
             </div>
           )}
         </div>

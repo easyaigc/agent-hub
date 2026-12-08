@@ -42,6 +42,8 @@ export const IPC_CHANNELS = {
   onUpdateStateChanged: 'hostDesktop:onUpdateStateChanged',
   onOpenDownloadsFocus: 'hostDesktop:onOpenDownloadsFocus',
   openEasyWorkEntry: 'hostDesktop:openEasyWorkEntry',
+  openAntigravityApp: 'hostDesktop:openAntigravityApp',
+  openLocalNetworkSettings: 'hostDesktop:openLocalNetworkSettings',
   getAntigravityGuide: 'hostDesktop:getAntigravityGuide',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
@@ -77,6 +79,8 @@ export interface PeerComputerDto {
   agentId: 'codex' | 'easywork';
   name: string;
   alias?: string;
+  isLocalMachine?: boolean;
+  supportsAntigravity?: boolean;
   target: HostLocalAdminMachineTarget;
   connectionMode: 'host-key' | 'automatic' | 'easywork-native';
   fingerprint: string;
@@ -348,9 +352,14 @@ export interface HostDesktopApi {
   onUpdateStateChanged: (listener: (state: DesktopUpdateStateDto) => void) => () => void;
   onOpenDownloadsFocus: (listener: () => void) => () => void;
   openEasyWorkEntry: () => Promise<{ opened: boolean; message: string }>;
+  openAntigravityApp: () => Promise<{ opened: boolean; message: string }>;
+  openLocalNetworkSettings: () => Promise<{ opened: boolean; message: string }>;
   getAntigravityGuide: () => Promise<{
+    installed: boolean;
     configured: boolean;
     sidecarReady: boolean;
+    summary: string;
+    agentPrompt: string;
     steps: readonly string[];
   }>;
   onStateChanged: (listener: () => void) => () => void;

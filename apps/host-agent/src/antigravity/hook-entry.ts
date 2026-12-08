@@ -68,9 +68,11 @@ if (
       input.cwd,
     ];
     if (
+      binding.conversationId &&
+      binding.workspace &&
       input.conversationId === binding.conversationId &&
       directories.some(
-        (path) => typeof path === 'string' && canonical(path) === canonical(binding.workspace),
+        (path) => typeof path === 'string' && canonical(path) === canonical(binding.workspace!),
       )
     ) {
       const now = Date.now();
@@ -81,7 +83,7 @@ if (
         observedAt: now,
       });
       const active = commands(binding).find((command) => !receipt(binding, command).completion);
-      if (active && input.transcriptPath) {
+      if (active && active.conversationId && input.transcriptPath) {
         const steps = readSteps(
           input.transcriptPath,
           join(binding.dataRoot, 'brain', active.conversationId, '.system_generated', 'logs'),

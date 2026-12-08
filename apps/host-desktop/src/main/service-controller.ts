@@ -955,11 +955,10 @@ export class HostDesktopServiceController {
           existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi'))
         : existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat'));
     const agentPrompt = [
-      '请帮我自动完成本机 Antigravity 与 Agent Hub Host 的桌面接入配置（参考仓库 docs/integrations/antigravity-desktop-v1.md）：',
-      '1. 使用当前工作区绝对路径与当前会话 UUID 创建本机用户私有绑定文件（0600 权限，包含 conversationId、workspace、directory、dataRoot）。',
-      '2. 为当前工作区配置 SessionStart、PreInvocation、PostInvocation、Stop 四个 Hook，调用本机 Node 执行 apps/host-agent/dist/antigravity/hook-entry.js 并传入该绑定文件。',
-      '3. 启用 Antigravity Sidecar，指向 apps/host-agent/dist/antigravity/sidecar-entry.js 与同一绑定文件并确认 heartbeat.json 正常刷新。',
-      '4. 将 HOST_ANTIGRAVITY_BINDING_FILE 写入本机 Host 服务配置并核验 GET /v1/antigravity 返回 ready: true。',
+      '请帮我自动完成本机 Antigravity v2（整机免建会话模式）与 Agent Hub Host 的桌面接入配置：',
+      '1. 创建本机用户私有绑定文件（0600 权限，无需预先创建 UUID 会话、无需配置工作区 Hook），内容为：{"mode":"machine-v2","directory":"<本机私有spool目录绝对路径>"}。',
+      '2. 在 Antigravity Sidecar 目录（~/.gemini/config/sidecars/agent-hub-machine-v2/sidecar.json）注册 Sidecar，使用本机 Node 执行当前已部署版本的 apps/host-agent/dist/antigravity/sidecar-entry.js 并传入该绑定文件，确认 heartbeat.json 与 conversations.json 正常刷新。',
+      '3. 将 HOST_ANTIGRAVITY_BINDING_FILE 写入本机 Host 服务配置并重启 Host 服务，核验 GET /v1/antigravity 返回 mode: "machine-v2"、ready: true 且 GET /v1/antigravity/conversations 可正常列出本机会话。',
     ].join('\n');
     const summary = snap.readiness.antigravity.sidecarReady
       ? 'Antigravity Sidecar 正在运行，已准备好通过本机 Host 联动手机端。'

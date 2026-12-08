@@ -5,6 +5,7 @@ import {
   fetchPeerAntigravityStatus,
   fetchPeerCodexHistory,
   fetchPeerCodexWorkspace,
+  listPeerAntigravityConversations,
   probeUnifiedPeer,
   sendPeerAntigravityMessage,
   sendPeerCodexMessage,
@@ -79,7 +80,9 @@ const USAGE = [
   '  agent-hub peers',
   '  agent-hub probe --peer <name|alias|hostId>',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
-  '  agent-hub antigravity send --peer <name|alias|hostId> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
+  '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
+  '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id>] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
+  '  agent-hub antigravity send --peer <name|alias|hostId> [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
   '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]',
@@ -105,7 +108,12 @@ export async function runAgentHubCli(
         peer: { type: 'string' },
         'host-id': { type: 'string' },
         'thread-id': { type: 'string' },
+        'conversation-id': { type: 'string' },
         'operation-id': { type: 'string' },
+        title: { type: 'string' },
+        model: { type: 'string' },
+        'project-id': { type: 'string' },
+        'as-user': { type: 'boolean', default: false },
         text: { type: 'string' },
         'text-file': { type: 'string' },
         mode: { type: 'string' },
@@ -143,7 +151,9 @@ export async function runAgentHubCli(
         ...(p.alias ? { alias: p.alias } : {}),
         agentId: p.agentId,
         supportsAntigravity:
-          p.supportsAntigravity === true || p.capabilities.includes('antigravity:desktop:v1'),
+          p.supportsAntigravity === true ||
+          p.capabilities.includes('antigravity:desktop:v1') ||
+          p.capabilities.includes('antigravity:desktop:v2'),
         ...(p.antigravity ? { antigravity: p.antigravity } : {}),
         authorizationStatus: p.authorizationStatus,
         authKind: p.authKind,
@@ -170,12 +180,19 @@ export async function runAgentHubCli(
           name: res.peer.name,
           endpointUsed: res.endpointUsed,
           authKind: res.authKind,
-          supportsAntigravity: res.capabilities.includes('antigravity:desktop:v1'),
+          supportsAntigravity:
+            res.capabilities.includes('antigravity:desktop:v1') ||
+            res.capabilities.includes('antigravity:desktop:v2'),
+          antigravityV2: res.capabilities.includes('antigravity:desktop:v2'),
           capabilityCount: res.capabilities.length,
           ...(res.antigravity
             ? {
                 antigravity: {
+                  mode: res.antigravity.mode ?? 'bound-v1',
                   conversationId: res.antigravity.conversationId,
+                  ...(typeof res.antigravity.conversationCount === 'number'
+                    ? { conversationCount: res.antigravity.conversationCount }
+                    : {}),
                   ready: res.antigravity.ready,
                   phase: res.antigravity.phase,
                   pending: res.antigravity.pending,
@@ -201,11 +218,48 @@ export async function runAgentHubCli(
         printBoundedJson({ operation: 'antigravity:status', ...res }, activeSecrets, stdout);
         return 0;
       }
+      if (sub === 'list') {
+        const limit = values.limit ? Number(values.limit) : undefined;
+        const res = await listPeerAntigravityConversations(activeRegistry, peerSelector, {
+          ...(limit && Number.isFinite(limit) ? { limit } : {}),
+        });
+        printBoundedJson(
+          {
+            operation: 'antigravity:list',
+            ...res,
+            count: res.conversations.length,
+          },
+          activeSecrets,
+          stdout,
+        );
+        return 0;
+      }
+      if (sub === 'create') {
+        const text = readMessageInput(values.text, values['text-file']);
+        const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
+        const res = await sendPeerAntigravityMessage(activeRegistry, peerSelector, {
+          action: 'create',
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+          ...(values.title ? { title: values.title } : {}),
+          ...(values.model ? { model: values.model } : {}),
+          ...(values['project-id'] ? { projectId: values['project-id'] } : {}),
+          text,
+          waitForCompletion: values.wait === true,
+          ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+        });
+        printBoundedJson({ operation: 'antigravity:create', ...res }, activeSecrets, stdout);
+        return 0;
+      }
       if (sub === 'send') {
         const text = readMessageInput(values.text, values['text-file']);
         const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
         const res = await sendPeerAntigravityMessage(activeRegistry, peerSelector, {
+          action: 'send',
+          ...(values['conversation-id'] ? { conversationId: values['conversation-id'] } : {}),
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+          ...(values.title ? { title: values.title } : {}),
+          ...(values.model ? { model: values.model } : {}),
+          ...(values['as-user'] ? { asUser: true } : {}),
           text,
           waitForCompletion: values.wait === true,
           ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
@@ -213,9 +267,12 @@ export async function runAgentHubCli(
         printBoundedJson({ operation: 'antigravity:send', ...res }, activeSecrets, stdout);
         return 0;
       }
-      throw Object.assign(new Error('Expected antigravity subcommand: status | send'), {
-        code: 'UNKNOWN_SUBCOMMAND',
-      });
+      throw Object.assign(
+        new Error('Expected antigravity subcommand: status | list | create | send'),
+        {
+          code: 'UNKNOWN_SUBCOMMAND',
+        },
+      );
     }
 
     if (cmd === 'codex') {

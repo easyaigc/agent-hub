@@ -1,6 +1,6 @@
 import { startOptionalCpuProfile } from './cpu-profile-control.js';
 import { antigravityDesktop } from './antigravity/routes.js';
-import { ANTIGRAVITY_CAPABILITY, BridgeError } from './antigravity/bridge.js';
+import { BridgeError } from './antigravity/bridge.js';
 import { parseUsageTarget, usageTargetKey, usageTarget } from '@codex-manage/protocol';
 import { createServer as httpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
@@ -558,7 +558,7 @@ export async function startRuntimeServer() {
       ...(chatActions ? ['threads:manage'] : []),
       ...(workspaceView ? ['workspace:refresh:v1', 'projects:create:receipts:v1'] : []),
       'notifications',
-      ...(antigravity ? [ANTIGRAVITY_CAPABILITY] : []),
+      ...(antigravity ? antigravity.capabilities : []),
       'files:upload',
       UPLOAD_CAPABILITY,
       ...(rangeReadsEnabled ? [ATTACHMENT_READ_CAPABILITY] : []),
@@ -622,7 +622,7 @@ export async function startRuntimeServer() {
         }))
       )
         return;
-      if (url.pathname === '/v1/antigravity') {
+      if (url.pathname === '/v1/antigravity' || url.pathname === '/v1/antigravity/conversations') {
         if (!antigravity) throw new RuntimeError(404, 'Antigravity desktop is not configured');
         try {
           json(response, 200, await antigravity.respond(request, url, body));

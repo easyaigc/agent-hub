@@ -13,7 +13,9 @@ export interface UnifiedPeerRoute {
 }
 
 export interface UnifiedAntigravitySummary {
+  mode?: 'machine-v2' | 'bound-v1';
   conversationId?: string;
+  conversationCount?: number;
   target?: RuntimeTarget;
   ready?: boolean;
   phase?: string;

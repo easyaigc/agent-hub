@@ -331,17 +331,40 @@ export async function executeAuthenticatedPeerRequest(
   throw lastErr ?? new Error('PEER_UNREACHABLE');
 }
 
+export interface AntigravityConversationSummary {
+  id: string;
+  title: string;
+  runState: string;
+  archived: boolean;
+  summary?: string;
+  projectId?: string;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface AntigravityConversationsResponse {
+  version: 2;
+  hostId: string;
+  mode: 'machine-v2' | 'bound-v1';
+  ready: boolean;
+  updatedAt: string | null;
+  conversations: AntigravityConversationSummary[];
+}
+
 export interface AntigravityStatusResponse {
   version: 1;
+  mode?: 'machine-v2' | 'bound-v1';
   target: RuntimeTarget;
-  conversationId: string;
+  conversationId: string | null;
   ready: boolean;
   phase: 'idle' | 'running' | 'unknown';
   pending: boolean;
   notificationReady: boolean;
+  conversationCount?: number;
   operations: Array<{
     operationId: string;
-    conversationId: string;
+    action?: 'send' | 'create';
+    conversationId: string | null;
     acceptedAt: string;
     state: string;
     completion?: {
@@ -393,7 +416,10 @@ export async function probeUnifiedPeer(
 
   let antigravity: AntigravityStatusResponse | undefined;
   let antigravitySummary: UnifiedAntigravitySummary | undefined;
-  if (capabilities.includes('antigravity:desktop:v1')) {
+  const hasAntigravityCapability =
+    capabilities.includes('antigravity:desktop:v1') ||
+    capabilities.includes('antigravity:desktop:v2');
+  if (hasAntigravityCapability) {
     const agyRes = await executeAuthenticatedPeerRequest(registry, peer, {
       path: `/v1/antigravity?hostId=${encodeURIComponent(peer.target.hostId)}`,
       method: 'GET',
@@ -402,7 +428,11 @@ export async function probeUnifiedPeer(
     if (agyRes.result.statusCode === 200) {
       antigravity = JSON.parse(agyRes.result.bodyText) as AntigravityStatusResponse;
       antigravitySummary = {
-        conversationId: antigravity.conversationId,
+        ...(antigravity.mode ? { mode: antigravity.mode } : {}),
+        ...(antigravity.conversationId ? { conversationId: antigravity.conversationId } : {}),
+        ...(typeof antigravity.conversationCount === 'number'
+          ? { conversationCount: antigravity.conversationCount }
+          : {}),
         target: antigravity.target,
         ready: antigravity.ready,
         phase: antigravity.phase,
@@ -416,7 +446,7 @@ export async function probeUnifiedPeer(
   const updated = registry.upsertPeer({
     ...peer,
     capabilities,
-    ...(capabilities.includes('antigravity:desktop:v1') ? { supportsAntigravity: true } : {}),
+    ...(hasAntigravityCapability ? { supportsAntigravity: true } : {}),
     ...(antigravitySummary ? { antigravity: antigravitySummary } : {}),
     certificatePath: certPath,
     trustedFingerprint: result.peerFingerprint,
@@ -478,12 +508,56 @@ export async function fetchPeerAntigravityStatus(
   };
 }
 
+export async function listPeerAntigravityConversations(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { limit?: number } = {},
+): Promise<{
+  peerId: string;
+  hostId: string;
+  name: string;
+  endpointUsed: string;
+  mode: 'machine-v2' | 'bound-v1';
+  ready: boolean;
+  updatedAt: string | null;
+  conversations: AntigravityConversationSummary[];
+}> {
+  const peer = registry.resolvePeer(selector);
+  const qs = new URLSearchParams({ hostId: peer.target.hostId });
+  if (options.limit !== undefined) {
+    const clamped = Math.max(1, Math.min(100, Math.floor(options.limit)));
+    qs.set('limit', String(clamped));
+  }
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/antigravity/conversations?${qs.toString()}`,
+    method: 'GET',
+    timeoutMs: 8_000,
+  });
+  if (result.statusCode !== 200) {
+    throw Object.assign(new Error(`ANTIGRAVITY_CONVERSATIONS_HTTP_${result.statusCode}`), {
+      code: `ANTIGRAVITY_HTTP_${result.statusCode}`,
+    });
+  }
+  const data = JSON.parse(result.bodyText) as AntigravityConversationsResponse;
+  return {
+    peerId: peer.id,
+    hostId: peer.target.hostId,
+    name: peer.name,
+    endpointUsed: result.endpointUsed,
+    mode: data.mode,
+    ready: data.ready,
+    updatedAt: data.updatedAt,
+    conversations: Array.isArray(data.conversations) ? data.conversations : [],
+  };
+}
+
 interface AntigravityLedgerRecord {
   version: 1;
   kind: 'antigravity-send';
   operationId: string;
   hostId: string;
-  conversationId: string;
+  action?: 'send' | 'create';
+  conversationId: string | null;
   target: RuntimeTarget;
   textSha256: string;
   createdAt: string;
@@ -496,6 +570,12 @@ export async function sendPeerAntigravityMessage(
   selector: string,
   options: {
     operationId?: string;
+    action?: 'send' | 'create';
+    conversationId?: string;
+    title?: string;
+    model?: string;
+    projectId?: string;
+    asUser?: boolean;
     text: string;
     waitForCompletion?: boolean;
     timeoutMs?: number;
@@ -503,7 +583,8 @@ export async function sendPeerAntigravityMessage(
 ): Promise<{
   operationId: string;
   hostId: string;
-  conversationId: string;
+  action: 'send' | 'create';
+  conversationId: string | null;
   endpointUsed: string;
   reusedExisting: boolean;
   receipt: AntigravityStatusResponse['operations'][number] | Record<string, unknown>;
@@ -511,6 +592,15 @@ export async function sendPeerAntigravityMessage(
   const operationId = (options.operationId ?? randomUUID()).toLowerCase();
   if (!UUID_PATTERN.test(operationId)) {
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const requestedConversationId = options.conversationId?.trim().toLowerCase();
+  if (requestedConversationId !== undefined && !UUID_PATTERN.test(requestedConversationId)) {
+    throw Object.assign(new Error('INVALID_CONVERSATION_ID'), { code: 'INVALID_CONVERSATION_ID' });
+  }
+  if (options.action === 'create' && requestedConversationId !== undefined) {
+    throw Object.assign(new Error('CONVERSATION_ID_FORBIDDEN_FOR_CREATE'), {
+      code: 'INVALID_ARGUMENT',
+    });
   }
   const normalizedText = validateMessageText(options.text, 'antigravity');
   const textSha = sha256Hex(normalizedText);
@@ -524,7 +614,14 @@ export async function sendPeerAntigravityMessage(
   if (existsSync(ledgerPath)) {
     assertSafePrivateRead(ledgerPath);
     ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as AntigravityLedgerRecord;
-    if (ledger.hostId !== peer.target.hostId || ledger.textSha256 !== textSha) {
+    if (
+      ledger.hostId !== peer.target.hostId ||
+      ledger.textSha256 !== textSha ||
+      (options.action && ledger.action && ledger.action !== options.action) ||
+      (requestedConversationId &&
+        ledger.conversationId &&
+        ledger.conversationId !== requestedConversationId)
+    ) {
       throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
     }
     // Never blind-replay an already-recorded Antigravity operation: query its real receipt first!
@@ -533,6 +630,7 @@ export async function sendPeerAntigravityMessage(
       (op) => op.operationId === operationId,
     );
     if (existingReceipt) {
+      const effectiveAction = existingReceipt.action ?? ledger.action ?? 'send';
       if (options.waitForCompletion && !existingReceipt.completion) {
         const waited = await waitAntigravityReceipt(
           registry,
@@ -543,7 +641,12 @@ export async function sendPeerAntigravityMessage(
         return {
           operationId,
           hostId: peer.target.hostId,
-          conversationId: existingStatus.status.conversationId,
+          action: waited.receipt.action ?? effectiveAction,
+          conversationId:
+            waited.receipt.conversationId ??
+            existingStatus.status.conversationId ??
+            ledger.conversationId ??
+            null,
           endpointUsed: waited.endpointUsed,
           reusedExisting: true,
           receipt: waited.receipt,
@@ -552,7 +655,12 @@ export async function sendPeerAntigravityMessage(
       return {
         operationId,
         hostId: peer.target.hostId,
-        conversationId: existingStatus.status.conversationId,
+        action: effectiveAction,
+        conversationId:
+          existingReceipt.conversationId ??
+          existingStatus.status.conversationId ??
+          ledger.conversationId ??
+          null,
         endpointUsed: existingStatus.endpointUsed,
         reusedExisting: true,
         receipt: existingReceipt,
@@ -565,11 +673,72 @@ export async function sendPeerAntigravityMessage(
     }
   }
 
-  // Fetch fresh Antigravity binding to verify target & conversationId before POST
+  // Fetch fresh Antigravity binding to verify mode, target & conversationId before POST
   const fresh = await fetchPeerAntigravityStatus(registry, selector);
-  if (!fresh.status.target || !fresh.status.conversationId) {
+  if (!fresh.status.target) {
     throw Object.assign(new Error('ANTIGRAVITY_BINDING_UNAVAILABLE'), {
       code: 'ANTIGRAVITY_BINDING_UNAVAILABLE',
+    });
+  }
+
+  const isV2 = fresh.status.mode === 'machine-v2';
+  let resolvedAction: 'send' | 'create';
+  let targetConversationId: string | null;
+  let payload: string;
+
+  if (isV2) {
+    resolvedAction = options.action ?? (requestedConversationId ? 'send' : 'create');
+    if (resolvedAction === 'send') {
+      targetConversationId = requestedConversationId ?? fresh.status.conversationId ?? null;
+      if (!targetConversationId) {
+        throw Object.assign(
+          new Error(
+            'CONVERSATION_ID_REQUIRED: Specify --conversation-id <uuid> (from "agent-hub antigravity list") or use "agent-hub antigravity create"',
+          ),
+          { code: 'CONVERSATION_ID_REQUIRED' },
+        );
+      }
+    } else {
+      targetConversationId = null;
+    }
+    payload = JSON.stringify({
+      version: 2,
+      hostId: peer.target.hostId,
+      action: resolvedAction,
+      ...(targetConversationId ? { conversationId: targetConversationId } : {}),
+      ...(options.title ? { title: options.title } : {}),
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.projectId ? { projectId: options.projectId } : {}),
+      ...(options.asUser !== undefined ? { asUser: options.asUser } : {}),
+      operationId,
+      text: normalizedText,
+    });
+  } else {
+    if (options.action === 'create') {
+      throw Object.assign(
+        new Error('ANTIGRAVITY_V2_REQUIRED: Peer is running legacy v1 single-conversation mode'),
+        { code: 'ANTIGRAVITY_V2_REQUIRED' },
+      );
+    }
+    if (!fresh.status.conversationId) {
+      throw Object.assign(new Error('ANTIGRAVITY_BINDING_UNAVAILABLE'), {
+        code: 'ANTIGRAVITY_BINDING_UNAVAILABLE',
+      });
+    }
+    if (requestedConversationId && requestedConversationId !== fresh.status.conversationId) {
+      throw Object.assign(new Error('ANTIGRAVITY_CONVERSATION_MISMATCH'), {
+        code: 'ANTIGRAVITY_CONVERSATION_MISMATCH',
+      });
+    }
+    resolvedAction = 'send';
+    targetConversationId = fresh.status.conversationId;
+    payload = JSON.stringify({
+      version: 1,
+      hostId: peer.target.hostId,
+      target: fresh.status.target,
+      conversationId: targetConversationId,
+      operationId,
+      text: normalizedText,
     });
   }
 
@@ -578,22 +747,14 @@ export async function sendPeerAntigravityMessage(
     kind: 'antigravity-send',
     operationId,
     hostId: peer.target.hostId,
-    conversationId: fresh.status.conversationId,
+    action: resolvedAction,
+    conversationId: targetConversationId,
     target: fresh.status.target,
     textSha256: textSha,
     createdAt: new Date().toISOString(),
     submitted: true,
   };
   writeAtomicPrivateFile(ledgerPath, JSON.stringify(nextLedger, null, 2) + '\n');
-
-  const payload = JSON.stringify({
-    version: 1,
-    hostId: peer.target.hostId,
-    target: fresh.status.target,
-    conversationId: fresh.status.conversationId,
-    operationId,
-    text: normalizedText,
-  });
 
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
     path: `/v1/antigravity?hostId=${encodeURIComponent(peer.target.hostId)}`,
@@ -620,7 +781,8 @@ export async function sendPeerAntigravityMessage(
     return {
       operationId,
       hostId: peer.target.hostId,
-      conversationId: fresh.status.conversationId,
+      action: waited.receipt.action ?? resolvedAction,
+      conversationId: waited.receipt.conversationId ?? targetConversationId ?? null,
       endpointUsed: waited.endpointUsed,
       reusedExisting: false,
       receipt: waited.receipt,
@@ -629,7 +791,8 @@ export async function sendPeerAntigravityMessage(
   return {
     operationId,
     hostId: peer.target.hostId,
-    conversationId: fresh.status.conversationId,
+    action: receipt.action ?? resolvedAction,
+    conversationId: receipt.conversationId ?? targetConversationId ?? null,
     endpointUsed: result.endpointUsed,
     reusedExisting: false,
     receipt,

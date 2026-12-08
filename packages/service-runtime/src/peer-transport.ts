@@ -840,6 +840,17 @@ export async function sendPeerCodexMessage(
     };
   }
 
+  let resolvedMode: 'next-turn' | 'queue' | 'steer';
+  if (mode === 'auto') {
+    const hist = await fetchPeerCodexHistory(registry, selector, {
+      threadId: options.threadId,
+      limit: 1,
+    });
+    resolvedMode = hist.state === 'idle' ? 'next-turn' : 'queue';
+  } else {
+    resolvedMode = mode;
+  }
+
   writeAtomicPrivateFile(
     ledgerPath,
     JSON.stringify(
@@ -850,7 +861,7 @@ export async function sendPeerCodexMessage(
         hostId: peer.target.hostId,
         threadId: options.threadId,
         textSha256: textSha,
-        mode,
+        mode: resolvedMode,
         createdAt: new Date().toISOString(),
       },
       null,
@@ -863,11 +874,12 @@ export async function sendPeerCodexMessage(
     threadId: options.threadId,
     clientMessageId: operationId,
     text: normalizedText,
-    ...(mode !== 'auto' ? { mode } : {}),
-    ...(mode === 'steer' && options.expectedTurnId
+    attachmentIds: [],
+    mode: resolvedMode,
+    ...(resolvedMode === 'steer' && options.expectedTurnId
       ? { expectedTurnId: options.expectedTurnId }
       : {}),
-    ...(mode !== 'steer'
+    ...(resolvedMode !== 'steer'
       ? {
           effort: options.effort ?? 'xhigh',
           permissionMode: options.permissionMode ?? 'full-access',

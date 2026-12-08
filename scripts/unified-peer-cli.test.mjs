@@ -213,12 +213,28 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
       }
     }
 
+    if (req.method === 'GET' && url.pathname === '/v1/history') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          hostId: target.hostId,
+          threadId: url.searchParams.get('threadId'),
+          ready: true,
+          runtime: { state: 'idle', turnId: null },
+          messages: [],
+        }),
+      );
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/v1/replies') {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
         codexPostCount += 1;
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        assert.equal(Array.isArray(body.attachmentIds), true);
+        assert.equal(['next-turn', 'queue', 'steer'].includes(body.mode), true);
         const rec = {
           hostId: target.hostId,
           threadId: body.threadId,

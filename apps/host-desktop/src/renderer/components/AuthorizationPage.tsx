@@ -1,5 +1,14 @@
 import { useState } from 'react';
-import type { InboundBindingsSnapshotDto, PeerComputerDto } from '../../shared/ipc-contract.js';
+import type {
+  AccessGrantsSnapshotDto,
+  HostAccessGrantSummary,
+  InboundBindingsSnapshotDto,
+  InboundBindingViewDto,
+  PeerComputerDto,
+} from '../../shared/ipc-contract.js';
+import { AntigravityIcon, CodexIcon } from './BrandIcons.js';
+import { formatGrantDateTime, formatRemainingDuration } from './CreateGrantModal.js';
+import { ExtendExpiryModal } from './ExtendExpiryModal.js';
 import {
   resolvePeerRowPresentation,
   type PeerAgentKind,
@@ -9,11 +18,17 @@ import {
 
 interface Props {
   inbound: InboundBindingsSnapshotDto;
+  grants: AccessGrantsSnapshotDto;
   savedPeers: readonly PeerComputerDto[];
   verifyStatuses: Record<string, VerifyButtonStatus>;
   checkingPeerIds: ReadonlySet<string>;
   onRefreshInbound: () => void;
+  onOpenCreateGrant: () => void;
+  onExtendGrant: (grantId: string, nextExpiresAtIso: string) => Promise<void>;
+  onRevokeGrant: (grantId: string) => Promise<void>;
+  onPruneGrants: () => Promise<void>;
   onRevokeInbound: (publicKeySha256: string) => Promise<void>;
+  onExtendInboundBinding: (publicKeySha256: string, nextExpiresAtIso: string) => Promise<void>;
   onSetInboundAlias: (publicKeySha256: string, alias: string) => Promise<void>;
   onPeerAction: (
     peer: PeerComputerDto,
@@ -25,20 +40,105 @@ interface Props {
   onSelectPeer: (peer: PeerComputerDto) => void;
 }
 
+function grantStatusPill(grant: HostAccessGrantSummary): {
+  label: string;
+  cls: string;
+  sub?: string;
+} {
+  if (grant.status === 'revoked') {
+    return {
+      label: '已停用',
+      cls: 'pill-danger',
+      ...(grant.revokedAt ? { sub: `${formatGrantDateTime(grant.revokedAt)} 停用` } : {}),
+    };
+  }
+  if (grant.status === 'expired') {
+    const expIso = grant.accessExpiresAt ?? grant.claimExpiresAt;
+    return {
+      label: '已到期',
+      cls: 'pill-neutral',
+      ...(expIso ? { sub: `${formatGrantDateTime(expIso)} 到期` } : {}),
+    };
+  }
+  if (grant.grantType === 'permanent') {
+    if (grant.status === 'active') {
+      return { label: '永久有效', cls: 'pill-success', sub: `已绑定 ${grant.claimedCount} 台` };
+    }
+    const rem = formatRemainingDuration(grant.claimExpiresAt);
+    return {
+      label: '待领取',
+      cls: rem.soon ? 'pill-warn' : 'pill-info',
+      sub: grant.claimExpiresAt ? `领取${rem.text}` : '永久可领',
+    };
+  }
+  const rem = formatRemainingDuration(grant.accessExpiresAt);
+  if (rem.expired) {
+    return {
+      label: '已到期',
+      cls: 'pill-neutral',
+      sub: `${formatGrantDateTime(grant.accessExpiresAt)} 到期`,
+    };
+  }
+  const prefix = grant.status === 'active' ? '生效中' : '待领取';
+  return {
+    label: `${prefix} · ${rem.text}`,
+    cls: rem.soon ? 'pill-warn' : grant.status === 'active' ? 'pill-success' : 'pill-warn',
+    sub: `${formatGrantDateTime(grant.accessExpiresAt)} 到期`,
+  };
+}
+
+function bindingExpiryPill(binding: InboundBindingViewDto): {
+  label: string;
+  cls: string;
+  sub?: string;
+} {
+  if (binding.revoked) return { label: '已撤销', cls: 'pill-danger' };
+  if (binding.grantType !== 'temporary' && !binding.expiresAt) {
+    return { label: '永久有效', cls: 'pill-success' };
+  }
+  const rem = formatRemainingDuration(binding.expiresAt);
+  if (binding.expired || rem.expired) {
+    return {
+      label: '已到期',
+      cls: 'pill-neutral',
+      sub: `${formatGrantDateTime(binding.expiresAt)} 到期`,
+    };
+  }
+  return {
+    label: rem.text,
+    cls: rem.soon ? 'pill-warn' : 'pill-success',
+    sub: `${formatGrantDateTime(binding.expiresAt)} 到期`,
+  };
+}
+
 export function AuthorizationPage({
   inbound,
+  grants,
   savedPeers,
   verifyStatuses,
   checkingPeerIds,
   onRefreshInbound,
+  onOpenCreateGrant,
+  onExtendGrant,
+  onRevokeGrant,
+  onPruneGrants,
   onRevokeInbound,
+  onExtendInboundBinding,
   onSetInboundAlias,
   onPeerAction,
   onDisconnectPeer,
   onForgetPeer,
   onSelectPeer,
 }: Props) {
+  const [grantFilter, setGrantFilter] = useState<'valid' | 'all'>('valid');
   const [revokingSha, setRevokingSha] = useState<string | null>(null);
+  const [revokingGrantId, setRevokingGrantId] = useState<string | null>(null);
+  const [pruning, setPruning] = useState(false);
+  const [extendTarget, setExtendTarget] = useState<
+    | { kind: 'grant'; grant: HostAccessGrantSummary }
+    | { kind: 'binding'; binding: InboundBindingViewDto }
+    | null
+  >(null);
   const [confirmRevokeTarget, setConfirmRevokeTarget] = useState<{
     sha: string;
     label: string;
@@ -46,6 +146,13 @@ export function AuthorizationPage({
   const [editingSha, setEditingSha] = useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = useState('');
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  const visibleGrants = grants.grants.filter((g) =>
+    grantFilter === 'valid' ? g.status === 'pending' || g.status === 'active' : true,
+  );
+  const inactiveGrantCount = grants.grants.filter(
+    (g) => g.status === 'expired' || g.status === 'revoked',
+  ).length;
 
   const handleRevoke = async (sha: string) => {
     setConfirmRevokeTarget(null);
@@ -63,6 +170,30 @@ export function AuthorizationPage({
     }
   };
 
+  const handleRevokeGrantClick = async (grant: HostAccessGrantSummary) => {
+    setRevokingGrantId(grant.grantId);
+    setActionNotice(null);
+    try {
+      await onRevokeGrant(grant.grantId);
+      setActionNotice(
+        `已停用授权码 ${grant.codePrefix}…${grant.claimedCount > 0 ? `，并同步撤销了 ${grant.claimedCount} 台已绑定设备` : ''}。`,
+      );
+    } catch (err) {
+      setActionNotice(err instanceof Error ? err.message : '停用授权码失败');
+    } finally {
+      setRevokingGrantId(null);
+    }
+  };
+
+  const handlePrune = async () => {
+    setPruning(true);
+    try {
+      await onPruneGrants();
+    } finally {
+      setPruning(false);
+    }
+  };
+
   const handleSaveAlias = async (sha: string) => {
     await onSetInboundAlias(sha, aliasDraft);
     setEditingSha(null);
@@ -75,13 +206,21 @@ export function AuthorizationPage({
         <div>
           <h1 className="page-title">授权管理</h1>
           <p className="page-subtitle">
-            管理本机授予其他设备的入站绑定（支持按目标撤销与回执核对），以及本机保存的远端 Host
-            连接。
+            生成与管理本机的永久 / 临时授权码、控制访问范围与到期时间，以及管理本机出入站设备授权。
           </p>
         </div>
         <div className="header-actions">
           <button type="button" className="btn" onClick={onRefreshInbound}>
-            刷新本机授权
+            刷新状态
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="open-create-grant-btn"
+            disabled={!grants.supported}
+            onClick={onOpenCreateGrant}
+          >
+            + 生成授权码
           </button>
         </div>
       </div>
@@ -92,11 +231,163 @@ export function AuthorizationPage({
         </div>
       )}
 
-      {/* Inbound Bindings (Granted by THIS Host) */}
+      {/* Card 1: 本机授权码（对外发放的永久 / 临时授权） */}
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">本机授予设备的授权（入站）</h2>
+            <h2 className="card-title">本机授权码（永久 / 临时）</h2>
+            <div className="card-subtitle">
+              可选择 Codex / Antigravity 范围与有效期；临时授权默认 24
+              小时且支持多台设备共用，到期自动断开。
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${grantFilter === 'valid' ? 'btn-primary' : ''}`}
+              onClick={() => setGrantFilter('valid')}
+            >
+              仅有效
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${grantFilter === 'all' ? 'btn-primary' : ''}`}
+              onClick={() => setGrantFilter('all')}
+            >
+              全部 ({grants.grants.length})
+            </button>
+            {inactiveGrantCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={pruning}
+                onClick={() => void handlePrune()}
+              >
+                {pruning ? '清理中...' : `清理失效 (${inactiveGrantCount})`}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {grants.legacyNotice && (
+          <div className="banner banner-warn">
+            <div>{grants.legacyNotice}</div>
+          </div>
+        )}
+
+        {grants.error && (
+          <div className="banner banner-danger">
+            <div>{grants.error}</div>
+          </div>
+        )}
+
+        {visibleGrants.length === 0 ? (
+          <div className="empty-state">
+            {grants.supported
+              ? grantFilter === 'valid' && grants.grants.length > 0
+                ? '当前暂无生效中的授权码，可切换到「全部」查看历史记录或点击右上角生成新授权码。'
+                : '尚未生成本机授权码。点击右上角「+ 生成授权码」，即可复制发给他人临时或永久连接本机。'
+              : '启动或更新本机 Host 服务后即可使用授权码管理。'}
+          </div>
+        ) : (
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>备注 / 编号</th>
+                <th>类型与范围</th>
+                <th>设备数</th>
+                <th>到期状态</th>
+                <th style={{ textAlign: 'right' }}>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleGrants.map((grant) => {
+                const st = grantStatusPill(grant);
+                const canExtend =
+                  grant.grantType === 'temporary' && grant.status !== 'revoked' && !grant.revoked;
+                const canRevoke = !grant.revoked && grant.status !== 'expired';
+                return (
+                  <tr key={grant.grantId}>
+                    <td>
+                      <div className="cell-primary">
+                        {grant.label || (grant.grantType === 'temporary' ? '临时授权' : '永久授权')}
+                      </div>
+                      <div className="mono cell-sub">{grant.codePrefix}…</div>
+                    </td>
+                    <td>
+                      <div
+                        style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}
+                      >
+                        <span
+                          className={`pill ${
+                            grant.grantType === 'temporary' ? 'pill-warn' : 'pill-neutral'
+                          }`}
+                        >
+                          {grant.grantType === 'temporary' ? '临时' : '永久'}
+                        </span>
+                        {grant.allowedAgents.includes('codex') && (
+                          <span className="pill pill-neutral" style={{ gap: 4 }}>
+                            <CodexIcon size={12} />
+                            Codex
+                          </span>
+                        )}
+                        {grant.allowedAgents.includes('antigravity') && (
+                          <span className="pill pill-neutral" style={{ gap: 4 }}>
+                            <AntigravityIcon size={12} />
+                            Antigravity
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      <span className="cell-sub">
+                        {grant.claimedCount} / {grant.maxClaims === null ? '不限' : grant.maxClaims}
+                      </span>
+                    </td>
+                    <td>
+                      <span className={`pill ${st.cls}`}>{st.label}</span>
+                      {st.sub && (
+                        <div className="cell-sub" style={{ marginTop: 2 }}>
+                          {st.sub}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <div className="row-actions">
+                        {canExtend && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setExtendTarget({ kind: 'grant', grant })}
+                          >
+                            延期
+                          </button>
+                        )}
+                        {canRevoke && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={revokingGrantId === grant.grantId}
+                            onClick={() => void handleRevokeGrantClick(grant)}
+                          >
+                            {revokingGrantId === grant.grantId ? '停用中...' : '停用'}
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* Card 2: 已授权访问本机的设备（入站） */}
+      <div className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">已授权访问本机的设备（入站）</h2>
             <div className="card-subtitle">
               {inbound.checkedAt
                 ? `最后核验时间：${new Date(inbound.checkedAt).toLocaleString()}${inbound.stale ? '（离线/快照）' : ''}`
@@ -136,112 +427,151 @@ export function AuthorizationPage({
             <thead>
               <tr>
                 <th>设备显示名 / 公钥摘要</th>
-                <th>授权来源</th>
-                <th>状态</th>
+                <th>授权来源与范围</th>
+                <th>到期状态</th>
                 <th style={{ textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
             <tbody>
-              {inbound.bindings.map((binding) => (
-                <tr key={binding.publicKeySha256}>
-                  <td>
-                    {editingSha === binding.publicKeySha256 ? (
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <input
-                          className="input"
-                          style={{ height: 24, width: 160 }}
-                          value={aliasDraft}
-                          placeholder="本机显示别名"
-                          onChange={(e) => setAliasDraft(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          onClick={() => void handleSaveAlias(binding.publicKeySha256)}
-                        >
-                          保存
-                        </button>
+              {inbound.bindings.map((binding) => {
+                const exp = bindingExpiryPill(binding);
+                const isTemp = binding.grantType === 'temporary' || Boolean(binding.expiresAt);
+                const scopeAgents = binding.allowedAgents ?? ['codex', 'antigravity'];
+                return (
+                  <tr key={binding.publicKeySha256}>
+                    <td>
+                      {editingSha === binding.publicKeySha256 ? (
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                          <input
+                            className="input"
+                            style={{ height: 24, width: 160 }}
+                            value={aliasDraft}
+                            placeholder="本机显示别名"
+                            onChange={(e) => setAliasDraft(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() => void handleSaveAlias(binding.publicKeySha256)}
+                          >
+                            保存
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setEditingSha(null)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="cell-primary">
+                            {binding.alias || `已绑定设备 ${binding.publicKeySha256.slice(0, 8)}`}
+                          </div>
+                          <div className="mono cell-sub">
+                            {binding.publicKeySha256.slice(0, 24)}…
+                          </div>
+                        </>
+                      )}
+                    </td>
+                    <td>
+                      <div
+                        style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}
+                      >
+                        <span className="pill pill-neutral">
+                          {binding.grantLabel
+                            ? `${isTemp ? '临时' : '永久'} · ${binding.grantLabel}`
+                            : binding.grantId
+                              ? isTemp
+                                ? '临时授权'
+                                : '永久授权'
+                              : binding.hostKeyAuthorized
+                                ? '主管理密钥'
+                                : '历史配对'}
+                        </span>
+                        {scopeAgents.includes('codex') && (
+                          <span className="pill pill-neutral" style={{ gap: 4 }}>
+                            <CodexIcon size={12} />
+                            Codex
+                          </span>
+                        )}
+                        {scopeAgents.includes('antigravity') && (
+                          <span className="pill pill-neutral" style={{ gap: 4 }}>
+                            <AntigravityIcon size={12} />
+                            Antigravity
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      <span className={`pill ${exp.cls}`}>{exp.label}</span>
+                      {exp.sub && (
+                        <div className="cell-sub" style={{ marginTop: 2 }}>
+                          {exp.sub}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <div className="row-actions">
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => setEditingSha(null)}
+                          onClick={() => {
+                            setEditingSha(binding.publicKeySha256);
+                            setAliasDraft(binding.alias ?? '');
+                          }}
                         >
-                          取消
+                          改名
                         </button>
+                        {!binding.revoked && isTemp && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setExtendTarget({ kind: 'binding', binding })}
+                          >
+                            延期
+                          </button>
+                        )}
+                        {!binding.revoked && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            data-testid="revoke-binding-btn"
+                            disabled={revokingSha === binding.publicKeySha256 || !inbound.supported}
+                            onClick={() =>
+                              setConfirmRevokeTarget({
+                                sha: binding.publicKeySha256,
+                                label: binding.alias || binding.publicKeySha256.slice(0, 16),
+                              })
+                            }
+                          >
+                            {revokingSha === binding.publicKeySha256 ? '撤销中...' : '撤销授权'}
+                          </button>
+                        )}
                       </div>
-                    ) : (
-                      <>
-                        <div className="cell-primary">
-                          {binding.alias || `设备 ${binding.publicKeySha256.slice(0, 12)}`}
-                        </div>
-                        <div className="mono cell-sub">{binding.publicKeySha256}</div>
-                      </>
-                    )}
-                  </td>
-                  <td>{binding.hostKeyAuthorized ? 'Host 管理密钥 v1' : '历史绑定'}</td>
-                  <td>
-                    <span className={`pill ${binding.revoked ? 'pill-danger' : 'pill-success'}`}>
-                      {binding.revoked ? '授权已撤销' : '已授权'}
-                    </span>
-                  </td>
-                  <td>
-                    <div className="row-actions">
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          setEditingSha(binding.publicKeySha256);
-                          setAliasDraft(binding.alias ?? '');
-                        }}
-                      >
-                        别名
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        data-testid="revoke-inbound-btn"
-                        disabled={
-                          binding.revoked ||
-                          !inbound.supported ||
-                          inbound.stale ||
-                          revokingSha === binding.publicKeySha256
-                        }
-                        onClick={() =>
-                          setConfirmRevokeTarget({
-                            sha: binding.publicKeySha256,
-                            label: binding.alias || `设备 ${binding.publicKeySha256.slice(0, 12)}`,
-                          })
-                        }
-                      >
-                        {revokingSha === binding.publicKeySha256
-                          ? '撤销中...'
-                          : binding.revoked
-                            ? '已撤销'
-                            : '撤销授权'}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
       </div>
 
-      {/* Outbound Saved Remote Connections */}
+      {/* Card 3: Outbound Saved Peers (Machines THIS desktop connects to) */}
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">本机保存的远端连接（出站）</h2>
+            <h2 className="card-title">本机连接的其他电脑（出站）</h2>
             <div className="card-subtitle">
-              单纯断开保留凭据与配置；移除本机记录将撤销本机密钥与配置，远端记录由目标 Host
-              所有者管理。
+              独立管理各远端电脑的连接凭据与授权状态；断开连接不会删除凭据。
             </div>
           </div>
         </div>
 
         {savedPeers.length === 0 ? (
-          <div className="empty-state">尚未保存任何远端 Host 连接。</div>
+          <div className="empty-state">本机尚未保存任何远端电脑连接记录。</div>
         ) : (
           <table className="data-table">
             <thead>
@@ -316,6 +646,30 @@ export function AuthorizationPage({
           </table>
         )}
       </div>
+
+      {extendTarget && (
+        <ExtendExpiryModal
+          title={extendTarget.kind === 'grant' ? '延长授权码有效期' : '延长设备临时授权'}
+          subtitle={
+            extendTarget.kind === 'grant'
+              ? `授权码 ${extendTarget.grant.codePrefix}… 延期后，已通过该授权码绑定的设备有效期将同步顺延。`
+              : `延长设备 ${extendTarget.binding.alias || extendTarget.binding.publicKeySha256.slice(0, 12)} 的临时访问截止时间。`
+          }
+          currentExpiresAt={
+            extendTarget.kind === 'grant'
+              ? extendTarget.grant.accessExpiresAt
+              : extendTarget.binding.expiresAt
+          }
+          onClose={() => setExtendTarget(null)}
+          onConfirm={async (nextIso) => {
+            if (extendTarget.kind === 'grant') {
+              await onExtendGrant(extendTarget.grant.grantId, nextIso);
+            } else {
+              await onExtendInboundBinding(extendTarget.binding.publicKeySha256, nextIso);
+            }
+          }}
+        />
+      )}
 
       {confirmRevokeTarget && (
         <div className="modal-backdrop" onClick={() => setConfirmRevokeTarget(null)}>

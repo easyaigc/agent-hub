@@ -141,21 +141,31 @@ export function resolvePeerRowPresentation(
     };
   }
 
-  // 3. Authorization rejected / revoked / forbidden — requires re-pairing
+  // 3. Authorization expired / rejected / revoked / forbidden — requires re-pairing
   if (
     peer.authorizationStatus === 'revoked' ||
     peer.authorizationStatus === 'credentials_rejected' ||
     peer.authorizationStatus === 'forbidden'
   ) {
+    const isExpired = peer.lastErrorCode === 'AUTH_GRANT_EXPIRED';
     return {
       avatarTone,
-      statusLabel: peer.authorizationStatus === 'revoked' ? '授权已撤销' : '授权失效',
+      statusLabel:
+        peer.authorizationStatus === 'revoked'
+          ? '授权已撤销'
+          : isExpired
+            ? '授权已到期'
+            : '授权失效',
       statusCls: 'pill-danger',
       actionKind: 'repair',
       actionLabel: '重新配对',
       actionBtnCls: 'btn btn-sm btn-primary',
       actionDisabled: false,
-      tooltip: errorTooltip ?? '设备凭据已失效或被目标机拒绝，需重新配对',
+      tooltip:
+        errorTooltip ??
+        (isExpired
+          ? '临时授权已到期，请向对方申请新的授权码后重新配对'
+          : '设备凭据已失效或被目标机拒绝，需重新配对'),
     };
   }
 

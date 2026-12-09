@@ -38,6 +38,8 @@ import { startDirectDiscovery } from './direct-discovery.js';
 import { DirectDiscoveryRecovery } from './direct-discovery-recovery.js';
 import { SystemDirectAddressProvider, VPNPeerDirectory } from './direct-endpoints.js';
 import { PrivateConnections } from './private-connections.js';
+import { AccessGrantStore } from './access-grants.js';
+import { parseCodexPrivateConnectionClaim } from '@codex-manage/protocol';
 import {
   privateConnectionHostKeyAuthorized,
   privateConnectionManagementRoute,
@@ -455,6 +457,7 @@ export async function startRuntimeServer() {
   let direct: Awaited<ReturnType<typeof startDirectDiscovery>> | undefined;
   const vpnDirectory = new VPNPeerDirectory();
   const privateConnections = new PrivateConnections(directory);
+  const accessGrants = new AccessGrantStore(directory);
   const activeDeviceChannels = new Map<string, Set<() => void>>();
   const trackDeviceChannel = (publicKeySha256: string, teardown: () => void): (() => void) => {
     let entries = activeDeviceChannels.get(publicKeySha256);
@@ -485,17 +488,32 @@ export async function startRuntimeServer() {
     const supplied = Buffer.from(value.replace(/^Bearer /, ''));
     const expected = Buffer.from(token);
     const hostKeyMatch = supplied.length === expected.length && timingSafeEqual(supplied, expected);
-    const deviceKeySha = hostKeyMatch
+    const deviceAuth = hostKeyMatch
       ? null
-      : privateConnections.identify(supplied, session.readingTarget());
-    if (request.headers.origin || !value.startsWith('Bearer ') || (!hostKeyMatch && !deviceKeySha))
+      : privateConnections.authenticate(supplied, session.readingTarget());
+    if (request.headers.origin || !value.startsWith('Bearer '))
       throw new RuntimeError(401, '客户端密钥无效或已撤销');
-    if (deviceKeySha && request.socket) {
-      const sock = request.socket;
-      const untrack = trackDeviceChannel(deviceKeySha, () => {
-        if (!sock.destroyed) sock.destroy();
-      });
-      sock.once('close', untrack);
+    if (!hostKeyMatch) {
+      if (!deviceAuth || !deviceAuth.ok) {
+        if (deviceAuth && deviceAuth.reason === 'expired') {
+          throw new RuntimeError(
+            401,
+            '临时授权已到期，请向对方申请新的授权码',
+            'AUTH_GRANT_EXPIRED',
+          );
+        }
+        throw new RuntimeError(401, '客户端密钥无效或已撤销');
+      }
+      if (!deviceAuth.allowedAgents.includes('codex')) {
+        throw new RuntimeError(403, '当前授权未开放 Codex 访问权限', 'AGENT_SCOPE_FORBIDDEN');
+      }
+      if (request.socket) {
+        const sock = request.socket;
+        const untrack = trackDeviceChannel(deviceAuth.publicKeySha256, () => {
+          if (!sock.destroyed) sock.destroy();
+        });
+        sock.once('close', untrack);
+      }
     }
     return value;
   };
@@ -589,14 +607,24 @@ export async function startRuntimeServer() {
       const supplied = Buffer.from((request.headers.authorization ?? '').replace(/^Bearer /, ''));
       const expected = Buffer.from(token);
       const hostAccessKeyAuthenticated = privateConnectionHostKeyAuthorized(supplied, expected);
-      const authenticatedDeviceSha = hostAccessKeyAuthenticated
+      const deviceAuth = hostAccessKeyAuthenticated
         ? null
-        : privateConnections.identify(supplied, session.readingTarget());
-      if (
-        !request.headers.authorization?.startsWith('Bearer ') ||
-        !(hostAccessKeyAuthenticated || authenticatedDeviceSha !== null)
-      )
+        : privateConnections.authenticate(supplied, session.readingTarget());
+      if (!request.headers.authorization?.startsWith('Bearer ')) {
         throw new RuntimeError(401, '客户端密钥无效或已撤销');
+      }
+      if (!hostAccessKeyAuthenticated && (!deviceAuth || !deviceAuth.ok)) {
+        if (deviceAuth && deviceAuth.reason === 'expired') {
+          throw new RuntimeError(
+            401,
+            '临时授权已到期，请向对方申请新的授权码',
+            'AUTH_GRANT_EXPIRED',
+          );
+        }
+        throw new RuntimeError(401, '客户端密钥无效或已撤销');
+      }
+      const authenticatedDevice = deviceAuth && deviceAuth.ok ? deviceAuth : null;
+      const authenticatedDeviceSha = authenticatedDevice?.publicKeySha256 ?? null;
       if (authenticatedDeviceSha) {
         const untrack = trackDeviceChannel(authenticatedDeviceSha, () => {
           if (!response.destroyed) response.destroy();
@@ -622,6 +650,29 @@ export async function startRuntimeServer() {
         }))
       )
         return;
+      // Enforce per-agent scope restrictions for grant-issued device credentials
+      if (authenticatedDevice) {
+        const isAntigravityRoute =
+          url.pathname === '/v1/antigravity' || url.pathname === '/v1/antigravity/conversations';
+        const isWorkspaceRoute = request.method === 'GET' && url.pathname === '/v1/workspace';
+        const isHealthRoute =
+          request.method === 'GET' && (url.pathname === '/health' || url.pathname === '/healthz');
+        if (isAntigravityRoute && !authenticatedDevice.allowedAgents.includes('antigravity')) {
+          throw new RuntimeError(
+            403,
+            '当前授权未开放 Antigravity 访问权限',
+            'AGENT_SCOPE_FORBIDDEN',
+          );
+        }
+        if (
+          !isAntigravityRoute &&
+          !isWorkspaceRoute &&
+          !isHealthRoute &&
+          !authenticatedDevice.allowedAgents.includes('codex')
+        ) {
+          throw new RuntimeError(403, '当前授权未开放 Codex 访问权限', 'AGENT_SCOPE_FORBIDDEN');
+        }
+      }
       if (url.pathname === '/v1/antigravity' || url.pathname === '/v1/antigravity/conversations') {
         if (!antigravity) throw new RuntimeError(404, 'Antigravity desktop is not configured');
         try {
@@ -911,16 +962,39 @@ export async function startRuntimeServer() {
         } finally {
           response.removeListener('close', disconnected);
         }
+        const allCaps = mergeHostCapabilities(workspace.capabilities);
+        const scopedCaps = authenticatedDevice
+          ? allCaps.filter((cap) => {
+              if (cap === 'health') return true;
+              const isAgyCap = cap.startsWith('antigravity:');
+              if (isAgyCap) return authenticatedDevice.allowedAgents.includes('antigravity');
+              return authenticatedDevice.allowedAgents.includes('codex');
+            })
+          : allCaps;
+        const projected = session.projectReadState(
+          {
+            ...workspace,
+            capabilities: scopedCaps,
+          },
+          readerId,
+        );
         await sendReadJSON(
           request,
           response,
-          session.projectReadState(
-            {
-              ...workspace,
-              capabilities: mergeHostCapabilities(workspace.capabilities),
-            },
-            readerId,
-          ),
+          authenticatedDevice
+            ? {
+                ...projected,
+                authorization: {
+                  grantType: authenticatedDevice.grantType,
+                  ...(authenticatedDevice.grantId ? { grantId: authenticatedDevice.grantId } : {}),
+                  ...(authenticatedDevice.grantLabel
+                    ? { grantLabel: authenticatedDevice.grantLabel }
+                    : {}),
+                  allowedAgents: authenticatedDevice.allowedAgents,
+                  expiresAt: authenticatedDevice.expiresAt,
+                },
+              }
+            : projected,
         );
         return;
       }
@@ -1955,6 +2029,7 @@ export async function startRuntimeServer() {
       localAdmin = await startHostLocalAdminServer({
         directory,
         connections: privateConnections,
+        grants: accessGrants,
         target: () => session.readingTarget(),
         endpoint: process.env.HOST_AGENT_LOCAL_ADMIN_ENDPOINT,
       });
@@ -2002,6 +2077,32 @@ export async function startRuntimeServer() {
             upgrade: (server, admit) => devPreviews.attach(server, admit),
             peers: () => vpnDirectory.peers(),
             claim: (input) => privateConnections.claim(input, session.readingTarget()),
+            claimWithGrant: (suppliedBearerToken, input) => {
+              const target = session.readingTarget();
+              let claimingPubSha: string | undefined;
+              try {
+                const parsed = parseCodexPrivateConnectionClaim(input);
+                const rawKey = Buffer.from(parsed.publicKey, 'base64url');
+                if (rawKey.length === 32) {
+                  claimingPubSha = createHash('sha256').update(rawKey).digest('hex');
+                }
+              } catch {
+                /* Let privateConnections.claim return standard 400 validation error. */
+              }
+              const grant = accessGrants.matchForClaim(suppliedBearerToken, target, claimingPubSha);
+              if (!grant) return null;
+              const reply = privateConnections.claim(input, target, {
+                grantId: grant.grantId,
+                grantType: grant.grantType,
+                ...(grant.label ? { grantLabel: grant.label } : {}),
+                allowedAgents: grant.allowedAgents,
+                expiresAt: grant.accessExpiresAt,
+              });
+              if (claimingPubSha) {
+                accessGrants.recordClaim(grant.grantId, claimingPubSha);
+              }
+              return reply;
+            },
             supportsAntigravity: () => Boolean(antigravity),
           }),
         (value) => {
@@ -2048,6 +2149,7 @@ export async function startRuntimeServer() {
     for (const dispose of [
       closeCpuProfile,
       () => localAdmin?.close(),
+      () => privateConnections.close(),
       unsubscribePrivateRevocations,
       () => {
         void attachmentReads.close().catch(() => {});

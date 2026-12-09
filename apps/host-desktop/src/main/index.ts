@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
 import { execFile } from 'node:child_process';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -11,6 +11,7 @@ import {
 } from '@codex-manage/service-runtime';
 import {
   IPC_CHANNELS,
+  type CreateAccessGrantInputDto,
   type InstallableAgentId,
   type PairHostInput,
   type PeerAntigravitySendInput,
@@ -363,6 +364,28 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.setInboundBindingAlias, (publicKeySha256: string, alias: string) =>
     controller.setInboundBindingAlias(String(publicKeySha256), String(alias)),
   );
+  handle(
+    IPC_CHANNELS.updateInboundBindingExpiry,
+    (input: { publicKeySha256: string; expiresAt: string }) =>
+      controller.updateInboundBindingExpiry(input),
+  );
+  handle(IPC_CHANNELS.listAccessGrants, () => controller.listAccessGrants());
+  handle(IPC_CHANNELS.createAccessGrant, (input: CreateAccessGrantInputDto) =>
+    controller.createAccessGrant(input),
+  );
+  handle(
+    IPC_CHANNELS.updateAccessGrantExpiry,
+    (input: { grantId: string; accessExpiresAt: string }) =>
+      controller.updateAccessGrantExpiry(input),
+  );
+  handle(IPC_CHANNELS.revokeAccessGrant, (grantId: string) =>
+    controller.revokeAccessGrant(String(grantId)),
+  );
+  handle(IPC_CHANNELS.pruneAccessGrants, () => controller.pruneAccessGrants());
+  handle(IPC_CHANNELS.copyTextToClipboard, async (text: string) => {
+    clipboard.writeText(String(text));
+    return { copied: true };
+  });
   handle(IPC_CHANNELS.getDiagnostics, () => controller.getDiagnostics());
   handle(IPC_CHANNELS.exportDiagnostics, () => controller.exportDiagnostics());
   handle(IPC_CHANNELS.getDownloadsSnapshot, () => controller.getDownloadsSnapshot());

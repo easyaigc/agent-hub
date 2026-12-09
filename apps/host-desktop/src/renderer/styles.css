@@ -1503,3 +1503,99 @@ body,
 .btn-verify-fail:hover:not(:disabled) {
   background: #fbdada;
 }
+
+/* Access Grant Creation & Expiry Controls */
+.segmented-control {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--neutral-bg);
+  border: 1px solid var(--border-hairline);
+  gap: 2px;
+}
+
+.segmented-btn {
+  border: none;
+  background: transparent;
+  padding: 5px 14px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.segmented-btn.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.scope-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.scope-option-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  user-select: none;
+  transition:
+    border-color 120ms ease,
+    background 120ms ease;
+}
+
+.scope-option-card.is-selected {
+  border-color: rgba(0, 113, 227, 0.45);
+  background: rgba(0, 113, 227, 0.06);
+}
+
+.preset-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.grant-code-box {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(0, 113, 227, 0.28);
+  background: #f5f9ff;
+}
+
+.grant-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.grant-code-value {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-all;
+  user-select: all;
+}
+
+.pill-info {
+  background: rgba(0, 113, 227, 0.1);
+  color: var(--accent);
+}

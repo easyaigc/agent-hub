@@ -59,6 +59,7 @@ export async function startDirectDiscovery(options: {
   upgrade?: (server: Server, admit: (request: IncomingMessage) => boolean) => void;
   peers?: () => Promise<VPNDiscoveryPeer[]>;
   claim?: (input: unknown) => unknown;
+  claimWithGrant?: (suppliedBearerToken: Buffer, input: unknown) => unknown | null;
   supportsAntigravity?: () => boolean;
   registry?: DirectEndpointRegistry;
   port?: number;
@@ -230,12 +231,22 @@ export async function startDirectDiscovery(options: {
       response.end();
       return;
     }
-    if (request.method === 'POST' && request.url === '/connection/claim' && options.claim) {
+    if (
+      request.method === 'POST' &&
+      request.url === '/connection/claim' &&
+      (options.claim || options.claimWithGrant)
+    ) {
       // Network visibility and possession of a phone public key are not authority.
-      // Only the Host Key can authorize issuance, including recovery of a claim.
-      const supplied = Buffer.from(request.headers.authorization ?? '');
-      const expected = Buffer.from('Bearer ' + options.token);
-      if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      // Only the Master Host Key or a valid Host-issued Access Grant code can authorize issuance.
+      const authHeader = request.headers.authorization ?? '';
+      const hasBearer = authHeader.startsWith('Bearer ');
+      const suppliedToken = Buffer.from(hasBearer ? authHeader.slice(7) : '');
+      const expected = Buffer.from(options.token);
+      const isMasterHostKey =
+        hasBearer &&
+        suppliedToken.length === expected.length &&
+        timingSafeEqual(suppliedToken, expected);
+      if (!hasBearer || (!isMasterHostKey && !options.claimWithGrant)) {
         response.writeHead(401, { 'cache-control': 'no-store' });
         response.end();
         return;
@@ -257,7 +268,21 @@ export async function startDirectDiscovery(options: {
           } catch {
             throw new RuntimeError(400, 'Invalid JSON');
           }
-          const reply = options.claim!(input);
+          let reply: unknown;
+          if (isMasterHostKey && options.claim) {
+            reply = options.claim(input);
+          } else if (options.claimWithGrant) {
+            reply = options.claimWithGrant(suppliedToken, input);
+            if (reply === null) {
+              response.writeHead(401, { 'cache-control': 'no-store' });
+              response.end();
+              return;
+            }
+          } else {
+            response.writeHead(401, { 'cache-control': 'no-store' });
+            response.end();
+            return;
+          }
           response.writeHead(200, {
             'content-type': 'application/json',
             'cache-control': 'no-store',

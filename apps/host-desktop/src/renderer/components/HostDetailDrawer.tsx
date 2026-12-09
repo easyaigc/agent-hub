@@ -6,6 +6,7 @@ import type {
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import { AgentBrandChip, AntigravityIcon, ComputerDeviceAvatar } from './BrandIcons.js';
+import { formatGrantDateTime } from './CreateGrantModal.js';
 import {
   resolvePeerRowPresentation,
   type PeerAgentKind,
@@ -431,6 +432,21 @@ export function HostDetailDrawer({
               <div className="kv-val">
                 {peer.lastVerifiedAt ? new Date(peer.lastVerifiedAt).toLocaleString() : '尚未核验'}
               </div>
+              {peer.authorizationMeta && (
+                <>
+                  <div className="kv-key">授权有效期</div>
+                  <div className="kv-val">
+                    {peer.authorizationMeta.grantType === 'temporary'
+                      ? `临时授权 · ${formatGrantDateTime(peer.authorizationMeta.expiresAt)} 到期`
+                      : '永久授权'}
+                    {peer.authorizationMeta.allowedAgents &&
+                      peer.authorizationMeta.allowedAgents.length > 0 &&
+                      `（${peer.authorizationMeta.allowedAgents
+                        .map((a) => (a === 'codex' ? 'Codex' : 'Antigravity'))
+                        .join(' + ')}）`}
+                  </div>
+                </>
+              )}
             </div>
           </div>
 

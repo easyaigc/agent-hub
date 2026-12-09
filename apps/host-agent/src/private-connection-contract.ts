@@ -1,4 +1,8 @@
-import type { RuntimeTarget } from '@codex-manage/protocol';
+import type {
+  HostAccessGrantAgent,
+  HostAccessGrantType,
+  RuntimeTarget,
+} from '@codex-manage/protocol';
 
 function privateConnectionObject(input: unknown, keys: readonly string[]): Record<string, unknown> {
   if (
@@ -22,6 +26,12 @@ export interface CodexPrivateConnectionStatus {
   publicKeySha256: string;
   revoked: boolean;
   hostKeyAuthorized: boolean;
+  grantId?: string;
+  grantType?: HostAccessGrantType;
+  grantLabel?: string;
+  allowedAgents?: readonly HostAccessGrantAgent[];
+  expiresAt?: string | null;
+  expired?: boolean;
 }
 export interface CodexPrivateConnectionSelector {
   target: CodexPrivateMachineTarget;

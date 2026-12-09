@@ -5,6 +5,10 @@ import { dirname } from 'node:path';
 import {
   HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES,
   HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+  type HostAccessGrantAgent,
+  type HostAccessGrantCreatedResult,
+  type HostAccessGrantSummary,
+  type HostAccessGrantType,
   type HostLocalAdminBindingSummary,
   type HostLocalAdminHealthResult,
   type HostLocalAdminMachineTarget,
@@ -217,5 +221,141 @@ export class HostLocalAdminClient {
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
     return res.result as HostLocalAdminRevokeReceipt | HostLocalAdminUnknownReceipt;
+  }
+
+  async createGrant(
+    target: HostLocalAdminMachineTarget,
+    input: {
+      grantType: HostAccessGrantType;
+      allowedAgents: readonly HostAccessGrantAgent[];
+      label?: string;
+      accessExpiresAt?: string | null;
+      claimExpiresAt?: string | null;
+      maxClaims?: number | null;
+    },
+  ): Promise<HostAccessGrantCreatedResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'createGrant',
+        target,
+        grantType: input.grantType,
+        allowedAgents: input.allowedAgents,
+        ...(input.label ? { label: input.label } : {}),
+        ...(input.accessExpiresAt !== undefined ? { accessExpiresAt: input.accessExpiresAt } : {}),
+        ...(input.claimExpiresAt !== undefined ? { claimExpiresAt: input.claimExpiresAt } : {}),
+        ...(input.maxClaims !== undefined ? { maxClaims: input.maxClaims } : {}),
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostAccessGrantCreatedResult;
+  }
+
+  async listGrants(target: HostLocalAdminMachineTarget): Promise<{
+    target: HostLocalAdminMachineTarget;
+    grants: readonly HostAccessGrantSummary[];
+    checkedAt: string;
+  }> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listGrants',
+        target,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as {
+      target: HostLocalAdminMachineTarget;
+      grants: readonly HostAccessGrantSummary[];
+      checkedAt: string;
+    };
+  }
+
+  async updateGrantExpiry(
+    target: HostLocalAdminMachineTarget,
+    grantId: string,
+    accessExpiresAt: string,
+  ): Promise<HostAccessGrantSummary> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'updateGrantExpiry',
+        target,
+        grantId,
+        accessExpiresAt,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostAccessGrantSummary;
+  }
+
+  async revokeGrant(
+    target: HostLocalAdminMachineTarget,
+    grantId: string,
+  ): Promise<HostAccessGrantSummary> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'revokeGrant',
+        target,
+        grantId,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostAccessGrantSummary;
+  }
+
+  async pruneGrants(target: HostLocalAdminMachineTarget): Promise<{ removedCount: number }> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'pruneGrants',
+        target,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as { removedCount: number };
+  }
+
+  async updateBindingExpiry(
+    target: HostLocalAdminMachineTarget,
+    publicKeySha256: string,
+    expiresAt: string,
+  ): Promise<HostLocalAdminBindingSummary> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'updateBindingExpiry',
+        target,
+        publicKeySha256,
+        expiresAt,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminBindingSummary;
   }
 }

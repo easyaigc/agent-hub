@@ -3,6 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type {
+  HostAccessGrantSummary,
+  HostLocalAdminBindingSummary,
   HostLocalAdminMachineTarget,
   HostLocalAdminRevokeReceipt,
   HostLocalAdminUnknownReceipt,
@@ -30,11 +32,14 @@ import {
   type UnifiedPeerEntry,
 } from '@codex-manage/service-runtime';
 import type {
+  AccessGrantsSnapshotDto,
   AgentInstallStateDto,
+  CreateAccessGrantInputDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
   DiscoverySessionDto,
   DownloadsSnapshotDto,
+  HostAccessGrantCreatedDto,
   InboundBindingsSnapshotDto,
   InboundBindingViewDto,
   InstallableAgentId,
@@ -1183,6 +1188,7 @@ export class HostDesktopServiceController {
   private async resolveLocalAdminTarget(): Promise<{
     client: HostLocalAdminClient;
     target: HostLocalAdminMachineTarget;
+    capabilities: readonly string[];
   }> {
     const snap = this.inspectRaw();
     if (!snap.localAdminEndpoint) {
@@ -1190,7 +1196,7 @@ export class HostDesktopServiceController {
     }
     const client = new HostLocalAdminClient(snap.localAdminEndpoint, 5_000);
     const health = await client.health();
-    return { client, target: health.target };
+    return { client, target: health.target, capabilities: health.capabilities };
   }
 
   async listInboundBindings(): Promise<InboundBindingsSnapshotDto> {
@@ -1276,6 +1282,131 @@ export class HostDesktopServiceController {
     this.store.setInboundAlias(publicKeySha256, alias);
     this.options.onStateChanged?.();
     return await this.listInboundBindings();
+  }
+
+  async updateInboundBindingExpiry(input: {
+    publicKeySha256: string;
+    expiresAt: string;
+  }): Promise<{ binding: HostLocalAdminBindingSummary; snapshot: InboundBindingsSnapshotDto }> {
+    const { client, target } = await this.resolveLocalAdminTarget();
+    const binding = await client.updateBindingExpiry(
+      target,
+      input.publicKeySha256,
+      input.expiresAt,
+    );
+    const snapshot = await this.listInboundBindings();
+    this.store.addDiagnostic({
+      scope: 'inbound-auth',
+      stage: 'extend-binding',
+      level: 'info',
+      targetHostId: target.hostId,
+      message: `已延长入站设备 ${input.publicKeySha256.slice(0, 12)} 的临时授权至 ${input.expiresAt}`,
+    });
+    this.options.onStateChanged?.();
+    return { binding, snapshot };
+  }
+
+  async listAccessGrants(): Promise<AccessGrantsSnapshotDto> {
+    try {
+      const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+      if (!capabilities.includes('access-grants:v1')) {
+        return {
+          supported: false,
+          stale: false,
+          legacyNotice:
+            '当前运行的本机 Host 版本尚未升级至支持临时/永久授权码，请重启或更新本机 Host 服务。',
+          checkedAt: new Date().toISOString(),
+          grants: [],
+        };
+      }
+      const res = await client.listGrants(target);
+      return {
+        supported: true,
+        stale: false,
+        checkedAt: res.checkedAt,
+        grants: res.grants,
+      };
+    } catch (error) {
+      if (error instanceof LegacyHostAdminUnavailableError) {
+        return {
+          supported: false,
+          stale: true,
+          legacyNotice: '本机 Host 服务未监听或版本过旧，启动监听后可生成与管理授权码。',
+          checkedAt: null,
+          grants: [],
+        };
+      }
+      return {
+        supported: true,
+        stale: true,
+        checkedAt: null,
+        grants: [],
+        error: error instanceof Error ? error.message : '无法读取本机授权码列表',
+      };
+    }
+  }
+
+  async createAccessGrant(
+    input: CreateAccessGrantInputDto,
+  ): Promise<{ created: HostAccessGrantCreatedDto; snapshot: AccessGrantsSnapshotDto }> {
+    const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+    if (!capabilities.includes('access-grants:v1')) {
+      throw new Error('当前运行的本机 Host 版本不支持生成授权码，请重启或更新本机 Host 服务');
+    }
+    const created = await client.createGrant(target, input);
+    const snapshot = await this.listAccessGrants();
+    this.store.addDiagnostic({
+      scope: 'access-grants',
+      stage: 'create',
+      level: 'info',
+      targetHostId: target.hostId,
+      message: `已生成${created.grant.grantType === 'temporary' ? '临时' : '永久'}授权码 ${created.grant.codePrefix}…（范围：${created.grant.allowedAgents.join('+')}）`,
+    });
+    this.options.onStateChanged?.();
+    return { created, snapshot };
+  }
+
+  async updateAccessGrantExpiry(input: {
+    grantId: string;
+    accessExpiresAt: string;
+  }): Promise<{ grant: HostAccessGrantSummary; snapshot: AccessGrantsSnapshotDto }> {
+    const { client, target } = await this.resolveLocalAdminTarget();
+    const grant = await client.updateGrantExpiry(target, input.grantId, input.accessExpiresAt);
+    const snapshot = await this.listAccessGrants();
+    this.store.addDiagnostic({
+      scope: 'access-grants',
+      stage: 'extend',
+      level: 'info',
+      targetHostId: target.hostId,
+      message: `已延长授权码 ${grant.codePrefix}… 到期时间至 ${grant.accessExpiresAt ?? '永久'}`,
+    });
+    this.options.onStateChanged?.();
+    return { grant, snapshot };
+  }
+
+  async revokeAccessGrant(
+    grantId: string,
+  ): Promise<{ grant: HostAccessGrantSummary; snapshot: AccessGrantsSnapshotDto }> {
+    const { client, target } = await this.resolveLocalAdminTarget();
+    const grant = await client.revokeGrant(target, grantId);
+    const snapshot = await this.listAccessGrants();
+    this.store.addDiagnostic({
+      scope: 'access-grants',
+      stage: 'revoke',
+      level: 'info',
+      targetHostId: target.hostId,
+      message: `已停用授权码 ${grant.codePrefix}… 并同步撤销其已绑定设备`,
+    });
+    this.options.onStateChanged?.();
+    return { grant, snapshot };
+  }
+
+  async pruneAccessGrants(): Promise<{ removedCount: number; snapshot: AccessGrantsSnapshotDto }> {
+    const { client, target } = await this.resolveLocalAdminTarget();
+    const { removedCount } = await client.pruneGrants(target);
+    const snapshot = await this.listAccessGrants();
+    this.options.onStateChanged?.();
+    return { removedCount, snapshot };
   }
 
   async getDiagnostics(): Promise<readonly DiagnosticEntryDto[]> {

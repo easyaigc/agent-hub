@@ -26,6 +26,20 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
     peer.authorizationStatus === 'credentials_rejected' ||
     peer.authorizationStatus === 'forbidden';
 
+  const handleHostKeyChange = (raw: string) => {
+    // Smart paste: extract authorization code (aht_ / ahp_) and optional HTTPS address from share bundle
+    const codeMatch = raw.match(/\b(ah[pt]_[A-Za-z0-9_-]{20,})\b/);
+    if (codeMatch && raw.includes('\n')) {
+      setHostKey(codeMatch[1]!);
+      const urlMatch = raw.match(/https:\/\/[^\s]+/);
+      if (urlMatch && !endpoint.trim()) {
+        setEndpoint(urlMatch[0]);
+      }
+      return;
+    }
+    setHostKey(raw);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -113,22 +127,22 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
             {!isLegacyAuto && (
               <div className="form-field">
                 <label className="form-label" htmlFor="pair-host-key">
-                  目标 Host 管理密钥
+                  授权码 / 目标 Host 管理密钥
                 </label>
                 <input
                   id="pair-host-key"
                   type="password"
                   className="input"
                   style={{ width: '100%' }}
-                  placeholder="由目标机所有者在核验指纹后输入"
+                  placeholder="粘贴对方发来的临时/永久授权码（或完整配对信息）"
                   value={hostKey}
-                  onChange={(e) => setHostKey(e.target.value)}
+                  onChange={(e) => handleHostKeyChange(e.target.value)}
                   autoComplete="off"
                   required
                 />
                 <div className="form-hint">
-                  高权限管理密钥仅在本次 v1 X25519
-                  配对期间短暂持有，完成后立即清空内存，仅持久化本机独立设备凭据。
+                  支持临时授权码（aht_）、永久授权码（ahp_）或原管理密钥；仅用于本次 X25519
+                  配对交换独立设备凭据，完成后立即清空内存。
                 </div>
               </div>
             )}

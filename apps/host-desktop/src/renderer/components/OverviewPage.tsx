@@ -49,6 +49,7 @@ interface Props {
     actionKind: PeerPrimaryActionKind,
   ) => void;
   onOpenInstall: () => void;
+  onOpenCreateGrant: () => void;
   onOpenAgentInstall: (agentId: InstallableAgentId) => void;
   onOpenInstalledAgentApp: (agentId: InstallableAgentId) => void;
   onOpenPermissionGuide: () => void;
@@ -75,6 +76,15 @@ function serviceStatePill(state: LocalInstallationDto['state']): { label: string
 
 export function buildPeerAgentRows(peer: PeerComputerDto): PeerAgentKind[] {
   if (peer.agentId === 'easywork') return ['easywork'];
+  const allowed = peer.authorizationMeta?.allowedAgents;
+  if (allowed && allowed.length > 0) {
+    const rows: PeerAgentKind[] = [];
+    if (allowed.includes('codex')) rows.push('codex');
+    if (allowed.includes('antigravity') && (peer.supportsAntigravity || peer.antigravity)) {
+      rows.push('antigravity');
+    }
+    if (rows.length > 0) return rows;
+  }
   return peer.supportsAntigravity ? ['codex', 'antigravity'] : ['codex'];
 }
 
@@ -115,6 +125,7 @@ export function OverviewPage({
   onSelectPeer,
   onPeerAction,
   onOpenInstall,
+  onOpenCreateGrant,
   onOpenAgentInstall,
   onOpenInstalledAgentApp,
   onOpenPermissionGuide,
@@ -206,18 +217,30 @@ export function OverviewPage({
                 安装 / 接管本机 Host
               </button>
             ) : (
-              <button
-                type="button"
-                className={installation.running ? 'btn' : 'btn btn-primary'}
-                disabled={busyAction === 'listening'}
-                onClick={() => onToggleListening(!installation.running)}
-              >
-                {busyAction === 'listening'
-                  ? '处理中...'
-                  : installation.running
-                    ? '停止监听'
-                    : '启动监听'}
-              </button>
+              <>
+                {installation.running && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid="overview-share-grant-btn"
+                    onClick={onOpenCreateGrant}
+                  >
+                    分享授权
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={installation.running ? 'btn' : 'btn btn-primary'}
+                  disabled={busyAction === 'listening'}
+                  onClick={() => onToggleListening(!installation.running)}
+                >
+                  {busyAction === 'listening'
+                    ? '处理中...'
+                    : installation.running
+                      ? '停止监听'
+                      : '启动监听'}
+                </button>
+              </>
             )}
           </div>
         </div>

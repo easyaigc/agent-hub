@@ -1,4 +1,8 @@
 import type {
+  HostAccessGrantAgent,
+  HostAccessGrantCreatedResult,
+  HostAccessGrantSummary,
+  HostAccessGrantType,
   HostLocalAdminBindingSummary,
   HostLocalAdminMachineTarget,
   HostLocalAdminRevokeReceipt,
@@ -29,6 +33,13 @@ export const IPC_CHANNELS = {
   revokeInboundBinding: 'hostDesktop:revokeInboundBinding',
   getInboundRevokeReceipt: 'hostDesktop:getInboundRevokeReceipt',
   setInboundBindingAlias: 'hostDesktop:setInboundBindingAlias',
+  updateInboundBindingExpiry: 'hostDesktop:updateInboundBindingExpiry',
+  listAccessGrants: 'hostDesktop:listAccessGrants',
+  createAccessGrant: 'hostDesktop:createAccessGrant',
+  updateAccessGrantExpiry: 'hostDesktop:updateAccessGrantExpiry',
+  revokeAccessGrant: 'hostDesktop:revokeAccessGrant',
+  pruneAccessGrants: 'hostDesktop:pruneAccessGrants',
+  copyTextToClipboard: 'hostDesktop:copyTextToClipboard',
   getDiagnostics: 'hostDesktop:getDiagnostics',
   exportDiagnostics: 'hostDesktop:exportDiagnostics',
   getDownloadsSnapshot: 'hostDesktop:getDownloadsSnapshot',
@@ -167,6 +178,14 @@ export interface PeerRouteDto {
   active: boolean;
 }
 
+export interface PeerAuthorizationMetaDto {
+  grantType?: HostAccessGrantType;
+  grantId?: string;
+  grantLabel?: string;
+  allowedAgents?: readonly HostAccessGrantAgent[];
+  expiresAt?: string | null;
+}
+
 export interface PeerComputerDto {
   id: string;
   agentId: 'codex' | 'easywork';
@@ -176,6 +195,7 @@ export interface PeerComputerDto {
   isLocalMachine?: boolean;
   supportsAntigravity?: boolean;
   antigravity?: PeerAntigravitySummaryDto;
+  authorizationMeta?: PeerAuthorizationMetaDto;
   target: HostLocalAdminMachineTarget;
   connectionMode: 'host-key' | 'automatic' | 'easywork-native';
   fingerprint: string;
@@ -259,6 +279,27 @@ export interface InboundBindingsSnapshotDto {
   bindings: readonly InboundBindingViewDto[];
   error?: string;
 }
+
+export interface CreateAccessGrantInputDto {
+  grantType: HostAccessGrantType;
+  allowedAgents: readonly HostAccessGrantAgent[];
+  label?: string;
+  accessExpiresAt?: string | null;
+  claimExpiresAt?: string | null;
+  maxClaims?: number | null;
+}
+
+export interface AccessGrantsSnapshotDto {
+  supported: boolean;
+  stale: boolean;
+  legacyNotice?: string;
+  checkedAt: string | null;
+  grants: readonly HostAccessGrantSummary[];
+  error?: string;
+}
+
+export type HostAccessGrantCreatedDto = HostAccessGrantCreatedResult;
+export type { HostAccessGrantAgent, HostAccessGrantSummary, HostAccessGrantType };
 
 export interface DiagnosticEntryDto {
   id: string;
@@ -434,6 +475,23 @@ export interface HostDesktopApi {
     publicKeySha256: string,
     alias: string,
   ) => Promise<InboundBindingsSnapshotDto>;
+  updateInboundBindingExpiry: (input: {
+    publicKeySha256: string;
+    expiresAt: string;
+  }) => Promise<{ binding: HostLocalAdminBindingSummary; snapshot: InboundBindingsSnapshotDto }>;
+  listAccessGrants: () => Promise<AccessGrantsSnapshotDto>;
+  createAccessGrant: (
+    input: CreateAccessGrantInputDto,
+  ) => Promise<{ created: HostAccessGrantCreatedDto; snapshot: AccessGrantsSnapshotDto }>;
+  updateAccessGrantExpiry: (input: {
+    grantId: string;
+    accessExpiresAt: string;
+  }) => Promise<{ grant: HostAccessGrantSummary; snapshot: AccessGrantsSnapshotDto }>;
+  revokeAccessGrant: (
+    grantId: string,
+  ) => Promise<{ grant: HostAccessGrantSummary; snapshot: AccessGrantsSnapshotDto }>;
+  pruneAccessGrants: () => Promise<{ removedCount: number; snapshot: AccessGrantsSnapshotDto }>;
+  copyTextToClipboard: (text: string) => Promise<{ copied: boolean }>;
   getDiagnostics: () => Promise<readonly DiagnosticEntryDto[]>;
   exportDiagnostics: () => Promise<{
     exported: boolean;

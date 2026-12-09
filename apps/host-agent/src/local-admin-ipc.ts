@@ -18,12 +18,14 @@ import {
   RuntimeError,
 } from '@codex-manage/codex-adapter';
 import { codexPrivateMachineTarget } from './private-connection-contract.js';
+import type { AccessGrantStore } from './access-grants.js';
 import type { PrivateConnections } from './private-connections.js';
 
 export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   'local-admin:v1',
   'private-connections:list:v1',
   'private-connections:revoke:v1',
+  'access-grants:v1',
 ] as const;
 
 export function resolveHostLocalAdminEndpoint(directory: string, hostId: string): string {
@@ -84,6 +86,7 @@ export interface HostLocalAdminServerHandle {
 export async function startHostLocalAdminServer(options: {
   directory: string;
   connections: PrivateConnections;
+  grants?: AccessGrantStore;
   target: () => RuntimeTarget;
   endpoint?: string | undefined;
 }): Promise<HostLocalAdminServerHandle> {
@@ -127,13 +130,16 @@ export async function startHostLocalAdminServer(options: {
       const machineTarget = codexPrivateMachineTarget(currentTarget);
 
       if (req.operation === 'health') {
+        const caps = options.grants
+          ? [...HOST_LOCAL_ADMIN_CAPABILITIES]
+          : HOST_LOCAL_ADMIN_CAPABILITIES.filter((c) => c !== 'access-grants:v1');
         const result: HostLocalAdminHealthResult = {
           protocolVersion: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
           hostId: currentTarget.hostId,
           pid: process.pid,
           generation,
           target: machineTarget,
-          capabilities: [...HOST_LOCAL_ADMIN_CAPABILITIES],
+          capabilities: caps,
           checkedAt: new Date().toISOString(),
         };
         return {
@@ -186,15 +192,101 @@ export async function startHostLocalAdminServer(options: {
           ),
         };
       }
-      return {
-        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
-        requestId,
-        ok: true,
-        result: options.connections.operation(
-          { target: req.target, clientOperationId: req.clientOperationId },
+      if (req.operation === 'getRevokeReceipt') {
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: options.connections.operation(
+            { target: req.target, clientOperationId: req.clientOperationId },
+            currentTarget,
+          ),
+        };
+      }
+      if (req.operation === 'updateBindingExpiry') {
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: options.connections.updateBindingExpiry(
+            req.publicKeySha256,
+            req.expiresAt,
+            currentTarget,
+          ),
+        };
+      }
+      if (!options.grants) {
+        throw new RuntimeError(501, '当前 Host 未启用授权码管理能力', 'ACCESS_GRANTS_UNSUPPORTED');
+      }
+      if (req.operation === 'createGrant') {
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: options.grants.create(
+            {
+              grantType: req.grantType,
+              allowedAgents: req.allowedAgents,
+              ...(req.label ? { label: req.label } : {}),
+              ...(req.accessExpiresAt !== undefined
+                ? { accessExpiresAt: req.accessExpiresAt }
+                : {}),
+              ...(req.claimExpiresAt !== undefined ? { claimExpiresAt: req.claimExpiresAt } : {}),
+              ...(req.maxClaims !== undefined ? { maxClaims: req.maxClaims } : {}),
+            },
+            currentTarget,
+          ),
+        };
+      }
+      if (req.operation === 'listGrants') {
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: {
+            target: machineTarget,
+            grants: options.grants.list(currentTarget),
+            checkedAt: new Date().toISOString(),
+          },
+        };
+      }
+      if (req.operation === 'updateGrantExpiry') {
+        const updated = options.grants.updateExpiry(
+          req.grantId,
+          req.accessExpiresAt,
           currentTarget,
-        ),
-      };
+        );
+        options.connections.updateGrantBindingsExpiry(
+          req.grantId,
+          req.accessExpiresAt,
+          currentTarget,
+        );
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: updated,
+        };
+      }
+      if (req.operation === 'revokeGrant') {
+        const revoked = options.grants.revoke(req.grantId, currentTarget);
+        options.connections.revokeByGrantId(req.grantId, currentTarget);
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: revoked,
+        };
+      }
+      if (req.operation === 'pruneGrants') {
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: options.grants.prune(currentTarget),
+        };
+      }
+      throw new RuntimeError(400, '无效本机管理请求');
     } catch (error) {
       if (error instanceof RuntimeError) {
         return {

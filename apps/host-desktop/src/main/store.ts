@@ -45,6 +45,7 @@ export interface StoredPeerRecord {
   devicePublicKeySha256?: string;
   pendingClaim?: PeerComputerDto['pendingClaim'];
   capabilities: string[];
+  authorizationMeta?: PeerComputerDto['authorizationMeta'];
   lastVerifiedAt?: string;
   lastError?: string;
   lastErrorCode?: string;
@@ -253,6 +254,7 @@ export class DesktopManagerStore {
         : {}),
       ...(record.pendingClaim ? { pendingClaim: record.pendingClaim } : {}),
       capabilities: record.capabilities,
+      ...(record.authorizationMeta ? { authorizationMeta: record.authorizationMeta } : {}),
       ...(record.lastVerifiedAt ? { lastVerifiedAt: record.lastVerifiedAt } : {}),
       ...(record.lastError ? { lastError: redactDiagnosticText(record.lastError) } : {}),
       ...(record.lastErrorCode ? { lastErrorCode: record.lastErrorCode } : {}),

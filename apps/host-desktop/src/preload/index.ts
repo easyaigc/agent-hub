@@ -24,6 +24,15 @@ const api: HostDesktopApi = {
     ipcRenderer.invoke(IPC_CHANNELS.getInboundRevokeReceipt, clientOperationId),
   setInboundBindingAlias: (publicKeySha256, alias) =>
     ipcRenderer.invoke(IPC_CHANNELS.setInboundBindingAlias, publicKeySha256, alias),
+  updateInboundBindingExpiry: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.updateInboundBindingExpiry, input),
+  listAccessGrants: () => ipcRenderer.invoke(IPC_CHANNELS.listAccessGrants),
+  createAccessGrant: (input) => ipcRenderer.invoke(IPC_CHANNELS.createAccessGrant, input),
+  updateAccessGrantExpiry: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.updateAccessGrantExpiry, input),
+  revokeAccessGrant: (grantId) => ipcRenderer.invoke(IPC_CHANNELS.revokeAccessGrant, grantId),
+  pruneAccessGrants: () => ipcRenderer.invoke(IPC_CHANNELS.pruneAccessGrants),
+  copyTextToClipboard: (text) => ipcRenderer.invoke(IPC_CHANNELS.copyTextToClipboard, text),
   getDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.getDiagnostics),
   exportDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.exportDiagnostics),
   getDownloadsSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.getDownloadsSnapshot),

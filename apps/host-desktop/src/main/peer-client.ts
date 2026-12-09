@@ -433,22 +433,54 @@ export class PeerConnectionManager {
       });
 
       if (res.statusCode === 401) {
+        let code = 'HOST_KEY_REJECTED';
+        let message = '授权码或目标 Host 管理密钥无效';
+        try {
+          const errJson = JSON.parse(res.bodyText) as { error?: unknown; code?: unknown };
+          if (errJson.code === 'AUTH_GRANT_EXPIRED') {
+            code = 'AUTH_GRANT_EXPIRED';
+            message =
+              typeof errJson.error === 'string'
+                ? errJson.error
+                : '该临时授权码已到期，请向对方重新申请';
+          }
+        } catch {
+          /* Plain 401 body. */
+        }
         pendingRecord.connectionStatus = 'error';
         pendingRecord.authorizationStatus = 'credentials_rejected';
-        pendingRecord.lastError = '目标 Host 管理密钥无效';
-        pendingRecord.lastErrorCode = 'HOST_KEY_REJECTED';
+        pendingRecord.lastError = message;
+        pendingRecord.lastErrorCode = code;
         this.store.upsertPeer(pendingRecord);
         this.options.onUpdate?.();
-        throw Object.assign(new Error('目标 Host 管理密钥无效'), { code: 'HOST_KEY_REJECTED' });
+        throw Object.assign(new Error(message), { code });
       }
       if (res.statusCode === 403) {
+        let code = 'DEVICE_REVOKED';
+        let message = '此设备公钥已在目标机撤销，请按重新授权流程生成新公钥';
+        let isGrantError = false;
+        try {
+          const errJson = JSON.parse(res.bodyText) as { error?: unknown; code?: unknown };
+          if (errJson.code === 'AUTH_GRANT_REVOKED' || errJson.code === 'AUTH_GRANT_CLAIM_LIMIT') {
+            code = errJson.code;
+            message =
+              typeof errJson.error === 'string'
+                ? errJson.error
+                : errJson.code === 'AUTH_GRANT_REVOKED'
+                  ? '该授权码已停用，无法配对'
+                  : '该授权码已达到可绑定设备上限';
+            isGrantError = true;
+          }
+        } catch {
+          /* Plain 403 body. */
+        }
         pendingRecord.connectionStatus = 'error';
-        pendingRecord.authorizationStatus = 'revoked';
-        pendingRecord.lastError = '此设备公钥已在目标机撤销，请按重新授权流程生成新公钥';
-        pendingRecord.lastErrorCode = 'DEVICE_REVOKED';
+        pendingRecord.authorizationStatus = isGrantError ? 'credentials_rejected' : 'revoked';
+        pendingRecord.lastError = message;
+        pendingRecord.lastErrorCode = code;
         this.store.upsertPeer(pendingRecord);
         this.options.onUpdate?.();
-        throw Object.assign(new Error(pendingRecord.lastError), { code: 'DEVICE_REVOKED' });
+        throw Object.assign(new Error(message), { code });
       }
       if (res.statusCode !== 200) {
         pendingRecord.connectionStatus = 'error';
@@ -572,10 +604,39 @@ export class PeerConnectionManager {
       const now = new Date().toISOString();
       if (res.statusCode === 200) {
         let caps: string[] = existing.capabilities;
+        let authMeta = existing.authorizationMeta;
         try {
-          const parsed = JSON.parse(res.bodyText) as { capabilities?: unknown };
+          const parsed = JSON.parse(res.bodyText) as {
+            capabilities?: unknown;
+            authorization?: {
+              grantType?: unknown;
+              grantId?: unknown;
+              grantLabel?: unknown;
+              allowedAgents?: unknown;
+              expiresAt?: unknown;
+            };
+          };
           if (Array.isArray(parsed.capabilities)) {
             caps = parsed.capabilities.filter((c): c is string => typeof c === 'string');
+          }
+          if (parsed.authorization && typeof parsed.authorization === 'object') {
+            const a = parsed.authorization;
+            const allowedAgents = Array.isArray(a.allowedAgents)
+              ? a.allowedAgents.filter(
+                  (x): x is 'codex' | 'antigravity' => x === 'codex' || x === 'antigravity',
+                )
+              : undefined;
+            authMeta = {
+              ...(a.grantType === 'permanent' || a.grantType === 'temporary'
+                ? { grantType: a.grantType }
+                : {}),
+              ...(typeof a.grantId === 'string' ? { grantId: a.grantId } : {}),
+              ...(typeof a.grantLabel === 'string' ? { grantLabel: a.grantLabel } : {}),
+              ...(allowedAgents && allowedAgents.length > 0 ? { allowedAgents } : {}),
+              ...(typeof a.expiresAt === 'string' || a.expiresAt === null
+                ? { expiresAt: a.expiresAt }
+                : {}),
+            };
           }
         } catch {
           /* Keep existing capabilities if payload differs. */
@@ -585,16 +646,27 @@ export class PeerConnectionManager {
         existing.authorizationStatus = 'authorized';
         existing.certificateChanged = false;
         existing.capabilities = caps;
+        if (authMeta) existing.authorizationMeta = authMeta;
+        else delete existing.authorizationMeta;
         existing.lastVerifiedAt = now;
         delete existing.lastError;
         delete existing.lastErrorCode;
       } else if (res.statusCode === 401) {
+        let expired = false;
+        try {
+          const errJson = JSON.parse(res.bodyText) as { code?: unknown };
+          expired = errJson.code === 'AUTH_GRANT_EXPIRED';
+        } catch {
+          /* Plain 401 body. */
+        }
         existing.reachabilityStatus = 'reachable';
         existing.connectionStatus = 'disconnected';
         existing.authorizationStatus = 'credentials_rejected';
         existing.lastVerifiedAt = now;
-        existing.lastError = '现有设备凭据被目标 Host 拒绝（401），可能已撤销或失效';
-        existing.lastErrorCode = 'HTTP_401';
+        existing.lastError = expired
+          ? '临时授权已到期，请向对方申请新的授权码后重新配对'
+          : '现有设备凭据被目标 Host 拒绝（401），可能已撤销或失效';
+        existing.lastErrorCode = expired ? 'AUTH_GRANT_EXPIRED' : 'HTTP_401';
       } else if (res.statusCode === 403) {
         existing.reachabilityStatus = 'reachable';
         existing.connectionStatus = 'disconnected';

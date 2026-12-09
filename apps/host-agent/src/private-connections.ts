@@ -25,6 +25,8 @@ import {
   machineRuntimeTargetKey,
   parseCodexPrivateConnectionClaim,
   type CodexPrivateConnectionReply,
+  type HostAccessGrantAgent,
+  type HostAccessGrantType,
   type RuntimeTarget,
 } from '@codex-manage/protocol';
 import {
@@ -52,7 +54,44 @@ type Binding = {
   token: string;
   revoked: boolean;
   hostKeyAuthorized?: boolean;
+  grantId?: string;
+  grantType?: HostAccessGrantType;
+  grantLabel?: string;
+  allowedAgents?: HostAccessGrantAgent[];
+  expiresAt?: string;
 };
+
+export interface PrivateConnectionGrantContext {
+  grantId: string;
+  grantType: HostAccessGrantType;
+  grantLabel?: string;
+  allowedAgents: readonly HostAccessGrantAgent[];
+  expiresAt: string | null;
+}
+
+export type PrivateConnectionAuthResult =
+  | {
+      ok: true;
+      publicKeySha256: string;
+      grantId?: string;
+      grantType: HostAccessGrantType;
+      grantLabel?: string;
+      allowedAgents: readonly HostAccessGrantAgent[];
+      expiresAt: string | null;
+    }
+  | {
+      ok: false;
+      reason: 'expired';
+      publicKeySha256: string;
+      expiresAt: string;
+    }
+  | {
+      ok: false;
+      reason: 'invalid';
+    };
+
+const ALL_AGENTS: readonly HostAccessGrantAgent[] = ['codex', 'antigravity'];
+const MAX_TIMEOUT_MS = 2_147_483_000;
 
 /** Host-Key-authorized issuance, with a separate persistent credential per phone key.
  * The original Host access-token is never returned, rotated or copied to the phone.
@@ -65,12 +104,51 @@ export class PrivateConnections {
   private uncertain: CodexPrivateConnectionRevoke | undefined;
   private unavailable = false;
   private readonly revokeListeners = new Set<(publicKeySha256: string) => void>();
+  private expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly evictedExpiredShas = new Set<string>();
   private static readonly maximumBytes = 1024 * 1024;
   private static readonly maximumOperations = 1024;
   constructor(directory: string) {
     this.directory = directory;
     this.path = join(directory, 'private-connections-v1.json');
     this.load(); // Legacy v1 without operations is read without rewriting it.
+    this.scheduleNextExpiry();
+  }
+  close(): void {
+    if (this.expiryTimer) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = undefined;
+    }
+  }
+  private scheduleNextExpiry(): void {
+    if (this.expiryTimer) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = undefined;
+    }
+    const nowMs = Date.now();
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const binding of this.bindings) {
+      if (binding.revoked || !binding.expiresAt) continue;
+      const expMs = Date.parse(binding.expiresAt);
+      if (!Number.isFinite(expMs)) continue;
+      const sha = this.keySha(binding.publicKey);
+      if (expMs <= nowMs) {
+        if (!this.evictedExpiredShas.has(sha)) {
+          this.evictedExpiredShas.add(sha);
+          this.notifyRevoked(sha);
+        }
+        continue;
+      }
+      this.evictedExpiredShas.delete(sha);
+      if (expMs < earliestMs) earliestMs = expMs;
+    }
+    if (!Number.isFinite(earliestMs)) return;
+    const delayMs = Math.min(Math.max(earliestMs - nowMs, 20), MAX_TIMEOUT_MS);
+    this.expiryTimer = setTimeout(() => {
+      this.expiryTimer = undefined;
+      this.scheduleNextExpiry();
+    }, delayMs);
+    if (typeof this.expiryTimer.unref === 'function') this.expiryTimer.unref();
   }
   private stateError(): RuntimeError {
     return new RuntimeError(
@@ -91,12 +169,32 @@ export class PrivateConnections {
   private digest(input: CodexPrivateConnectionRevoke): string {
     return createHash('sha256').update(codexPrivateConnectionRevokeIntent(input)).digest('hex');
   }
-  private projection(binding: Binding): CodexPrivateConnectionStatus {
+  private baseProjection(binding: Binding): CodexPrivateConnectionStatus {
     return {
       target: codexPrivateMachineTarget(binding.target),
       publicKeySha256: this.keySha(binding.publicKey),
       revoked: binding.revoked,
       hostKeyAuthorized: binding.hostKeyAuthorized === true,
+    };
+  }
+  private projection(binding: Binding): CodexPrivateConnectionStatus {
+    const base = this.baseProjection(binding);
+    const hasGrantMeta =
+      binding.grantId !== undefined ||
+      binding.grantType !== undefined ||
+      binding.grantLabel !== undefined ||
+      binding.allowedAgents !== undefined ||
+      binding.expiresAt !== undefined;
+    if (!hasGrantMeta) return base;
+    const expired = Boolean(binding.expiresAt && Date.parse(binding.expiresAt) <= Date.now());
+    return {
+      ...base,
+      ...(binding.grantId ? { grantId: binding.grantId } : {}),
+      grantType: binding.grantType ?? 'permanent',
+      ...(binding.grantLabel ? { grantLabel: binding.grantLabel } : {}),
+      allowedAgents: binding.allowedAgents ? [...binding.allowedAgents] : [...ALL_AGENTS],
+      expiresAt: binding.expiresAt ?? null,
+      expired,
     };
   }
   private current(input: RuntimeTarget, actual: RuntimeTarget): void {
@@ -206,13 +304,85 @@ export class PrivateConnections {
       clientOperationId: intent.clientOperationId,
       inputSha256,
       state: 'confirmed',
-      binding: { ...this.projection(binding), revoked: true },
+      binding: { ...this.baseProjection(binding), revoked: true },
     };
     if (this.operations.length >= PrivateConnections.maximumOperations)
       throw new RuntimeError(429, '撤销回执数量已满；保留原回执');
     this.save(next, [...this.operations, receipt], intent);
     this.notifyRevoked(receipt.binding.publicKeySha256);
     return structuredClone(receipt);
+  }
+  updateBindingExpiry(
+    publicKeySha256: string,
+    nextExpiresAt: string,
+    target: RuntimeTarget,
+  ): CodexPrivateConnectionStatus {
+    this.certain();
+    const binding = this.selected(publicKeySha256, target);
+    if (binding.revoked) throw new RuntimeError(409, '已撤销的设备绑定无法延期');
+    if (binding.grantType !== 'temporary' && !binding.expiresAt) {
+      throw new RuntimeError(400, '永久授权设备无需设置到期时间');
+    }
+    const expMs = Date.parse(nextExpiresAt);
+    if (!Number.isFinite(expMs) || expMs <= Date.now() + 1_000) {
+      throw new RuntimeError(400, '新的到期时间必须晚于当前时间');
+    }
+    const normalizedIso = new Date(expMs).toISOString();
+    const updated: Binding = { ...binding, grantType: 'temporary', expiresAt: normalizedIso };
+    const next = this.bindings.map((value) => (value === binding ? updated : value));
+    this.save(next, this.operations);
+    this.evictedExpiredShas.delete(publicKeySha256);
+    this.scheduleNextExpiry();
+    return this.projection(updated);
+  }
+  updateGrantBindingsExpiry(grantId: string, nextExpiresAt: string, target: RuntimeTarget): number {
+    this.certain();
+    const targetKey = machineRuntimeTargetKey(target);
+    const expMs = Date.parse(nextExpiresAt);
+    if (!Number.isFinite(expMs)) return 0;
+    const normalizedIso = new Date(expMs).toISOString();
+    let updatedCount = 0;
+    const next = this.bindings.map((binding) => {
+      if (
+        !binding.revoked &&
+        binding.grantId === grantId &&
+        machineRuntimeTargetKey(binding.target) === targetKey
+      ) {
+        updatedCount += 1;
+        this.evictedExpiredShas.delete(this.keySha(binding.publicKey));
+        return { ...binding, grantType: 'temporary' as const, expiresAt: normalizedIso };
+      }
+      return binding;
+    });
+    if (updatedCount > 0) {
+      this.save(next, this.operations);
+      this.scheduleNextExpiry();
+    }
+    return updatedCount;
+  }
+  revokeByGrantId(grantId: string, target: RuntimeTarget): number {
+    this.certain();
+    const targetKey = machineRuntimeTargetKey(target);
+    const revokedShas: string[] = [];
+    const next = this.bindings.map((binding) => {
+      if (
+        !binding.revoked &&
+        binding.grantId === grantId &&
+        machineRuntimeTargetKey(binding.target) === targetKey
+      ) {
+        revokedShas.push(this.keySha(binding.publicKey));
+        return { ...binding, revoked: true };
+      }
+      return binding;
+    });
+    if (revokedShas.length > 0) {
+      this.save(next, this.operations);
+      for (const sha of revokedShas) {
+        this.notifyRevoked(sha);
+      }
+      this.scheduleNextExpiry();
+    }
+    return revokedShas.length;
   }
   private load(sync = false): void {
     let before;
@@ -313,7 +483,19 @@ export class PrivateConnections {
       if (
         !/^[A-Za-z0-9_-]{43}$/.test(binding.token) ||
         typeof binding.revoked !== 'boolean' ||
-        (binding.hostKeyAuthorized !== undefined && typeof binding.hostKeyAuthorized !== 'boolean')
+        (binding.hostKeyAuthorized !== undefined &&
+          typeof binding.hostKeyAuthorized !== 'boolean') ||
+        (binding.grantId !== undefined && typeof binding.grantId !== 'string') ||
+        (binding.grantType !== undefined &&
+          binding.grantType !== 'permanent' &&
+          binding.grantType !== 'temporary') ||
+        (binding.grantLabel !== undefined && typeof binding.grantLabel !== 'string') ||
+        (binding.allowedAgents !== undefined &&
+          (!Array.isArray(binding.allowedAgents) ||
+            binding.allowedAgents.some((a) => a !== 'codex' && a !== 'antigravity'))) ||
+        (binding.expiresAt !== undefined &&
+          (typeof binding.expiresAt !== 'string' ||
+            !Number.isFinite(Date.parse(binding.expiresAt))))
       )
         throw Error('Invalid private connection credential');
     }
@@ -408,8 +590,9 @@ export class PrivateConnections {
       }
     }
   }
-  identify(token: Buffer, target: RuntimeTarget): string | null {
+  authenticate(token: Buffer, target: RuntimeTarget): PrivateConnectionAuthResult {
     this.certain(); // 503 is transient; an uncertain save does not invalidate a normal device credential.
+    const nowMs = Date.now();
     for (const binding of this.bindings) {
       const expected = Buffer.from(binding.token);
       const sha = this.keySha(binding.publicKey);
@@ -421,15 +604,43 @@ export class PrivateConnections {
         timingSafeEqual(token, expected) &&
         machineRuntimeTargetKey(target) === machineRuntimeTargetKey(binding.target)
       ) {
-        return sha;
+        if (binding.expiresAt && Date.parse(binding.expiresAt) <= nowMs) {
+          if (!this.evictedExpiredShas.has(sha)) {
+            this.evictedExpiredShas.add(sha);
+            this.notifyRevoked(sha);
+          }
+          return {
+            ok: false,
+            reason: 'expired',
+            publicKeySha256: sha,
+            expiresAt: binding.expiresAt,
+          };
+        }
+        return {
+          ok: true,
+          publicKeySha256: sha,
+          ...(binding.grantId ? { grantId: binding.grantId } : {}),
+          grantType: binding.grantType ?? 'permanent',
+          ...(binding.grantLabel ? { grantLabel: binding.grantLabel } : {}),
+          allowedAgents: binding.allowedAgents ? [...binding.allowedAgents] : [...ALL_AGENTS],
+          expiresAt: binding.expiresAt ?? null,
+        };
       }
     }
-    return null;
+    return { ok: false, reason: 'invalid' };
+  }
+  identify(token: Buffer, target: RuntimeTarget): string | null {
+    const auth = this.authenticate(token, target);
+    return auth.ok ? auth.publicKeySha256 : null;
   }
   accepts(token: Buffer, target: RuntimeTarget): boolean {
     return this.identify(token, target) !== null;
   }
-  claim(input: unknown, target: RuntimeTarget): CodexPrivateConnectionReply {
+  claim(
+    input: unknown,
+    target: RuntimeTarget,
+    grantContext?: PrivateConnectionGrantContext,
+  ): CodexPrivateConnectionReply {
     this.certain();
     let claim;
     try {
@@ -457,15 +668,57 @@ export class PrivateConnections {
     if (existing && machineRuntimeTargetKey(existing.target) !== machineRuntimeTargetKey(target))
       throw new RuntimeError(409, '设备属于其他运行时身份');
     if (!existing && this.bindings.length >= 128) throw new RuntimeError(429, '设备连接数量已满');
+
+    const applyGrantMetadata = (base: Binding): Binding => {
+      if (!grantContext) {
+        // Master Host Key claim grants full permanent access (clears any prior temporary expiry)
+        const next: Binding = {
+          target: base.target,
+          publicKey: base.publicKey,
+          token: base.token,
+          revoked: false,
+          hostKeyAuthorized: true,
+        };
+        return next;
+      }
+      return {
+        target: base.target,
+        publicKey: base.publicKey,
+        token: base.token,
+        revoked: false,
+        hostKeyAuthorized: true,
+        grantId: grantContext.grantId,
+        grantType: grantContext.grantType,
+        ...(grantContext.grantLabel ? { grantLabel: grantContext.grantLabel } : {}),
+        allowedAgents: [...grantContext.allowedAgents],
+        ...(grantContext.expiresAt ? { expiresAt: grantContext.expiresAt } : {}),
+      };
+    };
+
+    const existingExpired = Boolean(
+      existing?.expiresAt && Date.parse(existing.expiresAt) <= Date.now(),
+    );
+    const grantChanged = Boolean(
+      existing &&
+      (existingExpired ||
+        (grantContext &&
+          (existing.grantId !== grantContext.grantId ||
+            existing.expiresAt !== (grantContext.expiresAt ?? undefined))) ||
+        (!grantContext && Boolean(existing.expiresAt))),
+    );
     const binding: Binding = existing
-      ? { ...existing, hostKeyAuthorized: true }
-      : {
+      ? applyGrantMetadata({
+          ...existing,
+          token: existingExpired ? randomBytes(32).toString('base64url') : existing.token,
+          hostKeyAuthorized: true,
+        })
+      : applyGrantMetadata({
           target: claim.target,
           publicKey: claim.publicKey,
           token: randomBytes(32).toString('base64url'),
           revoked: false,
           hostKeyAuthorized: true,
-        };
+        });
     const ephemeral = generateKeyPairSync('x25519');
     let secret;
     try {
@@ -492,11 +745,13 @@ export class PrivateConnections {
       cipher.final(),
       cipher.getAuthTag(),
     ]);
-    if (!existing || !existing.hostKeyAuthorized) {
+    if (!existing || !existing.hostKeyAuthorized || grantChanged) {
       const next = existing
         ? this.bindings.map((value) => (value === existing ? binding : value))
         : [...this.bindings, binding];
       this.save(next, this.operations);
+      this.evictedExpiredShas.delete(publicKeySha256);
+      this.scheduleNextExpiry();
     }
     return {
       version: 1,

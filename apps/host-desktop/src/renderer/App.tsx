@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AccessGrantsSnapshotDto,
   AgentInstallStateDto,
+  CreateAccessGrantInputDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
   DiscoverySessionDto,
@@ -14,6 +16,7 @@ import type {
 import { formatUserVisibleError } from '../shared/redaction.js';
 import { AgentInstallModal } from './components/AgentInstallModal.js';
 import { AuthorizationPage } from './components/AuthorizationPage.js';
+import { CreateGrantModal } from './components/CreateGrantModal.js';
 import { DiscoveryPage } from './components/DiscoveryPage.js';
 import { HostDetailDrawer } from './components/HostDetailDrawer.js';
 import { LocalNetworkPermissionModal } from './components/LocalNetworkPermissionModal.js';
@@ -44,12 +47,21 @@ const INITIAL_INBOUND: InboundBindingsSnapshotDto = {
   bindings: [],
 };
 
+const INITIAL_GRANTS: AccessGrantsSnapshotDto = {
+  supported: true,
+  stale: false,
+  checkedAt: null,
+  grants: [],
+};
+
 export function App() {
   const [tab, setTab] = useState<NavTab>('overview');
   const [installation, setInstallation] = useState<LocalInstallationDto | null>(null);
   const [discovery, setDiscovery] = useState<DiscoverySessionDto>(INITIAL_DISCOVERY);
   const [peers, setPeers] = useState<readonly PeerComputerDto[]>([]);
   const [inbound, setInbound] = useState<InboundBindingsSnapshotDto>(INITIAL_INBOUND);
+  const [grants, setGrants] = useState<AccessGrantsSnapshotDto>(INITIAL_GRANTS);
+  const [showCreateGrantModal, setShowCreateGrantModal] = useState(false);
   const [diagnostics, setDiagnostics] = useState<readonly DiagnosticEntryDto[]>([]);
   const [updateState, setUpdateState] = useState<DesktopUpdateStateDto | null>(null);
   const [dismissedNoticeAt, setDismissedNoticeAt] = useState<string | null>(null);
@@ -85,18 +97,21 @@ export function App() {
   );
 
   const refreshAll = useCallback(async () => {
-    const [inst, peersSnap, inboundSnap, diagSnap, updSnap, agentInstalls] = await Promise.all([
-      window.hostDesktop.inspectInstallation(),
-      window.hostDesktop.getPeersSnapshot(),
-      window.hostDesktop.listInboundBindings(),
-      window.hostDesktop.getDiagnostics(),
-      window.hostDesktop.getUpdateState(),
-      window.hostDesktop.getAgentInstallStates(),
-    ]);
+    const [inst, peersSnap, inboundSnap, grantsSnap, diagSnap, updSnap, agentInstalls] =
+      await Promise.all([
+        window.hostDesktop.inspectInstallation(),
+        window.hostDesktop.getPeersSnapshot(),
+        window.hostDesktop.listInboundBindings(),
+        window.hostDesktop.listAccessGrants(),
+        window.hostDesktop.getDiagnostics(),
+        window.hostDesktop.getUpdateState(),
+        window.hostDesktop.getAgentInstallStates(),
+      ]);
     setInstallation(inst);
     setDiscovery(peersSnap.discovery);
     setPeers(peersSnap.peers);
     setInbound(inboundSnap);
+    setGrants(grantsSnap);
     setDiagnostics(diagSnap);
     setUpdateState(updSnap);
     setAgentInstallStates(agentInstalls);
@@ -402,6 +417,43 @@ export function App() {
   const handleSetInboundAlias = async (publicKeySha256: string, alias: string) => {
     const snap = await window.hostDesktop.setInboundBindingAlias(publicKeySha256, alias);
     setInbound(snap);
+  };
+
+  const handleExtendInboundBinding = async (publicKeySha256: string, expiresAt: string) => {
+    const res = await window.hostDesktop.updateInboundBindingExpiry({ publicKeySha256, expiresAt });
+    setInbound(res.snapshot);
+    showToast('已延长该设备的临时授权有效期');
+  };
+
+  const handleCreateGrant = async (input: CreateAccessGrantInputDto) => {
+    const res = await window.hostDesktop.createAccessGrant(input);
+    setGrants(res.snapshot);
+    return res.created;
+  };
+
+  const handleExtendGrant = async (grantId: string, accessExpiresAt: string) => {
+    const res = await window.hostDesktop.updateAccessGrantExpiry({ grantId, accessExpiresAt });
+    setGrants(res.snapshot);
+    const nextInbound = await window.hostDesktop.listInboundBindings();
+    setInbound(nextInbound);
+    showToast('已延长授权码及关联设备的有效期');
+  };
+
+  const handleRevokeGrant = async (grantId: string) => {
+    const res = await window.hostDesktop.revokeAccessGrant(grantId);
+    setGrants(res.snapshot);
+    const nextInbound = await window.hostDesktop.listInboundBindings();
+    setInbound(nextInbound);
+  };
+
+  const handlePruneGrants = async () => {
+    const res = await window.hostDesktop.pruneAccessGrants();
+    setGrants(res.snapshot);
+    showToast(`已清理 ${res.removedCount} 条已失效授权码记录`, 'neutral');
+  };
+
+  const handleCopyText = async (text: string) => {
+    await window.hostDesktop.copyTextToClipboard(text);
   };
 
   const handleOpenInstall = async () => {
@@ -729,6 +781,7 @@ export function App() {
               onSelectPeer={handleSelectPeer}
               onPeerAction={handlePeerAction}
               onOpenInstall={() => void handleOpenInstall()}
+              onOpenCreateGrant={() => setShowCreateGrantModal(true)}
               onOpenAgentInstall={handleOpenAgentInstall}
               onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
               onOpenPermissionGuide={() => setShowPermissionModal(true)}
@@ -769,11 +822,17 @@ export function App() {
           {tab === 'authorization' && (
             <AuthorizationPage
               inbound={inbound}
+              grants={grants}
               savedPeers={savedPeers}
               verifyStatuses={verifyStatuses}
               checkingPeerIds={checkingPeerIds}
               onRefreshInbound={() => void refreshAll()}
+              onOpenCreateGrant={() => setShowCreateGrantModal(true)}
+              onExtendGrant={handleExtendGrant}
+              onRevokeGrant={handleRevokeGrant}
+              onPruneGrants={handlePruneGrants}
               onRevokeInbound={handleRevokeInbound}
+              onExtendInboundBinding={handleExtendInboundBinding}
               onSetInboundAlias={handleSetInboundAlias}
               onPeerAction={handlePeerAction}
               onDisconnectPeer={(peerId) => void handleDisconnectPeer(peerId)}
@@ -812,6 +871,15 @@ export function App() {
           peer={pairingPeer}
           onClose={() => setPairingPeer(null)}
           onSubmit={handlePairSubmit}
+        />
+      )}
+
+      {showCreateGrantModal && (
+        <CreateGrantModal
+          installation={installation}
+          onClose={() => setShowCreateGrantModal(false)}
+          onCreate={handleCreateGrant}
+          onCopy={handleCopyText}
         />
       )}
 

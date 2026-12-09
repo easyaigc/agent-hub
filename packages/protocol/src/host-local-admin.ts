@@ -10,11 +10,45 @@ export type HostLocalAdminMachineTarget = Pick<
   'agentId' | 'hostId' | 'workspaceId' | 'runtimeId'
 >;
 
+export type HostAccessGrantAgent = 'codex' | 'antigravity';
+export type HostAccessGrantType = 'permanent' | 'temporary';
+export type HostAccessGrantStatus = 'pending' | 'active' | 'expired' | 'revoked';
+
+export interface HostAccessGrantSummary {
+  grantId: string;
+  label?: string;
+  grantType: HostAccessGrantType;
+  codePrefix: string;
+  allowedAgents: readonly HostAccessGrantAgent[];
+  /** Null means unlimited devices can claim this grant (multi-device temporary sharing). */
+  maxClaims: number | null;
+  claimedCount: number;
+  boundDeviceShas: readonly string[];
+  createdAt: string;
+  claimExpiresAt: string | null;
+  accessExpiresAt: string | null;
+  revoked: boolean;
+  revokedAt?: string;
+  status: HostAccessGrantStatus;
+}
+
+export interface HostAccessGrantCreatedResult {
+  grant: HostAccessGrantSummary;
+  /** One-time plaintext authorization code (never persisted on disk). */
+  code: string;
+}
+
 export interface HostLocalAdminBindingSummary {
   target: HostLocalAdminMachineTarget;
   publicKeySha256: string;
   revoked: boolean;
   hostKeyAuthorized: boolean;
+  grantId?: string;
+  grantType?: HostAccessGrantType;
+  grantLabel?: string;
+  allowedAgents?: readonly HostAccessGrantAgent[];
+  expiresAt?: string | null;
+  expired?: boolean;
 }
 
 export interface HostLocalAdminRevokeReceipt {
@@ -73,6 +107,53 @@ export type HostLocalAdminRequest =
       operation: 'getRevokeReceipt';
       target: HostLocalAdminMachineTarget;
       clientOperationId: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'createGrant';
+      target: HostLocalAdminMachineTarget;
+      grantType: HostAccessGrantType;
+      allowedAgents: readonly HostAccessGrantAgent[];
+      label?: string;
+      accessExpiresAt?: string | null;
+      claimExpiresAt?: string | null;
+      maxClaims?: number | null;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'listGrants';
+      target: HostLocalAdminMachineTarget;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'updateGrantExpiry';
+      target: HostLocalAdminMachineTarget;
+      grantId: string;
+      accessExpiresAt: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'revokeGrant';
+      target: HostLocalAdminMachineTarget;
+      grantId: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'pruneGrants';
+      target: HostLocalAdminMachineTarget;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'updateBindingExpiry';
+      target: HostLocalAdminMachineTarget;
+      publicKeySha256: string;
+      expiresAt: string;
     };
 
 export type HostLocalAdminResponse =
@@ -89,7 +170,15 @@ export type HostLocalAdminResponse =
           }
         | HostLocalAdminBindingSummary
         | HostLocalAdminRevokeReceipt
-        | HostLocalAdminUnknownReceipt;
+        | HostLocalAdminUnknownReceipt
+        | HostAccessGrantCreatedResult
+        | {
+            target: HostLocalAdminMachineTarget;
+            grants: readonly HostAccessGrantSummary[];
+            checkedAt: string;
+          }
+        | HostAccessGrantSummary
+        | { removedCount: number };
     }
   | {
       version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
@@ -192,6 +281,48 @@ function parseSha256Hex(value: unknown): string {
   return value;
 }
 
+function parseIsoTimestamp(value: unknown): string {
+  if (typeof value !== 'string' || value.length < 10 || value.length > 64) {
+    throw new Error('Invalid ISO timestamp');
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) throw new Error('Invalid ISO timestamp');
+  return new Date(ms).toISOString();
+}
+
+function parseAllowedAgents(value: unknown): HostAccessGrantAgent[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 4) {
+    throw new Error('Invalid allowedAgents');
+  }
+  const out: HostAccessGrantAgent[] = [];
+  for (const item of value) {
+    if (item !== 'codex' && item !== 'antigravity') {
+      throw new Error('Unsupported allowedAgent');
+    }
+    if (!out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
+function strictObjectWithOptionals(
+  value: unknown,
+  requiredKeys: readonly string[],
+  optionalKeys: readonly string[],
+): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid local admin object');
+  }
+  const obj = value as Record<string, unknown>;
+  for (const req of requiredKeys) {
+    if (!(req in obj)) throw new Error(`Missing required field ${req}`);
+  }
+  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) throw new Error(`Unexpected field ${key}`);
+  }
+  return obj;
+}
+
 export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Invalid local admin request');
@@ -251,6 +382,122 @@ export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminReques
       operation: 'getRevokeReceipt',
       target: parseHostLocalAdminMachineTarget(raw.target),
       clientOperationId: parseUuid(raw.clientOperationId),
+    };
+  }
+  if (operation === 'createGrant') {
+    strictObjectWithOptionals(
+      raw,
+      ['version', 'requestId', 'operation', 'target', 'grantType', 'allowedAgents'],
+      ['label', 'accessExpiresAt', 'claimExpiresAt', 'maxClaims'],
+    );
+    if (raw.grantType !== 'permanent' && raw.grantType !== 'temporary') {
+      throw new Error('Invalid grantType');
+    }
+    const allowedAgents = parseAllowedAgents(raw.allowedAgents);
+    const label =
+      raw.label !== undefined ? printableBoundedString(raw.label, 0, 80).trim() : undefined;
+    const accessExpiresAt =
+      raw.accessExpiresAt === undefined
+        ? undefined
+        : raw.accessExpiresAt === null
+          ? null
+          : parseIsoTimestamp(raw.accessExpiresAt);
+    const claimExpiresAt =
+      raw.claimExpiresAt === undefined
+        ? undefined
+        : raw.claimExpiresAt === null
+          ? null
+          : parseIsoTimestamp(raw.claimExpiresAt);
+    let maxClaims: number | null | undefined;
+    if (raw.maxClaims !== undefined) {
+      if (raw.maxClaims === null) {
+        maxClaims = null;
+      } else if (
+        typeof raw.maxClaims === 'number' &&
+        Number.isInteger(raw.maxClaims) &&
+        raw.maxClaims >= 1 &&
+        raw.maxClaims <= 128
+      ) {
+        maxClaims = raw.maxClaims;
+      } else {
+        throw new Error('Invalid maxClaims');
+      }
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'createGrant',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      grantType: raw.grantType,
+      allowedAgents,
+      ...(label ? { label } : {}),
+      ...(accessExpiresAt !== undefined ? { accessExpiresAt } : {}),
+      ...(claimExpiresAt !== undefined ? { claimExpiresAt } : {}),
+      ...(maxClaims !== undefined ? { maxClaims } : {}),
+    };
+  }
+  if (operation === 'listGrants') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'listGrants',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+    };
+  }
+  if (operation === 'updateGrantExpiry') {
+    strictObject(raw, [
+      'version',
+      'requestId',
+      'operation',
+      'target',
+      'grantId',
+      'accessExpiresAt',
+    ]);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'updateGrantExpiry',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      grantId: parseUuid(raw.grantId),
+      accessExpiresAt: parseIsoTimestamp(raw.accessExpiresAt),
+    };
+  }
+  if (operation === 'revokeGrant') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target', 'grantId']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'revokeGrant',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      grantId: parseUuid(raw.grantId),
+    };
+  }
+  if (operation === 'pruneGrants') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'pruneGrants',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+    };
+  }
+  if (operation === 'updateBindingExpiry') {
+    strictObject(raw, [
+      'version',
+      'requestId',
+      'operation',
+      'target',
+      'publicKeySha256',
+      'expiresAt',
+    ]);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'updateBindingExpiry',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      publicKeySha256: parseSha256Hex(raw.publicKeySha256),
+      expiresAt: parseIsoTimestamp(raw.expiresAt),
     };
   }
   throw new Error('Unsupported local admin operation');

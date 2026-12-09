@@ -400,7 +400,12 @@ export interface HostInstallationSnapshot {
   readiness: {
     codexDesktop: { ready: boolean; detail: string };
     easyWork: { detected: boolean; detail: string };
-    antigravity: { configured: boolean; sidecarReady: boolean; detail: string };
+    antigravity: {
+      installed?: boolean;
+      configured: boolean;
+      sidecarReady: boolean;
+      detail: string;
+    };
   };
   bonjourPhase: string | null;
   warnings: string[];
@@ -706,6 +711,7 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
           : '未检测到本机 EasyWork 安装',
       },
       antigravity: {
+        installed: agyAppInstalled,
         configured: agyConfigured,
         sidecarReady: agySidecarRunning,
         detail: agySidecarRunning

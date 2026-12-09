@@ -419,6 +419,9 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.openAgentOfficialPage, (agentId: unknown) =>
     controller.openAgentOfficialPage(parseAgentId(agentId)),
   );
+  handle(IPC_CHANNELS.openInstalledAgentApp, (agentId: unknown) =>
+    controller.openInstalledAgentApp(parseAgentId(agentId)),
+  );
 }
 
 async function updateTrayMenu(controller: HostDesktopServiceController): Promise<void> {
@@ -852,6 +855,47 @@ if (!squirrelEvent.handled) {
             message:
               '未在本机找到 Antigravity 客户端，已保留复制好的配置提示词，可粘贴给 Codex 或安装后使用',
           };
+        },
+        openInstalledAgentApp: async (agentId) => {
+          if (process.platform === 'darwin') {
+            const homeApps = join(app.getPath('home'), 'Applications');
+            const candidates: Record<InstallableAgentId, string[]> = {
+              codex: [
+                '/Applications/Codex.app',
+                join(homeApps, 'Codex.app'),
+                '/Applications/ChatGPT.app',
+                join(homeApps, 'ChatGPT.app'),
+              ],
+              antigravity: ['/Applications/Antigravity.app', join(homeApps, 'Antigravity.app')],
+              easywork: ['/Applications/EasyWork.app', join(homeApps, 'EasyWork.app')],
+            };
+            const found = candidates[agentId].find((p) => existsSync(p));
+            if (found) {
+              await new Promise<void>((resolveOpen, rejectOpen) => {
+                execFile('/usr/bin/open', ['-a', found], (err) => {
+                  if (err) rejectOpen(err);
+                  else resolveOpen();
+                });
+              });
+              return { opened: true };
+            }
+            return { opened: false, message: `未在本机找到已安装的 ${agentId} 应用` };
+          }
+          if (process.platform === 'win32') {
+            const localAppData = process.env.LOCALAPPDATA ?? '';
+            const candidates: Record<InstallableAgentId, string[]> = {
+              codex: [join(localAppData, 'Programs', 'ChatGPT', 'ChatGPT.exe')],
+              antigravity: [join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe')],
+              easywork: [join(localAppData, 'Programs', 'EasyWork', 'EasyWork.exe')],
+            };
+            const found = candidates[agentId].find((p) => p && existsSync(p));
+            if (found) {
+              const errMsg = await shell.openPath(found);
+              if (errMsg) return { opened: false, message: errMsg };
+              return { opened: true };
+            }
+          }
+          return { opened: false, message: `未在本机找到已安装的 ${agentId} 应用` };
         },
         openLocalNetworkSettings: async () => {
           if (process.platform === 'darwin') {

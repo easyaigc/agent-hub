@@ -54,6 +54,7 @@ export const IPC_CHANNELS = {
   cancelAgentInstall: 'hostDesktop:cancelAgentInstall',
   openAgentInstallerFile: 'hostDesktop:openAgentInstallerFile',
   openAgentOfficialPage: 'hostDesktop:openAgentOfficialPage',
+  openInstalledAgentApp: 'hostDesktop:openInstalledAgentApp',
   onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
@@ -233,7 +234,12 @@ export interface LocalInstallationDto {
   readiness: {
     codexDesktop: { ready: boolean; detail: string };
     easyWork: { detected: boolean; detail: string };
-    antigravity: { configured: boolean; sidecarReady: boolean; detail: string };
+    antigravity: {
+      installed?: boolean;
+      configured: boolean;
+      sidecarReady: boolean;
+      detail: string;
+    };
   };
   bonjourPhase: string | null;
   warnings: readonly string[];
@@ -469,6 +475,9 @@ export interface HostDesktopApi {
   cancelAgentInstall: (agentId: InstallableAgentId) => Promise<AgentInstallStateDto>;
   openAgentInstallerFile: (agentId: InstallableAgentId) => Promise<{ opened: boolean }>;
   openAgentOfficialPage: (agentId: InstallableAgentId) => Promise<{ opened: boolean }>;
+  openInstalledAgentApp: (
+    agentId: InstallableAgentId,
+  ) => Promise<{ opened: boolean; message?: string }>;
   onAgentInstallStateChanged: (listener: (state: AgentInstallStateDto) => void) => () => void;
   onStateChanged: (listener: () => void) => () => void;
 }

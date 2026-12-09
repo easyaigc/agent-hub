@@ -364,6 +364,17 @@ export function App() {
     }
   };
 
+  const handleOpenInstalledAgentApp = async (agentId: InstallableAgentId) => {
+    try {
+      const res = await window.hostDesktop.openInstalledAgentApp(agentId);
+      if (!res.opened) {
+        setInstallModalAgent(agentId);
+      }
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '打开应用失败'), 'danger');
+    }
+  };
+
   const handleOpenEasyWork = async () => {
     const res = await window.hostDesktop.openEasyWorkEntry();
     showToast(res.message);
@@ -608,6 +619,7 @@ export function App() {
               onVerifyAntigravity={(peer) => void handleVerifyAntigravity(peer)}
               onOpenInstall={() => void handleOpenInstall()}
               onOpenAgentInstall={handleOpenAgentInstall}
+              onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
               onOpenPermissionGuide={() => setShowPermissionModal(true)}
             />
           )}
@@ -622,6 +634,7 @@ export function App() {
               onOpenEasyWork={() => void handleOpenEasyWork()}
               onOpenAntigravity={() => handleOpenAntigravity()}
               onOpenAgentInstall={handleOpenAgentInstall}
+              onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
               onExportDiagnostics={() => void handleExportDiagnostics()}
             />
           )}

@@ -84,6 +84,9 @@ export interface ServiceControllerOptions {
   openInstallerPath?: (filePath: string) => Promise<void>;
   openEasyWorkApp?: () => Promise<{ opened: boolean; message: string }>;
   openAntigravityApp?: () => Promise<{ opened: boolean; message: string }>;
+  openInstalledAgentApp?: (
+    agentId: InstallableAgentId,
+  ) => Promise<{ opened: boolean; message?: string }>;
   openLocalNetworkSettings?: () => Promise<{ opened: boolean; message: string }>;
   requestAppQuit?: () => void;
   onStateChanged?: () => void;
@@ -1285,6 +1288,17 @@ export class HostDesktopServiceController {
 
   async openAgentOfficialPage(agentId: InstallableAgentId): Promise<{ opened: boolean }> {
     return await this.agentInstaller.openOfficialPage(agentId);
+  }
+
+  async openInstalledAgentApp(
+    agentId: InstallableAgentId,
+  ): Promise<{ opened: boolean; message?: string }> {
+    if (this.options.openInstalledAgentApp) {
+      return await this.options.openInstalledAgentApp(agentId);
+    }
+    if (agentId === 'easywork') return await this.openEasyWorkEntry();
+    if (agentId === 'antigravity') return await this.openAntigravityApp();
+    return { opened: false, message: '未在本机找到 Codex / ChatGPT 客户端' };
   }
 
   async getAntigravityGuide(): Promise<{

@@ -54,6 +54,7 @@ interface Props {
   onVerifyAntigravity: (peer: PeerComputerDto) => void;
   onOpenInstall: () => void;
   onOpenAgentInstall: (agentId: InstallableAgentId) => void;
+  onOpenInstalledAgentApp: (agentId: InstallableAgentId) => void;
   onOpenPermissionGuide: () => void;
 }
 
@@ -154,6 +155,7 @@ export function OverviewPage({
   onVerifyAntigravity,
   onOpenInstall,
   onOpenAgentInstall,
+  onOpenInstalledAgentApp,
   onOpenPermissionGuide,
 }: Props) {
   const pill = installation
@@ -165,6 +167,12 @@ export function OverviewPage({
     : installation?.state === 'needs_attention' || installation?.state === 'starting'
       ? 'pending'
       : 'offline';
+  const codexInstalled = Boolean(installation?.readiness.codexDesktop.ready);
+  const agyInstalled = Boolean(
+    installation?.readiness.antigravity.installed ||
+    installation?.readiness.antigravity.sidecarReady,
+  );
+  const ewInstalled = Boolean(installation?.readiness.easyWork.detected);
   const codexDl = agentInstallStates?.codex;
   const agyDl = agentInstallStates?.antigravity;
   const ewDl = agentInstallStates?.easywork;
@@ -256,30 +264,40 @@ export function OverviewPage({
         {/* Local Agents Visual Strip */}
         <div className="local-agent-strip">
           <div
-            className={`local-agent-tile ${localPeer ? 'is-clickable' : ''}`}
+            className={`local-agent-tile ${codexInstalled ? 'is-clickable' : ''}`}
+            title={codexInstalled ? '点击打开 Codex 或切换到前台' : undefined}
             onClick={() => {
-              if (localPeer) onSelectPeer(localPeer, 'codex');
+              if (codexInstalled) onOpenInstalledAgentApp('codex');
             }}
-            role={localPeer ? 'button' : undefined}
-            tabIndex={localPeer ? 0 : undefined}
+            role={codexInstalled ? 'button' : undefined}
+            tabIndex={codexInstalled ? 0 : undefined}
           >
             <CodexIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>Codex</span>
-                <span
-                  className={`dot ${installation?.readiness.codexDesktop.ready ? 'dot-success' : 'dot-neutral'}`}
-                />
+                <span className={`dot ${codexInstalled ? 'dot-success' : 'dot-neutral'}`} />
               </div>
               <div className="local-agent-tile-sub">
                 {codexDl?.phase === 'downloading'
                   ? `下载中 ${codexDl.percent}%`
-                  : installation?.readiness.codexDesktop.ready
+                  : codexInstalled
                     ? '已就绪'
                     : '未安装'}
               </div>
             </div>
-            {!installation?.readiness.codexDesktop.ready && (
+            {codexInstalled ? (
+              <button
+                type="button"
+                className="btn btn-sm local-agent-install-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenInstalledAgentApp('codex');
+                }}
+              >
+                打开
+              </button>
+            ) : (
               <button
                 type="button"
                 className="btn btn-sm btn-primary local-agent-install-btn"
@@ -294,19 +312,20 @@ export function OverviewPage({
           </div>
 
           <div
-            className={`local-agent-tile ${localPeer?.supportsAntigravity ? 'is-clickable' : ''}`}
+            className={`local-agent-tile ${agyInstalled ? 'is-clickable' : ''}`}
+            title={agyInstalled ? '点击打开 Antigravity 或切换到前台' : undefined}
             onClick={() => {
-              if (localPeer?.supportsAntigravity) onSelectPeer(localPeer, 'antigravity');
+              if (agyInstalled) onOpenInstalledAgentApp('antigravity');
             }}
-            role={localPeer?.supportsAntigravity ? 'button' : undefined}
-            tabIndex={localPeer?.supportsAntigravity ? 0 : undefined}
+            role={agyInstalled ? 'button' : undefined}
+            tabIndex={agyInstalled ? 0 : undefined}
           >
             <AntigravityIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>Antigravity</span>
                 <span
-                  className={`dot ${installation?.readiness.antigravity.sidecarReady ? 'dot-success' : 'dot-neutral'}`}
+                  className={`dot ${installation?.readiness.antigravity.sidecarReady ? 'dot-success' : agyInstalled ? 'dot-warn' : 'dot-neutral'}`}
                 />
               </div>
               <div className="local-agent-tile-sub">
@@ -314,12 +333,23 @@ export function OverviewPage({
                   ? `下载中 ${agyDl.percent}%`
                   : installation?.readiness.antigravity.sidecarReady
                     ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
-                    : installation?.readiness.antigravity.configured
-                      ? '待配置'
+                    : agyInstalled
+                      ? '已安装'
                       : '未安装'}
               </div>
             </div>
-            {!installation?.readiness.antigravity.sidecarReady && (
+            {agyInstalled ? (
+              <button
+                type="button"
+                className="btn btn-sm local-agent-install-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenInstalledAgentApp('antigravity');
+                }}
+              >
+                打开
+              </button>
+            ) : (
               <button
                 type="button"
                 className="btn btn-sm btn-primary local-agent-install-btn"
@@ -333,28 +363,48 @@ export function OverviewPage({
             )}
           </div>
 
-          <div className="local-agent-tile">
+          <div
+            className={`local-agent-tile ${ewInstalled ? 'is-clickable' : ''}`}
+            title={ewInstalled ? '点击打开 EasyWork 或切换到前台' : undefined}
+            onClick={() => {
+              if (ewInstalled) onOpenInstalledAgentApp('easywork');
+            }}
+            role={ewInstalled ? 'button' : undefined}
+            tabIndex={ewInstalled ? 0 : undefined}
+          >
             <EasyWorkIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>EasyWork</span>
-                <span
-                  className={`dot ${installation?.readiness.easyWork.detected ? 'dot-success' : 'dot-neutral'}`}
-                />
+                <span className={`dot ${ewInstalled ? 'dot-success' : 'dot-neutral'}`} />
               </div>
               <div className="local-agent-tile-sub">
                 {ewDl?.phase === 'downloading'
                   ? `下载中 ${ewDl.percent}%`
-                  : installation?.readiness.easyWork.detected
+                  : ewInstalled
                     ? '已安装'
                     : '未安装'}
               </div>
             </div>
-            {!installation?.readiness.easyWork.detected && (
+            {ewInstalled ? (
+              <button
+                type="button"
+                className="btn btn-sm local-agent-install-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenInstalledAgentApp('easywork');
+                }}
+              >
+                打开
+              </button>
+            ) : (
               <button
                 type="button"
                 className="btn btn-sm btn-primary local-agent-install-btn"
-                onClick={() => onOpenAgentInstall('easywork')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAgentInstall('easywork');
+                }}
               >
                 {ewDl?.phase === 'downloading' ? `${ewDl.percent}%` : '安装'}
               </button>

@@ -16,6 +16,7 @@ interface Props {
   onOpenEasyWork: () => void;
   onOpenAntigravity: () => Promise<void>;
   onOpenAgentInstall: (agentId: InstallableAgentId) => void;
+  onOpenInstalledAgentApp: (agentId: InstallableAgentId) => void;
   onExportDiagnostics: () => void;
 }
 
@@ -79,6 +80,7 @@ export function LocalServicePage({
   onOpenEasyWork,
   onOpenAntigravity,
   onOpenAgentInstall,
+  onOpenInstalledAgentApp,
   onExportDiagnostics,
 }: Props) {
   const [agyGuide, setAgyGuide] = useState<{
@@ -240,13 +242,23 @@ export function LocalServicePage({
               >
                 {installation.readiness.codexDesktop.ready ? '已就绪' : '未安装'}
               </span>
-              <button
-                type="button"
-                className={`btn btn-sm ${installation.readiness.codexDesktop.ready ? '' : 'btn-primary'}`}
-                onClick={() => onOpenAgentInstall('codex')}
-              >
-                {installation.readiness.codexDesktop.ready ? '安装包' : '安装'}
-              </button>
+              {installation.readiness.codexDesktop.ready ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => onOpenInstalledAgentApp('codex')}
+                >
+                  打开
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => onOpenAgentInstall('codex')}
+                >
+                  安装
+                </button>
+              )}
             </div>
           </div>
 
@@ -261,7 +273,7 @@ export function LocalServicePage({
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               {installation.readiness.easyWork.detected ? (
                 <button type="button" className="btn btn-sm" onClick={onOpenEasyWork}>
-                  原配对入口
+                  打开
                 </button>
               ) : (
                 <button
@@ -289,11 +301,19 @@ export function LocalServicePage({
               >
                 {installation.readiness.antigravity.sidecarReady
                   ? '运行中'
-                  : agyGuide?.installed
+                  : agyGuide?.installed || installation.readiness.antigravity.installed
                     ? '已安装'
                     : '未安装'}
               </span>
-              {!agyGuide?.installed && (
+              {agyGuide?.installed || installation.readiness.antigravity.installed ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => onOpenInstalledAgentApp('antigravity')}
+                >
+                  打开
+                </button>
+              ) : (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"

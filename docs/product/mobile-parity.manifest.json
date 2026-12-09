@@ -26927,6 +26927,20 @@
         "apps/host-agent/src/direct-discovery.ts": "12bbc2bbeee66d5fa6c39c1a100580b2de8cf4f1735b8ae31406a5012310e94f",
         "apps/ios/Sources/CodexDiscovery.swift": "da28815f76a68caa4fe30c0dde27f8b263a193b93cda8da62b65228876a84baf"
       }
+    },
+    {
+      "id": "host-ondemand-history-memory-sync-20261209",
+      "baseCommit": "98b01e98b24a198e85033e69141beef9ec499dd2",
+      "features": ["F05", "F68"],
+      "summary": "Load v1 history bodies on demand with bounded 16-session / 64 MiB LRU cache, preserve confirmed terminal history read timestamps, and add memory pressure and desktop IPC disconnect reason diagnostics (PR #313).",
+      "files": {
+        "packages/codex-adapter/src/desktop-ipc.ts": "fc9ac1844c28a52f6483f872e3483137cef9eb00ede1b061e68ff621dbb495bd",
+        "packages/codex-adapter/src/desktop-shared-control.ts": "dcabfcbbcc213f1c6242a608a4846d9745f6b19d720fc0f3aa2e1fabc3f5366f",
+        "packages/codex-adapter/src/diagnostic-events.ts": "f66d43aa77a8b3fa6b070880094adce6b1da5e92c5b92a69047122f40ddccbab",
+        "packages/codex-adapter/src/runtime-diagnostics.ts": "52a4821815da0f0d6457a6aa474a4238319bdb5dcb660e3d1e82596b01211535",
+        "packages/codex-adapter/src/runtime-persistence.ts": "616c24bc53b0de69049551aea90f08c1277229aefeff4785ccf28451f87136d1",
+        "packages/codex-adapter/src/runtime-session.ts": "cc0b057d77508acb06702a7a659f3e211ac214729e1a730be7311a31bab4b399"
+      }
     }
   ]
 }

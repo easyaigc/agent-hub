@@ -20,6 +20,11 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
 
   const isLegacyAuto = peer.connectionMode === 'automatic';
   const isRevoked = peer.authorizationStatus === 'revoked';
+  const isCertChanged = peer.certificateChanged || peer.reachabilityStatus === 'tls_mismatch';
+  const isReauth =
+    isRevoked ||
+    peer.authorizationStatus === 'credentials_rejected' ||
+    peer.authorizationStatus === 'forbidden';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,16 +58,20 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
       >
         <div className="modal-scroll">
           <h2 className="modal-title">
-            {isRevoked
-              ? '重新授权配对'
-              : peer.pendingClaim
-                ? '恢复待核对配对'
-                : '核验并配对目标 Host'}
+            {isCertChanged
+              ? '重新核验指纹并配对'
+              : isReauth
+                ? '重新授权配对'
+                : peer.pendingClaim
+                  ? '恢复待核对配对'
+                  : '核验并配对目标 Host'}
           </h2>
           <p className="modal-desc">
-            {isRevoked
-              ? '原设备公钥已在目标机撤销。请确认已获目标所有者重新授权，本次将使用新公钥建立独立设备绑定。'
-              : '提交前将在固定 TLS 路线上无凭据重读目标描述，核对完整机器身份与证书指纹。'}
+            {isCertChanged
+              ? '目标电脑的 TLS 证书已更新，请核对最新 SHA-256 指纹后输入管理密钥重新建立配对。'
+              : isReauth
+                ? '原设备凭据已失效或在目标机被撤销。请确认已获目标所有者重新授权，本次将建立新的独立设备绑定。'
+                : '提交前将在固定 TLS 路线上无凭据重读目标描述，核对完整机器身份与证书指纹。'}
           </p>
 
           {error && (

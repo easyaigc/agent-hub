@@ -648,19 +648,21 @@ export class PeerConnectionManager {
     // Disconnect keeps configuration & device credentials intact (§5.2)
     existing.connectionStatus = 'disconnected';
     delete existing.lastError;
-    delete existing.lastErrorCode;
+    existing.lastErrorCode = 'USER_DISCONNECTED';
     this.store.upsertPeer(existing);
     this.options.onUpdate?.();
     return this.store.toPeerDto(existing);
   }
 
   forgetPeer(peerId: string): { removed: boolean } {
-    const removed = this.store.removePeer(peerId);
+    const removedStore = this.store.removePeer(peerId);
+    let removedUnified = false;
     try {
-      this.options.unifiedRegistry?.removePeer(peerId);
+      removedUnified = Boolean(this.options.unifiedRegistry?.removePeer(peerId));
     } catch {
       /* Ignore secondary unified cleanup error. */
     }
+    const removed = removedStore || removedUnified;
     if (removed) this.options.onUpdate?.();
     return { removed };
   }

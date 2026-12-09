@@ -21,8 +21,10 @@ import { LocalServicePage } from './components/LocalServicePage.js';
 import {
   OverviewPage,
   type PeerAgentKind,
+  type PeerPrimaryActionKind,
   type VerifyButtonStatus,
 } from './components/OverviewPage.js';
+import { isPeerConfigInvalid } from './components/peer-status.js';
 import { PairingModal } from './components/PairingModal.js';
 import { SidebarUpdateControl } from './components/SidebarUpdateControl.js';
 
@@ -64,6 +66,7 @@ export function App() {
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   const [autoPromptedPermission, setAutoPromptedPermission] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [checkingPeerIds, setCheckingPeerIds] = useState<ReadonlySet<string>>(() => new Set());
   const [verifyStatuses, setVerifyStatuses] = useState<Record<string, VerifyButtonStatus>>({});
   const verifyTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const [toast, setToast] = useState<{
@@ -102,32 +105,39 @@ export function App() {
   useEffect(() => {
     void refreshAll().then(() => {
       void window.hostDesktop.confirmRendererReady();
-      // Non-blocking startup connectivity check for authorized peers (Codex + Antigravity v2)
+      // Non-blocking startup connectivity check for valid authorized peers (Codex + Antigravity v2)
       void window.hostDesktop
         .getPeersSnapshot()
         .then(async (snap) => {
-          const authorized = snap.peers.filter((p) => p.authorizationStatus === 'authorized');
-          const results = await Promise.allSettled(
-            authorized.map((p) => window.hostDesktop.verifyPeer(p.id)),
+          const targets = snap.peers.filter(
+            (p) => p.authorizationStatus === 'authorized' && !isPeerConfigInvalid(p),
           );
-          const reachableAgyTargets = results
-            .filter(
-              (r): r is PromiseFulfilledResult<PeerComputerDto> =>
-                r.status === 'fulfilled' &&
-                r.value.connectionStatus === 'connected' &&
-                Boolean(r.value.supportsAntigravity),
-            )
-            .map((r) => r.value);
-          if (reachableAgyTargets.length > 0) {
-            await Promise.allSettled(
-              reachableAgyTargets.map((p) =>
-                window.hostDesktop.getPeerAntigravityStatus(p.target.hostId),
-              ),
-            );
-          }
+          if (targets.length === 0) return;
+          setCheckingPeerIds(new Set(targets.map((p) => p.id)));
+          await Promise.allSettled(
+            targets.map(async (p) => {
+              try {
+                const verified = await window.hostDesktop.verifyPeer(p.id);
+                if (verified.connectionStatus === 'connected' && verified.supportsAntigravity) {
+                  await window.hostDesktop
+                    .getPeerAntigravityStatus(verified.target.hostId)
+                    .catch(() => {
+                      /* Best-effort Antigravity readiness refresh. */
+                    });
+                }
+              } finally {
+                setCheckingPeerIds((prev) => {
+                  if (!prev.has(p.id)) return prev;
+                  const next = new Set(prev);
+                  next.delete(p.id);
+                  return next;
+                });
+              }
+            }),
+          );
         })
         .catch(() => {
-          /* Best-effort background refresh. */
+          setCheckingPeerIds(new Set());
         });
     });
     const unsubscribeState = window.hostDesktop.onStateChanged(() => {
@@ -242,21 +252,35 @@ export function App() {
     [],
   );
 
-  const handleVerifyPeer = async (peerId: string, kind: PeerAgentKind = 'codex') => {
+  const handleVerifyPeer = async (
+    peerId: string,
+    kind: PeerAgentKind = 'codex',
+    verb: 'verify' | 'reconnect' = 'verify',
+  ) => {
     const key = `${peerId}:${kind}`;
-    setInlineVerifyStatus(key, { phase: 'verifying' });
+    setInlineVerifyStatus(key, { phase: 'verifying', verb });
     try {
       const verified = await window.hostDesktop.verifyPeer(peerId);
-      await refreshAll();
       if (
         verified.connectionStatus === 'connected' &&
         verified.authorizationStatus === 'authorized'
       ) {
-        setInlineVerifyStatus(key, { phase: 'ok' }, 2200);
+        if (verified.supportsAntigravity) {
+          await window.hostDesktop.getPeerAntigravityStatus(verified.target.hostId).catch(() => {
+            /* Best-effort Antigravity refresh after reconnect. */
+          });
+        }
+        await refreshAll();
+        setInlineVerifyStatus(key, { phase: 'ok', verb }, 2200);
       } else {
+        await refreshAll();
         setInlineVerifyStatus(
           key,
-          { phase: 'fail', message: verified.lastError || '连接核验失败' },
+          {
+            phase: 'fail',
+            verb,
+            message: verified.lastError || (verb === 'reconnect' ? '对方仍离线' : '连接核验失败'),
+          },
           2800,
         );
       }
@@ -264,7 +288,7 @@ export function App() {
       void refreshAll();
       setInlineVerifyStatus(
         key,
-        { phase: 'fail', message: formatUserVisibleError(err, '连接核验失败') },
+        { phase: 'fail', verb, message: formatUserVisibleError(err, '连接核验失败') },
         2800,
       );
     }
@@ -272,21 +296,84 @@ export function App() {
 
   const handleVerifyAntigravity = async (peer: PeerComputerDto) => {
     const key = `${peer.id}:antigravity`;
-    setInlineVerifyStatus(key, { phase: 'verifying' });
+    setInlineVerifyStatus(key, { phase: 'verifying', verb: 'verify' });
     try {
       const summary = await window.hostDesktop.getPeerAntigravityStatus(peer.target.hostId);
       await refreshAll();
       if (summary.ready) {
-        setInlineVerifyStatus(key, { phase: 'ok' }, 2200);
+        setInlineVerifyStatus(key, { phase: 'ok', verb: 'verify' }, 2200);
       } else {
-        setInlineVerifyStatus(key, { phase: 'fail', message: 'Sidecar 未就绪' }, 2800);
+        setInlineVerifyStatus(
+          key,
+          { phase: 'fail', verb: 'verify', message: 'Antigravity 尚未启动' },
+          2800,
+        );
       }
     } catch (err) {
       setInlineVerifyStatus(
         key,
-        { phase: 'fail', message: formatUserVisibleError(err, 'Antigravity 核验失败') },
+        {
+          phase: 'fail',
+          verb: 'verify',
+          message: formatUserVisibleError(err, 'Antigravity 核验失败'),
+        },
         2800,
       );
+    }
+  };
+
+  const handleRepairPeer = async (peer: PeerComputerDto) => {
+    setSelectedPeerId(null);
+    if (peer.certificateChanged || peer.reachabilityStatus === 'tls_mismatch') {
+      const endpoint = peer.routes.find((r) => r.active)?.endpoint ?? peer.routes[0]?.endpoint;
+      if (endpoint) {
+        try {
+          const fresh = await window.hostDesktop.probeManualHost(endpoint);
+          await refreshAll();
+          setPairingPeer({
+            ...peer,
+            fingerprint: fresh.fingerprint,
+            routes: fresh.routes.length > 0 ? fresh.routes : peer.routes,
+          });
+          return;
+        } catch (err) {
+          showToast(
+            formatUserVisibleError(err, '无法读取目标最新证书指纹，请确认对方电脑在线后重试'),
+            'danger',
+          );
+          return;
+        }
+      }
+    }
+    setPairingPeer(peer);
+  };
+
+  const handlePeerAction = (
+    peer: PeerComputerDto,
+    kind: PeerAgentKind,
+    actionKind: PeerPrimaryActionKind,
+  ) => {
+    switch (actionKind) {
+      case 'verify':
+        if (kind === 'antigravity') void handleVerifyAntigravity(peer);
+        else void handleVerifyPeer(peer.id, kind, 'verify');
+        break;
+      case 'reconnect':
+        void handleVerifyPeer(peer.id, kind, 'reconnect');
+        break;
+      case 'pair':
+      case 'recover':
+        setSelectedPeerId(null);
+        setPairingPeer(peer);
+        break;
+      case 'repair':
+        void handleRepairPeer(peer);
+        break;
+      case 'remove':
+        void handleForgetPeer(peer.id);
+        break;
+      case 'checking':
+        break;
     }
   };
 
@@ -634,14 +721,13 @@ export function App() {
               peers={peers}
               agentInstallStates={agentInstallStates}
               verifyStatuses={verifyStatuses}
+              checkingPeerIds={checkingPeerIds}
               busyAction={busyAction}
               onToggleListening={(enabled) => void handleToggleListening(enabled)}
               onStartScan={() => void handleStartScan()}
               onStopScan={() => void handleStopScan()}
               onSelectPeer={handleSelectPeer}
-              onPairPeer={(peer) => setPairingPeer(peer)}
-              onVerifyPeer={(peerId, kind) => void handleVerifyPeer(peerId, kind)}
-              onVerifyAntigravity={(peer) => void handleVerifyAntigravity(peer)}
+              onPeerAction={handlePeerAction}
               onOpenInstall={() => void handleOpenInstall()}
               onOpenAgentInstall={handleOpenAgentInstall}
               onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
@@ -669,13 +755,12 @@ export function App() {
               discovery={discovery}
               peers={peers}
               verifyStatuses={verifyStatuses}
+              checkingPeerIds={checkingPeerIds}
               onStartScan={() => void handleStartScan()}
               onStopScan={() => void handleStopScan()}
               onProbeManual={handleProbeManual}
               onSelectPeer={handleSelectPeer}
-              onPairPeer={(peer) => setPairingPeer(peer)}
-              onVerifyPeer={(peerId, kind) => void handleVerifyPeer(peerId, kind)}
-              onVerifyAntigravity={(peer) => void handleVerifyAntigravity(peer)}
+              onPeerAction={handlePeerAction}
               onOpenPermissionGuide={() => setShowPermissionModal(true)}
               onOpenLocalNetworkSettings={() => void handleOpenLocalNetworkSettings()}
             />
@@ -685,13 +770,14 @@ export function App() {
             <AuthorizationPage
               inbound={inbound}
               savedPeers={savedPeers}
+              verifyStatuses={verifyStatuses}
+              checkingPeerIds={checkingPeerIds}
               onRefreshInbound={() => void refreshAll()}
               onRevokeInbound={handleRevokeInbound}
               onSetInboundAlias={handleSetInboundAlias}
-              onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
+              onPeerAction={handlePeerAction}
               onDisconnectPeer={(peerId) => void handleDisconnectPeer(peerId)}
               onForgetPeer={(peerId) => void handleForgetPeer(peerId)}
-              onPairPeer={(peer) => setPairingPeer(peer)}
               onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
             />
           )}
@@ -702,22 +788,20 @@ export function App() {
         <HostDetailDrawer
           peer={selectedPeer}
           focusAgent={selectedPeerFocus}
+          checking={checkingPeerIds.has(selectedPeer.id)}
           verifyStatus={
             verifyStatuses[
-              `${selectedPeer.id}:${selectedPeer.agentId === 'easywork' ? 'easywork' : 'codex'}`
+              `${selectedPeer.id}:${
+                selectedPeerFocus === 'antigravity'
+                  ? 'antigravity'
+                  : selectedPeer.agentId === 'easywork'
+                    ? 'easywork'
+                    : 'codex'
+              }`
             ]
           }
           onClose={() => setSelectedPeerId(null)}
-          onPair={(peer) => {
-            setSelectedPeerId(null);
-            setPairingPeer(peer);
-          }}
-          onVerify={(peerId) =>
-            void handleVerifyPeer(
-              peerId,
-              selectedPeer.agentId === 'easywork' ? 'easywork' : 'codex',
-            )
-          }
+          onPeerAction={handlePeerAction}
           onDisconnect={(peerId) => void handleDisconnectPeer(peerId)}
           onForget={(peerId) => void handleForgetPeer(peerId)}
         />

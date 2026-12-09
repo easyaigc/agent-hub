@@ -191,9 +191,9 @@ function classifyUnifiedVerifyError(error: unknown): UnifiedPeerLiveState {
   }
   if (code === 'INVALID_TLS_PIN' || msg.includes('PEER_MISSING_TLS_PIN')) {
     return {
-      reachabilityStatus: 'unreachable',
-      connectionStatus: 'disconnected',
-      lastError: '该记录缺少可信 TLS 证书指纹（历史配置未固定证书），请用当前可用地址重新扫描配对',
+      reachabilityStatus: 'config_invalid',
+      connectionStatus: 'error',
+      lastError: '该历史记录缺少可信 TLS 证书指纹，无法核验连接，建议移除后重新扫描配对',
       lastErrorCode: code || 'INVALID_TLS_PIN',
       checkedAt,
     };
@@ -252,9 +252,9 @@ function classifyUnifiedVerifyError(error: unknown): UnifiedPeerLiveState {
   }
   if (code === 'PEER_NO_ROUTES') {
     return {
-      reachabilityStatus: 'unreachable',
-      connectionStatus: 'disconnected',
-      lastError: '该记录缺少可用的 HTTPS 连接地址',
+      reachabilityStatus: 'config_invalid',
+      connectionStatus: 'error',
+      lastError: '该记录缺少可用的 HTTPS 连接地址，建议移除后重新扫描配对',
       lastErrorCode: 'PEER_NO_ROUTES',
       checkedAt,
     };
@@ -729,17 +729,37 @@ export class HostDesktopServiceController {
         }
       : undefined;
     const live = this.unifiedLiveState.get(entry.target.hostId);
+    const missingPin =
+      entry.authorizationStatus === 'authorized' && !entry.trustedFingerprint && !entry.fingerprint;
+    const missingRoutes = entry.authorizationStatus === 'authorized' && entry.routes.length === 0;
+    const staticConfigInvalid = missingPin || missingRoutes;
     const certificateChanged = Boolean(entry.certificateChanged || live?.certificateChanged);
     const reachabilityStatus: PeerComputerDto['reachabilityStatus'] = live
       ? live.reachabilityStatus
       : certificateChanged
         ? 'tls_mismatch'
-        : 'unknown';
+        : staticConfigInvalid
+          ? 'config_invalid'
+          : 'unknown';
     const connectionStatus: PeerComputerDto['connectionStatus'] = live
       ? live.connectionStatus
-      : 'disconnected';
+      : staticConfigInvalid
+        ? 'error'
+        : 'disconnected';
     const authorizationStatus: PeerComputerDto['authorizationStatus'] =
       live?.authorizationStatusOverride ?? entry.authorizationStatus;
+    const staticError = missingPin
+      ? '该历史记录缺少可信 TLS 证书指纹，无法核验连接，建议移除后重新扫描配对'
+      : missingRoutes
+        ? '该记录缺少可用的 HTTPS 连接地址，建议移除后重新扫描配对'
+        : undefined;
+    const staticErrorCode = missingPin
+      ? 'INVALID_TLS_PIN'
+      : missingRoutes
+        ? 'PEER_NO_ROUTES'
+        : undefined;
+    const lastError = live?.lastError ?? staticError;
+    const lastErrorCode = live?.lastErrorCode ?? staticErrorCode;
     return {
       id: entry.id,
       agentId: entry.agentId,
@@ -774,8 +794,8 @@ export class HostDesktopServiceController {
         : {}),
       capabilities: entry.capabilities,
       ...(entry.lastVerifiedAt ? { lastVerifiedAt: entry.lastVerifiedAt } : {}),
-      ...(live?.lastError ? { lastError: live.lastError } : {}),
-      ...(live?.lastErrorCode ? { lastErrorCode: live.lastErrorCode } : {}),
+      ...(lastError ? { lastError } : {}),
+      ...(lastErrorCode ? { lastErrorCode } : {}),
     };
   }
 
@@ -1098,8 +1118,9 @@ export class HostDesktopServiceController {
     if (inStore) {
       const closed = this.peers.closePeerConnection(peerId);
       this.unifiedLiveState.set(closed.target.hostId, {
-        reachabilityStatus: 'unknown',
+        reachabilityStatus: 'reachable',
         connectionStatus: 'disconnected',
+        lastErrorCode: 'USER_DISCONNECTED',
         checkedAt: new Date().toISOString(),
       });
       this.options.onStateChanged?.();
@@ -1111,8 +1132,9 @@ export class HostDesktopServiceController {
         .find((p) => p.id === peerId || p.target.hostId === peerId);
       if (target) {
         this.unifiedLiveState.set(target.target.hostId, {
-          reachabilityStatus: 'unknown',
+          reachabilityStatus: 'reachable',
           connectionStatus: 'disconnected',
+          lastErrorCode: 'USER_DISCONNECTED',
           checkedAt: new Date().toISOString(),
         });
         this.options.onStateChanged?.();
@@ -1125,20 +1147,33 @@ export class HostDesktopServiceController {
   }
 
   async forgetPeer(peerId: string): Promise<{ removed: boolean }> {
-    const res = this.peers.forgetPeer(peerId);
-    if (res.removed) return res;
+    const storeEntry = this.store
+      .listPeers()
+      .find((p) => p.id === peerId || p.target.hostId === peerId);
+    const res = this.peers.forgetPeer(storeEntry?.id ?? peerId);
+    let removed = res.removed;
+    if (storeEntry) {
+      this.unifiedLiveState.delete(storeEntry.target.hostId);
+    }
     if (this.unifiedRegistry) {
       const target = this.unifiedRegistry
         .listPeers()
-        .find((p) => p.id === peerId || p.target.hostId === peerId);
+        .find(
+          (p) =>
+            p.id === peerId ||
+            p.target.hostId === peerId ||
+            (storeEntry !== undefined && p.target.hostId === storeEntry.target.hostId),
+        );
       if (target) {
-        const removed = this.unifiedRegistry.removePeer(target.id);
+        const removedUnified = this.unifiedRegistry.removePeer(target.id);
         this.unifiedLiveState.delete(target.target.hostId);
-        if (removed) this.options.onStateChanged?.();
-        return { removed };
+        if (removedUnified) removed = true;
       }
     }
-    return res;
+    if (removed) {
+      this.options.onStateChanged?.();
+    }
+    return { removed };
   }
 
   async setPeerAlias(peerId: string, alias: string): Promise<PeerComputerDto> {

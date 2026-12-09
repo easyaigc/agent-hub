@@ -898,20 +898,23 @@ test('Unified registry peers never report connected before live verification and
       allowLoopbackDiscovery: true,
     });
 
-    // Before live verification, NEITHER peer may falsely claim connectionStatus === 'connected'!
+    // Before live verification:
+    // - Missing-pin legacy entry is immediately flagged config_invalid (never connected!)
+    // - Valid pinned entry starts disconnected + unknown until live check runs
     const before = await controller.getPeersSnapshot();
     const missingBefore = before.peers.find((p) => p.target.hostId === missingPinHostId);
     const liveBefore = before.peers.find((p) => p.target.hostId === liveHostId);
     assert.ok(missingBefore && liveBefore);
-    assert.equal(missingBefore.connectionStatus, 'disconnected');
-    assert.equal(missingBefore.reachabilityStatus, 'unknown');
+    assert.equal(missingBefore.connectionStatus, 'error');
+    assert.equal(missingBefore.reachabilityStatus, 'config_invalid');
+    assert.equal(missingBefore.lastErrorCode, 'INVALID_TLS_PIN');
     assert.equal(liveBefore.connectionStatus, 'disconnected');
     assert.equal(liveBefore.reachabilityStatus, 'unknown');
 
-    // Verifying the missing-pin entry records unreachable + clear diagnostic error (never connected)
+    // Verifying the missing-pin entry preserves config_invalid + clear diagnostic error
     const missingAfter = await controller.verifyPeer(missingBefore.id);
-    assert.equal(missingAfter.connectionStatus, 'disconnected');
-    assert.equal(missingAfter.reachabilityStatus, 'unreachable');
+    assert.equal(missingAfter.connectionStatus, 'error');
+    assert.equal(missingAfter.reachabilityStatus, 'config_invalid');
     assert.equal(missingAfter.lastErrorCode, 'INVALID_TLS_PIN');
     assert.ok(missingAfter.lastError && missingAfter.lastError.includes('TLS'));
 
@@ -926,9 +929,25 @@ test('Unified registry peers never report connected before live verification and
     assert.equal(afterSnap.peers[0]?.target.hostId, liveHostId);
     assert.equal(afterSnap.peers[0]?.connectionStatus, 'connected');
     const persistedMissing = afterSnap.peers.find((p) => p.target.hostId === missingPinHostId);
-    assert.equal(persistedMissing?.connectionStatus, 'disconnected');
-    assert.equal(persistedMissing?.reachabilityStatus, 'unreachable');
+    assert.equal(persistedMissing?.connectionStatus, 'error');
+    assert.equal(persistedMissing?.reachabilityStatus, 'config_invalid');
     assert.equal(persistedMissing?.lastErrorCode, 'INVALID_TLS_PIN');
+
+    // User disconnect marks USER_DISCONNECTED (distinct from offline)
+    const closedLive = await controller.closePeerConnection(liveBefore.id);
+    assert.equal(closedLive.connectionStatus, 'disconnected');
+    assert.equal(closedLive.lastErrorCode, 'USER_DISCONNECTED');
+
+    // Removing the legacy missing-pin entry permanently dismisses it without corrupting hosts.json
+    const forgot = await controller.forgetPeer(missingBefore.id);
+    assert.equal(forgot.removed, true);
+    const afterForget = await controller.getPeersSnapshot();
+    assert.equal(
+      afterForget.peers.some((p) => p.target.hostId === missingPinHostId),
+      false,
+    );
+    const legacyStillOnDisk = JSON.parse(readFileSync(join(unifiedDir, 'hosts.json'), 'utf8'));
+    assert.equal(legacyStillOnDisk.hosts.length, 2);
   } finally {
     if (direct) await direct.close();
     if (prevBonjour === undefined) delete process.env.HOST_AGENT_DISCOVERY_BONJOUR;
@@ -937,4 +956,147 @@ test('Unified registry peers never report connected before live verification and
     rmSync(storeDir, { recursive: true, force: true });
     rmSync(hostRuntimeDir, { recursive: true, force: true });
   }
+});
+
+test('resolvePeerRowPresentation covers all 8 peer states, multi-agent linkage, and inline button verbs', async () => {
+  const { resolvePeerRowPresentation } =
+    await import('../apps/host-desktop/dist/shared/peer-status.js');
+  const basePeer = {
+    id: '["codex","h1","h1","desktop-runtime"]',
+    agentId: 'codex',
+    name: 'Test Machine',
+    target: { agentId: 'codex', hostId: 'h1', workspaceId: 'h1', runtimeId: 'desktop-runtime' },
+    connectionMode: 'host-key',
+    fingerprint: 'a'.repeat(64),
+    trustedFingerprint: 'a'.repeat(64),
+    certificateChanged: false,
+    routes: [{ kind: 'lan', endpoint: 'https://192.168.8.10:8796', active: true }],
+    discoveryStatus: 'saved',
+    reachabilityStatus: 'reachable',
+    connectionStatus: 'connected',
+    authorizationStatus: 'authorized',
+    capabilities: ['health'],
+    supportsAntigravity: true,
+    antigravity: { mode: 'machine-v2', ready: true, phase: 'idle', conversationCount: 2 },
+  };
+
+  // 1. Connected (Codex + Antigravity ready vs not started)
+  const connCodex = resolvePeerRowPresentation(basePeer, 'codex');
+  assert.equal(connCodex.statusLabel, '已连接');
+  assert.equal(connCodex.avatarTone, 'connected');
+  assert.equal(connCodex.actionKind, 'verify');
+  assert.equal(connCodex.actionLabel, '核验');
+
+  const connAgyReady = resolvePeerRowPresentation(basePeer, 'antigravity');
+  assert.equal(connAgyReady.statusLabel, '已连接');
+  assert.equal(connAgyReady.actionKind, 'verify');
+
+  const connAgyNotStarted = resolvePeerRowPresentation(
+    { ...basePeer, antigravity: { mode: 'machine-v2', ready: false, phase: 'unknown' } },
+    'antigravity',
+  );
+  assert.equal(connAgyNotStarted.statusLabel, '未启动');
+  assert.equal(connAgyNotStarted.actionKind, 'verify');
+
+  // 2. Unpaired (discovered online)
+  const unpaired = resolvePeerRowPresentation(
+    { ...basePeer, authorizationStatus: 'unpaired', connectionStatus: 'disconnected' },
+    'codex',
+  );
+  assert.equal(unpaired.statusLabel, '未配对');
+  assert.equal(unpaired.avatarTone, 'offline');
+  assert.equal(unpaired.actionKind, 'pair');
+  assert.equal(unpaired.actionLabel, '配对');
+
+  // 3. Pending pairing recovery
+  const pending = resolvePeerRowPresentation(
+    { ...basePeer, authorizationStatus: 'pending_verification', connectionStatus: 'disconnected' },
+    'codex',
+  );
+  assert.equal(pending.statusLabel, '待核对');
+  assert.equal(pending.avatarTone, 'pending');
+  assert.equal(pending.actionKind, 'recover');
+  assert.equal(pending.actionLabel, '继续配对');
+
+  // 4. Offline (both Codex and Antigravity rows synchronize to 已离线 + 重连)
+  const offlinePeer = {
+    ...basePeer,
+    reachabilityStatus: 'unreachable',
+    connectionStatus: 'disconnected',
+  };
+  const offlineCodex = resolvePeerRowPresentation(offlinePeer, 'codex');
+  assert.equal(offlineCodex.statusLabel, '已离线');
+  assert.equal(offlineCodex.avatarTone, 'offline');
+  assert.equal(offlineCodex.actionKind, 'reconnect');
+  assert.equal(offlineCodex.actionLabel, '重连');
+
+  const offlineAgy = resolvePeerRowPresentation(offlinePeer, 'antigravity');
+  assert.equal(offlineAgy.statusLabel, '已离线');
+  assert.equal(offlineAgy.actionKind, 'reconnect');
+
+  const reconnectingFeedback = resolvePeerRowPresentation(offlinePeer, 'codex', {
+    verifyState: { phase: 'fail', verb: 'reconnect' },
+  });
+  assert.equal(reconnectingFeedback.actionLabel, '仍离线');
+
+  // 5. User disconnected
+  const userDisc = resolvePeerRowPresentation(
+    {
+      ...basePeer,
+      connectionStatus: 'disconnected',
+      reachabilityStatus: 'reachable',
+      lastErrorCode: 'USER_DISCONNECTED',
+    },
+    'codex',
+  );
+  assert.equal(userDisc.statusLabel, '已断开');
+  assert.equal(userDisc.avatarTone, 'offline');
+  assert.equal(userDisc.actionKind, 'reconnect');
+  assert.equal(userDisc.actionLabel, '重连');
+
+  // 6. Auth rejected & TLS cert changed -> 重新配对
+  const authRejected = resolvePeerRowPresentation(
+    { ...basePeer, authorizationStatus: 'credentials_rejected', connectionStatus: 'disconnected' },
+    'codex',
+  );
+  assert.equal(authRejected.statusLabel, '授权失效');
+  assert.equal(authRejected.avatarTone, 'pending');
+  assert.equal(authRejected.actionKind, 'repair');
+  assert.equal(authRejected.actionLabel, '重新配对');
+
+  const certChanged = resolvePeerRowPresentation(
+    { ...basePeer, certificateChanged: true, reachabilityStatus: 'tls_mismatch' },
+    'codex',
+  );
+  assert.equal(certChanged.statusLabel, '证书已变');
+  assert.equal(certChanged.avatarTone, 'pending');
+  assert.equal(certChanged.actionKind, 'repair');
+  assert.equal(certChanged.actionLabel, '重新配对');
+
+  // 7. Config invalid (missing TLS pin) -> 配置失效 + 移除
+  const configInvalid = resolvePeerRowPresentation(
+    {
+      ...basePeer,
+      fingerprint: '',
+      trustedFingerprint: undefined,
+      reachabilityStatus: 'config_invalid',
+      connectionStatus: 'error',
+    },
+    'codex',
+  );
+  assert.equal(configInvalid.statusLabel, '配置失效');
+  assert.equal(configInvalid.avatarTone, 'pending');
+  assert.equal(configInvalid.actionKind, 'remove');
+  assert.equal(configInvalid.actionLabel, '移除');
+
+  // 8. Checking on startup -> 检测中 + disabled button
+  const checking = resolvePeerRowPresentation(
+    { ...basePeer, connectionStatus: 'disconnected', reachabilityStatus: 'unknown' },
+    'codex',
+    { checking: true },
+  );
+  assert.equal(checking.statusLabel, '检测中');
+  assert.equal(checking.avatarTone, 'pending');
+  assert.equal(checking.actionKind, 'checking');
+  assert.equal(checking.actionDisabled, true);
 });

@@ -13,31 +13,23 @@ import {
   EasyWorkIcon,
   type DeviceStatusTone,
 } from './BrandIcons.js';
+import {
+  peerAvatarStatusTone,
+  resolvePeerRowPresentation,
+  unifiedAgentStatusPill,
+  type PeerAgentKind,
+  type PeerPrimaryActionKind,
+  type VerifyButtonStatus,
+} from './peer-status.js';
 
-export type PeerAgentKind = 'codex' | 'antigravity' | 'easywork';
-
-export interface VerifyButtonStatus {
-  phase: 'verifying' | 'ok' | 'fail';
-  message?: string;
-}
-
-export function peerAvatarStatusTone(peer: PeerComputerDto): DeviceStatusTone {
-  if (peer.reachabilityStatus === 'tls_mismatch') return 'pending';
-  if (peer.authorizationStatus === 'authorized') {
-    if (peer.connectionStatus === 'connected') return 'connected';
-    if (peer.reachabilityStatus === 'unreachable') return 'offline';
-    return 'pending';
-  }
-  if (
-    peer.authorizationStatus === 'pending_verification' ||
-    peer.authorizationStatus === 'revoked' ||
-    peer.authorizationStatus === 'credentials_rejected' ||
-    peer.authorizationStatus === 'forbidden'
-  ) {
-    return 'pending';
-  }
-  return 'offline';
-}
+export {
+  peerAvatarStatusTone,
+  resolvePeerRowPresentation,
+  unifiedAgentStatusPill,
+  type PeerAgentKind,
+  type PeerPrimaryActionKind,
+  type VerifyButtonStatus,
+};
 
 interface Props {
   installation: LocalInstallationDto | null;
@@ -45,14 +37,17 @@ interface Props {
   peers: readonly PeerComputerDto[];
   agentInstallStates: Record<InstallableAgentId, AgentInstallStateDto> | null;
   verifyStatuses: Record<string, VerifyButtonStatus>;
+  checkingPeerIds: ReadonlySet<string>;
   busyAction: string | null;
   onToggleListening: (enabled: boolean) => void;
   onStartScan: () => void;
   onStopScan: () => void;
   onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
-  onPairPeer: (peer: PeerComputerDto) => void;
-  onVerifyPeer: (peerId: string, kind?: PeerAgentKind) => void;
-  onVerifyAntigravity: (peer: PeerComputerDto) => void;
+  onPeerAction: (
+    peer: PeerComputerDto,
+    kind: PeerAgentKind,
+    actionKind: PeerPrimaryActionKind,
+  ) => void;
   onOpenInstall: () => void;
   onOpenAgentInstall: (agentId: InstallableAgentId) => void;
   onOpenInstalledAgentApp: (agentId: InstallableAgentId) => void;
@@ -75,51 +70,6 @@ function serviceStatePill(state: LocalInstallationDto['state']): { label: string
       return { label: '未安装', cls: 'pill-neutral' };
     default:
       return { label: '已停止', cls: 'pill-neutral' };
-  }
-}
-
-/** Single unified status for Codex / EasyWork or Antigravity row (connected implies authorized). */
-export function unifiedAgentStatusPill(
-  peer: PeerComputerDto,
-  kind: PeerAgentKind,
-): { label: string; cls: string } {
-  if (peer.reachabilityStatus === 'tls_mismatch') {
-    return { label: '证书变化', cls: 'pill-danger' };
-  }
-  switch (peer.authorizationStatus) {
-    case 'revoked':
-      return { label: '授权已撤销', cls: 'pill-danger' };
-    case 'credentials_rejected':
-      return { label: '凭据被拒', cls: 'pill-danger' };
-    case 'forbidden':
-      return { label: '访问受限', cls: 'pill-danger' };
-    case 'pending_verification':
-      return { label: '待核对', cls: 'pill-warn' };
-    case 'authorized':
-      if (kind === 'antigravity') {
-        if (peer.reachabilityStatus === 'unreachable') {
-          return { label: '未连接', cls: 'pill-neutral' };
-        }
-        if (peer.reachabilityStatus === 'timeout') {
-          return { label: '连接超时', cls: 'pill-warn' };
-        }
-        if (peer.antigravity?.ready) return { label: '已连接', cls: 'pill-success' };
-        if (peer.antigravity && !peer.antigravity.ready) {
-          return { label: '未就绪', cls: 'pill-warn' };
-        }
-        return { label: '待核验', cls: 'pill-warn' };
-      }
-      if (peer.connectionStatus === 'connected') return { label: '已连接', cls: 'pill-success' };
-      if (peer.connectionStatus === 'connecting') return { label: '连接中', cls: 'pill-warn' };
-      if (peer.reachabilityStatus === 'timeout') return { label: '连接超时', cls: 'pill-warn' };
-      if (peer.reachabilityStatus === 'unreachable') {
-        return { label: '未连接', cls: 'pill-neutral' };
-      }
-      if (peer.connectionStatus === 'error') return { label: '连接异常', cls: 'pill-danger' };
-      return { label: '待核验', cls: 'pill-warn' };
-    default:
-      if (peer.reachabilityStatus === 'timeout') return { label: '超时', cls: 'pill-warn' };
-      return { label: '未配对', cls: 'pill-neutral' };
   }
 }
 
@@ -157,14 +107,13 @@ export function OverviewPage({
   peers,
   agentInstallStates,
   verifyStatuses,
+  checkingPeerIds,
   busyAction,
   onToggleListening,
   onStartScan,
   onStopScan,
   onSelectPeer,
-  onPairPeer,
-  onVerifyPeer,
-  onVerifyAntigravity,
+  onPeerAction,
   onOpenInstall,
   onOpenAgentInstall,
   onOpenInstalledAgentApp,
@@ -469,13 +418,18 @@ export function OverviewPage({
               {peers.map((peer) => {
                 const agentRows = buildPeerAgentRows(peer);
                 const endpointBrief = formatPeerEndpointBrief(peer);
-                const statusTone = peerAvatarStatusTone(peer);
+                const checking = checkingPeerIds.has(peer.id);
+                const statusTone = peerAvatarStatusTone(peer, { checking });
                 const agyMeta = formatAntigravityMeta(peer);
 
                 return (
                   <Fragment key={peer.id}>
                     {agentRows.map((agentKind, idx) => {
-                      const status = unifiedAgentStatusPill(peer, agentKind);
+                      const vState = verifyStatuses[`${peer.id}:${agentKind}`];
+                      const pres = resolvePeerRowPresentation(peer, agentKind, {
+                        checking,
+                        ...(vState ? { verifyState: vState } : {}),
+                      });
                       const isFirst = idx === 0;
                       const isLast = idx === agentRows.length - 1;
                       const rowClass =
@@ -526,57 +480,29 @@ export function OverviewPage({
                             </div>
                           </td>
                           <td>
-                            <span className={`pill ${status.cls}`} title={peer.lastError}>
-                              {status.label}
+                            <span className={`pill ${pres.statusCls}`} title={pres.tooltip}>
+                              {pres.statusLabel}
                             </span>
                           </td>
                           <td>
                             <div className="row-actions">
-                              {peer.authorizationStatus === 'authorized' ? (
-                                (() => {
-                                  const vState = verifyStatuses[`${peer.id}:${agentKind}`];
-                                  const cls =
-                                    vState?.phase === 'verifying'
-                                      ? 'btn btn-sm btn-verifying'
-                                      : vState?.phase === 'ok'
-                                        ? 'btn btn-sm btn-verify-ok'
-                                        : vState?.phase === 'fail'
-                                          ? 'btn btn-sm btn-verify-fail'
-                                          : 'btn btn-sm';
-                                  const label =
-                                    vState?.phase === 'verifying'
-                                      ? '核验中...'
-                                      : vState?.phase === 'ok'
-                                        ? '已核验 ✓'
-                                        : vState?.phase === 'fail'
-                                          ? '核验失败'
-                                          : '核验';
-                                  return (
-                                    <button
-                                      type="button"
-                                      className={cls}
-                                      disabled={vState?.phase === 'verifying'}
-                                      title={vState?.message}
-                                      onClick={() =>
-                                        agentKind === 'antigravity'
-                                          ? onVerifyAntigravity(peer)
-                                          : onVerifyPeer(peer.id, agentKind)
-                                      }
-                                    >
-                                      {label}
-                                    </button>
-                                  );
-                                })()
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-primary"
-                                  data-testid={isFirst ? 'open-pair-modal-btn' : undefined}
-                                  onClick={() => onPairPeer(peer)}
-                                >
-                                  {peer.authorizationStatus === 'revoked' ? '重新授权' : '配对'}
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                className={pres.actionBtnCls}
+                                disabled={pres.actionDisabled}
+                                title={pres.tooltip}
+                                data-testid={
+                                  isFirst &&
+                                  (pres.actionKind === 'pair' ||
+                                    pres.actionKind === 'repair' ||
+                                    pres.actionKind === 'recover')
+                                    ? 'open-pair-modal-btn'
+                                    : undefined
+                                }
+                                onClick={() => onPeerAction(peer, agentKind, pres.actionKind)}
+                              >
+                                {pres.actionLabel}
+                              </button>
                               <button
                                 type="button"
                                 className="btn btn-sm"

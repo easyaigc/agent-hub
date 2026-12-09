@@ -7,19 +7,23 @@ import type {
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import { AgentBrandChip, AntigravityIcon, ComputerDeviceAvatar } from './BrandIcons.js';
 import {
-  peerAvatarStatusTone,
-  unifiedAgentStatusPill,
+  resolvePeerRowPresentation,
   type PeerAgentKind,
+  type PeerPrimaryActionKind,
   type VerifyButtonStatus,
 } from './OverviewPage.js';
 
 interface Props {
   peer: PeerComputerDto;
   focusAgent?: PeerAgentKind;
+  checking?: boolean;
   verifyStatus?: VerifyButtonStatus | undefined;
   onClose: () => void;
-  onPair: (peer: PeerComputerDto) => void;
-  onVerify: (peerId: string) => void;
+  onPeerAction: (
+    peer: PeerComputerDto,
+    kind: PeerAgentKind,
+    actionKind: PeerPrimaryActionKind,
+  ) => void;
   onDisconnect: (peerId: string) => void;
   onForget: (peerId: string) => void;
 }
@@ -54,10 +58,10 @@ function runStateLabel(runState: string): { label: string; cls: string } {
 export function HostDetailDrawer({
   peer,
   focusAgent = 'codex',
+  checking = false,
   verifyStatus,
   onClose,
-  onPair,
-  onVerify,
+  onPeerAction,
   onDisconnect,
   onForget,
 }: Props) {
@@ -142,15 +146,18 @@ export function HostDetailDrawer({
     }
   };
 
-  const statusTone = peerAvatarStatusTone(peer);
-  const unifiedStatus = unifiedAgentStatusPill(
-    peer,
+  const primaryKind: PeerAgentKind =
     focusAgent === 'antigravity'
       ? 'antigravity'
       : peer.agentId === 'easywork'
         ? 'easywork'
-        : 'codex',
-  );
+        : 'codex';
+  const pres = resolvePeerRowPresentation(peer, primaryKind, {
+    checking,
+    ...(verifyStatus ? { verifyState: verifyStatus } : {}),
+  });
+  const statusTone = pres.avatarTone;
+  const unifiedStatus = { label: pres.statusLabel, cls: pres.statusCls };
 
   const antigravitySection =
     peer.supportsAntigravity || peer.antigravity ? (
@@ -202,7 +209,11 @@ export function HostDetailDrawer({
         {peer.authorizationStatus !== 'authorized' ? (
           <div className="agy-unpaired-note">
             <span>配对后即可直接查看并操作该电脑的 Antigravity 会话。</span>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => onPair(peer)}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => onPeerAction(peer, primaryKind, 'pair')}
+            >
               配对
             </button>
           </div>
@@ -492,46 +503,28 @@ export function HostDetailDrawer({
           )}
 
           <div className="drawer-section" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {peer.authorizationStatus !== 'authorized' ? (
+            {pres.actionKind !== 'remove' && (
               <button
                 type="button"
-                className="btn btn-primary"
-                data-testid="drawer-pair-btn"
-                onClick={() => onPair(peer)}
+                className={pres.actionBtnCls.replace(' btn-sm', '')}
+                data-testid={
+                  pres.actionKind === 'pair' ||
+                  pres.actionKind === 'repair' ||
+                  pres.actionKind === 'recover'
+                    ? 'drawer-pair-btn'
+                    : undefined
+                }
+                disabled={pres.actionDisabled}
+                title={pres.tooltip}
+                onClick={() => onPeerAction(peer, primaryKind, pres.actionKind)}
               >
-                {peer.authorizationStatus === 'revoked'
-                  ? '重新授权配对'
-                  : peer.pendingClaim
-                    ? '恢复待核对配对'
-                    : '核验并配对'}
+                {pres.actionLabel}
               </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className={
-                    verifyStatus?.phase === 'ok'
-                      ? 'btn btn-verify-ok'
-                      : verifyStatus?.phase === 'fail'
-                        ? 'btn btn-verify-fail'
-                        : 'btn btn-primary'
-                  }
-                  disabled={verifyStatus?.phase === 'verifying'}
-                  title={verifyStatus?.message}
-                  onClick={() => onVerify(peer.id)}
-                >
-                  {verifyStatus?.phase === 'verifying'
-                    ? '核验中...'
-                    : verifyStatus?.phase === 'ok'
-                      ? '已核验 ✓'
-                      : verifyStatus?.phase === 'fail'
-                        ? '核验失败'
-                        : '重新核验连接'}
-                </button>
-                <button type="button" className="btn" onClick={() => onDisconnect(peer.id)}>
-                  断开连接
-                </button>
-              </>
+            )}
+            {peer.authorizationStatus === 'authorized' && peer.connectionStatus === 'connected' && (
+              <button type="button" className="btn" onClick={() => onDisconnect(peer.id)}>
+                断开连接
+              </button>
             )}
             {peer.discoveryStatus === 'saved' && (
               <button type="button" className="btn btn-danger" onClick={() => onForget(peer.id)}>

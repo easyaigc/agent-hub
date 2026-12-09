@@ -1,29 +1,41 @@
 import { useState } from 'react';
 import type { InboundBindingsSnapshotDto, PeerComputerDto } from '../../shared/ipc-contract.js';
+import {
+  resolvePeerRowPresentation,
+  type PeerAgentKind,
+  type PeerPrimaryActionKind,
+  type VerifyButtonStatus,
+} from './peer-status.js';
 
 interface Props {
   inbound: InboundBindingsSnapshotDto;
   savedPeers: readonly PeerComputerDto[];
+  verifyStatuses: Record<string, VerifyButtonStatus>;
+  checkingPeerIds: ReadonlySet<string>;
   onRefreshInbound: () => void;
   onRevokeInbound: (publicKeySha256: string) => Promise<void>;
   onSetInboundAlias: (publicKeySha256: string, alias: string) => Promise<void>;
-  onVerifyPeer: (peerId: string) => void;
+  onPeerAction: (
+    peer: PeerComputerDto,
+    kind: PeerAgentKind,
+    actionKind: PeerPrimaryActionKind,
+  ) => void;
   onDisconnectPeer: (peerId: string) => void;
   onForgetPeer: (peerId: string) => void;
-  onPairPeer: (peer: PeerComputerDto) => void;
   onSelectPeer: (peer: PeerComputerDto) => void;
 }
 
 export function AuthorizationPage({
   inbound,
   savedPeers,
+  verifyStatuses,
+  checkingPeerIds,
   onRefreshInbound,
   onRevokeInbound,
   onSetInboundAlias,
-  onVerifyPeer,
+  onPeerAction,
   onDisconnectPeer,
   onForgetPeer,
-  onPairPeer,
   onSelectPeer,
 }: Props) {
   const [revokingSha, setRevokingSha] = useState<string | null>(null);
@@ -235,92 +247,71 @@ export function AuthorizationPage({
             <thead>
               <tr>
                 <th>目标电脑</th>
-                <th>连接状态</th>
-                <th>授权状态</th>
+                <th>状态</th>
                 <th style={{ textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
             <tbody>
-              {savedPeers.map((peer) => (
-                <tr key={peer.id}>
-                  <td>
-                    <div className="cell-primary">{peer.alias || peer.name}</div>
-                    <div className="mono cell-sub">{peer.target.hostId}</div>
-                  </td>
-                  <td>
-                    <span
-                      className={`pill ${
-                        peer.connectionStatus === 'connected' ? 'pill-success' : 'pill-neutral'
-                      }`}
-                    >
-                      {peer.connectionStatus === 'connected' ? '已连接' : '已断开'}
-                    </span>
-                  </td>
-                  <td>
-                    <span
-                      className={`pill ${
-                        peer.authorizationStatus === 'authorized'
-                          ? 'pill-success'
-                          : peer.authorizationStatus === 'pending_verification'
-                            ? 'pill-warn'
-                            : 'pill-danger'
-                      }`}
-                    >
-                      {peer.authorizationStatus === 'authorized'
-                        ? '已授权'
-                        : peer.authorizationStatus === 'pending_verification'
-                          ? '待核对'
-                          : peer.authorizationStatus === 'revoked'
-                            ? '授权已撤销'
-                            : '需重新配对'}
-                    </span>
-                  </td>
-                  <td>
-                    <div className="row-actions">
-                      {peer.authorizationStatus === 'authorized' ? (
-                        <>
+              {savedPeers.map((peer) => {
+                const kind: PeerAgentKind = peer.agentId === 'easywork' ? 'easywork' : 'codex';
+                const vState = verifyStatuses[`${peer.id}:${kind}`];
+                const pres = resolvePeerRowPresentation(peer, kind, {
+                  checking: checkingPeerIds.has(peer.id),
+                  ...(vState ? { verifyState: vState } : {}),
+                });
+                return (
+                  <tr key={peer.id}>
+                    <td>
+                      <div className="cell-primary">{peer.alias || peer.name}</div>
+                      <div className="mono cell-sub">{peer.target.hostId}</div>
+                    </td>
+                    <td>
+                      <span className={`pill ${pres.statusCls}`} title={pres.tooltip}>
+                        {pres.statusLabel}
+                      </span>
+                    </td>
+                    <td>
+                      <div className="row-actions">
+                        {pres.actionKind !== 'remove' && (
                           <button
                             type="button"
-                            className="btn btn-sm"
-                            onClick={() => onVerifyPeer(peer.id)}
+                            className={pres.actionBtnCls}
+                            disabled={pres.actionDisabled}
+                            title={pres.tooltip}
+                            onClick={() => onPeerAction(peer, kind, pres.actionKind)}
                           >
-                            重连核验
+                            {pres.actionLabel}
                           </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => onDisconnectPeer(peer.id)}
-                          >
-                            断开
-                          </button>
-                        </>
-                      ) : (
+                        )}
+                        {peer.authorizationStatus === 'authorized' &&
+                          peer.connectionStatus === 'connected' && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => onDisconnectPeer(peer.id)}
+                            >
+                              断开
+                            </button>
+                          )}
                         <button
                           type="button"
-                          className="btn btn-sm btn-primary"
-                          onClick={() => onPairPeer(peer)}
+                          className="btn btn-sm"
+                          onClick={() => onSelectPeer(peer)}
                         >
-                          {peer.pendingClaim ? '恢复配对' : '重新配对'}
+                          详情
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => onSelectPeer(peer)}
-                      >
-                        详情
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        onClick={() => onForgetPeer(peer.id)}
-                      >
-                        移除
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          onClick={() => onForgetPeer(peer.id)}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}

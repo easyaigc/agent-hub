@@ -6,8 +6,9 @@ import { formatFingerprint } from './HostDetailDrawer.js';
 import {
   buildPeerAgentRows,
   peerAvatarStatusTone,
-  unifiedAgentStatusPill,
+  resolvePeerRowPresentation,
   type PeerAgentKind,
+  type PeerPrimaryActionKind,
   type VerifyButtonStatus,
 } from './OverviewPage.js';
 
@@ -15,13 +16,16 @@ interface Props {
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
   verifyStatuses: Record<string, VerifyButtonStatus>;
+  checkingPeerIds: ReadonlySet<string>;
   onStartScan: () => void;
   onStopScan: () => void;
   onProbeManual: (url: string) => Promise<void>;
   onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
-  onPairPeer: (peer: PeerComputerDto) => void;
-  onVerifyPeer: (peerId: string, kind?: PeerAgentKind) => void;
-  onVerifyAntigravity: (peer: PeerComputerDto) => void;
+  onPeerAction: (
+    peer: PeerComputerDto,
+    kind: PeerAgentKind,
+    actionKind: PeerPrimaryActionKind,
+  ) => void;
   onOpenPermissionGuide: () => void;
   onOpenLocalNetworkSettings: () => void;
 }
@@ -30,13 +34,12 @@ export function DiscoveryPage({
   discovery,
   peers,
   verifyStatuses,
+  checkingPeerIds,
   onStartScan,
   onStopScan,
   onProbeManual,
   onSelectPeer,
-  onPairPeer,
-  onVerifyPeer,
-  onVerifyAntigravity,
+  onPeerAction,
   onOpenPermissionGuide,
   onOpenLocalNetworkSettings,
 }: Props) {
@@ -182,7 +185,7 @@ export function DiscoveryPage({
                     }
                   : cand;
                 const agentRows = buildPeerAgentRows(effective);
-                const isAuthorized = effective.authorizationStatus === 'authorized';
+                const checking = checkingPeerIds.has(effective.id);
                 const agyCount = effective.antigravity?.conversationCount;
                 const agyMeta =
                   effective.antigravity?.mode === 'machine-v2'
@@ -196,7 +199,11 @@ export function DiscoveryPage({
                 return (
                   <Fragment key={cand.id}>
                     {agentRows.map((agentKind, idx) => {
-                      const status = unifiedAgentStatusPill(effective, agentKind);
+                      const vState = verifyStatuses[`${effective.id}:${agentKind}`];
+                      const pres = resolvePeerRowPresentation(effective, agentKind, {
+                        checking,
+                        ...(vState ? { verifyState: vState } : {}),
+                      });
                       const isFirst = idx === 0;
                       const isLast = idx === agentRows.length - 1;
                       const rowClass =
@@ -209,7 +216,7 @@ export function DiscoveryPage({
                               <div className="peer-identity-cell">
                                 <ComputerDeviceAvatar
                                   platform={effective.platform}
-                                  statusTone={peerAvatarStatusTone(effective)}
+                                  statusTone={peerAvatarStatusTone(effective, { checking })}
                                 />
                                 <div className="peer-identity-text">
                                   <div className="cell-primary peer-title-row">
@@ -248,57 +255,35 @@ export function DiscoveryPage({
                             </div>
                           </td>
                           <td>
-                            <span className={`pill ${status.cls}`} title={effective.lastError}>
-                              {status.label}
+                            <span className={`pill ${pres.statusCls}`} title={pres.tooltip}>
+                              {pres.statusLabel}
                             </span>
                           </td>
                           <td>
                             <div className="row-actions">
-                              {isAuthorized ? (
-                                (() => {
-                                  const vState = verifyStatuses[`${effective.id}:${agentKind}`];
-                                  const cls =
-                                    vState?.phase === 'verifying'
-                                      ? 'btn btn-sm btn-verifying'
-                                      : vState?.phase === 'ok'
-                                        ? 'btn btn-sm btn-verify-ok'
-                                        : vState?.phase === 'fail'
-                                          ? 'btn btn-sm btn-verify-fail'
-                                          : 'btn btn-sm';
-                                  const label =
-                                    vState?.phase === 'verifying'
-                                      ? '核验中...'
-                                      : vState?.phase === 'ok'
-                                        ? '已核验 ✓'
-                                        : vState?.phase === 'fail'
-                                          ? '核验失败'
-                                          : '核验';
-                                  return (
-                                    <button
-                                      type="button"
-                                      className={cls}
-                                      disabled={vState?.phase === 'verifying'}
-                                      title={vState?.message}
-                                      onClick={() =>
-                                        agentKind === 'antigravity'
-                                          ? onVerifyAntigravity(effective)
-                                          : onVerifyPeer(effective.id, agentKind)
-                                      }
-                                    >
-                                      {label}
-                                    </button>
-                                  );
-                                })()
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-primary"
-                                  data-testid={isFirst ? 'open-pair-modal-btn' : undefined}
-                                  onClick={() => onPairPeer(cand)}
-                                >
-                                  配对
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                className={pres.actionBtnCls}
+                                disabled={pres.actionDisabled}
+                                title={pres.tooltip}
+                                data-testid={
+                                  isFirst &&
+                                  (pres.actionKind === 'pair' ||
+                                    pres.actionKind === 'repair' ||
+                                    pres.actionKind === 'recover')
+                                    ? 'open-pair-modal-btn'
+                                    : undefined
+                                }
+                                onClick={() =>
+                                  onPeerAction(
+                                    pres.actionKind === 'pair' ? cand : effective,
+                                    agentKind,
+                                    pres.actionKind,
+                                  )
+                                }
+                              >
+                                {pres.actionLabel}
+                              </button>
                               <button
                                 type="button"
                                 className="btn btn-sm"

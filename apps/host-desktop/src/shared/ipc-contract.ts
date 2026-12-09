@@ -148,6 +148,7 @@ export type PeerReachabilityStatus =
   | 'permission_denied'
   | 'tls_mismatch'
   | 'target_mismatch'
+  | 'config_invalid'
   | 'unknown';
 export type PeerConnectionStatus = 'connected' | 'disconnected' | 'connecting' | 'error';
 export type PeerAuthorizationStatus =

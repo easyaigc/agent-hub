@@ -69,6 +69,7 @@ interface PersistedPeerRegistryV2 {
   schemaVersion: 2;
   updatedAt: string;
   peers: Record<string, UnifiedPeerEntry>;
+  dismissedLegacyHostIds?: string[];
 }
 
 interface PersistedCredentialsV2 {
@@ -202,10 +203,18 @@ export class UnifiedPeerRegistry {
         code: 'INCOMPATIBLE_REGISTRY',
       });
     }
+    const dismissedLegacyHostIds = Array.isArray(parsed.dismissedLegacyHostIds)
+      ? parsed.dismissedLegacyHostIds.filter(
+          (id): id is string => typeof id === 'string' && id.trim().length > 0,
+        )
+      : undefined;
     return {
       schemaVersion: 2,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
       peers: parsed.peers,
+      ...(dismissedLegacyHostIds && dismissedLegacyHostIds.length > 0
+        ? { dismissedLegacyHostIds }
+        : {}),
     };
   }
 
@@ -340,6 +349,8 @@ export class UnifiedPeerRegistry {
       });
     }
 
+    const dismissedLegacy = new Set(v2.dismissedLegacyHostIds ?? []);
+
     for (const { peer: legacy } of this.readLegacyHosts()) {
       const existing = byHostId.get(legacy.target.hostId);
       if (existing) {
@@ -351,7 +362,7 @@ export class UnifiedPeerRegistry {
           existing.trustedFingerprint = legacy.trustedFingerprint;
           if (!existing.fingerprint) existing.fingerprint = legacy.trustedFingerprint;
         }
-      } else {
+      } else if (!dismissedLegacy.has(legacy.target.hostId)) {
         byHostId.set(legacy.target.hostId, legacy);
       }
     }
@@ -520,6 +531,11 @@ export class UnifiedPeerRegistry {
     }
 
     v2.peers[peer.id] = normalized;
+    if (v2.dismissedLegacyHostIds?.includes(peer.target.hostId)) {
+      const remaining = v2.dismissedLegacyHostIds.filter((id) => id !== peer.target.hostId);
+      if (remaining.length > 0) v2.dismissedLegacyHostIds = remaining;
+      else delete v2.dismissedLegacyHostIds;
+    }
     v2.updatedAt = now;
     writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
     return normalized;
@@ -528,26 +544,57 @@ export class UnifiedPeerRegistry {
   removePeer(peerId: string): boolean {
     let removed = false;
     const now = new Date().toISOString();
-    if (existsSync(this.peersPath)) {
-      const v2 = this.readV2Peers();
-      const target = v2.peers[peerId];
-      if (target) {
-        delete v2.peers[peerId];
-        v2.updatedAt = now;
-        writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
-        removed = true;
-        if (
-          target.certificatePath?.startsWith(this.certsDir) &&
-          existsSync(target.certificatePath)
-        ) {
-          rmSync(target.certificatePath, { force: true });
-        }
+    let matchedHostId: string | undefined;
+
+    const v2 = this.readV2Peers();
+    let v2Dirty = false;
+    const targetKey = v2.peers[peerId]
+      ? peerId
+      : Object.keys(v2.peers).find((k) => v2.peers[k]?.target.hostId === peerId);
+    if (targetKey) {
+      const target = v2.peers[targetKey]!;
+      matchedHostId = target.target.hostId;
+      delete v2.peers[targetKey];
+      v2Dirty = true;
+      removed = true;
+      if (target.certificatePath?.startsWith(this.certsDir) && existsSync(target.certificatePath)) {
+        rmSync(target.certificatePath, { force: true });
       }
     }
+
+    const legacyMatch = this.readLegacyHosts().find(
+      (item) =>
+        item.peer.id === peerId ||
+        item.peer.target.hostId === peerId ||
+        (matchedHostId !== undefined && item.peer.target.hostId === matchedHostId),
+    );
+    if (legacyMatch) {
+      const dismissed = new Set(v2.dismissedLegacyHostIds ?? []);
+      if (!dismissed.has(legacyMatch.peer.target.hostId)) {
+        dismissed.add(legacyMatch.peer.target.hostId);
+        v2.dismissedLegacyHostIds = [...dismissed];
+        v2Dirty = true;
+        removed = true;
+      }
+    }
+
+    if (v2Dirty) {
+      ensurePrivateDirectory(this.configDir);
+      v2.updatedAt = now;
+      writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
+    }
+
     if (existsSync(this.credentialsPath)) {
       const creds = this.readV2Credentials();
-      if (creds.credentials[peerId]) {
-        delete creds.credentials[peerId];
+      const credKey = creds.credentials[peerId]
+        ? peerId
+        : Object.keys(creds.credentials).find(
+            (k) =>
+              creds.credentials[k]?.hostId === peerId ||
+              (matchedHostId !== undefined && creds.credentials[k]?.hostId === matchedHostId),
+          );
+      if (credKey) {
+        delete creds.credentials[credKey];
         creds.updatedAt = now;
         writeAtomicPrivateFile(this.credentialsPath, JSON.stringify(creds, null, 2) + '\n');
         removed = true;

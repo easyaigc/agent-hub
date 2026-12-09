@@ -66,6 +66,8 @@ export const IPC_CHANNELS = {
   openAgentInstallerFile: 'hostDesktop:openAgentInstallerFile',
   openAgentOfficialPage: 'hostDesktop:openAgentOfficialPage',
   openInstalledAgentApp: 'hostDesktop:openInstalledAgentApp',
+  getCompanionStatus: 'hostDesktop:getCompanionStatus',
+  installCompanion: 'hostDesktop:installCompanion',
   onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
@@ -436,6 +438,45 @@ export interface InstallPlanDto {
   warnings: readonly string[];
 }
 
+export interface CompanionSkillTargetStatusDto {
+  id: 'codex' | 'antigravity' | 'claude';
+  label: string;
+  rootDir: string;
+  targetDir: string;
+  rootExists: boolean;
+  shouldManage: boolean;
+  installed: boolean;
+  upToDate: boolean;
+  installedDigest: string | null;
+  installedVersion: string | null;
+}
+
+export interface CompanionStatusDto {
+  sourceAvailable: boolean;
+  sourceDir: string | null;
+  bundledVersion: string | null;
+  bundledCliSha256: string | null;
+  bundledSkillDigest: string | null;
+  cli: {
+    shimPath: string;
+    runtimePath: string;
+    installed: boolean;
+    upToDate: boolean;
+    pointsToDevWorktree: boolean;
+    onPath: boolean;
+    installedSha256: string | null;
+  };
+  skills: readonly CompanionSkillTargetStatusDto[];
+  needsSync: boolean;
+  summary: string;
+}
+
+export interface CompanionInstallResultDto {
+  status: CompanionStatusDto;
+  changedCli: boolean;
+  updatedSkills: readonly ('codex' | 'antigravity' | 'claude')[];
+}
+
 export interface HostDesktopApi {
   inspectInstallation: () => Promise<LocalInstallationDto>;
   planInstall: () => Promise<InstallPlanDto>;
@@ -537,6 +578,8 @@ export interface HostDesktopApi {
   openInstalledAgentApp: (
     agentId: InstallableAgentId,
   ) => Promise<{ opened: boolean; message?: string }>;
+  getCompanionStatus: () => Promise<CompanionStatusDto>;
+  installCompanion: () => Promise<CompanionInstallResultDto>;
   onAgentInstallStateChanged: (listener: (state: AgentInstallStateDto) => void) => () => void;
   onStateChanged: (listener: () => void) => () => void;
 }

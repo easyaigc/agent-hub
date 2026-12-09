@@ -445,6 +445,8 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.openInstalledAgentApp, (agentId: unknown) =>
     controller.openInstalledAgentApp(parseAgentId(agentId)),
   );
+  handle(IPC_CHANNELS.getCompanionStatus, () => controller.getCompanionStatus());
+  handle(IPC_CHANNELS.installCompanion, () => controller.installCompanion());
 }
 
 async function updateTrayMenu(controller: HostDesktopServiceController): Promise<void> {
@@ -980,6 +982,17 @@ if (!squirrelEvent.handled) {
 
       if (!acceptanceCaptureDir && !prereleaseE2eConfig) {
         controller.startBackgroundUpdateChecks();
+        void controller
+          .getCompanionStatus()
+          .then((status) => {
+            if (status.sourceAvailable && status.needsSync) {
+              return controller.installCompanion();
+            }
+            return undefined;
+          })
+          .catch(() => {
+            /* Non-blocking startup sync; user can also trigger manually in LocalServicePage. */
+          });
         tray = new Tray(createTrayIcon());
         tray.on('click', () => {
           mainWindow?.show();

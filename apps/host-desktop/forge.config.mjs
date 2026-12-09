@@ -7,7 +7,11 @@ const appleIdPassword = process.env.APPLE_APP_SPECIFIC_PASSWORD;
 const appleTeamId = process.env.APPLE_TEAM_ID;
 
 const nwHelperBinary = join(import.meta.dirname, 'dist/native/nw-bonjour-browser');
-const extraResource = existsSync(nwHelperBinary) ? [nwHelperBinary] : [];
+const companionBundleDir = join(import.meta.dirname, 'dist/companion');
+const extraResource = [
+  ...(existsSync(nwHelperBinary) ? [nwHelperBinary] : []),
+  ...(existsSync(companionBundleDir) ? [companionBundleDir] : []),
+];
 
 export default {
   packagerConfig: {

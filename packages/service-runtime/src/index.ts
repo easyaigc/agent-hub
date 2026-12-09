@@ -6,6 +6,7 @@ export * from './host-local-admin-client.js';
 export * from './peer-registry.js';
 export * from './peer-transport.js';
 export * from './agent-hub-cli.js';
+export * from './companion-installer.js';
 export * from './release-manifest.js';
 
 interface ServiceOptions {

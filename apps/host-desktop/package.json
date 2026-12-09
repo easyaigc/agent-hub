@@ -10,8 +10,9 @@
   "scripts": {
     "build:main": "tsc -p tsconfig.json",
     "build:preload": "node scripts/build-preload.mjs",
+    "build:companion": "node scripts/build-companion-cli.mjs",
     "build:renderer": "vite build",
-    "build": "pnpm run build:main && pnpm run build:preload && pnpm run build:renderer",
+    "build": "pnpm run build:main && pnpm run build:preload && pnpm run build:companion && pnpm run build:renderer",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "dev": "vite",
     "start": "pnpm build && electron .",

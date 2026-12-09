@@ -1,7 +1,7 @@
 import { createHash, randomUUID, X509Certificate } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { RuntimeTarget } from '@codex-manage/protocol';
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
 import {
@@ -65,6 +65,76 @@ function validateMessageText(text: string, kind: 'codex' | 'antigravity'): strin
   return text;
 }
 
+export interface PeerStructuredError extends Error {
+  code: string;
+  statusCode?: number;
+  hint?: string;
+}
+
+const KNOWN_AUTH_ERROR_HINTS: Record<string, string> = {
+  AUTH_GRANT_EXPIRED:
+    '临时授权已到期，请在对端桌面端重新生成授权码（永久或临时）并在本机重新配对。',
+  AUTH_GRANT_REVOKED: '该授权已被对端撤销，请联系对端重新签发授权码后再配对。',
+  AUTH_GRANT_CLAIM_LIMIT: '该授权码已达到认领上限，请在对端生成新的授权码。',
+  AGENT_SCOPE_FORBIDDEN:
+    '当前授权未包含该 Agent 范围（例如仅授权了 Codex 或 Antigravity），请检查或扩展对端授权范围。',
+  CREDENTIALS_REJECTED:
+    '凭证校验失败（HTTP 401），请检查本机配对是否已过期，或在 Agent Hub Host Manager 中重新配对。',
+  PEER_FORBIDDEN: '对端拒绝了本次请求（HTTP 403），请核对授权状态与 Agent 范围。',
+  PEER_NOT_AUTHORIZED: '该节点尚未完成配对授权，请先在 Agent Hub Host Manager 中完成配对。',
+};
+
+const NON_FAILOVER_ERROR_CODES = new Set([
+  'TLS_CERT_CHANGED',
+  'TLS_PIN_CERTIFICATE_MISMATCH',
+  'CREDENTIALS_REJECTED',
+  'PEER_FORBIDDEN',
+  'AUTH_GRANT_EXPIRED',
+  'AUTH_GRANT_REVOKED',
+  'AUTH_GRANT_CLAIM_LIMIT',
+  'AGENT_SCOPE_FORBIDDEN',
+]);
+
+export function createPeerHttpError(
+  statusCode: number,
+  bodyText: string,
+  fallbackCode: string,
+): PeerStructuredError {
+  let serverCode: string | undefined;
+  let serverMessage: string | undefined;
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      code?: unknown;
+      error?: unknown;
+      message?: unknown;
+    };
+    if (typeof parsed.code === 'string' && parsed.code.trim()) {
+      serverCode = parsed.code.trim();
+    }
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      serverMessage = parsed.error.trim();
+    } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      serverMessage = parsed.message.trim();
+    }
+  } catch {
+    /* Non-JSON body; use fallback code only. */
+  }
+  const code =
+    serverCode ??
+    (statusCode === 401
+      ? 'CREDENTIALS_REJECTED'
+      : statusCode === 403
+        ? 'PEER_FORBIDDEN'
+        : fallbackCode);
+  const hint = KNOWN_AUTH_ERROR_HINTS[code];
+  const err = Object.assign(new Error(serverMessage ? `${code}: ${serverMessage}` : code), {
+    code,
+    statusCode,
+    ...(hint ? { hint } : {}),
+  }) as PeerStructuredError;
+  return err;
+}
+
 export interface PinnedRequestResult {
   statusCode: number;
   bodyText: string;
@@ -84,7 +154,8 @@ export async function pinnedPeerHttpsRequest(options: {
   expectedFingerprint: string;
   certificatePath?: string;
   authorization?: string;
-  body?: string;
+  body?: string | Buffer;
+  contentType?: string;
   timeoutMs?: number;
 }): Promise<PinnedRequestResult> {
   const expectedFp = options.expectedFingerprint.trim().toLowerCase();
@@ -148,7 +219,16 @@ export async function pinnedPeerHttpsRequest(options: {
         headers: {
           Accept: 'application/json',
           Connection: 'close',
-          ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+          ...(options.body !== undefined
+            ? {
+                'Content-Type':
+                  options.contentType ??
+                  (Buffer.isBuffer(options.body) ? 'application/octet-stream' : 'application/json'),
+                'Content-Length': Buffer.isBuffer(options.body)
+                  ? options.body.length
+                  : Buffer.byteLength(options.body, 'utf8'),
+              }
+            : {}),
           ...(options.authorization ? { Authorization: options.authorization } : {}),
         },
         timeout: timeoutMs,
@@ -218,7 +298,7 @@ export async function pinnedPeerHttpsRequest(options: {
       }
       finish(err);
     });
-    if (options.body) req.write(options.body);
+    if (options.body !== undefined) req.write(options.body);
     req.end();
   });
 }
@@ -254,7 +334,8 @@ export async function executeAuthenticatedPeerRequest(
   options: {
     path: string;
     method: 'GET' | 'POST';
-    body?: string;
+    body?: string | Buffer;
+    contentType?: string;
     timeoutMs?: number;
     allowRouteFailover?: boolean;
   },
@@ -263,6 +344,7 @@ export async function executeAuthenticatedPeerRequest(
   if (!cred) {
     throw Object.assign(new Error(`PEER_NOT_AUTHORIZED: ${peer.name} (${peer.target.hostId})`), {
       code: 'PEER_NOT_AUTHORIZED',
+      hint: KNOWN_AUTH_ERROR_HINTS.PEER_NOT_AUTHORIZED,
     });
   }
   const expectedFingerprint = peer.trustedFingerprint ?? peer.fingerprint;
@@ -288,31 +370,22 @@ export async function executeAuthenticatedPeerRequest(
         expectedFingerprint,
         ...(peer.certificatePath ? { certificatePath: peer.certificatePath } : {}),
         authorization: `Bearer ${cred.token}`,
-        ...(options.body ? { body: options.body } : {}),
+        ...(options.body !== undefined ? { body: options.body } : {}),
+        ...(options.contentType ? { contentType: options.contentType } : {}),
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
       });
-      if (result.statusCode === 401) {
-        throw Object.assign(new Error('CREDENTIALS_REJECTED_401'), {
-          code: 'CREDENTIALS_REJECTED',
-          statusCode: 401,
-        });
-      }
-      if (result.statusCode === 403) {
-        throw Object.assign(new Error('PEER_FORBIDDEN_403'), {
-          code: 'PEER_FORBIDDEN',
-          statusCode: 403,
-        });
+      if (result.statusCode === 401 || result.statusCode === 403) {
+        throw createPeerHttpError(
+          result.statusCode,
+          result.bodyText,
+          result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+        );
       }
       return { result, authKind: cred.authKind };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      // Never fail over on TLS mismatch or credential rejection!
-      if (
-        code === 'TLS_CERT_CHANGED' ||
-        code === 'TLS_PIN_CERTIFICATE_MISMATCH' ||
-        code === 'CREDENTIALS_REJECTED' ||
-        code === 'PEER_FORBIDDEN'
-      ) {
+      // Never fail over on TLS mismatch or credential/grant/scope rejection!
+      if (code && NON_FAILOVER_ERROR_CODES.has(code)) {
         throw error;
       }
       // For POST mutations, only fail over if connection failed strictly BEFORE transmitting.
@@ -1042,12 +1115,12 @@ export async function sendPeerCodexMessage(
     ...(resolvedMode === 'steer' && options.expectedTurnId
       ? { expectedTurnId: options.expectedTurnId }
       : {}),
-    ...(resolvedMode !== 'steer'
-      ? {
-          effort: options.effort ?? 'xhigh',
-          permissionMode: options.permissionMode ?? 'full-access',
-        }
-      : {}),
+    ...(options.effort ? { effort: options.effort } : {}),
+    ...(options.permissionMode
+      ? { permissionMode: options.permissionMode }
+      : resolvedMode === 'next-turn'
+        ? { permissionMode: 'full-access' }
+        : {}),
   };
 
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
@@ -1057,9 +1130,7 @@ export async function sendPeerCodexMessage(
     timeoutMs: 12_000,
   });
   if (result.statusCode !== 200) {
-    throw Object.assign(new Error(`CODEX_SEND_HTTP_${result.statusCode}`), {
-      code: `HTTP_${result.statusCode}`,
-    });
+    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
   }
   return {
     operationId,
@@ -1069,4 +1140,567 @@ export async function sendPeerCodexMessage(
     reusedExisting: false,
     result: JSON.parse(result.bodyText) as Record<string, unknown>,
   };
+}
+
+export async function createPeerCodexThread(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    projectId?: string | null;
+    operationId?: string;
+    text: string;
+    effort?: string;
+    permissionMode?: 'read-only' | 'guardian-approvals' | 'full-access';
+  },
+): Promise<{
+  operationId: string;
+  hostId: string;
+  projectId: string | null;
+  endpointUsed: string;
+  reusedExisting: boolean;
+  result: Record<string, unknown>;
+}> {
+  const operationId = (options.operationId ?? randomUUID()).toLowerCase();
+  if (!UUID_PATTERN.test(operationId)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const normalizedText = validateMessageText(options.text, 'codex');
+  const textSha = sha256Hex(normalizedText);
+  const projectId = options.projectId?.trim() ? options.projectId.trim() : null;
+  const peer = registry.resolvePeer(selector);
+
+  ensurePrivateDirectory(registry.configDir);
+  ensurePrivateDirectory(registry.operationsDir);
+  const ledgerPath = join(registry.operationsDir, `codex-create-${operationId}.json`);
+  if (existsSync(ledgerPath)) {
+    assertSafePrivateRead(ledgerPath);
+    const saved = JSON.parse(readFileSync(ledgerPath, 'utf8')) as {
+      hostId: string;
+      projectId: string | null;
+      textSha256: string;
+    };
+    if (
+      saved.hostId !== peer.target.hostId ||
+      saved.projectId !== projectId ||
+      saved.textSha256 !== textSha
+    ) {
+      throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
+    }
+    const status = await fetchPeerCodexCreationStatus(registry, selector, { operationId });
+    return {
+      operationId,
+      hostId: peer.target.hostId,
+      projectId,
+      endpointUsed: status.endpointUsed,
+      reusedExisting: true,
+      result: status.result,
+    };
+  }
+
+  writeAtomicPrivateFile(
+    ledgerPath,
+    JSON.stringify(
+      {
+        version: 1,
+        kind: 'codex-create',
+        operationId,
+        hostId: peer.target.hostId,
+        projectId,
+        textSha256: textSha,
+        createdAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+
+  const prepareBody: Record<string, unknown> = {
+    hostId: peer.target.hostId,
+    clientOperationId: operationId,
+    projectId,
+    text: normalizedText,
+    attachments: [],
+    permissionMode: options.permissionMode ?? 'full-access',
+    ...(options.effort ? { effort: options.effort } : {}),
+  };
+
+  const prepared = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/desktop/creations',
+    method: 'POST',
+    body: JSON.stringify(prepareBody),
+    timeoutMs: 20_000,
+  });
+  if (prepared.result.statusCode !== 200) {
+    throw createPeerHttpError(
+      prepared.result.statusCode,
+      prepared.result.bodyText,
+      `HTTP_${prepared.result.statusCode}`,
+    );
+  }
+  const preparedData = JSON.parse(prepared.result.bodyText) as Record<string, unknown>;
+  if (preparedData.phase !== 'prepared') {
+    return {
+      operationId,
+      hostId: peer.target.hostId,
+      projectId,
+      endpointUsed: prepared.result.endpointUsed,
+      reusedExisting: false,
+      result: preparedData,
+    };
+  }
+
+  const submitted = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/desktop/creations/submit',
+    method: 'POST',
+    body: JSON.stringify({
+      hostId: peer.target.hostId,
+      clientOperationId: operationId,
+    }),
+    timeoutMs: 20_000,
+  });
+  if (submitted.result.statusCode !== 200) {
+    throw createPeerHttpError(
+      submitted.result.statusCode,
+      submitted.result.bodyText,
+      `HTTP_${submitted.result.statusCode}`,
+    );
+  }
+  return {
+    operationId,
+    hostId: peer.target.hostId,
+    projectId,
+    endpointUsed: submitted.result.endpointUsed,
+    reusedExisting: false,
+    result: JSON.parse(submitted.result.bodyText) as Record<string, unknown>,
+  };
+}
+
+export async function fetchPeerCodexCreationStatus(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { operationId: string },
+): Promise<{
+  operationId: string;
+  hostId: string;
+  endpointUsed: string;
+  result: Record<string, unknown>;
+}> {
+  const operationId = options.operationId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(operationId)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const peer = registry.resolvePeer(selector);
+  const qs = new URLSearchParams({
+    hostId: peer.target.hostId,
+    id: operationId,
+  });
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/desktop/creation-receipts?${qs.toString()}`,
+    method: 'GET',
+    timeoutMs: 10_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+  }
+  return {
+    operationId,
+    hostId: peer.target.hostId,
+    endpointUsed: result.endpointUsed,
+    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+  };
+}
+
+export async function fetchPeerCodexQueue(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { threadId: string },
+): Promise<{
+  hostId: string;
+  threadId: string;
+  endpointUsed: string;
+  ready: boolean;
+  state: string;
+  turnId: string | null;
+  queuedMessages: Array<{
+    clientMessageId: string;
+    state: string;
+    queueSource?: string;
+    queuePresent?: boolean;
+    canExecuteNow?: boolean;
+    queueSyncError?: string;
+    textSha256?: string;
+  }>;
+}> {
+  const peer = registry.resolvePeer(selector);
+  const qs = new URLSearchParams({
+    hostId: peer.target.hostId,
+    threadId: options.threadId,
+    window: 'latest-v1',
+  });
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/history?${qs.toString()}`,
+    method: 'GET',
+    timeoutMs: 12_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+  }
+  const data = JSON.parse(result.bodyText) as {
+    ready?: unknown;
+    runtime?: {
+      state?: unknown;
+      turnId?: unknown;
+      receipts?: Array<{
+        clientMessageId?: unknown;
+        state?: unknown;
+        queueSource?: unknown;
+        queuePresent?: unknown;
+        canExecuteNow?: unknown;
+        queueSyncError?: unknown;
+        text?: unknown;
+      }>;
+    };
+  };
+  const rawReceipts = Array.isArray(data.runtime?.receipts) ? data.runtime.receipts : [];
+  const queuedMessages = rawReceipts
+    .filter(
+      (item) =>
+        item.state === 'queued' || (item.queueSource === 'native' && item.queuePresent === true),
+    )
+    .map((item) => ({
+      clientMessageId: typeof item.clientMessageId === 'string' ? item.clientMessageId : '',
+      state: typeof item.state === 'string' ? item.state : 'unknown',
+      ...(typeof item.queueSource === 'string' ? { queueSource: item.queueSource } : {}),
+      ...(typeof item.queuePresent === 'boolean' ? { queuePresent: item.queuePresent } : {}),
+      ...(typeof item.canExecuteNow === 'boolean' ? { canExecuteNow: item.canExecuteNow } : {}),
+      ...(typeof item.queueSyncError === 'string' ? { queueSyncError: item.queueSyncError } : {}),
+      ...(typeof item.text === 'string' ? { textSha256: sha256Hex(item.text) } : {}),
+    }));
+  return {
+    hostId: peer.target.hostId,
+    threadId: options.threadId,
+    endpointUsed: result.endpointUsed,
+    ready: data.ready === true,
+    state: typeof data.runtime?.state === 'string' ? data.runtime.state : 'unknown',
+    turnId: typeof data.runtime?.turnId === 'string' ? data.runtime.turnId : null,
+    queuedMessages,
+  };
+}
+
+export async function executePeerCodexQueuedMessage(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    threadId: string;
+    queuedMessageId: string;
+    expectedTurnId?: string;
+  },
+): Promise<{
+  hostId: string;
+  threadId: string;
+  queuedMessageId: string;
+  endpointUsed: string;
+  result: Record<string, unknown>;
+}> {
+  const queuedMessageId = options.queuedMessageId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(queuedMessageId)) {
+    throw Object.assign(new Error('INVALID_QUEUED_MESSAGE_ID'), {
+      code: 'INVALID_QUEUED_MESSAGE_ID',
+    });
+  }
+  const peer = registry.resolvePeer(selector);
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/queue/execute',
+    method: 'POST',
+    body: JSON.stringify({
+      hostId: peer.target.hostId,
+      threadId: options.threadId,
+      clientMessageId: queuedMessageId,
+      ...(options.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
+    }),
+    timeoutMs: 12_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+  }
+  return {
+    hostId: peer.target.hostId,
+    threadId: options.threadId,
+    queuedMessageId,
+    endpointUsed: result.endpointUsed,
+    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+  };
+}
+
+export async function fetchPeerCodexReceipt(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { operationId: string },
+): Promise<{
+  operationId: string;
+  hostId: string;
+  endpointUsed: string;
+  result: Record<string, unknown>;
+}> {
+  const operationId = options.operationId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(operationId)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const peer = registry.resolvePeer(selector);
+  const qs = new URLSearchParams({
+    hostId: peer.target.hostId,
+    id: operationId,
+  });
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/receipts?${qs.toString()}`,
+    method: 'GET',
+    timeoutMs: 10_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+  }
+  return {
+    operationId,
+    hostId: peer.target.hostId,
+    endpointUsed: result.endpointUsed,
+    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+  };
+}
+
+interface SavedFileTransferIntent {
+  version: 1;
+  manifest: {
+    hostId: string;
+    id: string;
+    name: string;
+    mediaType: string;
+    sizeBytes: number;
+    sha256: string;
+  };
+  createdAt: string;
+}
+
+function validateTransferFileName(name: string): void {
+  if (
+    !name.trim() ||
+    Buffer.byteLength(name, 'utf8') > 180 ||
+    [...name].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) ||
+    /[/\\:<>"|?*]/.test(name) ||
+    /[. ]$/.test(name) ||
+    /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name)
+  ) {
+    throw Object.assign(new Error('INVALID_FILE_MANIFEST'), { code: 'INVALID_FILE_MANIFEST' });
+  }
+}
+
+export async function transferPeerFile(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    action: 'send' | 'status' | 'resume';
+    operationId?: string;
+    filePath?: string;
+    mediaType?: string;
+  },
+): Promise<{
+  operation: 'send' | 'status' | 'resume';
+  hostId: string;
+  operationId: string;
+  endpointUsed: string;
+  status: string;
+  receipt?: Record<string, unknown>;
+}> {
+  const action = options.action;
+  const operationId = (
+    options.operationId ?? (action === 'send' ? randomUUID() : '')
+  ).toLowerCase();
+  if (!UUID_PATTERN.test(operationId)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  if (action !== 'send' && (options.filePath || options.mediaType)) {
+    throw Object.assign(new Error('SOURCE_ONLY_ALLOWED_FOR_SEND'), {
+      code: 'SOURCE_ONLY_ALLOWED_FOR_SEND',
+    });
+  }
+  const peer = registry.resolvePeer(selector);
+  ensurePrivateDirectory(registry.configDir);
+  const transfersRoot = join(registry.configDir, 'file-transfers');
+  ensurePrivateDirectory(transfersRoot);
+  const transferDir = join(transfersRoot, operationId);
+  const intentPath = join(transferDir, 'intent.json');
+  const contentPath = join(transferDir, 'content.bin');
+  const receiptPath = join(transferDir, 'receipt.json');
+
+  let saved: SavedFileTransferIntent | null = null;
+  let createdHere = false;
+  if (existsSync(intentPath)) {
+    assertSafePrivateRead(intentPath);
+    saved = JSON.parse(readFileSync(intentPath, 'utf8')) as SavedFileTransferIntent;
+    if (
+      saved.version !== 1 ||
+      saved.manifest.id !== operationId ||
+      saved.manifest.hostId !== peer.target.hostId
+    ) {
+      throw Object.assign(new Error('LOCAL_INTENT_TARGET_MISMATCH'), {
+        code: 'LOCAL_INTENT_TARGET_MISMATCH',
+      });
+    }
+  }
+
+  if (!saved) {
+    if (action !== 'send') {
+      throw Object.assign(new Error('ORIGINAL_LOCAL_INTENT_REQUIRED'), {
+        code: 'ORIGINAL_LOCAL_INTENT_REQUIRED',
+      });
+    }
+    if (!options.filePath) {
+      throw Object.assign(new Error('SOURCE_FILE_REQUIRED'), { code: 'SOURCE_FILE_REQUIRED' });
+    }
+    const stat = lstatSync(options.filePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0) {
+      throw Object.assign(new Error('REGULAR_SOURCE_FILE_REQUIRED'), {
+        code: 'REGULAR_SOURCE_FILE_REQUIRED',
+      });
+    }
+    const bytes = readFileSync(options.filePath);
+    const name = basename(options.filePath);
+    const mediaType = options.mediaType ?? 'application/octet-stream';
+    validateTransferFileName(name);
+    if (Buffer.byteLength(mediaType, 'utf8') > 128 || !/^[\w.+-]+\/[\w.+-]+$/.test(mediaType)) {
+      throw Object.assign(new Error('INVALID_FILE_MANIFEST'), { code: 'INVALID_FILE_MANIFEST' });
+    }
+    ensurePrivateDirectory(transferDir);
+    saved = {
+      version: 1,
+      manifest: {
+        hostId: peer.target.hostId,
+        id: operationId,
+        name,
+        mediaType,
+        sizeBytes: bytes.length,
+        sha256: sha256Hex(bytes),
+      },
+      createdAt: new Date().toISOString(),
+    };
+    writeAtomicPrivateFile(contentPath, bytes);
+    writeAtomicPrivateFile(intentPath, JSON.stringify(saved, null, 2) + '\n');
+    createdHere = true;
+  } else if (action === 'send' && options.filePath) {
+    const bytes = readFileSync(options.filePath);
+    if (
+      sha256Hex(bytes) !== saved.manifest.sha256 ||
+      bytes.length !== saved.manifest.sizeBytes ||
+      basename(options.filePath) !== saved.manifest.name ||
+      (options.mediaType && options.mediaType !== saved.manifest.mediaType)
+    ) {
+      throw Object.assign(new Error('TRANSFER_INTENT_IMMUTABLE'), {
+        code: 'TRANSFER_INTENT_IMMUTABLE',
+      });
+    }
+  }
+
+  const queryQs = new URLSearchParams({ hostId: peer.target.hostId, id: operationId }).toString();
+  const queryRes = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/file-transfers?${queryQs}`,
+    method: 'GET',
+    timeoutMs: 12_000,
+  });
+
+  const finalize = (status: string, endpointUsed: string, receipt?: Record<string, unknown>) => {
+    const out = {
+      operation: action,
+      hostId: peer.target.hostId,
+      operationId,
+      endpointUsed,
+      status,
+      ...(receipt ? { receipt } : {}),
+    };
+    writeAtomicPrivateFile(
+      receiptPath,
+      JSON.stringify({ ...out, checkedAt: new Date().toISOString() }, null, 2) + '\n',
+    );
+    if (receipt?.phase === 'completed' && existsSync(contentPath)) {
+      rmSync(contentPath, { force: true });
+    }
+    return out;
+  };
+
+  let existingReceipt: Record<string, unknown> | undefined;
+  if (queryRes.result.statusCode === 200) {
+    existingReceipt = JSON.parse(queryRes.result.bodyText) as Record<string, unknown>;
+    if (existingReceipt.phase === 'completed' || action !== 'resume') {
+      return finalize(
+        typeof existingReceipt.phase === 'string' ? existingReceipt.phase : 'prepared',
+        queryRes.result.endpointUsed,
+        existingReceipt,
+      );
+    }
+  } else if (queryRes.result.statusCode !== 404) {
+    throw createPeerHttpError(
+      queryRes.result.statusCode,
+      queryRes.result.bodyText,
+      `HTTP_${queryRes.result.statusCode}`,
+    );
+  }
+
+  if (action === 'status') {
+    return finalize('not-found', queryRes.result.endpointUsed);
+  }
+  if (action === 'send' && !createdHere) {
+    return finalize(
+      queryRes.result.statusCode === 404 ? 'not-found' : 'prepared',
+      queryRes.result.endpointUsed,
+      existingReceipt,
+    );
+  }
+
+  assertSafePrivateRead(contentPath);
+  const contentBytes = readFileSync(contentPath);
+  if (
+    contentBytes.length !== saved.manifest.sizeBytes ||
+    sha256Hex(contentBytes) !== saved.manifest.sha256
+  ) {
+    throw Object.assign(new Error('SAVED_CONTENT_CHANGED'), { code: 'SAVED_CONTENT_CHANGED' });
+  }
+
+  if (!existingReceipt) {
+    const prepRes = await executeAuthenticatedPeerRequest(registry, peer, {
+      path: '/v1/file-transfers',
+      method: 'POST',
+      body: JSON.stringify(saved.manifest),
+      timeoutMs: 20_000,
+    });
+    if (prepRes.result.statusCode !== 200) {
+      throw createPeerHttpError(
+        prepRes.result.statusCode,
+        prepRes.result.bodyText,
+        `HTTP_${prepRes.result.statusCode}`,
+      );
+    }
+    existingReceipt = JSON.parse(prepRes.result.bodyText) as Record<string, unknown>;
+    if (existingReceipt.phase === 'completed') {
+      return finalize('completed', prepRes.result.endpointUsed, existingReceipt);
+    }
+  }
+
+  const uploadRes = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/file-transfers/content?${queryQs}`,
+    method: 'POST',
+    body: contentBytes,
+    contentType: 'application/octet-stream',
+    timeoutMs: 55_000,
+  });
+  if (uploadRes.result.statusCode !== 200) {
+    throw createPeerHttpError(
+      uploadRes.result.statusCode,
+      uploadRes.result.bodyText,
+      `HTTP_${uploadRes.result.statusCode}`,
+    );
+  }
+  const completedReceipt = JSON.parse(uploadRes.result.bodyText) as Record<string, unknown>;
+  return finalize(
+    typeof completedReceipt.phase === 'string' ? completedReceipt.phase : 'completed',
+    uploadRes.result.endpointUsed,
+    completedReceipt,
+  );
 }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type {
+  CompanionStatusDto,
   DiagnosticEntryDto,
   InstallableAgentId,
   LocalInstallationDto,
@@ -93,10 +94,34 @@ export function LocalServicePage({
   } | null>(null);
   const [copiedFp, setCopiedFp] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [companion, setCompanion] = useState<CompanionStatusDto | null>(null);
+  const [syncingCompanion, setSyncingCompanion] = useState(false);
+  const [companionNotice, setCompanionNotice] = useState<string | null>(null);
 
   useEffect(() => {
     void window.hostDesktop.getAntigravityGuide().then(setAgyGuide);
+    void window.hostDesktop.getCompanionStatus().then(setCompanion);
   }, [installation?.checkedAt]);
+
+  const handleInstallCompanion = async () => {
+    setSyncingCompanion(true);
+    setCompanionNotice(null);
+    try {
+      const res = await window.hostDesktop.installCompanion();
+      setCompanion(res.status);
+      const parts: string[] = [];
+      if (res.changedCli) parts.push('agent-hub CLI 已更新');
+      if (res.updatedSkills.length > 0)
+        parts.push(`SKILL 已同步（${res.updatedSkills.join(' / ')}）`);
+      setCompanionNotice(parts.length > 0 ? parts.join('，') : 'CLI 与配套 SKILL 均已是最新版本');
+    } catch (err) {
+      setCompanionNotice(
+        err instanceof Error ? `同步失败：${err.message}` : '同步失败，请稍后重试',
+      );
+    } finally {
+      setSyncingCompanion(false);
+    }
+  };
 
   if (!installation) {
     return <div className="empty-state">正在读取本机服务状态...</div>;
@@ -360,6 +385,104 @@ export function LocalServicePage({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Companion CLI & SKILL Auto-Installer */}
+      <div className="card" data-section="companion-cli-skill">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">Agent 协作 CLI 与 SKILL</h2>
+            <div className="card-subtitle">
+              自动为本机 Codex、Antigravity 等 Agent 安装零依赖{' '}
+              <code className="mono">agent-hub</code> 命令与配套技能，免 Keychain 弹窗直接跨机协作。
+            </div>
+          </div>
+          <button
+            type="button"
+            data-action="install-companion"
+            className={`btn btn-sm ${companion?.needsSync ? 'btn-primary' : ''}`}
+            disabled={syncingCompanion || !companion?.sourceAvailable}
+            onClick={() => void handleInstallCompanion()}
+          >
+            {syncingCompanion
+              ? '同步中...'
+              : companion?.needsSync
+                ? '一键安装 / 更新'
+                : '重新校验并同步'}
+          </button>
+        </div>
+
+        {companion ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="setting-row" style={{ paddingTop: 4 }}>
+              <div>
+                <div className="setting-label">
+                  统一 CLI（<span className="mono">agent-hub</span>
+                  {companion.bundledVersion ? ` v${companion.bundledVersion}` : ''}）
+                </div>
+                <div className="setting-desc mono">{companion.cli.shimPath}</div>
+              </div>
+              <span
+                className={`pill ${
+                  companion.cli.upToDate
+                    ? 'pill-ok'
+                    : companion.cli.pointsToDevWorktree
+                      ? 'pill-warn'
+                      : 'pill-neutral'
+                }`}
+              >
+                {companion.cli.upToDate
+                  ? '已就绪'
+                  : companion.cli.pointsToDevWorktree
+                    ? '待替换为独立包'
+                    : companion.cli.installed
+                      ? '可更新'
+                      : '未安装'}
+              </span>
+            </div>
+
+            {companion.cli.installed && !companion.cli.onPath && (
+              <div className="banner banner-warn">
+                <div>
+                  当前 Shell 的 <code className="mono">PATH</code> 未包含 CLI 所在目录，请将{' '}
+                  <code className="mono">{companion.cli.shimPath}</code> 所在目录加入{' '}
+                  <code className="mono">PATH</code>。
+                </div>
+              </div>
+            )}
+
+            <div className="setting-row">
+              <div>
+                <div className="setting-label">配套 SKILL（agent-hub）</div>
+                <div className="setting-desc">{companion.summary}</div>
+              </div>
+              <div
+                style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}
+              >
+                {companion.skills
+                  .filter((skill) => skill.shouldManage)
+                  .map((skill) => (
+                    <span
+                      key={skill.id}
+                      className={`pill ${skill.upToDate ? 'pill-ok' : 'pill-warn'}`}
+                      title={skill.targetDir}
+                    >
+                      {skill.label}：
+                      {skill.upToDate ? '已同步' : skill.installed ? '待更新' : '未安装'}
+                    </span>
+                  ))}
+              </div>
+            </div>
+
+            {companionNotice && (
+              <div className="setting-desc" style={{ color: 'var(--color-accent, #0a84ff)' }}>
+                {companionNotice}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="empty-state">正在检查 CLI 与 SKILL 状态...</div>
+        )}
       </div>
 
       {/* Redacted Diagnostics */}

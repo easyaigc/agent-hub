@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +20,7 @@ import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
 import { PeerConnectionManager } from '../apps/host-desktop/dist/main/peer-client.js';
 import { runAgentHubCli, UnifiedPeerRegistry } from '../packages/service-runtime/dist/index.js';
 import { main as runContactHost } from '../skills/codex-host-connect/scripts/contact-host.mjs';
+import { main as runTransferHost } from '../skills/codex-host-connect/scripts/transfer-host.mjs';
 
 function makeTempPrivateDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -447,6 +457,486 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
   } finally {
     await new Promise((r) => server.close(r));
     for (const d of [hostDir, certDir1, certDir2, storeDir, unifiedDir]) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
+});
+
+test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart queue send without forced effort/permission, file transfer + transfer-host v2, and structured grant expiry/scope hints', async () => {
+  const certDir = makeTempPrivateDir('unified-p0-cert-');
+  const unifiedDir = makeTempPrivateDir('unified-p0-cfg-');
+  const srcDir = makeTempPrivateDir('unified-p0-src-');
+  const cert = makeSelfSignedCert(certDir, 'Unified-P0-Host');
+  const certPath = join(certDir, 'cert.pem');
+  chmodSync(certPath, 0o600);
+  chmodSync(unifiedDir, 0o700);
+  const hostId = 'host-p0-acceptance';
+  const deviceToken = randomBytes(32).toString('base64url');
+  const target = {
+    agentId: 'codex',
+    hostId,
+    workspaceId: hostId,
+    runtimeId: 'desktop-runtime',
+  };
+
+  let authErrorMode = null; // null | 'expired' | 'scope'
+  let lastReplyBody = null;
+  let createCalls = 0;
+  let submitCalls = 0;
+  let queueExecBody = null;
+  const creations = new Map();
+  const transfers = new Map();
+  const transferBytes = new Map();
+
+  const server = createHttpsServer({ cert: cert.cert, key: cert.key }, (req, res) => {
+    const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+    const auth = req.headers.authorization ?? '';
+    if (auth !== `Bearer ${deviceToken}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+    if (authErrorMode === 'expired') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 'AUTH_GRANT_EXPIRED', error: 'Temporary grant expired' }));
+      return;
+    }
+    if (authErrorMode === 'scope' && url.pathname.startsWith('/v1/antigravity')) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({ code: 'AGENT_SCOPE_FORBIDDEN', error: 'Antigravity not permitted' }),
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/healthz') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ service: 'host-agent', protocolVersion: '0.1', status: 'ok' }));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/workspace') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          hostId,
+          connectionMode: 'desktop-runtime',
+          readTarget: target,
+          capabilities: [
+            'projects:read',
+            'threads:read',
+            'reply',
+            'queue',
+            'queue:execute',
+            'desktop:creations',
+            'files:upload',
+          ],
+          projects: [{ id: 'proj-main', name: 'codex-manage' }],
+          threads: [
+            {
+              id: 'thread-busy',
+              title: 'Busy Thread',
+              projectId: 'proj-main',
+              state: 'running',
+              archived: false,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/history') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          hostId,
+          threadId: url.searchParams.get('threadId'),
+          ready: true,
+          runtime: {
+            state: 'running',
+            turnId: 'turn-active-1',
+            receipts: [
+              {
+                hostId,
+                threadId: 'thread-busy',
+                clientMessageId: '11111111-1111-4111-8111-111111111111',
+                state: 'queued',
+                queueSource: 'native',
+                queuePresent: true,
+                canExecuteNow: true,
+                text: 'queued follow-up',
+              },
+            ],
+          },
+          messages: [{ role: 'assistant', text: 'working...' }],
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/replies') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        lastReplyBody = body;
+        // Real Host rejects queue replies carrying effort/permissionMode
+        if (
+          body.mode === 'queue' &&
+          (body.effort !== undefined || body.permissionMode !== undefined)
+        ) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: '原生队列沿用当前桌面设置，请保持当前设置后排队' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            hostId,
+            threadId: body.threadId,
+            clientMessageId: body.clientMessageId,
+            state: body.mode === 'queue' ? 'queued' : 'submitted',
+          }),
+        );
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/queue/execute') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        queueExecBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/receipts') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          hostId,
+          clientMessageId: url.searchParams.get('id'),
+          state: 'queued',
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/desktop/creations') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        createCalls += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const rec = {
+          hostId,
+          clientOperationId: body.clientOperationId,
+          projectId: body.projectId,
+          phase: 'prepared',
+          threadId: 'thread-created-99',
+        };
+        creations.set(body.clientOperationId, rec);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(rec));
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/desktop/creations/submit') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        submitCalls += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const rec = {
+          ...creations.get(body.clientOperationId),
+          phase: 'submitted',
+        };
+        creations.set(body.clientOperationId, rec);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(rec));
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/desktop/creation-receipts') {
+      const rec = creations.get(url.searchParams.get('id'));
+      res.writeHead(rec ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(rec ?? { error: 'not_found' }));
+      return;
+    }
+
+    if (url.pathname === '/v1/file-transfers') {
+      if (req.method === 'GET') {
+        const rec = transfers.get(url.searchParams.get('id'));
+        res.writeHead(rec ? 200 : 404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(rec ?? { error: 'not_found' }));
+        return;
+      }
+      if (req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const manifest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const rec = {
+            ...manifest,
+            phase: 'prepared',
+            destinationPath: `/tmp/remote-uploads/${manifest.id}-${manifest.name}`,
+            createdAt: new Date().toISOString(),
+          };
+          transfers.set(manifest.id, rec);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(rec));
+        });
+        return;
+      }
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/file-transfers/content') {
+      const id = url.searchParams.get('id');
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        transferBytes.set(id, raw);
+        const rec = {
+          ...transfers.get(id),
+          phase: 'completed',
+        };
+        transfers.set(id, rec);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(rec));
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const endpoint = `https://127.0.0.1:${server.address().port}`;
+
+  try {
+    const registry = new UnifiedPeerRegistry(unifiedDir);
+    registry.upsertPeer(
+      {
+        id: `peer-${hostId}`,
+        name: 'P0 Acceptance Host',
+        alias: 'p0host',
+        agentId: 'codex',
+        target,
+        fingerprint: cert.fingerprint,
+        trustedFingerprint: cert.fingerprint,
+        certificatePath: certPath,
+        routes: [{ kind: 'lan', endpoint, active: true, verifiedAt: new Date().toISOString() }],
+        authorizationStatus: 'authorized',
+        authKind: 'device-token-v1',
+        capabilities: ['reply', 'queue', 'queue:execute', 'desktop:creations', 'files:upload'],
+        source: 'desktop-manager',
+        lastVerifiedAt: new Date().toISOString(),
+      },
+      { deviceToken },
+    );
+
+    const runCli = async (args) => {
+      const lines = [];
+      const code = await runAgentHubCli(args, {
+        configDir: unifiedDir,
+        stdout: (line) => lines.push(line),
+      });
+      return { code, raw: lines.join('\n'), json: JSON.parse(lines.join('\n')) };
+    };
+
+    // 1. version command
+    const ver = await runCli(['version']);
+    assert.equal(ver.code, 0);
+    assert.equal(ver.json.peerCount, 1);
+
+    // 2. codex send in auto mode on running thread resolves to queue & omits effort/permissionMode!
+    const sendOpId = randomUUID();
+    const queueSend = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--operation-id',
+      sendOpId,
+      '--text',
+      'queue-without-overriding-settings',
+    ]);
+    assert.equal(queueSend.code, 0);
+    assert.equal(lastReplyBody.mode, 'queue');
+    assert.equal(lastReplyBody.effort, undefined);
+    assert.equal(lastReplyBody.permissionMode, undefined);
+
+    // 3. codex queue + queue-execute + receipt
+    const queueRes = await runCli([
+      'codex',
+      'queue',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+    ]);
+    assert.equal(queueRes.code, 0);
+    assert.equal(queueRes.json.queuedMessages.length, 1);
+
+    const execRes = await runCli([
+      'codex',
+      'queue-execute',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--queued-message-id',
+      '11111111-1111-4111-8111-111111111111',
+      '--expected-turn-id',
+      'turn-active-1',
+    ]);
+    assert.equal(execRes.code, 0);
+    assert.equal(queueExecBody.clientMessageId, '11111111-1111-4111-8111-111111111111');
+    assert.equal(queueExecBody.expectedTurnId, 'turn-active-1');
+
+    const receiptRes = await runCli([
+      'codex',
+      'receipt',
+      '--peer',
+      'p0host',
+      '--operation-id',
+      sendOpId,
+    ]);
+    assert.equal(receiptRes.code, 0);
+    assert.equal(receiptRes.json.result.clientMessageId, sendOpId);
+
+    // 4. codex create + replay guard + create-status
+    const createOpId = randomUUID();
+    const created1 = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'p0host',
+      '--project-id',
+      'proj-main',
+      '--operation-id',
+      createOpId,
+      '--text',
+      'hello new thread',
+    ]);
+    assert.equal(created1.code, 0);
+    assert.equal(created1.json.reusedExisting, false);
+    assert.equal(created1.json.result.phase, 'submitted');
+    assert.equal(createCalls, 1);
+    assert.equal(submitCalls, 1);
+
+    const created2 = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'p0host',
+      '--project-id',
+      'proj-main',
+      '--operation-id',
+      createOpId,
+      '--text',
+      'hello new thread',
+    ]);
+    assert.equal(created2.code, 0);
+    assert.equal(created2.json.reusedExisting, true);
+    assert.equal(createCalls, 1);
+    assert.equal(submitCalls, 1);
+
+    const createStatus = await runCli([
+      'codex',
+      'create-status',
+      '--peer',
+      'p0host',
+      '--operation-id',
+      createOpId,
+    ]);
+    assert.equal(createStatus.code, 0);
+    assert.equal(createStatus.json.result.threadId, 'thread-created-99');
+
+    // 5. agent-hub transfer send + status + legacy transfer-host.mjs v2 compatibility
+    const sampleFile = join(srcDir, 'sample-artifact.txt');
+    const sampleData = Buffer.from('agent-hub-transfer-payload-v2\n', 'utf8');
+    writeFileSync(sampleFile, sampleData);
+    const transferOpId = randomUUID();
+    const xferSend = await runCli([
+      'transfer',
+      'send',
+      '--peer',
+      'p0host',
+      '--operation-id',
+      transferOpId,
+      '--file',
+      sampleFile,
+      '--media-type',
+      'text/plain',
+    ]);
+    assert.equal(xferSend.code, 0);
+    assert.equal(xferSend.json.status, 'completed');
+    assert.equal(transferBytes.get(transferOpId).toString('utf8'), sampleData.toString('utf8'));
+
+    const xferStatus = await runCli([
+      'transfer',
+      'status',
+      '--peer',
+      'p0host',
+      '--operation-id',
+      transferOpId,
+    ]);
+    assert.equal(xferStatus.code, 0);
+    assert.equal(xferStatus.json.status, 'completed');
+
+    // Legacy transfer-host.mjs reading unified peers-v2.json + credentials-v2.json without hosts.json!
+    const legacyTransferId = randomUUID();
+    const legacyLines = [];
+    const legacyCode = await runTransferHost(
+      [
+        'send',
+        '--host-id',
+        hostId,
+        '--operation-id',
+        legacyTransferId,
+        '--file',
+        sampleFile,
+        '--media-type',
+        'text/plain',
+      ],
+      {
+        directory: realpathSync(unifiedDir),
+        output: (line) => legacyLines.push(line),
+      },
+    );
+    assert.equal(legacyCode, 0);
+    const legacyJson = JSON.parse(legacyLines[0]);
+    assert.equal(legacyJson.status, 'completed');
+    assert.equal(legacyJson.receipt.sha256, createHash('sha256').update(sampleData).digest('hex'));
+
+    // 6. Structured hints for 403 AGENT_SCOPE_FORBIDDEN and 401 AUTH_GRANT_EXPIRED (never leaking token)
+    authErrorMode = 'scope';
+    const scopeErr = await runCli(['antigravity', 'list', '--peer', 'p0host']);
+    assert.equal(scopeErr.code, 1);
+    assert.equal(scopeErr.json.error, 'AGENT_SCOPE_FORBIDDEN');
+    assert.match(scopeErr.json.hint, /Agent 范围/);
+    assert.equal(scopeErr.raw.includes(deviceToken), false);
+
+    authErrorMode = 'expired';
+    const expiredErr = await runCli(['probe', '--peer', 'p0host']);
+    assert.equal(expiredErr.code, 1);
+    assert.equal(expiredErr.json.error, 'AUTH_GRANT_EXPIRED');
+    assert.match(expiredErr.json.hint, /临时授权已到期/);
+    assert.equal(expiredErr.raw.includes(deviceToken), false);
+  } finally {
+    await new Promise((r) => server.close(r));
+    for (const d of [certDir, unifiedDir, srcDir]) {
       rmSync(d, { recursive: true, force: true });
     }
   }

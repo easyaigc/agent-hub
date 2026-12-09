@@ -79,6 +79,8 @@ const api: HostDesktopApi = {
     ipcRenderer.invoke(IPC_CHANNELS.openAgentOfficialPage, agentId),
   openInstalledAgentApp: (agentId) =>
     ipcRenderer.invoke(IPC_CHANNELS.openInstalledAgentApp, agentId),
+  getCompanionStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getCompanionStatus),
+  installCompanion: () => ipcRenderer.invoke(IPC_CHANNELS.installCompanion),
   onAgentInstallStateChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
       listener(state);

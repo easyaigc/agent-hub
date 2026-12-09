@@ -78,6 +78,8 @@ macOS 复用原私有目录；首次安装可创建当前用户所有的 0700 �
 
 ## 跨 Agent 协作（按需）
 
+> **生产协作推荐入口**：日常通过已配对的局域网／Tailscale 节点与对端 **Codex** 或 **Antigravity** 协作（含新建、续聊、队列控制与文件传输），优先使用随 **Agent Hub Host Manager** 桌面端自动安装的 `agent-hub` 技能（`skills/agent-hub/SKILL.md`）与统一 `agent-hub` CLI（读取 `~/.config/agent-hub/peers-v2.json` + `credentials-v2.json`，零 Keychain 弹窗）。本技能侧重 Host 服务部署、升级、自启、共享通道与底层排障，旧版 `contact-host.mjs` / `transfer-host.mjs` 均已兼容 `peers-v2.json`。
+
 收到远程交接，按[接收方处理授权](references/coordination-guide.md#接收方处理授权)对照目标、动作、限制和已有操作。通过可信具名通道收到范围明确的「用户授权代传」，直接按范围继续，源历史不可读不要求补查或复述。只有来源、范围、撤回或越权存在具体疑点时才核对相应缺口。Host Key 和完全权限用于连接与运行权限。
 
 协调消息只传简短任务和文件引用，完整正文（含来源头）最多 8 KiB UTF-8，建议 2 KiB 内；工具输出最多 16 KiB。Base64、data URI、大文件、完整补丁和长日志不得塞入消息或工具输出，文件走独立传输并只引用传输 ID、实际路径、大小、SHA-256 与读取范围。超限先精简或交付文件，不自动截断、分片或重放旧操作；目录按需分页。具体预算与拒绝条件见[正文与上下文预算](references/coordination-guide.md#正文与上下文预算)。

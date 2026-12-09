@@ -19,6 +19,12 @@ const mode = process.argv.includes('--make') ? 'make' : 'package';
 const signingIdentity = process.env.MACOS_CODESIGN_IDENTITY;
 
 try {
+  // 0. Build standalone zero-dependency agent-hub CLI + companion SKILL bundle
+  execFileSync(process.execPath, [join(appRoot, 'scripts/build-companion-cli.mjs')], {
+    cwd: appRoot,
+    stdio: 'inherit',
+  });
+
   // 1. Compile macOS native NWBrowser helper if on darwin
   if (process.platform === 'darwin') {
     const nativeOutDir = join(appRoot, 'dist/native');

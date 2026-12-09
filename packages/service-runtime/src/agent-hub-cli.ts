@@ -2,15 +2,23 @@ import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { UnifiedPeerRegistry } from './peer-registry.js';
 import {
+  createPeerCodexThread,
+  executePeerCodexQueuedMessage,
   fetchPeerAntigravityStatus,
+  fetchPeerCodexCreationStatus,
   fetchPeerCodexHistory,
+  fetchPeerCodexQueue,
+  fetchPeerCodexReceipt,
   fetchPeerCodexWorkspace,
   listPeerAntigravityConversations,
   probeUnifiedPeer,
   sendPeerAntigravityMessage,
   sendPeerCodexMessage,
+  transferPeerFile,
+  type PeerStructuredError,
 } from './peer-transport.js';
 
+export const AGENT_HUB_CLI_VERSION = '0.2.0';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
@@ -74,9 +82,10 @@ function printBoundedJson(
 }
 
 const USAGE = [
-  'Agent Hub Unified CLI (reads ~/.config/agent-hub/peers-v2.json + credentials-v2.json, zero Keychain prompts)',
+  `Agent Hub Unified CLI v${AGENT_HUB_CLI_VERSION} (reads ~/.config/agent-hub/peers-v2.json + credentials-v2.json, zero Keychain prompts)`,
   '',
   'Commands:',
+  '  agent-hub version',
   '  agent-hub peers',
   '  agent-hub probe --peer <name|alias|hostId>',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
@@ -85,7 +94,15 @@ const USAGE = [
   '  agent-hub antigravity send --peer <name|alias|hostId> [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
+  '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]',
+  '  agent-hub codex create-status --peer <name|alias|hostId> --operation-id <uuid>',
   '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]',
+  '  agent-hub codex queue --peer <name|alias|hostId> --thread-id <id>',
+  '  agent-hub codex queue-execute --peer <name|alias|hostId> --thread-id <id> --queued-message-id <uuid> [--expected-turn-id <id>]',
+  '  agent-hub codex receipt --peer <name|alias|hostId> --operation-id <uuid>',
+  '  agent-hub transfer send --peer <name|alias|hostId> --file <path> [--operation-id <uuid>] [--media-type <mime>]',
+  '  agent-hub transfer status --peer <name|alias|hostId> --operation-id <uuid>',
+  '  agent-hub transfer resume --peer <name|alias|hostId> --operation-id <uuid>',
 ].join('\n');
 
 export async function runAgentHubCli(
@@ -110,6 +127,9 @@ export async function runAgentHubCli(
         'thread-id': { type: 'string' },
         'conversation-id': { type: 'string' },
         'operation-id': { type: 'string' },
+        'queued-message-id': { type: 'string' },
+        file: { type: 'string' },
+        'media-type': { type: 'string' },
         title: { type: 'string' },
         model: { type: 'string' },
         'project-id': { type: 'string' },
@@ -142,6 +162,22 @@ export async function runAgentHubCli(
     const cmd = positionals[0];
     const sub = positionals[1];
     const peerSelector = values.peer ?? values['host-id'];
+
+    if (cmd === 'version') {
+      const peers = activeRegistry.listPeers();
+      printBoundedJson(
+        {
+          cliVersion: AGENT_HUB_CLI_VERSION,
+          nodeVersion: process.version,
+          platform: process.platform,
+          configDir: activeRegistry.configDir,
+          peerCount: peers.length,
+        },
+        activeSecrets,
+        stdout,
+      );
+      return 0;
+    }
 
     if (cmd === 'peers') {
       const peers = activeRegistry.listPeers().map((p) => ({
@@ -297,14 +333,41 @@ export async function runAgentHubCli(
         printBoundedJson({ operation: 'codex:history', ...res }, activeSecrets, stdout);
         return 0;
       }
+      if (sub === 'create') {
+        const text = readMessageInput(values.text, values['text-file']);
+        const res = await createPeerCodexThread(activeRegistry, peerSelector, {
+          ...(values['project-id'] ? { projectId: values['project-id'] } : {}),
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+          text,
+          ...(values.effort ? { effort: values.effort } : {}),
+          ...(values['permission-mode']
+            ? {
+                permissionMode: values['permission-mode'] as
+                  'read-only' | 'guardian-approvals' | 'full-access',
+              }
+            : {}),
+        });
+        printBoundedJson({ operation: 'codex:create', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'create-status') {
+        if (!values['operation-id']) {
+          throw Object.assign(new Error('--operation-id is required'), {
+            code: 'OPERATION_ID_REQUIRED',
+          });
+        }
+        const res = await fetchPeerCodexCreationStatus(activeRegistry, peerSelector, {
+          operationId: values['operation-id'],
+        });
+        printBoundedJson({ operation: 'codex:create-status', ...res }, activeSecrets, stdout);
+        return 0;
+      }
       if (sub === 'send') {
         if (!values['thread-id']) {
           throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
         }
         const text = readMessageInput(values.text, values['text-file']);
         const mode = (values.mode ?? 'auto') as 'auto' | 'next-turn' | 'queue' | 'steer';
-        const permissionMode = (values['permission-mode'] ?? 'full-access') as
-          'read-only' | 'guardian-approvals' | 'full-access';
         const res = await sendPeerCodexMessage(activeRegistry, peerSelector, {
           threadId: values['thread-id'],
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
@@ -312,24 +375,93 @@ export async function runAgentHubCli(
           mode,
           ...(values['expected-turn-id'] ? { expectedTurnId: values['expected-turn-id'] } : {}),
           ...(values.effort ? { effort: values.effort } : {}),
-          permissionMode,
+          ...(values['permission-mode']
+            ? {
+                permissionMode: values['permission-mode'] as
+                  'read-only' | 'guardian-approvals' | 'full-access',
+              }
+            : {}),
         });
         printBoundedJson({ operation: 'codex:send', ...res }, activeSecrets, stdout);
         return 0;
       }
-      throw Object.assign(new Error('Expected codex subcommand: workspace | history | send'), {
+      if (sub === 'queue') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const res = await fetchPeerCodexQueue(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+        });
+        printBoundedJson({ operation: 'codex:queue', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'queue-execute') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        if (!values['queued-message-id']) {
+          throw Object.assign(new Error('--queued-message-id is required'), {
+            code: 'QUEUED_MESSAGE_ID_REQUIRED',
+          });
+        }
+        const res = await executePeerCodexQueuedMessage(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          queuedMessageId: values['queued-message-id'],
+          ...(values['expected-turn-id'] ? { expectedTurnId: values['expected-turn-id'] } : {}),
+        });
+        printBoundedJson({ operation: 'codex:queue-execute', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'receipt') {
+        if (!values['operation-id']) {
+          throw Object.assign(new Error('--operation-id is required'), {
+            code: 'OPERATION_ID_REQUIRED',
+          });
+        }
+        const res = await fetchPeerCodexReceipt(activeRegistry, peerSelector, {
+          operationId: values['operation-id'],
+        });
+        printBoundedJson({ operation: 'codex:receipt', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      throw Object.assign(
+        new Error(
+          'Expected codex subcommand: workspace | history | create | create-status | send | queue | queue-execute | receipt',
+        ),
+        {
+          code: 'UNKNOWN_SUBCOMMAND',
+        },
+      );
+    }
+
+    if (cmd === 'transfer') {
+      if (!peerSelector)
+        throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
+      if (sub === 'send' || sub === 'status' || sub === 'resume') {
+        const res = await transferPeerFile(activeRegistry, peerSelector, {
+          action: sub,
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+          ...(values.file ? { filePath: values.file } : {}),
+          ...(values['media-type'] ? { mediaType: values['media-type'] } : {}),
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return res.status === 'completed' || sub === 'status' ? 0 : 2;
+      }
+      throw Object.assign(new Error('Expected transfer subcommand: send | status | resume'), {
         code: 'UNKNOWN_SUBCOMMAND',
       });
     }
 
     throw Object.assign(new Error(`Unknown command: ${cmd}`), { code: 'UNKNOWN_COMMAND' });
   } catch (error) {
-    const err = error as NodeJS.ErrnoException;
+    const err = error as Partial<PeerStructuredError> & NodeJS.ErrnoException;
     printBoundedJson(
       {
         status: 'failed',
         error: err.code ?? 'CLI_ERROR',
+        ...(typeof err.statusCode === 'number' ? { statusCode: err.statusCode } : {}),
         message: err.message,
+        ...(typeof err.hint === 'string' ? { hint: err.hint } : {}),
       },
       secrets,
       stdout,

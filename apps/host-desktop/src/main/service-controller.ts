@@ -16,6 +16,8 @@ import {
   DEFAULT_MACOS_HOST_LABEL,
   fetchPeerAntigravityStatus,
   HostLocalAdminClient,
+  inspectCompanionStatus,
+  installCompanionAssets,
   inspectHostInstallation,
   LegacyHostAdminUnavailableError,
   listPeerAntigravityConversations,
@@ -34,6 +36,8 @@ import {
 import type {
   AccessGrantsSnapshotDto,
   AgentInstallStateDto,
+  CompanionInstallResultDto,
+  CompanionStatusDto,
   CreateAccessGrantInputDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
@@ -80,6 +84,8 @@ export interface ServiceControllerOptions {
   deferUpdateReconciliation?: boolean;
   appVersion?: string;
   appBundlePath?: string;
+  companionSourceDir?: string;
+  companionHomeDir?: string;
   updateFeedUrl?: string;
   updateAllowedHostnames?: readonly string[];
   updateTestCaCertPem?: string | Buffer;
@@ -1665,6 +1671,36 @@ export class HostDesktopServiceController {
     if (agentId === 'easywork') return await this.openEasyWorkEntry();
     if (agentId === 'antigravity') return await this.openAntigravityApp();
     return { opened: false, message: '未在本机找到 Codex / ChatGPT 客户端' };
+  }
+
+  private resolveCompanionInstallOptions() {
+    const devCompanionDir = resolve(import.meta.dirname, '../companion');
+    const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+    const candidateSourceDirs = [
+      ...(resourcesPath ? [join(resourcesPath, 'companion')] : []),
+      devCompanionDir,
+    ];
+    return {
+      ...(this.options.companionSourceDir ? { sourceDir: this.options.companionSourceDir } : {}),
+      candidateSourceDirs,
+      ...(this.options.companionHomeDir ? { homeDir: this.options.companionHomeDir } : {}),
+    };
+  }
+
+  async getCompanionStatus(): Promise<CompanionStatusDto> {
+    return inspectCompanionStatus(this.resolveCompanionInstallOptions());
+  }
+
+  async installCompanion(): Promise<CompanionInstallResultDto> {
+    const result = installCompanionAssets(this.resolveCompanionInstallOptions());
+    this.store.addDiagnostic({
+      level: 'info',
+      scope: 'companion',
+      stage: 'install',
+      message: `已同步 Agent 协作 CLI 与 SKILL（v${result.status.bundledVersion ?? 'unknown'}，CLI=${result.changedCli ? '已更新' : '已最新'}，SKILL=${result.updatedSkills.length > 0 ? result.updatedSkills.join(',') : '已最新'}）`,
+    });
+    this.options.onStateChanged?.();
+    return result;
   }
 
   async getAntigravityGuide(): Promise<{

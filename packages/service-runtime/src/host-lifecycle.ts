@@ -976,6 +976,8 @@ export function buildMacOsHostPlist(options: {
   httpPort?: number;
   hostRoot?: string;
   codexExecutable?: string;
+  codexSharedServerUrl?: string;
+  nativeSuggestionsConfig?: string;
   antigravityBindingFile?: string;
   homeDir?: string;
 }): string {
@@ -992,6 +994,13 @@ export function buildMacOsHostPlist(options: {
   };
   if (options.codexExecutable) {
     env.CODEX_EXECUTABLE = options.codexExecutable;
+  }
+  if (options.codexSharedServerUrl) {
+    env.CODEX_SHARED_SERVER_URL = options.codexSharedServerUrl;
+  }
+  if (options.nativeSuggestionsConfig) {
+    env.CODEX_DESKTOP_NATIVE_SUGGESTIONS_CONFIG = options.nativeSuggestionsConfig;
+    env.CODEX_DESKTOP_SUGGESTION_OBSERVER = '1';
   }
   if (options.antigravityBindingFile) {
     env.HOST_ANTIGRAVITY_BINDING_FILE = options.antigravityBindingFile;
@@ -1140,10 +1149,38 @@ export function installMacOsHostRuntime(options: InstallMacOsHostOptions): {
     }
 
     const nodePath = resolveNodeBinaryForHost(options.nodePath);
+    let sharedServerUrl: string | undefined;
+    let sharedCodexExecutable: string | undefined;
+    let nativeSuggestionsConfig: string | undefined;
+    const sharedEnvPath = join(home, '.config', 'agent-hub', 'shared-desktop', 'environment.json');
+    if (existsSync(sharedEnvPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(sharedEnvPath, 'utf8')) as {
+          url?: unknown;
+          executable?: unknown;
+          nativeSuggestionsConfig?: unknown;
+        };
+        if (typeof parsed.url === 'string' && /^ws:\/\/127\.0\.0\.1:\d+$/.test(parsed.url.trim())) {
+          sharedServerUrl = parsed.url.trim();
+        }
+        if (typeof parsed.executable === 'string' && existsSync(parsed.executable)) {
+          sharedCodexExecutable = parsed.executable;
+        }
+        if (
+          typeof parsed.nativeSuggestionsConfig === 'string' &&
+          existsSync(parsed.nativeSuggestionsConfig)
+        ) {
+          nativeSuggestionsConfig = parsed.nativeSuggestionsConfig;
+        }
+      } catch {
+        /* Ignore unreadable shared-desktop environment metadata. */
+      }
+    }
     const codexCandidates = [
+      sharedCodexExecutable,
       '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
       '/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
-    ];
+    ].filter((p): p is string => typeof p === 'string' && p.length > 0);
     const codexExecutable = codexCandidates.find((p) => existsSync(p));
     const agyBindingCandidate = join(home, '.config', 'agent-hub', 'antigravity-machine-v2.json');
     const antigravityBindingFile = existsSync(agyBindingCandidate)
@@ -1160,6 +1197,8 @@ export function installMacOsHostRuntime(options: InstallMacOsHostOptions): {
       ...(options.httpPort ? { httpPort: options.httpPort } : {}),
       hostRoot: home,
       ...(codexExecutable ? { codexExecutable } : {}),
+      ...(sharedServerUrl ? { codexSharedServerUrl: sharedServerUrl } : {}),
+      ...(nativeSuggestionsConfig ? { nativeSuggestionsConfig } : {}),
       ...(antigravityBindingFile ? { antigravityBindingFile } : {}),
       homeDir: home,
     });

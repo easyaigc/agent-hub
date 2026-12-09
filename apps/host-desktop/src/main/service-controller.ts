@@ -607,7 +607,12 @@ export class HostDesktopServiceController {
         updatedBy: 'desktop-manager',
       });
       const installation = await this.waitForHostInstallationState(
-        (snap) => snap.running && snap.localAdminAvailable && Boolean(snap.hostId),
+        (snap) =>
+          snap.running &&
+          snap.localAdminAvailable &&
+          Boolean(snap.hostId) &&
+          Boolean(snap.discoveryFingerprint) &&
+          snap.httpsEndpoints.length > 0,
         12_000,
       );
       this.store.addDiagnostic({

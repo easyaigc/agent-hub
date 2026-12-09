@@ -1174,9 +1174,13 @@ test('Blank-state macOS Host fresh install -> keep-state uninstall -> reinstall 
     assert.equal(existsSync(join(stateDir, 'runtime-bundle', 'dist', 'runtime-entry.js')), true);
     assert.equal(existsSync(join(stateDir, 'host-agent.plist')), true);
     assert.equal(existsSync(join(loginAgentsDir, 'com.codexmanage.host.desktop.plist')), true);
-
-    // Simulate runtime writing runtime.json (hostId)
-    writeFileSync(join(stateDir, 'runtime.json'), JSON.stringify({ hostId: 'fresh-host-uuid-1' }));
+    assert.equal(existsSync(join(stateDir, 'runtime.json')), true);
+    assert.equal(existsSync(join(stateDir, 'prepared-bridge.json')), true);
+    const createdRuntime = JSON.parse(readFileSync(join(stateDir, 'runtime.json'), 'utf8'));
+    const createdBridge = JSON.parse(readFileSync(join(stateDir, 'prepared-bridge.json'), 'utf8'));
+    assert.equal(createdBridge.hostId, createdRuntime.hostId);
+    const createdPlist = readFileSync(join(stateDir, 'host-agent.plist'), 'utf8');
+    assert.equal(createdPlist.includes('CODEX_DESKTOP_PREPARED_BRIDGE_CONFIG'), true);
 
     const afterInstall = inspectHostInstallation({
       stateDir,
@@ -1186,7 +1190,7 @@ test('Blank-state macOS Host fresh install -> keep-state uninstall -> reinstall 
     });
     assert.equal(afterInstall.installed, true);
     assert.equal(afterInstall.running, true);
-    assert.equal(afterInstall.hostId, 'fresh-host-uuid-1');
+    assert.equal(afterInstall.hostId, createdRuntime.hostId);
 
     // 2. Uninstall service ONLY (preserve identity)
     const keepUninstall = uninstallMacOsHostLifecycle({
@@ -1209,7 +1213,7 @@ test('Blank-state macOS Host fresh install -> keep-state uninstall -> reinstall 
     });
     assert.equal(afterKeepUninstall.installed, false);
     assert.equal(afterKeepUninstall.state, 'uninstalled');
-    assert.equal(afterKeepUninstall.hostId, 'fresh-host-uuid-1');
+    assert.equal(afterKeepUninstall.hostId, createdRuntime.hostId);
 
     // 3. Reinstall preserves hostId!
     const reinstalled = installMacOsHostRuntime({
@@ -1229,7 +1233,7 @@ test('Blank-state macOS Host fresh install -> keep-state uninstall -> reinstall 
         platform: 'darwin',
         launchctl: fakeLaunchctl,
       }).hostId,
-      'fresh-host-uuid-1',
+      createdRuntime.hostId,
     );
 
     // 4. Purge-state uninstall returns to 100% blank state

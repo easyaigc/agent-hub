@@ -977,6 +977,7 @@ export function buildMacOsHostPlist(options: {
   hostRoot?: string;
   codexExecutable?: string;
   codexSharedServerUrl?: string;
+  preparedBridgeConfig?: string;
   nativeSuggestionsConfig?: string;
   antigravityBindingFile?: string;
   homeDir?: string;
@@ -997,6 +998,9 @@ export function buildMacOsHostPlist(options: {
   }
   if (options.codexSharedServerUrl) {
     env.CODEX_SHARED_SERVER_URL = options.codexSharedServerUrl;
+  }
+  if (options.preparedBridgeConfig) {
+    env.CODEX_DESKTOP_PREPARED_BRIDGE_CONFIG = options.preparedBridgeConfig;
   }
   if (options.nativeSuggestionsConfig) {
     env.CODEX_DESKTOP_NATIVE_SUGGESTIONS_CONFIG = options.nativeSuggestionsConfig;
@@ -1187,6 +1191,57 @@ export function installMacOsHostRuntime(options: InstallMacOsHostOptions): {
       ? agyBindingCandidate
       : undefined;
 
+    // Ensure runtime.json + prepared-bridge.json share the exact hostId so fresh installs
+    // immediately enable desktop:creations, desktop:creations:projectless, and desktop:open.
+    const runtimeJsonPath = join(stateDir, 'runtime.json');
+    let hostId: string | null = null;
+    if (existsSync(runtimeJsonPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(runtimeJsonPath, 'utf8')) as { hostId?: unknown };
+        if (typeof parsed.hostId === 'string' && parsed.hostId.trim().length > 0) {
+          hostId = parsed.hostId.trim();
+        }
+      } catch {
+        /* Fall back to generating fresh hostId if unreadable. */
+      }
+    }
+    if (!hostId) {
+      hostId = randomUUID();
+      writeAtomicPrivateFile(
+        runtimeJsonPath,
+        JSON.stringify(
+          {
+            hostId,
+            projects: [],
+            threads: [],
+            attachments: [],
+            receipts: [],
+            creations: {},
+          },
+          null,
+          2,
+        ) + '\n',
+      );
+    }
+
+    const preparedBridgeConfigPath = join(stateDir, 'prepared-bridge.json');
+    let needWriteBridge = true;
+    if (existsSync(preparedBridgeConfigPath)) {
+      try {
+        const existingBridge = JSON.parse(readFileSync(preparedBridgeConfigPath, 'utf8')) as {
+          hostId?: unknown;
+        };
+        if (existingBridge.hostId === hostId) {
+          needWriteBridge = false;
+        }
+      } catch {
+        needWriteBridge = true;
+      }
+    }
+    if (needWriteBridge) {
+      writeAtomicPrivateFile(preparedBridgeConfigPath, JSON.stringify({ hostId }, null, 2) + '\n');
+    }
+
     plistContent = buildMacOsHostPlist({
       serviceLabel,
       nodePath,
@@ -1198,6 +1253,7 @@ export function installMacOsHostRuntime(options: InstallMacOsHostOptions): {
       hostRoot: home,
       ...(codexExecutable ? { codexExecutable } : {}),
       ...(sharedServerUrl ? { codexSharedServerUrl: sharedServerUrl } : {}),
+      preparedBridgeConfig: preparedBridgeConfigPath,
       ...(nativeSuggestionsConfig ? { nativeSuggestionsConfig } : {}),
       ...(antigravityBindingFile ? { antigravityBindingFile } : {}),
       homeDir: home,

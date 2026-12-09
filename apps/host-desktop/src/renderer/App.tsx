@@ -57,6 +57,7 @@ const INITIAL_GRANTS: AccessGrantsSnapshotDto = {
 export function App() {
   const [tab, setTab] = useState<NavTab>('overview');
   const [installation, setInstallation] = useState<LocalInstallationDto | null>(null);
+  const [initialLoading, setInitialLoading] = useState(true);
   const [discovery, setDiscovery] = useState<DiscoverySessionDto>(INITIAL_DISCOVERY);
   const [peers, setPeers] = useState<readonly PeerComputerDto[]>([]);
   const [inbound, setInbound] = useState<InboundBindingsSnapshotDto>(INITIAL_INBOUND);
@@ -97,24 +98,34 @@ export function App() {
   );
 
   const refreshAll = useCallback(async () => {
-    const [inst, peersSnap, inboundSnap, grantsSnap, diagSnap, updSnap, agentInstalls] =
-      await Promise.all([
-        window.hostDesktop.inspectInstallation(),
-        window.hostDesktop.getPeersSnapshot(),
-        window.hostDesktop.listInboundBindings(),
-        window.hostDesktop.listAccessGrants(),
-        window.hostDesktop.getDiagnostics(),
-        window.hostDesktop.getUpdateState(),
-        window.hostDesktop.getAgentInstallStates(),
+    const safe = <T,>(fn: () => Promise<T>): Promise<T> => {
+      try {
+        return fn();
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    const [instRes, peersRes, inboundRes, grantsRes, diagRes, updRes, agentInstallsRes] =
+      await Promise.allSettled([
+        safe(() => window.hostDesktop.inspectInstallation()),
+        safe(() => window.hostDesktop.getPeersSnapshot()),
+        safe(() => window.hostDesktop.listInboundBindings()),
+        safe(() => window.hostDesktop.listAccessGrants()),
+        safe(() => window.hostDesktop.getDiagnostics()),
+        safe(() => window.hostDesktop.getUpdateState()),
+        safe(() => window.hostDesktop.getAgentInstallStates()),
       ]);
-    setInstallation(inst);
-    setDiscovery(peersSnap.discovery);
-    setPeers(peersSnap.peers);
-    setInbound(inboundSnap);
-    setGrants(grantsSnap);
-    setDiagnostics(diagSnap);
-    setUpdateState(updSnap);
-    setAgentInstallStates(agentInstalls);
+    if (instRes.status === 'fulfilled') setInstallation(instRes.value);
+    if (peersRes.status === 'fulfilled') {
+      setDiscovery(peersRes.value.discovery);
+      setPeers(peersRes.value.peers);
+    }
+    if (inboundRes.status === 'fulfilled') setInbound(inboundRes.value);
+    if (grantsRes.status === 'fulfilled') setGrants(grantsRes.value);
+    if (diagRes.status === 'fulfilled') setDiagnostics(diagRes.value);
+    if (updRes.status === 'fulfilled') setUpdateState(updRes.value);
+    if (agentInstallsRes.status === 'fulfilled') setAgentInstallStates(agentInstallsRes.value);
+    setInitialLoading(false);
   }, []);
 
   useEffect(() => {
@@ -769,6 +780,7 @@ export function App() {
           {tab === 'overview' && (
             <OverviewPage
               installation={installation}
+              initialLoading={initialLoading}
               discovery={discovery}
               peers={peers}
               agentInstallStates={agentInstallStates}

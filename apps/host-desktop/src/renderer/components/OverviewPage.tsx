@@ -33,6 +33,7 @@ export {
 
 interface Props {
   installation: LocalInstallationDto | null;
+  initialLoading?: boolean;
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
   agentInstallStates: Record<InstallableAgentId, AgentInstallStateDto> | null;
@@ -113,6 +114,7 @@ function formatAntigravityMeta(peer: PeerComputerDto): string | null {
 
 export function OverviewPage({
   installation,
+  initialLoading = false,
   discovery,
   peers,
   agentInstallStates,
@@ -134,11 +136,14 @@ export function OverviewPage({
     ? serviceStatePill(installation.state)
     : { label: '读取中', cls: 'pill-neutral' };
   const localPeer = peers.find((p) => p.isLocalMachine) ?? null;
-  const localStatusTone: DeviceStatusTone = installation?.running
-    ? 'connected'
-    : installation?.state === 'needs_attention' || installation?.state === 'starting'
-      ? 'pending'
-      : 'offline';
+  const localReady = installation !== null;
+  const localStatusTone: DeviceStatusTone = !localReady
+    ? 'pending'
+    : installation.running
+      ? 'connected'
+      : installation.state === 'needs_attention' || installation.state === 'starting'
+        ? 'pending'
+        : 'offline';
   const codexInstalled = Boolean(installation?.readiness.codexDesktop.ready);
   const agyInstalled = Boolean(
     installation?.readiness.antigravity.installed ||
@@ -197,22 +202,24 @@ export function OverviewPage({
                 </span>
               </div>
               <div className="card-subtitle" style={{ marginTop: 4 }}>
-                {installation?.installed
-                  ? `端口 ${installation.httpPort}${installation.discoveryPort ? ` · LAN HTTPS ${installation.discoveryPort}` : ''} · ${
-                      installation.autostartMode === 'system-managed-autostart'
-                        ? '登录自启已启用'
-                        : installation.autostartMode === 'session-only'
-                          ? '仅当前会话运行'
-                          : installation.autostartMode === 'stopped-autostart-suspended'
-                            ? '已停止（自启暂挂）'
-                            : '登录自启已关闭'
-                    }`
-                  : '尚未接管或安装本机 Host，点击右侧引导完成初始化。'}
+                {!localReady
+                  ? '正在读取本机 Host 与客户端状态...'
+                  : installation.installed
+                    ? `端口 ${installation.httpPort}${installation.discoveryPort ? ` · LAN HTTPS ${installation.discoveryPort}` : ''} · ${
+                        installation.autostartMode === 'system-managed-autostart'
+                          ? '登录自启已启用'
+                          : installation.autostartMode === 'session-only'
+                            ? '仅当前会话运行'
+                            : installation.autostartMode === 'stopped-autostart-suspended'
+                              ? '已停止（自启暂挂）'
+                              : '登录自启已关闭'
+                      }`
+                    : '尚未接管或安装本机 Host，点击右侧引导完成初始化。'}
               </div>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-            {!installation?.installed ? (
+            {!localReady ? null : !installation.installed ? (
               <button type="button" className="btn btn-primary" onClick={onOpenInstall}>
                 安装 / 接管本机 Host
               </button>
@@ -248,29 +255,33 @@ export function OverviewPage({
         {/* Local Agents Visual Strip */}
         <div className="local-agent-strip">
           <div
-            className={`local-agent-tile ${codexInstalled ? 'is-clickable' : ''}`}
-            title={codexInstalled ? '点击打开 Codex 或切换到前台' : undefined}
+            className={`local-agent-tile ${localReady && codexInstalled ? 'is-clickable' : ''}`}
+            title={localReady && codexInstalled ? '点击打开 Codex 或切换到前台' : undefined}
             onClick={() => {
-              if (codexInstalled) onOpenInstalledAgentApp('codex');
+              if (localReady && codexInstalled) onOpenInstalledAgentApp('codex');
             }}
-            role={codexInstalled ? 'button' : undefined}
-            tabIndex={codexInstalled ? 0 : undefined}
+            role={localReady && codexInstalled ? 'button' : undefined}
+            tabIndex={localReady && codexInstalled ? 0 : undefined}
           >
             <CodexIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>Codex</span>
-                <span className={`dot ${codexInstalled ? 'dot-success' : 'dot-neutral'}`} />
+                <span
+                  className={`dot ${!localReady ? 'dot-warn' : codexInstalled ? 'dot-success' : 'dot-neutral'}`}
+                />
               </div>
               <div className="local-agent-tile-sub">
-                {codexDl?.phase === 'downloading'
-                  ? `下载中 ${codexDl.percent}%`
-                  : codexInstalled
-                    ? '已就绪'
-                    : '未安装'}
+                {!localReady
+                  ? '检测中...'
+                  : codexDl?.phase === 'downloading'
+                    ? `下载中 ${codexDl.percent}%`
+                    : codexInstalled
+                      ? '已就绪'
+                      : '未安装'}
               </div>
             </div>
-            {codexInstalled ? (
+            {!localReady ? null : codexInstalled ? (
               <button
                 type="button"
                 className="btn btn-sm local-agent-install-btn"
@@ -296,33 +307,43 @@ export function OverviewPage({
           </div>
 
           <div
-            className={`local-agent-tile ${agyInstalled ? 'is-clickable' : ''}`}
-            title={agyInstalled ? '点击打开 Antigravity 或切换到前台' : undefined}
+            className={`local-agent-tile ${localReady && agyInstalled ? 'is-clickable' : ''}`}
+            title={localReady && agyInstalled ? '点击打开 Antigravity 或切换到前台' : undefined}
             onClick={() => {
-              if (agyInstalled) onOpenInstalledAgentApp('antigravity');
+              if (localReady && agyInstalled) onOpenInstalledAgentApp('antigravity');
             }}
-            role={agyInstalled ? 'button' : undefined}
-            tabIndex={agyInstalled ? 0 : undefined}
+            role={localReady && agyInstalled ? 'button' : undefined}
+            tabIndex={localReady && agyInstalled ? 0 : undefined}
           >
             <AntigravityIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>Antigravity</span>
                 <span
-                  className={`dot ${installation?.readiness.antigravity.sidecarReady ? 'dot-success' : agyInstalled ? 'dot-warn' : 'dot-neutral'}`}
+                  className={`dot ${
+                    !localReady
+                      ? 'dot-warn'
+                      : installation.readiness.antigravity.sidecarReady
+                        ? 'dot-success'
+                        : agyInstalled
+                          ? 'dot-warn'
+                          : 'dot-neutral'
+                  }`}
                 />
               </div>
               <div className="local-agent-tile-sub">
-                {agyDl?.phase === 'downloading'
-                  ? `下载中 ${agyDl.percent}%`
-                  : installation?.readiness.antigravity.sidecarReady
-                    ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
-                    : agyInstalled
-                      ? '已安装'
-                      : '未安装'}
+                {!localReady
+                  ? '检测中...'
+                  : agyDl?.phase === 'downloading'
+                    ? `下载中 ${agyDl.percent}%`
+                    : installation.readiness.antigravity.sidecarReady
+                      ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
+                      : agyInstalled
+                        ? '已安装'
+                        : '未安装'}
               </div>
             </div>
-            {agyInstalled ? (
+            {!localReady ? null : agyInstalled ? (
               <button
                 type="button"
                 className="btn btn-sm local-agent-install-btn"
@@ -348,29 +369,33 @@ export function OverviewPage({
           </div>
 
           <div
-            className={`local-agent-tile ${ewInstalled ? 'is-clickable' : ''}`}
-            title={ewInstalled ? '点击打开 EasyWork 或切换到前台' : undefined}
+            className={`local-agent-tile ${localReady && ewInstalled ? 'is-clickable' : ''}`}
+            title={localReady && ewInstalled ? '点击打开 EasyWork 或切换到前台' : undefined}
             onClick={() => {
-              if (ewInstalled) onOpenInstalledAgentApp('easywork');
+              if (localReady && ewInstalled) onOpenInstalledAgentApp('easywork');
             }}
-            role={ewInstalled ? 'button' : undefined}
-            tabIndex={ewInstalled ? 0 : undefined}
+            role={localReady && ewInstalled ? 'button' : undefined}
+            tabIndex={localReady && ewInstalled ? 0 : undefined}
           >
             <EasyWorkIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>EasyWork</span>
-                <span className={`dot ${ewInstalled ? 'dot-success' : 'dot-neutral'}`} />
+                <span
+                  className={`dot ${!localReady ? 'dot-warn' : ewInstalled ? 'dot-success' : 'dot-neutral'}`}
+                />
               </div>
               <div className="local-agent-tile-sub">
-                {ewDl?.phase === 'downloading'
-                  ? `下载中 ${ewDl.percent}%`
-                  : ewInstalled
-                    ? '已安装'
-                    : '未安装'}
+                {!localReady
+                  ? '检测中...'
+                  : ewDl?.phase === 'downloading'
+                    ? `下载中 ${ewDl.percent}%`
+                    : ewInstalled
+                      ? '已安装'
+                      : '未安装'}
               </div>
             </div>
-            {ewInstalled ? (
+            {!localReady ? null : ewInstalled ? (
               <button
                 type="button"
                 className="btn btn-sm local-agent-install-btn"
@@ -403,9 +428,11 @@ export function OverviewPage({
           <div>
             <h2 className="card-title">局域网电脑</h2>
             <div className="card-subtitle">
-              {discovery.scanning
-                ? '正在扫描并核验局域网 Host...'
-                : discovery.message || `共 ${peers.length} 台电脑`}
+              {initialLoading && peers.length === 0
+                ? '正在读取局域网与已保存电脑...'
+                : discovery.scanning
+                  ? '正在扫描并核验局域网 Host...'
+                  : discovery.message || `共 ${peers.length} 台电脑`}
             </div>
           </div>
           {discovery.permissionStatus === 'policy_denied' && (
@@ -425,7 +452,9 @@ export function OverviewPage({
 
         {peers.length === 0 ? (
           <div className="empty-state">
-            暂无电脑。点击「扫描局域网」或前往「局域网发现」手动录入 HTTPS 地址。
+            {initialLoading
+              ? '正在读取电脑列表，请稍候...'
+              : '暂无电脑。点击「扫描局域网」或前往「局域网发现」手动录入 HTTPS 地址。'}
           </div>
         ) : (
           <table className="data-table grouped-peer-table">

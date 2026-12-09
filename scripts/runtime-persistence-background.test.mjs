@@ -221,6 +221,60 @@ test('cached metadata still detects current ledger tampering and foreign writer 
   });
 });
 
+test('desktop restart and metadata saves leave cold history on disk; edits survive clean eviction', async () => {
+  await fixture(async ({ store: previousWriter, file, directory, historyFile }) => {
+    previousWriter.close();
+    const store = new RuntimePersistence(file, directory, { lazyHistory: true });
+    let replacement;
+    try {
+      const state = store.load();
+      store.acquireReplyWriter(target);
+      const first = state.threads[0];
+      assert.equal(store.residentMessages(first), undefined);
+      for (let n = 0; n < 20; n++) {
+        const id = 'cold-' + n;
+        const name = createHash('sha256')
+          .update(state.hostId + '\0' + id)
+          .digest('hex');
+        await writeFile(
+          join(directory, 'runtime-history-v1', name + '.json'),
+          JSON.stringify({
+            version: 1,
+            hostId: state.hostId,
+            threadId: id,
+            messages: ['page ' + n],
+          }),
+          { mode: 0o600 },
+        );
+        state.threads.push({ id, messages: [] });
+      }
+      store.save(state);
+      store.close();
+      replacement = new RuntimePersistence(file, directory, { lazyHistory: true });
+      const reopened = replacement.load();
+      replacement.acquireReplyWriter(target);
+      const selected = reopened.threads[0];
+      replacement.save(reopened);
+      assert(
+        reopened.threads.every((thread) => replacement.residentMessages(thread) === undefined),
+      );
+      assert.equal(selected.messages[0].text, 'original');
+      selected.messages[0].text = 'edited';
+      replacement.dirty(selected);
+      for (const thread of reopened.threads.slice(1)) assert.equal(thread.messages.length, 1);
+      await until(() => replacement.status.historyPending === 0);
+      assert.equal(JSON.parse(await readFile(historyFile())).messages[0].text, 'edited');
+      selected.messages = [];
+      replacement.save(reopened);
+      await until(() => replacement.status.historyPending === 0);
+      assert.deepEqual(JSON.parse(await readFile(historyFile())).messages, []);
+    } finally {
+      store.close();
+      replacement?.close();
+    }
+  });
+});
+
 test('history no-op verifies real private bytes; same-array edits, removal and post-publish tampering are repaired', async () => {
   let corrupt = false;
   await fixture(
@@ -329,6 +383,7 @@ test('catalog and owner title presentation converge without republishing metadat
       reader.mapWorkspace({ data: [] }, { data: [source] }).threads[0].title;
     const session = Object.create(RuntimeSession.prototype);
     session.desktopSuggestionSources = new Map();
+    session.desktopTerminalHistory = new Set();
     session.completedDesktopSuggestionSource = () => undefined;
     session.desktopReadReply = () => undefined;
     const thread = state.threads[0];

@@ -31,6 +31,16 @@ interface CachedThread {
   id: string;
   messages: unknown[];
 }
+interface HistoryBody {
+  current?: WeakRef<unknown[]>;
+  dirty?: unknown[];
+  fallback?: unknown[];
+  restore?: (messages: unknown[]) => void;
+  bytes: number;
+}
+const historyResidentBytes = 64 * 1024 * 1024;
+const historyResidentThreads = 16;
+
 interface RuntimeState {
   hostId: string;
   threads: CachedThread[];
@@ -52,6 +62,7 @@ interface PersistenceOptions {
   report?: typeof runtimeFailure;
   fsync?: typeof fsyncSync;
   platform?: NodeJS.Platform;
+  lazyHistory?: boolean;
 }
 
 /** An operator-supplied, private handoff. It is never accepted through HTTP. */
@@ -121,6 +132,9 @@ export class RuntimePersistence<State extends RuntimeState> {
   private readonly historyDirectory: string;
   private readonly pending = new Map<string, CachedThread>();
   private readonly references = new Map<string, unknown[]>();
+  private readonly historyBodies = new WeakMap<CachedThread, HistoryBody>();
+  private readonly residentHistory = new Map<HistoryBody, unknown[]>();
+  private residentHistoryBytes = 0;
   private timer: NodeJS.Timeout | undefined;
   private historyDueAt = 0;
   private continuation: NodeJS.Immediate | undefined;
@@ -652,16 +666,15 @@ export class RuntimePersistence<State extends RuntimeState> {
     try {
       const state = this.backgroundState!();
       this.hostId = state.hostId;
-      const threads = state.threads.map(({ id, messages }) => ({ id, messages }));
+      const threads = this.options.lazyHistory
+        ? state.threads.slice()
+        : state.threads.map(({ id, messages }) => ({ id, messages }));
       if (
         !(await this.atomicWriteBackground(this.file, this.persistedState(state), true, current)) ||
         !current()
       )
         return;
-      for (const thread of threads) {
-        if (this.references.get(thread.id) !== thread.messages) this.dirty(thread);
-        this.references.set(thread.id, thread.messages);
-      }
+      this.trackHistoryReferences(threads);
       this.backgroundState = undefined;
       this.backgroundAttempt = 0;
       this.backgroundRetryAfter = 0;
@@ -678,7 +691,7 @@ export class RuntimePersistence<State extends RuntimeState> {
     await Promise.allSettled([this.backgroundTask, this.historyTask]);
   }
 
-  load(): State | undefined {
+  load(restore?: (messages: unknown[]) => void): State | undefined {
     if (!existsSync(this.file)) return undefined;
     const bytes = readFileSync(this.file);
     this.loadedHead = digest(bytes);
@@ -690,18 +703,16 @@ export class RuntimePersistence<State extends RuntimeState> {
       throw new Error('Unsupported runtime history cache version');
     for (const thread of state.threads) {
       if (state.historyCacheVersion === 1) {
-        try {
-          const cache = JSON.parse(readFileSync(this.historyFile(thread.id), 'utf8'));
-          if (
-            cache.version === 1 &&
-            cache.hostId === state.hostId &&
-            cache.threadId === thread.id &&
-            Array.isArray(cache.messages)
-          )
-            thread.messages = cache.messages;
-        } catch {
-          // Cache loss cannot discard command receipts or grant desktop control.
+        if (this.options.lazyHistory) {
+          this.installHistoryBody(thread, {
+            bytes: 0,
+            ...(thread.messages?.length ? { fallback: thread.messages } : {}),
+            ...(restore ? { restore } : {}),
+          });
+          continue;
         }
+        const messages = this.readHistoryBody(thread.id);
+        if (messages) thread.messages = messages;
       } else {
         // Complete migration before replacing the legacy file. On failure the
         // original full state is still recoverable and the next start retries.
@@ -710,6 +721,108 @@ export class RuntimePersistence<State extends RuntimeState> {
       this.references.set(thread.id, thread.messages);
     }
     return state;
+  }
+
+  private readHistoryBody(threadId: string): unknown[] | undefined {
+    try {
+      const cache = JSON.parse(readFileSync(this.historyFile(threadId), 'utf8'));
+      if (
+        cache.version === 1 &&
+        cache.hostId === this.hostId &&
+        cache.threadId === threadId &&
+        Array.isArray(cache.messages)
+      )
+        return cache.messages;
+    } catch {
+      // Cache loss cannot discard command receipts or grant desktop control.
+    }
+    return undefined;
+  }
+
+  /** Inspect only resident content when processing catalog-wide transitions. */
+  residentMessages<T>(
+    thread: { id: string; messages: T[] },
+    restoreWhenCold?: (messages: unknown[]) => void,
+  ): T[] | undefined {
+    const body = this.historyBodies.get(thread);
+    if (!body) return thread.messages;
+    const messages = body.dirty ?? body.current?.deref();
+    if (restoreWhenCold) body.restore = restoreWhenCold;
+    return messages as T[] | undefined;
+  }
+
+  private releaseResident(body: HistoryBody): void {
+    if (this.residentHistory.delete(body)) this.residentHistoryBytes -= body.bytes;
+  }
+
+  private rememberResident(body: HistoryBody, messages: unknown[]): void {
+    this.releaseResident(body);
+    if (!body.bytes || body.bytes > historyResidentBytes) return;
+    this.residentHistory.set(body, messages);
+    this.residentHistoryBytes += body.bytes;
+    while (
+      this.residentHistory.size > historyResidentThreads ||
+      this.residentHistoryBytes > historyResidentBytes
+    )
+      this.releaseResident(this.residentHistory.keys().next().value!);
+  }
+
+  private historySize(threadId: string): number {
+    try {
+      return lstatSync(this.historyFile(threadId)).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  private installHistoryBody(thread: CachedThread, body: HistoryBody): void {
+    this.historyBodies.set(thread, body);
+    Object.defineProperty(thread, 'messages', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        if (body.dirty) return body.dirty;
+        let messages = body.current?.deref();
+        if (!messages) {
+          const cached = this.readHistoryBody(thread.id);
+          if (cached) delete body.fallback;
+          messages = cached ?? body.fallback ?? [];
+          body.restore?.(messages);
+          body.current = new WeakRef(messages);
+          body.bytes = this.historySize(thread.id);
+        }
+        this.rememberResident(body, messages);
+        return messages;
+      },
+      set: (messages: unknown[]) => {
+        if ((body.dirty ?? body.current?.deref()) === messages) return;
+        body.dirty = messages;
+        this.dirty(thread);
+      },
+    });
+  }
+
+  private historyPublished(thread: CachedThread): void {
+    if (!this.options.lazyHistory) return;
+    const messages = thread.messages;
+    const body = this.historyBodies.get(thread) ?? { bytes: 0 };
+    if (!this.historyBodies.has(thread)) this.installHistoryBody(thread, body);
+    this.releaseResident(body);
+    delete body.dirty;
+    delete body.fallback;
+    delete body.restore;
+    body.current = new WeakRef(messages);
+    body.bytes = this.historySize(thread.id);
+    this.references.delete(thread.id);
+    this.rememberResident(body, messages);
+  }
+
+  private trackHistoryReferences(threads: readonly CachedThread[]): void {
+    for (const thread of threads) {
+      if (this.historyBodies.has(thread)) continue;
+      if (this.references.get(thread.id) !== thread.messages) this.dirty(thread);
+      this.references.set(thread.id, thread.messages);
+    }
   }
 
   save(state: State): void {
@@ -739,6 +852,14 @@ export class RuntimePersistence<State extends RuntimeState> {
     this.atomicWrite(join(dirname(this.file), 'project-visibility-v1.json'), value, true);
   }
 
+  historyMetadata<T extends CachedThread>(thread: T): Omit<T, 'messages'> {
+    // Destructuring/spreading a lazy body would hydrate it on every catalog or save.
+    const keys = Object.keys(thread) as (keyof T)[];
+    return Object.fromEntries(
+      keys.filter((key) => key !== 'messages').map((key) => [key, thread[key]]),
+    ) as Omit<T, 'messages'>;
+  }
+
   private persistedState(state: State) {
     return {
       ...state,
@@ -758,7 +879,7 @@ export class RuntimePersistence<State extends RuntimeState> {
           }
         : {}),
       historyCacheVersion: 1,
-      threads: state.threads.map((thread) => ({ ...thread, messages: [] })),
+      threads: state.threads.map((thread) => ({ ...this.historyMetadata(thread), messages: [] })),
     };
   }
 
@@ -792,10 +913,7 @@ export class RuntimePersistence<State extends RuntimeState> {
         this.atomicWrite(this.file, metadata, true, replaceable, reuse ? 'state' : undefined);
         this.ledgerHead = digest(readFileSync(this.file));
       }
-      for (const thread of state.threads) {
-        if (this.references.get(thread.id) !== thread.messages) this.dirty(thread);
-        this.references.set(thread.id, thread.messages);
-      }
+      this.trackHistoryReferences(state.threads);
       if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
       this.backgroundTimer = undefined;
       this.backgroundDueAt = 0;
@@ -809,12 +927,19 @@ export class RuntimePersistence<State extends RuntimeState> {
 
   dirty(thread: CachedThread): void {
     if (this.closed) return;
-    if (
+    const body = this.historyBodies.get(thread);
+    if (body) {
+      const messages = body.dirty ?? body.current?.deref();
+      if (!messages) return;
+      body.dirty = messages;
+      this.releaseResident(body);
+    } else if (
       !thread.messages.length &&
       !this.references.get(thread.id)?.length &&
       !this.pending.has(thread.id)
-    )
+    ) {
       return;
+    }
     this.historyVersions.set(thread.id, (this.historyVersions.get(thread.id) ?? 0) + 1);
     this.pending.set(thread.id, thread);
     this.scheduleHistory(1000);
@@ -886,7 +1011,9 @@ export class RuntimePersistence<State extends RuntimeState> {
     }
     try {
       this.writeHistory(thread, true);
+      this.historyPublished(thread);
       this.pending.delete(id);
+      this.historyVersions.delete(id);
       this.failures.delete(id);
     } catch (error) {
       const prior = this.failures.get(id)?.attempt ?? 0;
@@ -920,6 +1047,7 @@ export class RuntimePersistence<State extends RuntimeState> {
         current,
       );
       if (!published || !current()) return;
+      this.historyPublished(thread);
       this.pending.delete(id);
       this.historyVersions.delete(id);
       this.failures.delete(id);
@@ -964,6 +1092,8 @@ export class RuntimePersistence<State extends RuntimeState> {
       }
     }
     this.pending.clear();
+    this.residentHistory.clear();
+    this.residentHistoryBytes = 0;
     this.historyVersions.clear();
     this.failures.clear();
     if (this.writer) {

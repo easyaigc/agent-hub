@@ -1,3 +1,4 @@
+import { getHeapStatistics } from 'node:v8';
 import { Worker } from 'node:worker_threads';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createHash, randomUUID } from 'node:crypto';
@@ -231,8 +232,13 @@ export function startRuntimeDiagnostics(
   const delay = monitorEventLoopDelay({ resolution: 20 });
   delay.enable();
   const timer = setInterval(() => {
+    const { rss, heapUsed, external } = process.memoryUsage();
     diagnosticEvent({
       scope: 'host-pressure',
+      rssBytes: rss,
+      heapUsedBytes: heapUsed,
+      heapLimitBytes: getHeapStatistics().heap_size_limit,
+      externalBytes: external,
       loopMaxMs: delay.max / 1e6,
       loopMeanMs: delay.mean / 1e6,
       pending: queue.length,

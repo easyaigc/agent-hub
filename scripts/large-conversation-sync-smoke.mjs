@@ -456,6 +456,31 @@ try {
     'xhigh',
     'Exact-owner model settings remain available without the oversized full snapshot',
   );
+  const priorClock = Date.now;
+  Date.now = () => priorClock() + 11_000;
+  try {
+    const events = await session.poll(0, '', new AbortController().signal, 'fallback', true);
+    assert.equal(events.ready, true);
+    assert.equal(events.events[0].snapshot.synchronization.state, 'history');
+    assert.equal(
+      events.events[0].snapshot.synchronization.checkedAt,
+      completed.synchronization.checkedAt,
+      'An unchanged completed history keeps its actual last-read timestamp',
+    );
+    assert.equal(events.events[0].snapshot.runtime.canControl, false);
+  } finally {
+    Date.now = priorClock;
+  }
+  failHistory = true;
+  try {
+    await assert.rejects(
+      session.refreshHistory('fallback', undefined, true),
+      /Selected history read failed/,
+    );
+    assert.equal(session.history('fallback', true).synchronization.state, 'unavailable');
+  } finally {
+    failHistory = false;
+  }
   const originalMessage = completed.messages.at(-1);
   assert.deepEqual(originalMessage.attachments, []);
   assert.equal(originalMessage.text, fallbackText);

@@ -267,7 +267,14 @@ export class DesktopSharedControl {
           ? { sharedWebsocketTokenFile: dependencies.sharedWebsocketTokenFile }
           : {}),
       });
-    this.client.onDisconnect = () => this.disconnected();
+    this.client.onDisconnect = () => {
+      diagnosticEvent({
+        scope: 'desktop-shared-owner',
+        stage: 'transport-closed',
+        ready: this.ready,
+      });
+      this.disconnected();
+    };
     this.client.onEvent = (method, params) => {
       const id = string(params.threadId) || string(object(params.thread).id);
       if (method === 'serverRequest/resolved') {

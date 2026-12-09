@@ -357,6 +357,21 @@ interface Receipt {
   };
 }
 /** Transport loss cannot revoke an acceptance already proved by the original owner. */
+function interruptHistory(messages: unknown[], compactionOnly = false): boolean {
+  let changed = false;
+  for (const message of messages as Message[]) {
+    if (message.status !== 'inProgress' || (compactionOnly && message.kind !== 'contextCompaction'))
+      continue;
+    message.status = 'unknown';
+    changed = true;
+  }
+  return changed;
+}
+
+function interruptCompaction(messages: unknown[]): boolean {
+  return interruptHistory(messages, true);
+}
+
 function restoreReceiptAcceptance(receipt: Receipt): void {
   if (!['submitting', 'submitted', 'uncertain'].includes(receipt.state)) return;
   if (receipt.acceptedTurnId) {
@@ -511,6 +526,7 @@ export class RuntimeSession {
   private desktopHistoryReads = new Map<string, number>();
   private desktopHistoryPageReads = new Map<string, number>();
   private desktopHistoryTips = new Map<string, string>();
+  private desktopTerminalHistory = new Set<string>();
   private historicalReceiptContexts = new Map<string, string>();
   private readReceiptRetryAt = new Map<string, number>();
   private verifiedDesktopMessageIds = new Map<string, Set<string>>();
@@ -558,8 +574,10 @@ export class RuntimeSession {
     );
     makePrivateDirectorySync(this.attachmentDirectory);
     this.file = join(options.directory, 'runtime.json');
-    this.persistence = new RuntimePersistence(this.file, options.directory);
-    const restored = this.persistence.load();
+    this.persistence = new RuntimePersistence(this.file, options.directory, {
+      lazyHistory: options.mode === 'desktop-runtime',
+    });
+    const restored = this.persistence.load(interruptCompaction);
     this.state = restored ?? {
       hostId: randomUUID(),
       projects: [],
@@ -629,9 +647,7 @@ export class RuntimeSession {
         thread.permissionMode = undefined;
         thread.speed = undefined;
       }
-      for (const message of thread.messages)
-        if (message.kind === 'contextCompaction' && message.status === 'inProgress')
-          message.status = 'unknown';
+      interruptCompaction(this.persistence.residentMessages(thread) ?? []);
     }
     if (!this.state.projects.length && options.mode === 'managed-runtime')
       this.state.projects.push({
@@ -772,6 +788,7 @@ export class RuntimeSession {
       if (this.closed || !this.connectedOnce || this.reconnectRequiresReset) return;
       this.reconnectRequiresReset = true;
       this.desktopSuggestionSources.clear();
+      this.desktopTerminalHistory.clear();
       this.approvals.clear();
       this.loaded.clear();
       this.sharedVersions.clear();
@@ -790,12 +807,9 @@ export class RuntimeSession {
           thread.permissionMode = undefined;
           thread.speed = undefined;
         }
-        let historyChanged = false;
-        for (const message of thread.messages) {
-          if (message.status !== 'inProgress') continue;
-          message.status = 'unknown';
-          historyChanged = true;
-        }
+        const historyChanged = interruptHistory(
+          this.persistence.residentMessages(thread, interruptHistory) ?? [],
+        );
         this.emit(thread.id, 'disconnected', true, historyChanged);
       }
       this.saveBackground();
@@ -1580,12 +1594,19 @@ export class RuntimeSession {
   }
   private desktopWindow(thread: Thread, before?: string) {
     const latestRead = this.desktopHistoryReads.get(thread.id) ?? 0;
-    const historyRead = Math.max(latestRead, this.desktopHistoryPageReads.get(thread.id) ?? 0);
     const now = Date.now();
-    let end = thread.messages.length;
+    const messages = thread.messages;
+    // A positively verified terminal history remains an historical checkpoint.
+    // Keep its original checkedAt so it cannot defer the next mobile history read.
+    const terminalHistory =
+      this.ready && this.desktopTerminalHistory.has(thread.id) && !thread.turnId;
+    const historyRead = terminalHistory
+      ? latestRead
+      : Math.max(latestRead, this.desktopHistoryPageReads.get(thread.id) ?? 0);
+    let end = messages.length;
     if (before) {
       const anchor = this.desktopCursorAnchor(thread.id, before);
-      end = thread.messages.findIndex((message) => message.id === anchor);
+      end = messages.findIndex((message) => message.id === anchor);
       if (end < 0)
         throw new RuntimeError(
           409,
@@ -1596,16 +1617,16 @@ export class RuntimeSession {
     let start = end,
       bytes = 0;
     while (start > 0 && end - start < 100) {
-      const size = Buffer.byteLength(JSON.stringify(thread.messages[start - 1]));
+      const size = Buffer.byteLength(JSON.stringify(messages[start - 1]));
       if (start < end && bytes + size > 2 * 1024 * 1024) break;
       bytes += size;
       start--;
     }
     return {
-      messages: thread.messages.slice(start, end),
+      messages: messages.slice(start, end),
       nextCursor:
         start > 0
-          ? desktopHistoryCursor(this.hostId, thread.id, thread.messages[start]!.id)
+          ? desktopHistoryCursor(this.hostId, thread.id, messages[start]!.id)
           : (thread.historyCursor ?? null),
       historyWindow: { version: 1, kind: before ? 'earlier' : 'latest' },
       synchronization: {
@@ -1622,7 +1643,7 @@ export class RuntimeSession {
                   .observation(thread.id)
                   ?.items.some((v) => v.turnId === this.desktopHistoryTips.get(thread.id))
               ? 'live-window'
-              : now - historyRead < 10_000
+              : terminalHistory || now - historyRead < 10_000
                 ? 'history'
                 : 'unavailable',
         ...(historyRead ? { checkedAt: new Date(historyRead).toISOString() } : {}),
@@ -1636,7 +1657,6 @@ export class RuntimeSession {
     const receipts = this.state.receipts.filter((value) => value.threadId === threadId);
     const recentReceipts = new Set(receipts.slice(-30).map((value) => value.clientMessageId));
     const {
-      messages: _messages,
       plan: _plan,
       proposedPlan: _proposedPlan,
       collaborationMode: _collaborationMode,
@@ -1655,7 +1675,7 @@ export class RuntimeSession {
       readHeadSourceVersion: _readHeadSourceVersion,
       mobileReaders: _mobileReaders,
       ...summary
-    } = thread;
+    } = this.persistence.historyMetadata(thread);
     return {
       hostId: this.hostId,
       ready: this.ready,
@@ -1665,8 +1685,9 @@ export class RuntimeSession {
         ...summary,
         pendingAsyncQuestionCount: this.pendingAsyncQuestionCounts().get(threadId) ?? 0,
       },
-      messages: thread.messages,
-      nextCursor: thread.historyCursor ?? null,
+      ...(windowed && this.runtime instanceof DesktopRuntime
+        ? this.desktopWindow(thread, before)
+        : { messages: thread.messages, nextCursor: thread.historyCursor ?? null }),
       runtime: {
         ...(this.runtime instanceof DesktopRuntime
           ? {
@@ -1709,9 +1730,6 @@ export class RuntimeSession {
       },
       epoch: this.epoch,
       cursor: this.seq,
-      ...(windowed && this.runtime instanceof DesktopRuntime
-        ? this.desktopWindow(thread, before)
-        : {}),
     };
   }
   private async discoverDesktopOwners(): Promise<void> {
@@ -1909,9 +1927,9 @@ export class RuntimeSession {
       ...(pinnedThreadIds ? { pinnedThreadIds } : {}),
       threads: this.state.threads
         .filter((thread) => this.mode === 'shared-runtime' || !thread.archived)
+        .map((thread) => this.persistence.historyMetadata(thread))
         .map(
           ({
-            messages: _messages,
             plan: _plan,
             error: _error,
             codexId: _codexId,
@@ -2231,6 +2249,9 @@ export class RuntimeSession {
     const result = await this.open(threadId, cursor, undefined, windowed, undefined, (lastId) => {
       pageRead = true;
       lastPageMessageId = lastId;
+    }).catch((error: unknown) => {
+      if (!cursor) this.desktopTerminalHistory.delete(threadId);
+      throw error;
     });
     if (!windowed || !(this.runtime instanceof DesktopRuntime)) return result;
     if (!cursor || !pageRead) {
@@ -2477,11 +2498,14 @@ export class RuntimeSession {
           if (!cursor) {
             this.desktopHistoryReads.delete(threadId);
             this.desktopHistoryPageReads.delete(threadId);
+            this.desktopTerminalHistory.delete(threadId);
           }
           throw error;
         });
+        const checkedAt = Date.now();
         if (!cursor) {
-          this.desktopHistoryReads.set(threadId, Date.now());
+          this.desktopTerminalHistory.delete(threadId);
+          this.desktopHistoryReads.set(threadId, checkedAt);
           this.desktopHistoryTips.set(threadId, string(page.messages.at(-1)?.runId));
           const latest = page.latestTurn;
           thread.lastTurnStatus =
@@ -2636,6 +2660,13 @@ export class RuntimeSession {
         if (!cursor) {
           const source = page.messages.find((message) => message.id === thread.readHead?.messageId);
           if (source) this.projectReadHead(thread, source);
+          if (
+            this.desktopHistoryReads.get(threadId) === checkedAt &&
+            !runtime.ipc.hasOwner(threadId) &&
+            ['completed', 'interrupted', 'failed'].includes(thread.lastTurnStatus ?? '') &&
+            thread.messages.at(-1)?.runId === this.desktopHistoryTips.get(threadId)
+          )
+            this.desktopTerminalHistory.add(threadId);
         }
       }
       this.loaded.add(threadId);
@@ -6079,12 +6110,22 @@ export class RuntimeSession {
     const thread = this.state.threads.find((v) => (v.codexId ?? v.id) === params.threadId);
     if (!thread) return;
     if (method === 'desktop/model-settings') {
-      this.emit(thread.id, method, false);
+      this.emit(thread.id, method, false, false);
       return;
     }
     if (method === 'desktop/observation') {
-      if (this.loaded.has(thread.id) && this.projectDesktopObservation(thread))
+      const observation =
+        this.runtime instanceof DesktopRuntime
+          ? this.runtime.ipc.observation(thread.id)
+          : undefined;
+      if (
+        observation?.items.some(({ turnId }) => turnId !== this.desktopHistoryTips.get(thread.id))
+      )
+        this.desktopTerminalHistory.delete(thread.id);
+      if (this.loaded.has(thread.id) && this.projectDesktopObservation(thread)) {
+        this.desktopTerminalHistory.delete(thread.id);
         this.emit(thread.id, method, false);
+      }
       return;
     }
     if (method === 'desktop/snapshot') {
@@ -6092,15 +6133,25 @@ export class RuntimeSession {
         void this.desktopSnapshot(thread, object(params.state)).catch(() => undefined);
       else this.desktopSummary(thread, object(params.state));
       // Controls/approvals are immediate; complete rich messages publish atomically later.
-      this.emit(thread.id, method);
+      this.emit(thread.id, method, true, false);
       return;
     }
     if (method === 'desktop/unavailable') {
-      this.desktopSuggestionSources.delete(thread.id);
+      let changed =
+        this.desktopSuggestionSources.delete(thread.id) ||
+        thread.state !== 'unknown' ||
+        thread.turnId !== null ||
+        thread.proposedPlan !== undefined ||
+        thread.runtimeModel !== undefined ||
+        thread.runtimeEffort !== undefined ||
+        thread.collaborationMode !== undefined ||
+        thread.permissionMode !== undefined ||
+        thread.speed !== undefined;
       const job = this.desktopProjections.get(thread.id);
       if (job) {
         this.desktopProjections.delete(thread.id);
         job.resolve();
+        changed = true;
       }
       thread.state = 'unknown';
       thread.turnId = null;
@@ -6110,13 +6161,17 @@ export class RuntimeSession {
       thread.runtimeEffort = undefined;
       thread.permissionMode = undefined;
       thread.speed = undefined;
-      for (const message of thread.messages)
-        if (message.kind === 'contextCompaction' && message.status === 'inProgress')
-          message.status = 'unknown';
+      let historyChanged = interruptCompaction(this.persistence.residentMessages(thread) ?? []);
       for (const [id, approval] of this.approvals)
-        if (approval.threadId === thread.id) this.approvals.delete(id);
-      this.projectDesktopObservation(thread);
-      this.emit(thread.id, method);
+        if (approval.threadId === thread.id) {
+          this.approvals.delete(id);
+          changed = true;
+        }
+      if (this.projectDesktopObservation(thread)) {
+        this.desktopTerminalHistory.delete(thread.id);
+        historyChanged = true;
+      }
+      if (changed || historyChanged) this.emit(thread.id, method, true, historyChanged);
       return;
     }
     const threadId = thread.id;
@@ -6279,6 +6334,7 @@ export class RuntimeSession {
   }
 
   private desktopSummary(thread: Thread, state: Record<string, unknown>) {
+    this.desktopTerminalHistory.delete(thread.id);
     const suggestionSource = this.completedDesktopSuggestionSource(thread.id, state);
     if (suggestionSource) this.desktopSuggestionSources.set(thread.id, suggestionSource);
     else this.desktopSuggestionSources.delete(thread.id);

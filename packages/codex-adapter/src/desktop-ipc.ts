@@ -371,6 +371,11 @@ export class DesktopIpc {
       throw new Error('Desktop IPC startup cancelled');
     }
     this.socket = socket;
+    let closeCode = 'DESKTOP_IPC_CLOSED';
+    let sawPeerEnd = false;
+    socket.once('end', () => {
+      sawPeerEnd = true;
+    });
     const frames = new DesktopFrameDecoder(
       (body) => {
         const end = beginCpuStage('desktop.frame.parse');
@@ -388,7 +393,10 @@ export class DesktopIpc {
           // This is an opaque transport observation, never a target or acceptance proof.
           this.skippedFrames++;
         },
-        onError: () => socket.destroy(),
+        onError: () => {
+          closeCode = 'DESKTOP_IPC_FRAME_INVALID';
+          socket.destroy();
+        },
       },
     );
     socket.on('data', (chunk: Buffer) => {
@@ -396,14 +404,24 @@ export class DesktopIpc {
       try {
         frames.push(chunk);
       } catch {
+        closeCode = 'DESKTOP_IPC_MESSAGE_PROCESSING_FAILED';
         frames.reset();
         socket.destroy();
       }
     });
-    socket.on('error', () => {});
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      if (closeCode !== 'DESKTOP_IPC_CLOSED') return;
+      closeCode = error.code === 'ECONNRESET' ? 'DESKTOP_IPC_RESET' : 'DESKTOP_IPC_IO_ERROR';
+    });
     socket.on('close', () => {
       frames.reset();
       if (socket !== this.socket) return;
+      diagnosticEvent({
+        scope: 'desktop-ipc',
+        stage: 'transport-closed',
+        code: sawPeerEnd && closeCode === 'DESKTOP_IPC_CLOSED' ? 'DESKTOP_IPC_PEER_EOF' : closeCode,
+        ready: this.ready,
+      });
       this.connectionEpoch++;
       this.connectionAbort?.abort();
       this.socket = undefined;

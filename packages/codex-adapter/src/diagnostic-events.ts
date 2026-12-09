@@ -102,6 +102,10 @@ const numbers = new Set([
   'dropped',
   'loopMaxMs',
   'loopMeanMs',
+  'rssBytes',
+  'heapUsedBytes',
+  'heapLimitBytes',
+  'externalBytes',
   'historyPending',
   'historyStalled',
 ]);

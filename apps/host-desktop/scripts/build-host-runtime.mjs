@@ -57,7 +57,7 @@ try {
   rmSync(join(stageDir, 'dist'), { recursive: true, force: true });
   cpSync(hostAgentDist, join(stageDir, 'dist'), { recursive: true, force: true });
 
-  // Ensure compiled dist/ for all bundled @codex-manage/* workspace packages are fresh
+  // Ensure compiled dist/ and runtime asset dirs (windows/, resources/, schemas/) for all bundled workspace packages are fresh
   for (const [pkgName, relDir] of [
     ['protocol', 'packages/protocol'],
     ['service-runtime', 'packages/service-runtime'],
@@ -66,16 +66,31 @@ try {
     ['dev-preview', 'packages/dev-preview'],
   ]) {
     const targetPkgDir = join(stageDir, 'node_modules', '@codex-manage', pkgName);
-    const srcDist = join(repoRoot, relDir, 'dist');
-    if (existsSync(targetPkgDir) && existsSync(srcDist)) {
-      rmSync(join(targetPkgDir, 'dist'), { recursive: true, force: true });
-      cpSync(srcDist, join(targetPkgDir, 'dist'), { recursive: true, force: true });
+    if (!existsSync(targetPkgDir)) continue;
+    for (const sub of ['dist', 'resources', 'windows', 'schemas']) {
+      const srcSub = join(repoRoot, relDir, sub);
+      if (existsSync(srcSub)) {
+        const dstSub = join(targetPkgDir, sub);
+        rmSync(dstSub, { recursive: true, force: true });
+        cpSync(srcSub, dstSub, { recursive: true, force: true });
+      }
     }
   }
 
   // Strip TypeScript source and bin symlinks from deployed bundle
   rmSync(join(stageDir, 'src'), { recursive: true, force: true });
   rmSync(join(stageDir, 'node_modules', '.bin'), { recursive: true, force: true });
+
+  // Smoke-verify that the staged standalone runtime module graph loads cleanly without missing assets!
+  execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `await import(${JSON.stringify(join(stageDir, 'dist', 'runtime-server.js'))}); console.log('HOST_RUNTIME_IMPORT_OK');`,
+    ],
+    { cwd: stageDir, stdio: 'inherit' },
+  );
 
   // Package as a single clean tar.gz inside dist/host-runtime/ so macOS codesign / notarization
   // only seals one immutable data archive with zero nested node_modules symlinks or +x scripts.

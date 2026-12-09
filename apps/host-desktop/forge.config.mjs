@@ -8,9 +8,11 @@ const appleTeamId = process.env.APPLE_TEAM_ID;
 
 const nwHelperBinary = join(import.meta.dirname, 'dist/native/nw-bonjour-browser');
 const companionBundleDir = join(import.meta.dirname, 'dist/companion');
+const hostRuntimeBundleDir = join(import.meta.dirname, 'dist/host-runtime');
 const extraResource = [
   ...(existsSync(nwHelperBinary) ? [nwHelperBinary] : []),
   ...(existsSync(companionBundleDir) ? [companionBundleDir] : []),
+  ...(existsSync(hostRuntimeBundleDir) ? [hostRuntimeBundleDir] : []),
 ];
 
 export default {
@@ -54,6 +56,9 @@ export default {
     ignore: [
       /^\/src/,
       /^\/native/,
+      /^\/dist\/host-runtime/,
+      /^\/dist\/companion/,
+      /^\/dist\/native/,
       /^\/tsconfig/,
       /^\/vite\.config/,
       /^\/forge\.config/,

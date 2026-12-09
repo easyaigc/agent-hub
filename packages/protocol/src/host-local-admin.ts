@@ -208,7 +208,7 @@ export interface HostLifecycleIntent {
 }
 
 export type HostLifecycleOperationKind =
-  'install' | 'start' | 'stop' | 'restart' | 'setAutostart' | 'upgrade' | 'rollback';
+  'install' | 'uninstall' | 'start' | 'stop' | 'restart' | 'setAutostart' | 'upgrade' | 'rollback';
 
 export type HostLifecycleOperationState =
   'pending' | 'running' | 'confirmed' | 'failed' | 'uncertain' | 'conflict';

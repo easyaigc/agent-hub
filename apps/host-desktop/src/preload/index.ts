@@ -5,6 +5,7 @@ const api: HostDesktopApi = {
   inspectInstallation: () => ipcRenderer.invoke(IPC_CHANNELS.inspectInstallation),
   planInstall: () => ipcRenderer.invoke(IPC_CHANNELS.planInstall),
   applyInstall: (options) => ipcRenderer.invoke(IPC_CHANNELS.applyInstall, options),
+  uninstallHost: (options) => ipcRenderer.invoke(IPC_CHANNELS.uninstallHost, options),
   setListening: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.setListening, enabled),
   setLoginAutostart: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.setLoginAutostart, enabled),
   getOperation: (operationId) => ipcRenderer.invoke(IPC_CHANNELS.getOperation, operationId),

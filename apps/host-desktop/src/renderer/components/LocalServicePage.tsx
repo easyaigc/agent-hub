@@ -14,6 +14,8 @@ interface Props {
   busyAction: string | null;
   onToggleListening: (enabled: boolean) => void;
   onToggleAutostart: (enabled: boolean) => void;
+  onOpenInstall: () => void;
+  onUninstallHost: (purgeState: boolean) => void;
   onOpenEasyWork: () => void;
   onOpenAntigravity: () => Promise<void>;
   onOpenAgentInstall: (agentId: InstallableAgentId) => void;
@@ -78,6 +80,8 @@ export function LocalServicePage({
   busyAction,
   onToggleListening,
   onToggleAutostart,
+  onOpenInstall,
+  onUninstallHost,
   onOpenEasyWork,
   onOpenAntigravity,
   onOpenAgentInstall,
@@ -97,6 +101,7 @@ export function LocalServicePage({
   const [companion, setCompanion] = useState<CompanionStatusDto | null>(null);
   const [syncingCompanion, setSyncingCompanion] = useState(false);
   const [companionNotice, setCompanionNotice] = useState<string | null>(null);
+  const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
 
   useEffect(() => {
     void window.hostDesktop.getAntigravityGuide().then(setAgyGuide);
@@ -162,7 +167,19 @@ export function LocalServicePage({
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">监听与登录自启（独立意图）</h2>
-          <span className="pill pill-neutral">收起窗口不影响后台服务</span>
+          {installation.installed ? (
+            <span className="pill pill-neutral">收起窗口不影响后台服务</span>
+          ) : (
+            <button
+              type="button"
+              data-action="service-install-host"
+              className="btn btn-sm btn-primary"
+              disabled={busyAction === 'install'}
+              onClick={onOpenInstall}
+            >
+              {busyAction === 'install' ? '安装中...' : '安装本机 Host'}
+            </button>
+          )}
         </div>
 
         <div className="setting-row">
@@ -175,7 +192,7 @@ export function LocalServicePage({
             role="switch"
             aria-checked={installation.intent.desiredListening}
             aria-label="本机监听服务"
-            disabled={busyAction === 'listening'}
+            disabled={!installation.installed || busyAction === 'listening'}
             className={`switch ${installation.intent.desiredListening ? 'checked' : ''}`}
             onClick={() => onToggleListening(!installation.intent.desiredListening)}
           />
@@ -191,11 +208,80 @@ export function LocalServicePage({
             role="switch"
             aria-checked={installation.intent.loginAutostartPreference}
             aria-label="登录时自动启动 Host"
-            disabled={busyAction === 'autostart'}
+            disabled={!installation.installed || busyAction === 'autostart'}
             className={`switch ${installation.intent.loginAutostartPreference ? 'checked' : ''}`}
             onClick={() => onToggleAutostart(!installation.intent.loginAutostartPreference)}
           />
         </div>
+
+        {installation.installed && (
+          <div className="setting-row">
+            <div>
+              <div className="setting-label">卸载本机 Host</div>
+              <div className="setting-desc">
+                停止并移除当前用户的系统后台服务，可选择保留或清除本机身份与配对数据。
+              </div>
+            </div>
+            <button
+              type="button"
+              data-action="uninstall-host"
+              className="btn btn-sm btn-danger"
+              disabled={busyAction === 'uninstall'}
+              onClick={() => setConfirmUninstallOpen(true)}
+            >
+              {busyAction === 'uninstall' ? '卸载中...' : '卸载 Host'}
+            </button>
+          </div>
+        )}
+
+        {confirmUninstallOpen && (
+          <div
+            className="banner banner-warn"
+            data-section="confirm-uninstall-host"
+            style={{ marginTop: 12, flexDirection: 'column', alignItems: 'stretch', gap: 10 }}
+          >
+            <div>
+              <strong>确认卸载本机 Host？</strong>
+              <div>
+                “仅卸载服务”会停止监听并移除登录自启，但保留原 Host ID、TLS
+                证书与配对记录；“彻底卸载”会清除运行目录并回到未安装空白状态。
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setConfirmUninstallOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-action="confirm-uninstall-keep-state"
+                className="btn btn-sm"
+                disabled={busyAction === 'uninstall'}
+                onClick={() => {
+                  setConfirmUninstallOpen(false);
+                  onUninstallHost(false);
+                }}
+              >
+                仅卸载服务（保留身份）
+              </button>
+              <button
+                type="button"
+                data-action="confirm-uninstall-purge-state"
+                className="btn btn-sm btn-danger"
+                disabled={busyAction === 'uninstall'}
+                onClick={() => {
+                  setConfirmUninstallOpen(false);
+                  onUninstallHost(true);
+                }}
+              >
+                彻底卸载（清除全部状态）
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Routes & Pairing Identity */}

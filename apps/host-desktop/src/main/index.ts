@@ -323,6 +323,9 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
     (opts: { hostName?: string; loginAutostartPreference: boolean }) =>
       controller.applyInstall(opts),
   );
+  handle(IPC_CHANNELS.uninstallHost, (opts: { purgeState: boolean }) =>
+    controller.uninstallHost({ purgeState: Boolean(opts?.purgeState) }),
+  );
   handle(IPC_CHANNELS.setListening, (enabled: boolean) =>
     controller.setListening(Boolean(enabled)),
   );

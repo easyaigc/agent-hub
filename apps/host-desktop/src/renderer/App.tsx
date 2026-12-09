@@ -473,10 +473,41 @@ export function App() {
   };
 
   const handleApplyInstall = async (loginAutostartPreference: boolean) => {
-    const res = await window.hostDesktop.applyInstall({ loginAutostartPreference });
-    setInstallation(res.installation);
-    setInstallPlan(null);
-    showToast('已保存本机安装与接管配置');
+    setBusyAction('install');
+    try {
+      const res = await window.hostDesktop.applyInstall({ loginAutostartPreference });
+      setInstallation(res.installation);
+      setInstallPlan(null);
+      await refreshAll();
+      void window.hostDesktop.discoverHosts({ durationMs: 4000 }).catch(() => {});
+      showToast(
+        res.installation.running
+          ? '本机 Host 已完成安装并开始监听'
+          : '已写入安装配置，正在等待后台服务就绪',
+      );
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '安装本机 Host 失败'), 'danger');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUninstallHost = async (purgeState: boolean) => {
+    setBusyAction('uninstall');
+    try {
+      const res = await window.hostDesktop.uninstallHost({ purgeState });
+      setInstallation(res.installation);
+      await refreshAll();
+      showToast(
+        purgeState
+          ? '已彻底卸载本机 Host 并清除状态，回到未安装状态'
+          : '已卸载本机 Host 服务（已保留原身份与配对数据）',
+      );
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '卸载本机 Host 失败'), 'danger');
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleOpenAgentInstall = (agentId: InstallableAgentId) => {
@@ -815,6 +846,8 @@ export function App() {
               busyAction={busyAction}
               onToggleListening={(enabled) => void handleToggleListening(enabled)}
               onToggleAutostart={(enabled) => void handleToggleAutostart(enabled)}
+              onOpenInstall={() => void handleOpenInstall()}
+              onUninstallHost={(purgeState) => void handleUninstallHost(purgeState)}
               onOpenEasyWork={() => void handleOpenEasyWork()}
               onOpenAntigravity={() => handleOpenAntigravity()}
               onOpenAgentInstall={handleOpenAgentInstall}

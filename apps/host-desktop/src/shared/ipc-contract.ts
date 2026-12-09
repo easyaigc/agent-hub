@@ -16,6 +16,7 @@ export const IPC_CHANNELS = {
   inspectInstallation: 'hostDesktop:inspectInstallation',
   planInstall: 'hostDesktop:planInstall',
   applyInstall: 'hostDesktop:applyInstall',
+  uninstallHost: 'hostDesktop:uninstallHost',
   setListening: 'hostDesktop:setListening',
   setLoginAutostart: 'hostDesktop:setLoginAutostart',
   getOperation: 'hostDesktop:getOperation',
@@ -483,6 +484,9 @@ export interface HostDesktopApi {
   applyInstall: (options: {
     hostName?: string;
     loginAutostartPreference: boolean;
+  }) => Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }>;
+  uninstallHost: (options: {
+    purgeState: boolean;
   }) => Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }>;
   setListening: (
     enabled: boolean,

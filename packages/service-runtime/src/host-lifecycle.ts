@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
+  cpSync,
   existsSync,
   fsyncSync,
   lstatSync,
@@ -15,7 +16,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { homedir, networkInterfaces } from 'node:os';
+import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   HOST_LIFECYCLE_INTENT_VERSION,
@@ -592,8 +593,7 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
       ? Boolean(localAdminEndpoint && running)
       : Boolean(localAdminEndpoint && existsSync(localAdminEndpoint));
 
-  const installed =
-    launchInstalled || existsSync(privatePlist) || existsSync(loginPlist) || Boolean(hostId);
+  const installed = launchInstalled || existsSync(privatePlist) || existsSync(loginPlist);
   let state: HostServiceState;
   if (!installed) {
     state = 'uninstalled';
@@ -842,6 +842,9 @@ export function applyMacOsHostLifecycle(options: ApplyMacOsLifecycleOptions): {
         }
       }
     } else {
+      if (!existsSync(privatePlist) && existsSync(loginPlist)) {
+        writeAtomicPrivateFile(privatePlist, readFileSync(loginPlist));
+      }
       if (!existsSync(privatePlist)) {
         throw Object.assign(
           new Error('缺少私有服务定义 host-agent.plist，请先完成首次安装或配置'),
@@ -894,6 +897,385 @@ export function applyMacOsHostLifecycle(options: ApplyMacOsLifecycleOptions): {
   } finally {
     lock.release();
   }
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+export function resolveHostRuntimeBundleDir(
+  options: {
+    runtimeBundleSourceDir?: string;
+    candidateSourceDirs?: readonly string[];
+  } = {},
+): string | null {
+  const candidates: string[] = [];
+  if (options.runtimeBundleSourceDir) candidates.push(options.runtimeBundleSourceDir);
+  if (options.candidateSourceDirs) {
+    for (const dir of options.candidateSourceDirs) {
+      if (dir) candidates.push(dir);
+    }
+  }
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+  if (resourcesPath) {
+    candidates.push(join(resourcesPath, 'host-runtime'));
+  }
+  for (const candidate of candidates) {
+    const resolved = resolve(candidate);
+    if (existsSync(join(resolved, 'dist', 'runtime-entry.js'))) {
+      return resolved;
+    }
+  }
+  return null;
+}
+
+export function resolveNodeBinaryForHost(preferredNodePath?: string): string {
+  const candidates = [
+    preferredNodePath,
+    '/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node',
+    '/opt/homebrew/bin/node',
+    '/usr/local/bin/node',
+    join(homedir(), '.local/bin/node'),
+  ].filter((p): p is string => typeof p === 'string' && p.length > 0);
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  try {
+    const whichOut = execFileSync('/usr/bin/which', ['node'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (whichOut && existsSync(whichOut)) return whichOut;
+  } catch {
+    /* Fall through to process.execPath if running under plain Node. */
+  }
+  if (!process.versions.electron && existsSync(process.execPath)) {
+    return process.execPath;
+  }
+  throw Object.assign(
+    new Error('未在本机找到可用的 Node.js 运行时，请先安装 Node.js 或 Codex 桌面端'),
+    { code: 'NODE_BINARY_NOT_FOUND' },
+  );
+}
+
+export function buildMacOsHostPlist(options: {
+  serviceLabel: string;
+  nodePath: string;
+  entryPath: string;
+  workingDirectory: string;
+  stateDir: string;
+  hostName: string;
+  httpPort?: number;
+  hostRoot?: string;
+  codexExecutable?: string;
+  antigravityBindingFile?: string;
+  homeDir?: string;
+}): string {
+  const home = options.homeDir ?? homedir();
+  const env: Record<string, string> = {
+    CODEX_RUNTIME_MODE: 'desktop-runtime',
+    HOME: home,
+    HOST_AGENT_HTTPS_ENDPOINTS: '[]',
+    HOST_AGENT_NAME: options.hostName.trim() || hostname(),
+    HOST_AGENT_PORT: String(options.httpPort ?? 8794),
+    HOST_AGENT_ROOT: options.hostRoot ?? home,
+    HOST_AGENT_STATE_DIR: options.stateDir,
+    PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+  };
+  if (options.codexExecutable) {
+    env.CODEX_EXECUTABLE = options.codexExecutable;
+  }
+  if (options.antigravityBindingFile) {
+    env.HOST_ANTIGRAVITY_BINDING_FILE = options.antigravityBindingFile;
+  }
+
+  const envEntries = Object.entries(env)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(
+      ([key, value]) =>
+        `    <key>${escapeXml(key)}</key>\n    <string>${escapeXml(value)}</string>`,
+    )
+    .join('\n');
+
+  const logPath = join(options.stateDir, 'service.log');
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>Label</key>',
+    `  <string>${escapeXml(options.serviceLabel)}</string>`,
+    '  <key>ProgramArguments</key>',
+    '  <array>',
+    `    <string>${escapeXml(options.nodePath)}</string>`,
+    `    <string>${escapeXml(options.entryPath)}</string>`,
+    '  </array>',
+    '  <key>WorkingDirectory</key>',
+    `  <string>${escapeXml(options.workingDirectory)}</string>`,
+    '  <key>EnvironmentVariables</key>',
+    '  <dict>',
+    envEntries,
+    '  </dict>',
+    '  <key>RunAtLoad</key>',
+    '  <true/>',
+    '  <key>KeepAlive</key>',
+    '  <true/>',
+    '  <key>ThrottleInterval</key>',
+    '  <integer>5</integer>',
+    '  <key>StandardOutPath</key>',
+    `  <string>${escapeXml(logPath)}</string>`,
+    '  <key>StandardErrorPath</key>',
+    `  <string>${escapeXml(logPath)}</string>`,
+    '</dict>',
+    '</plist>',
+    '',
+  ].join('\n');
+}
+
+export interface InstallMacOsHostOptions {
+  stateDir: string;
+  serviceLabel?: string;
+  loginAgentsDir?: string;
+  hostName?: string;
+  httpPort?: number;
+  loginAutostartPreference: boolean;
+  runtimeBundleSourceDir?: string;
+  candidateSourceDirs?: readonly string[];
+  nodePath?: string;
+  homeDir?: string;
+  operationId?: string;
+  updatedBy?: 'desktop-manager' | 'cli';
+  launchctl?: LaunchctlExecutor;
+}
+
+/**
+ * Installs (or takes over) the macOS Host service cleanly:
+ * - On takeover of an existing LaunchAgent plist, preserves the original plist, identity, certs & bindings.
+ * - On fresh install (or reinstall after uninstall), copies the bundled standalone host-agent runtime
+ *   into `<stateDir>/runtime-bundle`, generates `host-agent.plist`, and starts the LaunchAgent.
+ */
+export function installMacOsHostRuntime(options: InstallMacOsHostOptions): {
+  action: 'takeover' | 'fresh-install';
+  receipt: HostLifecycleOperationReceipt;
+  plan: HostAutostartPlan;
+  intent: HostLifecycleIntent;
+} {
+  const stateDir = resolve(options.stateDir);
+  const serviceLabel = options.serviceLabel ?? DEFAULT_MACOS_HOST_LABEL;
+  const loginAgentsDir = options.loginAgentsDir ?? join(homedir(), 'Library/LaunchAgents');
+  const privatePlist = join(stateDir, 'host-agent.plist');
+  const loginPlist = join(loginAgentsDir, `${serviceLabel}.plist`);
+  const home = options.homeDir ?? homedir();
+
+  ensurePrivateDirectory(stateDir);
+
+  // Takeover path: existing plist already defines program & environment; preserve it intact.
+  const existingPlistPath = existsSync(privatePlist)
+    ? privatePlist
+    : existsSync(loginPlist)
+      ? loginPlist
+      : null;
+
+  let action: 'takeover' | 'fresh-install' = 'takeover';
+  let plistContent: string | undefined;
+
+  if (existingPlistPath) {
+    plistContent = readFileSync(existingPlistPath, 'utf8');
+  } else {
+    action = 'fresh-install';
+    const bundleSource = resolveHostRuntimeBundleDir({
+      ...(options.runtimeBundleSourceDir
+        ? { runtimeBundleSourceDir: options.runtimeBundleSourceDir }
+        : {}),
+      ...(options.candidateSourceDirs ? { candidateSourceDirs: options.candidateSourceDirs } : {}),
+    });
+    if (!bundleSource) {
+      throw Object.assign(
+        new Error('当前应用未包含内置 Host 运行包（host-runtime），请重新构建或安装完整版桌面应用'),
+        { code: 'HOST_RUNTIME_BUNDLE_MISSING' },
+      );
+    }
+
+    const installedBundleDir = join(stateDir, 'runtime-bundle');
+    const stageBundleDir = join(stateDir, `.runtime-bundle.stage-${randomUUID()}`);
+    const backupBundleDir = join(stateDir, `.runtime-bundle.bak-${randomUUID()}`);
+    try {
+      cpSync(bundleSource, stageBundleDir, { recursive: true });
+      const hadExisting = existsSync(installedBundleDir);
+      if (hadExisting) renameSync(installedBundleDir, backupBundleDir);
+      try {
+        renameSync(stageBundleDir, installedBundleDir);
+      } catch (err) {
+        if (hadExisting && existsSync(backupBundleDir) && !existsSync(installedBundleDir)) {
+          renameSync(backupBundleDir, installedBundleDir);
+        }
+        throw err;
+      }
+      if (hadExisting && existsSync(backupBundleDir)) {
+        rmSync(backupBundleDir, { recursive: true, force: true });
+      }
+    } finally {
+      if (existsSync(stageBundleDir)) rmSync(stageBundleDir, { recursive: true, force: true });
+    }
+
+    const nodePath = resolveNodeBinaryForHost(options.nodePath);
+    const codexCandidates = [
+      '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+      '/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+    ];
+    const codexExecutable = codexCandidates.find((p) => existsSync(p));
+    const agyBindingCandidate = join(home, '.config', 'agent-hub', 'antigravity-machine-v2.json');
+    const antigravityBindingFile = existsSync(agyBindingCandidate)
+      ? agyBindingCandidate
+      : undefined;
+
+    plistContent = buildMacOsHostPlist({
+      serviceLabel,
+      nodePath,
+      entryPath: join(installedBundleDir, 'dist', 'runtime-entry.js'),
+      workingDirectory: installedBundleDir,
+      stateDir,
+      hostName: options.hostName?.trim() || hostname().replace(/\.local$/i, '') || 'Mac Host',
+      ...(options.httpPort ? { httpPort: options.httpPort } : {}),
+      hostRoot: home,
+      ...(codexExecutable ? { codexExecutable } : {}),
+      ...(antigravityBindingFile ? { antigravityBindingFile } : {}),
+      homeDir: home,
+    });
+  }
+
+  const applied = applyMacOsHostLifecycle({
+    stateDir,
+    serviceLabel,
+    loginAgentsDir,
+    desiredListening: true,
+    loginAutostartPreference: options.loginAutostartPreference,
+    ...(options.operationId ? { operationId: options.operationId } : {}),
+    updatedBy: options.updatedBy ?? 'desktop-manager',
+    ...(plistContent ? { plistContent } : {}),
+    ...(options.launchctl ? { launchctl: options.launchctl } : {}),
+  });
+
+  const installReceipt: HostLifecycleOperationReceipt = {
+    ...applied.receipt,
+    kind: 'install',
+  };
+  saveLifecycleOperation(stateDir, installReceipt);
+
+  return {
+    action,
+    receipt: installReceipt,
+    plan: applied.plan,
+    intent: applied.intent,
+  };
+}
+
+export interface UninstallMacOsHostOptions {
+  stateDir: string;
+  serviceLabel?: string;
+  loginAgentsDir?: string;
+  purgeState: boolean;
+  operationId?: string;
+  updatedBy?: 'desktop-manager' | 'cli';
+  launchctl?: LaunchctlExecutor;
+}
+
+/**
+ * Cleanly uninstalls the macOS Host LaunchAgent:
+ * - Boots out the active launchd job, removes login & private plists, removes the bundled runtime,
+ *   and cleans stale local-admin sockets.
+ * - When `purgeState` is true, also removes the entire `stateDir` so the host returns to a true blank state.
+ * - When `purgeState` is false, preserves `runtime.json`, TLS certs, and device bindings for reinstall.
+ */
+export function uninstallMacOsHostLifecycle(options: UninstallMacOsHostOptions): {
+  receipt: HostLifecycleOperationReceipt;
+} {
+  const stateDir = resolve(options.stateDir);
+  const serviceLabel = options.serviceLabel ?? DEFAULT_MACOS_HOST_LABEL;
+  const loginAgentsDir = options.loginAgentsDir ?? join(homedir(), 'Library/LaunchAgents');
+  const privatePlist = join(stateDir, 'host-agent.plist');
+  const loginPlist = join(loginAgentsDir, `${serviceLabel}.plist`);
+  const runtimeBundleDir = join(stateDir, 'runtime-bundle');
+  const launchctl = options.launchctl ?? defaultLaunchctl;
+  const operationId = options.operationId ?? randomUUID();
+  const startedAt = new Date().toISOString();
+
+  ensurePrivateDirectory(stateDir);
+  const lock = acquireLifecycleLock(stateDir, operationId, options.updatedBy ?? 'desktop-manager');
+  const watchedPaths = [privatePlist, loginPlist];
+  const beforeDigest = computeConfigDigest(watchedPaths);
+
+  let receipt: HostLifecycleOperationReceipt = {
+    version: 1,
+    operationId,
+    kind: 'uninstall',
+    state: 'running',
+    startedAt,
+    updatedAt: startedAt,
+    beforeDigest,
+    desiredListening: false,
+    loginAutostartPreference: false,
+  };
+
+  try {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+    const target = `gui/${uid}/${serviceLabel}`;
+
+    if (existsSync(loginPlist)) {
+      rmSync(loginPlist, { force: true });
+    }
+    try {
+      launchctl.run(['bootout', target]);
+    } catch {
+      /* Job may already be unloaded. */
+    }
+    if (existsSync(privatePlist)) {
+      rmSync(privatePlist, { force: true });
+    }
+    if (existsSync(runtimeBundleDir)) {
+      rmSync(runtimeBundleDir, { recursive: true, force: true });
+    }
+
+    // Clean direct & hashed /tmp local-admin sockets if left behind
+    const directSock = join(stateDir, 'local-admin-v1.sock');
+    if (existsSync(directSock)) rmSync(directSock, { force: true });
+    const tmpSockDir = join(
+      '/tmp',
+      `ah-${uid}-${createHash('sha256').update(stateDir).digest('hex').slice(0, 16)}`,
+    );
+    if (existsSync(tmpSockDir)) rmSync(tmpSockDir, { recursive: true, force: true });
+
+    const afterDigest = computeConfigDigest(watchedPaths);
+    receipt = {
+      ...receipt,
+      state: 'confirmed',
+      updatedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      afterDigest,
+    };
+
+    if (!options.purgeState) {
+      writeHostLifecycleIntent(stateDir, {
+        desiredListening: false,
+        loginAutostartPreference: false,
+        updatedBy: options.updatedBy ?? 'desktop-manager',
+      });
+      saveLifecycleOperation(stateDir, receipt);
+    }
+  } finally {
+    lock.release();
+  }
+
+  if (options.purgeState && existsSync(stateDir)) {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+
+  return { receipt };
 }
 
 export interface UpgradeTransactionRecord {

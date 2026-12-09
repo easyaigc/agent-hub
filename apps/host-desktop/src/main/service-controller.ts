@@ -19,6 +19,7 @@ import {
   inspectCompanionStatus,
   installCompanionAssets,
   inspectHostInstallation,
+  installMacOsHostRuntime,
   LegacyHostAdminUnavailableError,
   listPeerAntigravityConversations,
   probeUnifiedPeer,
@@ -26,6 +27,7 @@ import {
   resolveHostAutostartPlan,
   sendPeerAntigravityMessage,
   UnifiedPeerRegistry,
+  uninstallMacOsHostLifecycle,
   verifySignedReleaseManifest,
   writeHostLifecycleIntent,
   type HostInstallationSnapshot,
@@ -86,6 +88,7 @@ export interface ServiceControllerOptions {
   appBundlePath?: string;
   companionSourceDir?: string;
   companionHomeDir?: string;
+  hostRuntimeSourceDir?: string;
   updateFeedUrl?: string;
   updateAllowedHostnames?: readonly string[];
   updateTestCaCertPem?: string | Buffer;
@@ -519,6 +522,29 @@ export class HostDesktopServiceController {
     return toLocalInstallationDto(snap);
   }
 
+  private resolveHostRuntimeSourceDirs(): string[] {
+    const devDir = resolve(import.meta.dirname, '../host-runtime');
+    const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+    return [
+      ...(this.options.hostRuntimeSourceDir ? [this.options.hostRuntimeSourceDir] : []),
+      ...(resourcesPath ? [join(resourcesPath, 'host-runtime')] : []),
+      devDir,
+    ];
+  }
+
+  private async waitForHostInstallationState(
+    predicate: (snap: LocalInstallationDto) => boolean,
+    timeoutMs = 10_000,
+  ): Promise<LocalInstallationDto> {
+    const deadline = Date.now() + timeoutMs;
+    let latest = await this.inspectInstallation();
+    while (!predicate(latest) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 280));
+      latest = await this.inspectInstallation();
+    }
+    return latest;
+  }
+
   async planInstall(): Promise<InstallPlanDto> {
     const snap = await this.inspectInstallation();
     if (snap.installed) {
@@ -531,6 +557,21 @@ export class HostDesktopServiceController {
           '核对既有服务注册、实际 PID、端口与 runtime.json 中的 Host ID',
           '保留原 TLS 证书、私钥与已授权手机绑定记录，不重建身份',
           '同步写入独立的监听意图与登录自启偏好',
+        ],
+        preservesExistingIdentity: true,
+        warnings: [...snap.warnings],
+      };
+    }
+    if (snap.hostId) {
+      return {
+        action: 'fresh-install',
+        platform: snap.platform,
+        arch: snap.arch,
+        summary: '检测到保留的本机 Host 身份与配对数据，重新安装将恢复后台服务并沿用原身份。',
+        steps: [
+          '使用随应用打包的独立 Host 运行包重建本机服务配置',
+          '保留既有 Host ID、TLS 证书、私钥与已授权设备绑定',
+          '按所选登录自启偏好注册并启动当前用户后台服务',
         ],
         preservesExistingIdentity: true,
         warnings: [...snap.warnings],
@@ -555,6 +596,33 @@ export class HostDesktopServiceController {
     hostName?: string;
     loginAutostartPreference: boolean;
   }): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
+    if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
+      const { action, receipt } = installMacOsHostRuntime({
+        stateDir: this.hostStateDir,
+        serviceLabel: this.serviceLabel,
+        loginAgentsDir: this.loginAgentsDir,
+        ...(options.hostName ? { hostName: options.hostName } : {}),
+        loginAutostartPreference: options.loginAutostartPreference,
+        candidateSourceDirs: this.resolveHostRuntimeSourceDirs(),
+        updatedBy: 'desktop-manager',
+      });
+      const installation = await this.waitForHostInstallationState(
+        (snap) => snap.running && snap.localAdminAvailable && Boolean(snap.hostId),
+        12_000,
+      );
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: 'applyInstall',
+        level: installation.running ? 'info' : 'warn',
+        message:
+          action === 'takeover'
+            ? `已接管本机 Host（登录自启=${options.loginAutostartPreference ? '开启' : '关闭'}，运行中=${installation.running ? '是' : '否'}）`
+            : `已完成全新本机 Host 安装（登录自启=${options.loginAutostartPreference ? '开启' : '关闭'}，运行中=${installation.running ? '是' : '否'}）`,
+        operationId: receipt.operationId,
+      });
+      this.options.onStateChanged?.();
+      return { installation, receipt };
+    }
     const intent = writeHostLifecycleIntent(this.hostStateDir, {
       desiredListening: true,
       loginAutostartPreference: options.loginAutostartPreference,
@@ -582,6 +650,49 @@ export class HostDesktopServiceController {
     return { installation: await this.inspectInstallation(), receipt };
   }
 
+  async uninstallHost(options: {
+    purgeState: boolean;
+  }): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
+    if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
+      const { receipt } = uninstallMacOsHostLifecycle({
+        stateDir: this.hostStateDir,
+        serviceLabel: this.serviceLabel,
+        loginAgentsDir: this.loginAgentsDir,
+        purgeState: Boolean(options.purgeState),
+        updatedBy: 'desktop-manager',
+      });
+      const installation = await this.waitForHostInstallationState(
+        (snap) => !snap.installed && !snap.running,
+        4_000,
+      );
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: 'uninstall',
+        level: 'info',
+        message: options.purgeState
+          ? '已彻底卸载本机 Host 并清除运行状态目录'
+          : '已卸载本机 Host 服务（保留原 Host 身份、证书与配对数据）',
+        operationId: receipt.operationId,
+      });
+      this.options.onStateChanged?.();
+      return { installation, receipt };
+    }
+    const now = new Date().toISOString();
+    const receipt: HostLifecycleOperationReceipt = {
+      version: 1,
+      operationId: `uninstall-${Date.now()}`,
+      kind: 'uninstall',
+      state: 'confirmed',
+      startedAt: now,
+      updatedAt: now,
+      finishedAt: now,
+      desiredListening: false,
+      loginAutostartPreference: false,
+    };
+    this.options.onStateChanged?.();
+    return { installation: await this.inspectInstallation(), receipt };
+  }
+
   async setListening(
     enabled: boolean,
   ): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
@@ -596,6 +707,10 @@ export class HostDesktopServiceController {
         loginAutostartPreference: loginPref,
         updatedBy: 'desktop-manager',
       });
+      const installation = await this.waitForHostInstallationState(
+        (snap) => (enabled ? snap.running && snap.localAdminAvailable : !snap.running),
+        enabled ? 10_000 : 4_000,
+      );
       this.store.addDiagnostic({
         scope: 'lifecycle',
         stage: enabled ? 'start' : 'stop',
@@ -604,7 +719,7 @@ export class HostDesktopServiceController {
         operationId: receipt.operationId,
       });
       this.options.onStateChanged?.();
-      return { installation: await this.inspectInstallation(), receipt };
+      return { installation, receipt };
     }
     // Isolated acceptance / non-darwin fallback persists intent & returns structured receipt
     const intent = writeHostLifecycleIntent(this.hostStateDir, {

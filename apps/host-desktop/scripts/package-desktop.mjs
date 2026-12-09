@@ -25,6 +25,12 @@ try {
     stdio: 'inherit',
   });
 
+  // 0b. Build standalone @codex-manage/host-agent runtime bundle for blank-state desktop install
+  execFileSync(process.execPath, [join(appRoot, 'scripts/build-host-runtime.mjs')], {
+    cwd: appRoot,
+    stdio: 'inherit',
+  });
+
   // 1. Compile macOS native NWBrowser helper if on darwin
   if (process.platform === 'darwin') {
     const nativeOutDir = join(appRoot, 'dist/native');

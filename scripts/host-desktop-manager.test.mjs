@@ -8,7 +8,15 @@ import {
   sign,
   X509Certificate,
 } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,11 +31,13 @@ import {
   executeHostUpgradeWithSafeRollback,
   HostLocalAdminClient,
   inspectHostInstallation,
+  installMacOsHostRuntime,
   LegacyHostAdminUnavailableError,
   readHostLifecycleIntent,
   readLifecycleOperation,
   resolveHostAutostartPlan,
   stageHostUpgradeTransaction,
+  uninstallMacOsHostLifecycle,
   verifySignedReleaseManifest,
 } from '../packages/service-runtime/dist/index.js';
 import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
@@ -1099,4 +1109,149 @@ test('resolvePeerRowPresentation covers all 8 peer states, multi-agent linkage, 
   assert.equal(checking.avatarTone, 'pending');
   assert.equal(checking.actionKind, 'checking');
   assert.equal(checking.actionDisabled, true);
+});
+
+test('Blank-state macOS Host fresh install -> keep-state uninstall -> reinstall -> purge-state uninstall preserves or purges identity cleanly', () => {
+  const root = mkdtempSync(join(tmpdir(), 'host-blank-lifecycle-'));
+  const stateDir = join(root, 'state');
+  const loginAgentsDir = join(root, 'LaunchAgents');
+  const bundleSrcDir = join(root, 'host-runtime-src');
+  mkdirSync(join(bundleSrcDir, 'dist'), { recursive: true });
+  writeFileSync(join(bundleSrcDir, 'dist', 'runtime-entry.js'), 'console.log("stub");\n');
+
+  let loaded = false;
+  const calls = [];
+  const fakeLaunchctl = {
+    run: (args) => {
+      calls.push(args.join(' '));
+      if (args[0] === 'print') {
+        if (!loaded) throw new Error('not loaded');
+        return 'state = running\npid = 4242\n';
+      }
+      if (args[0] === 'bootstrap') {
+        loaded = true;
+        return '';
+      }
+      if (args[0] === 'bootout') {
+        loaded = false;
+        return '';
+      }
+      return '';
+    },
+    plutilJson: () => ({
+      EnvironmentVariables: { HOST_AGENT_NAME: 'Blank Mac Test', HOST_AGENT_PORT: '8794' },
+      ProgramArguments: [
+        process.execPath,
+        join(stateDir, 'runtime-bundle', 'dist', 'runtime-entry.js'),
+      ],
+    }),
+  };
+
+  try {
+    // 0. True blank state
+    const blank = inspectHostInstallation({
+      stateDir,
+      loginAgentsDir,
+      platform: 'darwin',
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(blank.installed, false);
+    assert.equal(blank.state, 'uninstalled');
+
+    // 1. Fresh install from blank state
+    const installed = installMacOsHostRuntime({
+      stateDir,
+      loginAgentsDir,
+      hostName: 'Blank Mac Test',
+      loginAutostartPreference: true,
+      runtimeBundleSourceDir: bundleSrcDir,
+      nodePath: process.execPath,
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(installed.action, 'fresh-install');
+    assert.equal(installed.receipt.kind, 'install');
+    assert.equal(installed.receipt.state, 'confirmed');
+    assert.equal(existsSync(join(stateDir, 'runtime-bundle', 'dist', 'runtime-entry.js')), true);
+    assert.equal(existsSync(join(stateDir, 'host-agent.plist')), true);
+    assert.equal(existsSync(join(loginAgentsDir, 'com.codexmanage.host.desktop.plist')), true);
+
+    // Simulate runtime writing runtime.json (hostId)
+    writeFileSync(join(stateDir, 'runtime.json'), JSON.stringify({ hostId: 'fresh-host-uuid-1' }));
+
+    const afterInstall = inspectHostInstallation({
+      stateDir,
+      loginAgentsDir,
+      platform: 'darwin',
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(afterInstall.installed, true);
+    assert.equal(afterInstall.running, true);
+    assert.equal(afterInstall.hostId, 'fresh-host-uuid-1');
+
+    // 2. Uninstall service ONLY (preserve identity)
+    const keepUninstall = uninstallMacOsHostLifecycle({
+      stateDir,
+      loginAgentsDir,
+      purgeState: false,
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(keepUninstall.receipt.kind, 'uninstall');
+    assert.equal(keepUninstall.receipt.state, 'confirmed');
+    assert.equal(existsSync(join(stateDir, 'host-agent.plist')), false);
+    assert.equal(existsSync(join(loginAgentsDir, 'com.codexmanage.host.desktop.plist')), false);
+    assert.equal(existsSync(join(stateDir, 'runtime.json')), true);
+
+    const afterKeepUninstall = inspectHostInstallation({
+      stateDir,
+      loginAgentsDir,
+      platform: 'darwin',
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(afterKeepUninstall.installed, false);
+    assert.equal(afterKeepUninstall.state, 'uninstalled');
+    assert.equal(afterKeepUninstall.hostId, 'fresh-host-uuid-1');
+
+    // 3. Reinstall preserves hostId!
+    const reinstalled = installMacOsHostRuntime({
+      stateDir,
+      loginAgentsDir,
+      hostName: 'Blank Mac Test',
+      loginAutostartPreference: true,
+      runtimeBundleSourceDir: bundleSrcDir,
+      nodePath: process.execPath,
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(reinstalled.receipt.state, 'confirmed');
+    assert.equal(
+      inspectHostInstallation({
+        stateDir,
+        loginAgentsDir,
+        platform: 'darwin',
+        launchctl: fakeLaunchctl,
+      }).hostId,
+      'fresh-host-uuid-1',
+    );
+
+    // 4. Purge-state uninstall returns to 100% blank state
+    const purgeUninstall = uninstallMacOsHostLifecycle({
+      stateDir,
+      loginAgentsDir,
+      purgeState: true,
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(purgeUninstall.receipt.state, 'confirmed');
+    assert.equal(existsSync(stateDir), false);
+    const afterPurge = inspectHostInstallation({
+      stateDir,
+      loginAgentsDir,
+      platform: 'darwin',
+      launchctl: fakeLaunchctl,
+    });
+    assert.equal(afterPurge.installed, false);
+    assert.equal(afterPurge.state, 'uninstalled');
+    assert.equal(afterPurge.hostId, null);
+    assert.ok(calls.some((c) => c.startsWith('bootout ')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -45,8 +45,69 @@ export const IPC_CHANNELS = {
   openAntigravityApp: 'hostDesktop:openAntigravityApp',
   openLocalNetworkSettings: 'hostDesktop:openLocalNetworkSettings',
   getAntigravityGuide: 'hostDesktop:getAntigravityGuide',
+  getPeerAntigravityStatus: 'hostDesktop:getPeerAntigravityStatus',
+  listPeerAntigravityConversations: 'hostDesktop:listPeerAntigravityConversations',
+  sendPeerAntigravityMessage: 'hostDesktop:sendPeerAntigravityMessage',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
+
+export type PeerPlatform = 'darwin' | 'win32' | 'linux' | 'unknown';
+
+export interface PeerAntigravitySummaryDto {
+  mode?: 'machine-v2' | 'bound-v1';
+  ready: boolean;
+  phase: 'idle' | 'running' | 'unknown';
+  conversationCount?: number;
+  conversationId?: string | null;
+  checkedAt?: string;
+}
+
+export interface PeerAntigravityConversationDto {
+  id: string;
+  title: string;
+  runState: string;
+  archived?: boolean;
+  summary?: string;
+  projectId?: string;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface PeerAntigravityConversationsDto {
+  peerId: string;
+  hostId: string;
+  name: string;
+  endpointUsed: string;
+  mode: 'machine-v2' | 'bound-v1';
+  ready: boolean;
+  phase: 'idle' | 'running' | 'unknown';
+  updatedAt: string | null;
+  conversationId: string | null;
+  conversations: readonly PeerAntigravityConversationDto[];
+}
+
+export interface PeerAntigravitySendInput {
+  hostId: string;
+  action: 'create' | 'send';
+  conversationId?: string;
+  title?: string;
+  asUser?: boolean;
+  text: string;
+  waitForCompletion?: boolean;
+}
+
+export interface PeerAntigravitySendResultDto {
+  operationId: string;
+  hostId: string;
+  action: 'create' | 'send';
+  conversationId: string | null;
+  endpointUsed: string;
+  reusedExisting: boolean;
+  state: string;
+  outcome?: 'completed' | 'failed' | 'interrupted';
+  reply?: string;
+  finishedAt?: string;
+}
 
 export type PeerDiscoveryStatus = 'discovered' | 'manual' | 'saved';
 export type PeerReachabilityStatus =
@@ -79,8 +140,10 @@ export interface PeerComputerDto {
   agentId: 'codex' | 'easywork';
   name: string;
   alias?: string;
+  platform?: PeerPlatform;
   isLocalMachine?: boolean;
   supportsAntigravity?: boolean;
+  antigravity?: PeerAntigravitySummaryDto;
   target: HostLocalAdminMachineTarget;
   connectionMode: 'host-key' | 'automatic' | 'easywork-native';
   fingerprint: string;
@@ -362,5 +425,13 @@ export interface HostDesktopApi {
     agentPrompt: string;
     steps: readonly string[];
   }>;
+  getPeerAntigravityStatus: (hostIdOrPeerId: string) => Promise<PeerAntigravitySummaryDto>;
+  listPeerAntigravityConversations: (
+    hostIdOrPeerId: string,
+    limit?: number,
+  ) => Promise<PeerAntigravityConversationsDto>;
+  sendPeerAntigravityMessage: (
+    input: PeerAntigravitySendInput,
+  ) => Promise<PeerAntigravitySendResultDto>;
   onStateChanged: (listener: () => void) => () => void;
 }

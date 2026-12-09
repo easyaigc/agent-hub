@@ -85,6 +85,20 @@ export function App() {
   useEffect(() => {
     void refreshAll().then(() => {
       void window.hostDesktop.confirmRendererReady();
+      // Non-blocking background refresh of Antigravity v2 status for authorized peers
+      void window.hostDesktop
+        .getPeersSnapshot()
+        .then((snap) => {
+          const targets = snap.peers.filter(
+            (p) => p.authorizationStatus === 'authorized' && p.supportsAntigravity,
+          );
+          return Promise.allSettled(
+            targets.map((p) => window.hostDesktop.getPeerAntigravityStatus(p.target.hostId)),
+          );
+        })
+        .catch(() => {
+          /* Best-effort background refresh. */
+        });
     });
     const unsubscribeState = window.hostDesktop.onStateChanged(() => {
       void refreshAll();
@@ -281,7 +295,8 @@ export function App() {
     }
   };
 
-  const selectedPeer = peers.find((p) => p.id === selectedPeerId) ?? null;
+  const selectedPeer =
+    peers.find((p) => p.id === selectedPeerId || p.target.hostId === selectedPeerId) ?? null;
   const savedPeers = peers.filter((p) => p.discoveryStatus === 'saved');
 
   return (
@@ -465,6 +480,7 @@ export function App() {
           {tab === 'discovery' && (
             <DiscoveryPage
               discovery={discovery}
+              peers={peers}
               onStartScan={() => void handleStartScan()}
               onStopScan={() => void handleStopScan()}
               onProbeManual={handleProbeManual}

@@ -12,17 +12,22 @@ import {
   applyMacOsHostLifecycle,
   compareSemver,
   DEFAULT_MACOS_HOST_LABEL,
+  fetchPeerAntigravityStatus,
   HostLocalAdminClient,
   inspectHostInstallation,
   LegacyHostAdminUnavailableError,
+  listPeerAntigravityConversations,
+  probeUnifiedPeer,
   readLifecycleOperation,
   resolveHostAutostartPlan,
+  sendPeerAntigravityMessage,
   UnifiedPeerRegistry,
   verifySignedReleaseManifest,
   writeHostLifecycleIntent,
   type HostInstallationSnapshot,
   type SignedHostReleaseManifest,
   type TrustAnchorKey,
+  type UnifiedPeerEntry,
 } from '@codex-manage/service-runtime';
 import type {
   DesktopUpdateStateDto,
@@ -34,9 +39,13 @@ import type {
   InstallPlanDto,
   LocalInstallationDto,
   PairHostInput,
+  PeerAntigravityConversationsDto,
+  PeerAntigravitySendInput,
+  PeerAntigravitySendResultDto,
+  PeerAntigravitySummaryDto,
   PeerComputerDto,
 } from '../shared/ipc-contract.js';
-import { LanDiscoveryController } from './discovery.js';
+import { inferPeerPlatform, LanDiscoveryController } from './discovery.js';
 import { PeerConnectionManager } from './peer-client.js';
 import {
   buildTrustedReleasePageUrl,
@@ -152,6 +161,7 @@ export class HostDesktopServiceController {
   private readonly loginAgentsDir: string;
   private readonly discovery: LanDiscoveryController;
   private readonly peers: PeerConnectionManager;
+  private readonly unifiedRegistry?: UnifiedPeerRegistry;
   private readonly updater: HostDesktopUpdater;
   private readonly appVersion: string;
   private readonly allowTestOverrides: boolean;
@@ -181,21 +191,32 @@ export class HostDesktopServiceController {
       options.allowLoopbackDiscovery ??
       (this.allowTestOverrides && process.env.HOST_DESKTOP_ALLOW_LOOPBACK === '1');
 
+    if (options.unifiedConfigDir !== undefined) {
+      this.unifiedRegistry = new UnifiedPeerRegistry(options.unifiedConfigDir);
+    }
+
     this.discovery = new LanDiscoveryController({
       allowLoopback,
       getLocalHostId: () => this.inspectRaw().hostId,
-      extraProbeEndpoints: () =>
-        this.store
-          .listPeers()
-          .flatMap((p) => p.routes.map((r) => r.endpoint))
-          .filter((ep) => ep.startsWith('https://')),
+      extraProbeEndpoints: () => {
+        const endpoints = new Set<string>();
+        for (const p of this.store.listPeers()) {
+          for (const r of p.routes) {
+            if (r.endpoint.startsWith('https://')) endpoints.add(r.endpoint);
+          }
+        }
+        for (const p of this.unifiedRegistry?.listPeers() ?? []) {
+          for (const r of p.routes) {
+            if (r.endpoint.startsWith('https://')) endpoints.add(r.endpoint);
+          }
+        }
+        return [...endpoints];
+      },
       onUpdate: () => this.options.onStateChanged?.(),
     });
     this.peers = new PeerConnectionManager(this.store, {
       allowLoopback,
-      ...(options.unifiedConfigDir !== undefined
-        ? { unifiedRegistry: new UnifiedPeerRegistry(options.unifiedConfigDir) }
-        : {}),
+      ...(this.unifiedRegistry ? { unifiedRegistry: this.unifiedRegistry } : {}),
       onUpdate: () => this.options.onStateChanged?.(),
     });
 
@@ -556,6 +577,72 @@ export class HostDesktopServiceController {
     return dto;
   }
 
+  private unifiedPeerToDto(
+    entry: UnifiedPeerEntry,
+    localHostId: string | null,
+    localHasAntigravity: boolean,
+  ): PeerComputerDto {
+    const isLocalMachine = Boolean(localHostId && entry.target.hostId === localHostId);
+    const hasAgyCap =
+      entry.supportsAntigravity === true ||
+      entry.capabilities.includes('antigravity:desktop:v1') ||
+      entry.capabilities.includes('antigravity:desktop:v2') ||
+      Boolean(entry.antigravity?.ready) ||
+      (isLocalMachine && localHasAntigravity);
+    const antigravity: PeerAntigravitySummaryDto | undefined = entry.antigravity
+      ? {
+          ...(entry.antigravity.mode ? { mode: entry.antigravity.mode } : {}),
+          ready: Boolean(entry.antigravity.ready),
+          phase:
+            entry.antigravity.phase === 'idle' || entry.antigravity.phase === 'running'
+              ? entry.antigravity.phase
+              : 'unknown',
+          ...(typeof entry.antigravity.conversationCount === 'number'
+            ? { conversationCount: entry.antigravity.conversationCount }
+            : {}),
+          ...(entry.antigravity.conversationId !== undefined
+            ? { conversationId: entry.antigravity.conversationId }
+            : {}),
+          ...(entry.antigravity.checkedAt ? { checkedAt: entry.antigravity.checkedAt } : {}),
+        }
+      : undefined;
+    return {
+      id: entry.id,
+      agentId: entry.agentId,
+      name: entry.name,
+      ...(entry.alias ? { alias: entry.alias } : {}),
+      platform: inferPeerPlatform({ name: entry.name, isLocalMachine }),
+      ...(isLocalMachine ? { isLocalMachine: true } : {}),
+      ...(hasAgyCap ? { supportsAntigravity: true } : {}),
+      ...(antigravity ? { antigravity } : {}),
+      target: {
+        agentId: entry.target.agentId,
+        hostId: entry.target.hostId,
+        workspaceId: entry.target.workspaceId,
+        runtimeId: entry.target.runtimeId,
+      },
+      connectionMode: entry.connectionMode,
+      fingerprint: entry.fingerprint,
+      ...(entry.trustedFingerprint ? { trustedFingerprint: entry.trustedFingerprint } : {}),
+      certificateChanged: entry.certificateChanged,
+      routes: entry.routes.map((r) => ({
+        kind: r.kind === 'tailscale' ? 'tailscale' : r.kind === 'manual' ? 'manual' : 'lan',
+        endpoint: r.endpoint,
+        ...(r.lastVerifiedAt ? { lastVerifiedAt: r.lastVerifiedAt } : {}),
+        active: r.active,
+      })),
+      discoveryStatus: 'saved',
+      reachabilityStatus: entry.certificateChanged ? 'tls_mismatch' : 'reachable',
+      connectionStatus: entry.authorizationStatus === 'authorized' ? 'connected' : 'disconnected',
+      authorizationStatus: entry.authorizationStatus,
+      ...(entry.devicePublicKeySha256
+        ? { devicePublicKeySha256: entry.devicePublicKeySha256 }
+        : {}),
+      capabilities: entry.capabilities,
+      ...(entry.lastVerifiedAt ? { lastVerifiedAt: entry.lastVerifiedAt } : {}),
+    };
+  }
+
   async getPeersSnapshot(): Promise<{
     discovery: DiscoverySessionDto;
     peers: readonly PeerComputerDto[];
@@ -563,33 +650,101 @@ export class HostDesktopServiceController {
     const rawLocal = this.inspectRaw();
     const localHostId = rawLocal.hostId;
     const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
-    const saved = this.store.listPeers().map((p) => {
-      const dto = this.store.toPeerDto(p);
-      return localHostId && dto.target.hostId === localHostId
-        ? {
-            ...dto,
-            isLocalMachine: true,
-            ...(localHasAntigravity ? { supportsAntigravity: true } : {}),
-          }
-        : dto;
-    });
-    const savedById = new Map(saved.map((p) => [p.id, p]));
     const disc = this.discovery.snapshot();
-    // Merge discovered candidates with saved records without letting unverified discovery overwrite trusted saved metadata!
-    const merged: PeerComputerDto[] = saved.map((s) => {
-      const cand = disc.candidates.find((c) => c.id === s.id);
-      return cand?.supportsAntigravity ? { ...s, supportsAntigravity: true } : s;
-    });
-    for (const candidate of disc.candidates) {
-      if (!savedById.has(candidate.id)) {
-        merged.push(
-          candidate.isLocalMachine && localHasAntigravity
-            ? { ...candidate, supportsAntigravity: true }
-            : candidate,
-        );
-      }
+    const candByHostId = new Map(disc.candidates.map((c) => [c.target.hostId, c]));
+    const unifiedEntries = this.unifiedRegistry?.listPeers() ?? [];
+    const unifiedByHostId = new Map(unifiedEntries.map((u) => [u.target.hostId, u]));
+
+    const byHostId = new Map<string, PeerComputerDto>();
+
+    // 1. Desktop Manager saved peers (enriched with unified registry + live discovery)
+    for (const stored of this.store.listPeers()) {
+      const base = this.store.toPeerDto(stored);
+      const isLocalMachine = Boolean(localHostId && base.target.hostId === localHostId);
+      const unified = unifiedByHostId.get(base.target.hostId);
+      const unifiedDto = unified
+        ? this.unifiedPeerToDto(unified, localHostId, localHasAntigravity)
+        : undefined;
+      const cand = candByHostId.get(base.target.hostId);
+      const supportsAntigravity = Boolean(
+        base.supportsAntigravity ||
+        unifiedDto?.supportsAntigravity ||
+        cand?.supportsAntigravity ||
+        (isLocalMachine && localHasAntigravity),
+      );
+      const capabilities =
+        base.capabilities.length >= (unifiedDto?.capabilities.length ?? 0)
+          ? base.capabilities
+          : (unifiedDto?.capabilities ?? base.capabilities);
+      const platform = inferPeerPlatform({
+        explicitPlatform:
+          cand?.platform && cand.platform !== 'unknown' ? cand.platform : base.platform,
+        name: base.name,
+        isLocalMachine,
+      });
+      byHostId.set(base.target.hostId, {
+        ...base,
+        platform,
+        ...(isLocalMachine ? { isLocalMachine: true } : {}),
+        ...(supportsAntigravity ? { supportsAntigravity: true } : {}),
+        ...(unifiedDto?.antigravity ? { antigravity: unifiedDto.antigravity } : {}),
+        capabilities,
+      });
     }
-    merged.sort((a, b) => Number(Boolean(b.isLocalMachine)) - Number(Boolean(a.isLocalMachine)));
+
+    // 2. Unified peer registry entries (~/.config/agent-hub/peers-v2.json + legacy hosts.json)
+    for (const u of unifiedEntries) {
+      if (byHostId.has(u.target.hostId)) continue;
+      const dto = this.unifiedPeerToDto(u, localHostId, localHasAntigravity);
+      const cand = candByHostId.get(u.target.hostId);
+      const routeMap = new Map(dto.routes.map((r) => [r.endpoint, r]));
+      for (const r of cand?.routes ?? []) {
+        if (!routeMap.has(r.endpoint)) routeMap.set(r.endpoint, r);
+      }
+      const platform = inferPeerPlatform({
+        explicitPlatform: cand?.platform && cand.platform !== 'unknown' ? cand.platform : undefined,
+        name: dto.name,
+        isLocalMachine: Boolean(dto.isLocalMachine),
+      });
+      byHostId.set(u.target.hostId, {
+        ...dto,
+        platform,
+        routes: [...routeMap.values()],
+        ...(cand?.supportsAntigravity ? { supportsAntigravity: true } : {}),
+      });
+    }
+
+    // 3. Newly discovered LAN candidates not yet in saved/unified store
+    for (const candidate of disc.candidates) {
+      if (byHostId.has(candidate.target.hostId)) continue;
+      const isLocalMachine = Boolean(
+        candidate.isLocalMachine || (localHostId && candidate.target.hostId === localHostId),
+      );
+      byHostId.set(candidate.target.hostId, {
+        ...candidate,
+        platform: inferPeerPlatform({
+          explicitPlatform: candidate.platform,
+          name: candidate.name,
+          isLocalMachine,
+        }),
+        ...(isLocalMachine ? { isLocalMachine: true } : {}),
+        ...(isLocalMachine && localHasAntigravity ? { supportsAntigravity: true } : {}),
+      });
+    }
+
+    const merged = [...byHostId.values()];
+    merged.sort((a, b) => {
+      const localDiff = Number(Boolean(b.isLocalMachine)) - Number(Boolean(a.isLocalMachine));
+      if (localDiff !== 0) return localDiff;
+      const authDiff =
+        Number(b.authorizationStatus === 'authorized') -
+        Number(a.authorizationStatus === 'authorized');
+      if (authDiff !== 0) return authDiff;
+      const agyDiff =
+        Number(Boolean(b.supportsAntigravity)) - Number(Boolean(a.supportsAntigravity));
+      if (agyDiff !== 0) return agyDiff;
+      return (a.alias || a.name).localeCompare(b.alias || b.name);
+    });
     return { discovery: disc, peers: merged };
   }
 
@@ -603,7 +758,163 @@ export class HostDesktopServiceController {
   }
 
   async verifyPeer(peerId: string): Promise<PeerComputerDto> {
+    const inStore = this.store.listPeers().some((p) => p.id === peerId);
+    if (inStore) {
+      const verified = await this.peers.verifyPeer(peerId);
+      if (this.unifiedRegistry) {
+        try {
+          await probeUnifiedPeer(this.unifiedRegistry, verified.target.hostId);
+        } catch {
+          /* Best-effort Antigravity v2 metadata enrichment. */
+        }
+      }
+      this.options.onStateChanged?.();
+      const snap = await this.getPeersSnapshot();
+      return snap.peers.find((p) => p.id === verified.id) ?? verified;
+    }
+    if (this.unifiedRegistry) {
+      const target = this.unifiedRegistry
+        .listPeers()
+        .find((p) => p.id === peerId || p.target.hostId === peerId);
+      if (target) {
+        await probeUnifiedPeer(this.unifiedRegistry, target.target.hostId);
+        this.options.onStateChanged?.();
+        const snap = await this.getPeersSnapshot();
+        const found = snap.peers.find((p) => p.target.hostId === target.target.hostId);
+        if (found) return found;
+      }
+    }
     return await this.peers.verifyPeer(peerId);
+  }
+
+  private resolveUnifiedRegistry(): UnifiedPeerRegistry {
+    if (!this.unifiedRegistry) {
+      throw new Error('统一凭据库未启用，请先完成本机配置');
+    }
+    return this.unifiedRegistry;
+  }
+
+  async getPeerAntigravityStatus(hostIdOrPeerId: string): Promise<PeerAntigravitySummaryDto> {
+    const reg = this.resolveUnifiedRegistry();
+    const res = await fetchPeerAntigravityStatus(reg, hostIdOrPeerId);
+    const checkedAt = new Date().toISOString();
+    const summary: PeerAntigravitySummaryDto = {
+      ...(res.status.mode ? { mode: res.status.mode } : {}),
+      ready: res.status.ready,
+      phase: res.status.phase,
+      ...(typeof res.status.conversationCount === 'number'
+        ? { conversationCount: res.status.conversationCount }
+        : {}),
+      conversationId: res.status.conversationId,
+      checkedAt,
+    };
+    const peer = reg.resolvePeer(hostIdOrPeerId);
+    reg.upsertPeer({
+      ...peer,
+      supportsAntigravity: true,
+      antigravity: {
+        ...(summary.mode ? { mode: summary.mode } : {}),
+        ...(summary.conversationId ? { conversationId: summary.conversationId } : {}),
+        ...(typeof summary.conversationCount === 'number'
+          ? { conversationCount: summary.conversationCount }
+          : {}),
+        target: res.status.target,
+        ready: summary.ready,
+        phase: summary.phase,
+        checkedAt,
+      },
+    });
+    this.options.onStateChanged?.();
+    return summary;
+  }
+
+  async listPeerAntigravityConversations(
+    hostIdOrPeerId: string,
+    limit = 30,
+  ): Promise<PeerAntigravityConversationsDto> {
+    const reg = this.resolveUnifiedRegistry();
+    const statusRes = await fetchPeerAntigravityStatus(reg, hostIdOrPeerId);
+    let conversations: PeerAntigravityConversationsDto['conversations'] = [];
+    let updatedAt: string | null = null;
+    let mode: 'machine-v2' | 'bound-v1' = statusRes.status.mode ?? 'bound-v1';
+    try {
+      const listRes = await listPeerAntigravityConversations(reg, hostIdOrPeerId, { limit });
+      conversations = listRes.conversations;
+      updatedAt = listRes.updatedAt;
+      mode = listRes.mode;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      // Legacy v1 Hosts do not implement /v1/antigravity/conversations (404); degrade gracefully!
+      if (code !== 'ANTIGRAVITY_HTTP_404') throw error;
+    }
+    const peer = reg.resolvePeer(hostIdOrPeerId);
+    reg.upsertPeer({
+      ...peer,
+      supportsAntigravity: true,
+      antigravity: {
+        mode,
+        ...(statusRes.status.conversationId
+          ? { conversationId: statusRes.status.conversationId }
+          : {}),
+        conversationCount: conversations.length || statusRes.status.conversationCount || 0,
+        target: statusRes.status.target,
+        ready: statusRes.status.ready,
+        phase: statusRes.status.phase,
+        checkedAt: new Date().toISOString(),
+      },
+    });
+    this.options.onStateChanged?.();
+    return {
+      peerId: statusRes.peerId,
+      hostId: statusRes.hostId,
+      name: statusRes.name,
+      endpointUsed: statusRes.endpointUsed,
+      mode,
+      ready: statusRes.status.ready,
+      phase: statusRes.status.phase,
+      updatedAt,
+      conversationId: statusRes.status.conversationId,
+      conversations,
+    };
+  }
+
+  async sendPeerAntigravityMessage(
+    input: PeerAntigravitySendInput,
+  ): Promise<PeerAntigravitySendResultDto> {
+    const reg = this.resolveUnifiedRegistry();
+    const res = await sendPeerAntigravityMessage(reg, input.hostId, {
+      action: input.action,
+      ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.asUser !== undefined ? { asUser: input.asUser } : {}),
+      text: input.text,
+      waitForCompletion: input.waitForCompletion ?? false,
+    });
+    const rec = res.receipt as {
+      state?: string;
+      completion?: {
+        outcome: 'completed' | 'failed' | 'interrupted';
+        reply: string;
+        finishedAt: string;
+      };
+    };
+    this.options.onStateChanged?.();
+    return {
+      operationId: res.operationId,
+      hostId: res.hostId,
+      action: res.action,
+      conversationId: res.conversationId,
+      endpointUsed: res.endpointUsed,
+      reusedExisting: res.reusedExisting,
+      state: rec.state ?? 'accepted',
+      ...(rec.completion
+        ? {
+            outcome: rec.completion.outcome,
+            reply: rec.completion.reply,
+            finishedAt: rec.completion.finishedAt,
+          }
+        : {}),
+    };
   }
 
   async closePeerConnection(peerId: string): Promise<PeerComputerDto> {

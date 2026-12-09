@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { DiagnosticEntryDto, LocalInstallationDto } from '../../shared/ipc-contract.js';
+import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
 import { FingerprintGroups } from './HostDetailDrawer.js';
 
 interface Props {
@@ -220,9 +221,12 @@ export function LocalServicePage({
           </div>
 
           <div className="setting-row">
-            <div>
-              <div className="setting-label">Codex 原桌面</div>
-              <div className="setting-desc">{installation.readiness.codexDesktop.detail}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <CodexIcon size={24} />
+              <div>
+                <div className="setting-label">Codex 原桌面</div>
+                <div className="setting-desc">{installation.readiness.codexDesktop.detail}</div>
+              </div>
             </div>
             <span
               className={`pill ${installation.readiness.codexDesktop.ready ? 'pill-success' : 'pill-warn'}`}
@@ -232,9 +236,12 @@ export function LocalServicePage({
           </div>
 
           <div className="setting-row">
-            <div>
-              <div className="setting-label">EasyWork 内置 Host</div>
-              <div className="setting-desc">{installation.readiness.easyWork.detail}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <EasyWorkIcon size={24} />
+              <div>
+                <div className="setting-label">EasyWork 内置 Host</div>
+                <div className="setting-desc">{installation.readiness.easyWork.detail}</div>
+              </div>
             </div>
             <button type="button" className="btn btn-sm" onClick={onOpenEasyWork}>
               原配对入口
@@ -242,9 +249,12 @@ export function LocalServicePage({
           </div>
 
           <div className="setting-row">
-            <div>
-              <div className="setting-label">Antigravity</div>
-              <div className="setting-desc">{installation.readiness.antigravity.detail}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <AntigravityIcon size={24} />
+              <div>
+                <div className="setting-label">Antigravity（反重力）</div>
+                <div className="setting-desc">{installation.readiness.antigravity.detail}</div>
+              </div>
             </div>
             <span
               className={`pill ${installation.readiness.antigravity.sidecarReady ? 'pill-success' : 'pill-neutral'}`}

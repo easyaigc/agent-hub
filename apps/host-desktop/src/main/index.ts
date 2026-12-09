@@ -9,7 +9,11 @@ import {
   writeAtomicPrivateFile,
   type TrustAnchorKey,
 } from '@codex-manage/service-runtime';
-import { IPC_CHANNELS, type PairHostInput } from '../shared/ipc-contract.js';
+import {
+  IPC_CHANNELS,
+  type PairHostInput,
+  type PeerAntigravitySendInput,
+} from '../shared/ipc-contract.js';
 import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
 import { HostDesktopServiceController } from './service-controller.js';
 import { handleWindowsSquirrelEvents } from './squirrel-events.js';
@@ -382,6 +386,18 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.openAntigravityApp, () => controller.openAntigravityApp());
   handle(IPC_CHANNELS.openLocalNetworkSettings, () => controller.openLocalNetworkSettings());
   handle(IPC_CHANNELS.getAntigravityGuide, () => controller.getAntigravityGuide());
+  handle(IPC_CHANNELS.getPeerAntigravityStatus, (hostIdOrPeerId: string) =>
+    controller.getPeerAntigravityStatus(String(hostIdOrPeerId)),
+  );
+  handle(IPC_CHANNELS.listPeerAntigravityConversations, (hostIdOrPeerId: string, limit?: number) =>
+    controller.listPeerAntigravityConversations(
+      String(hostIdOrPeerId),
+      typeof limit === 'number' && Number.isFinite(limit) ? limit : 30,
+    ),
+  );
+  handle(IPC_CHANNELS.sendPeerAntigravityMessage, (input: PeerAntigravitySendInput) =>
+    controller.sendPeerAntigravityMessage(input),
+  );
 }
 
 async function updateTrayMenu(controller: HostDesktopServiceController): Promise<void> {

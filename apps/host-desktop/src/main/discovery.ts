@@ -7,13 +7,53 @@ import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { Bonjour } from 'bonjour-service';
 import { machineRuntimeTargetKey, type RuntimeTarget } from '@codex-manage/protocol';
-import type { DiscoverySessionDto, PeerComputerDto, PeerRouteDto } from '../shared/ipc-contract.js';
+import type {
+  DiscoverySessionDto,
+  PeerComputerDto,
+  PeerPlatform,
+  PeerRouteDto,
+} from '../shared/ipc-contract.js';
 import { redactDiagnosticText } from '../shared/redaction.js';
+
+export function inferPeerPlatform(input: {
+  explicitPlatform?: unknown;
+  name?: string;
+  isLocalMachine?: boolean;
+}): PeerPlatform {
+  if (
+    input.explicitPlatform === 'darwin' ||
+    input.explicitPlatform === 'win32' ||
+    input.explicitPlatform === 'linux'
+  ) {
+    return input.explicitPlatform;
+  }
+  if (input.isLocalMachine) {
+    if (
+      process.platform === 'darwin' ||
+      process.platform === 'win32' ||
+      process.platform === 'linux'
+    ) {
+      return process.platform;
+    }
+  }
+  const n = (input.name ?? '').trim();
+  if (/mac\s?mini|macbook|imac|mac\s?studio|mac\s?pro|macos|darwin|apple/i.test(n)) {
+    return 'darwin';
+  }
+  if (/windows|win32|win64|laptop-[a-z0-9]+|desktop-[a-z0-9]+|surface|thinkpad|\bpc\b/i.test(n)) {
+    return 'win32';
+  }
+  if (/ubuntu|debian|fedora|archlinux|\blinux\b/i.test(n)) {
+    return 'linux';
+  }
+  return 'unknown';
+}
 
 export interface ProbedHostDescriptor {
   version: 1;
   agentId: 'codex' | 'easywork';
   name: string;
+  platform?: PeerPlatform;
   target: RuntimeTarget;
   fingerprint: string;
   endpoints: string[];
@@ -176,8 +216,14 @@ export async function probeHttpsHostDescriptor(
               endpoints?: unknown;
               connectionMode?: unknown;
               supportedAgents?: unknown;
+              platform?: unknown;
             };
             const agyHeader = String(res.headers['x-agent-hub-antigravity'] ?? '').trim();
+            const platformHeader = String(res.headers['x-agent-hub-platform'] ?? '').trim();
+            const explicitPlatform =
+              typeof raw.platform === 'string' && raw.platform.trim()
+                ? raw.platform.trim()
+                : platformHeader || undefined;
             const supportsAntigravity =
               agyHeader === '1' ||
               agyHeader.toLowerCase() === 'true' ||
@@ -232,6 +278,7 @@ export async function probeHttpsHostDescriptor(
                 version: 1,
                 agentId: 'easywork',
                 name: displayName,
+                platform: inferPeerPlatform({ explicitPlatform, name: displayName }),
                 target: {
                   agentId: 'easywork',
                   hostId: devId,
@@ -257,6 +304,7 @@ export async function probeHttpsHostDescriptor(
               version: 1,
               agentId: 'codex',
               name: raw.name as string,
+              platform: inferPeerPlatform({ explicitPlatform, name: raw.name as string }),
               target: {
                 agentId: 'codex',
                 hostId: raw.target!.hostId as string,
@@ -372,10 +420,20 @@ export class LanDiscoveryController {
       existing?.supportsAntigravity || descriptor.supportsAntigravity || hintAntigravity,
     );
 
+    const platform = inferPeerPlatform({
+      explicitPlatform:
+        descriptor.platform && descriptor.platform !== 'unknown'
+          ? descriptor.platform
+          : existing?.platform,
+      name: descriptor.name,
+      isLocalMachine,
+    });
+
     const dto: PeerComputerDto = {
       id: machineId,
       agentId: descriptor.agentId,
       name: descriptor.name,
+      platform,
       ...(isLocalMachine ? { isLocalMachine: true } : {}),
       ...(supportsAntigravity ? { supportsAntigravity: true } : {}),
       target: {

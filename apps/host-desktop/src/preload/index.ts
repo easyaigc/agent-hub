@@ -53,6 +53,12 @@ const api: HostDesktopApi = {
   openAntigravityApp: () => ipcRenderer.invoke(IPC_CHANNELS.openAntigravityApp),
   openLocalNetworkSettings: () => ipcRenderer.invoke(IPC_CHANNELS.openLocalNetworkSettings),
   getAntigravityGuide: () => ipcRenderer.invoke(IPC_CHANNELS.getAntigravityGuide),
+  getPeerAntigravityStatus: (hostIdOrPeerId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getPeerAntigravityStatus, hostIdOrPeerId),
+  listPeerAntigravityConversations: (hostIdOrPeerId, limit) =>
+    ipcRenderer.invoke(IPC_CHANNELS.listPeerAntigravityConversations, hostIdOrPeerId, limit),
+  sendPeerAntigravityMessage: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.sendPeerAntigravityMessage, input),
   onStateChanged: (listener) => {
     const handler = () => listener();
     ipcRenderer.on(IPC_CHANNELS.onStateChanged, handler);

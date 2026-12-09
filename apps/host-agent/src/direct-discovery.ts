@@ -39,6 +39,7 @@ export type CodexHostDescriptor = {
   version: 1;
   agentId: 'codex';
   name: string;
+  platform?: 'darwin' | 'win32' | 'linux';
   target: Target;
   fingerprint: string;
   endpoints: string[];
@@ -180,12 +181,17 @@ export async function startDirectDiscovery(options: {
     key = await readFile(keyPath);
   const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase();
   let endpoints: DirectEndpoint[] = [];
+  const hostPlatform =
+    process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux'
+      ? process.platform
+      : undefined;
   const descriptor = (): CodexHostDescriptor => {
     const antigravityEnabled = Boolean(options.supportsAntigravity?.());
     return {
       version: 1,
       agentId: 'codex',
       name: options.name,
+      ...(hostPlatform ? { platform: hostPlatform } : {}),
       target: options.target(),
       fingerprint,
       endpoints: endpoints.map((item) => item.endpoint),
@@ -208,6 +214,9 @@ export async function startDirectDiscovery(options: {
       };
       if (desc.supportedAgents?.includes('antigravity')) {
         headers['x-agent-hub-antigravity'] = '1';
+      }
+      if (hostPlatform) {
+        headers['x-agent-hub-platform'] = hostPlatform;
       }
       response.writeHead(200, headers);
       response.end(JSON.stringify(desc));

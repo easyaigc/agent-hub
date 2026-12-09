@@ -163,6 +163,111 @@ function readInstalledHostVersion(programPath: string | null): string | null {
   return null;
 }
 
+interface UnifiedPeerLiveState {
+  reachabilityStatus: PeerComputerDto['reachabilityStatus'];
+  connectionStatus: PeerComputerDto['connectionStatus'];
+  authorizationStatusOverride?: PeerComputerDto['authorizationStatus'];
+  certificateChanged?: boolean;
+  lastError?: string;
+  lastErrorCode?: string;
+  checkedAt: string;
+}
+
+function classifyUnifiedVerifyError(error: unknown): UnifiedPeerLiveState {
+  const err = error as NodeJS.ErrnoException | undefined;
+  const code = typeof err?.code === 'string' ? err.code : '';
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const checkedAt = new Date().toISOString();
+
+  if (code === 'TLS_CERT_CHANGED' || code === 'TLS_PIN_CERTIFICATE_MISMATCH') {
+    return {
+      reachabilityStatus: 'tls_mismatch',
+      connectionStatus: 'error',
+      certificateChanged: true,
+      lastError: '对端 TLS 证书指纹已变化，受影响路线已暂停，请核对最新指纹后重新配对',
+      lastErrorCode: code,
+      checkedAt,
+    };
+  }
+  if (code === 'INVALID_TLS_PIN' || msg.includes('PEER_MISSING_TLS_PIN')) {
+    return {
+      reachabilityStatus: 'unreachable',
+      connectionStatus: 'disconnected',
+      lastError: '该记录缺少可信 TLS 证书指纹（历史配置未固定证书），请用当前可用地址重新扫描配对',
+      lastErrorCode: code || 'INVALID_TLS_PIN',
+      checkedAt,
+    };
+  }
+  if (code === 'CREDENTIALS_REJECTED') {
+    return {
+      reachabilityStatus: 'reachable',
+      connectionStatus: 'disconnected',
+      authorizationStatusOverride: 'credentials_rejected',
+      lastError: '现有设备凭据被目标 Host 拒绝（401），可能已撤销或失效',
+      lastErrorCode: 'HTTP_401',
+      checkedAt,
+    };
+  }
+  if (code === 'PEER_FORBIDDEN') {
+    return {
+      reachabilityStatus: 'reachable',
+      connectionStatus: 'disconnected',
+      authorizationStatusOverride: 'forbidden',
+      lastError: '目标 Host 拒绝访问（403）',
+      lastErrorCode: 'HTTP_403',
+      checkedAt,
+    };
+  }
+  if (code === 'TIMEOUT' || code === 'ETIMEDOUT') {
+    return {
+      reachabilityStatus: 'timeout',
+      connectionStatus: 'disconnected',
+      lastError: '连接目标 Host 超时，请确认对方电脑在线且服务正在监听',
+      lastErrorCode: 'TIMEOUT',
+      checkedAt,
+    };
+  }
+  if (code === 'ENOTFOUND') {
+    return {
+      reachabilityStatus: 'unreachable',
+      connectionStatus: 'disconnected',
+      lastError: '无法解析目标主机域名，该历史地址可能已停用或网络已切换',
+      lastErrorCode: 'ENOTFOUND',
+      checkedAt,
+    };
+  }
+  if (
+    code === 'ECONNREFUSED' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENETUNREACH' ||
+    code === 'ECONNRESET'
+  ) {
+    return {
+      reachabilityStatus: 'unreachable',
+      connectionStatus: 'disconnected',
+      lastError: '无法连接到目标 Host，请确认对方服务正在运行且网络可达',
+      lastErrorCode: code,
+      checkedAt,
+    };
+  }
+  if (code === 'PEER_NO_ROUTES') {
+    return {
+      reachabilityStatus: 'unreachable',
+      connectionStatus: 'disconnected',
+      lastError: '该记录缺少可用的 HTTPS 连接地址',
+      lastErrorCode: 'PEER_NO_ROUTES',
+      checkedAt,
+    };
+  }
+  return {
+    reachabilityStatus: 'unreachable',
+    connectionStatus: 'disconnected',
+    lastError: msg || '连接核验失败',
+    lastErrorCode: code || 'VERIFY_FAILED',
+    checkedAt,
+  };
+}
+
 export class HostDesktopServiceController {
   private readonly hostStateDir: string;
   private readonly serviceLabel: string;
@@ -170,6 +275,7 @@ export class HostDesktopServiceController {
   private readonly discovery: LanDiscoveryController;
   private readonly peers: PeerConnectionManager;
   private readonly unifiedRegistry?: UnifiedPeerRegistry;
+  private readonly unifiedLiveState = new Map<string, UnifiedPeerLiveState>();
   private readonly updater: HostDesktopUpdater;
   private readonly agentInstaller: AgentInstallerManager;
   private readonly appVersion: string;
@@ -622,6 +728,18 @@ export class HostDesktopServiceController {
           ...(entry.antigravity.checkedAt ? { checkedAt: entry.antigravity.checkedAt } : {}),
         }
       : undefined;
+    const live = this.unifiedLiveState.get(entry.target.hostId);
+    const certificateChanged = Boolean(entry.certificateChanged || live?.certificateChanged);
+    const reachabilityStatus: PeerComputerDto['reachabilityStatus'] = live
+      ? live.reachabilityStatus
+      : certificateChanged
+        ? 'tls_mismatch'
+        : 'unknown';
+    const connectionStatus: PeerComputerDto['connectionStatus'] = live
+      ? live.connectionStatus
+      : 'disconnected';
+    const authorizationStatus: PeerComputerDto['authorizationStatus'] =
+      live?.authorizationStatusOverride ?? entry.authorizationStatus;
     return {
       id: entry.id,
       agentId: entry.agentId,
@@ -640,7 +758,7 @@ export class HostDesktopServiceController {
       connectionMode: entry.connectionMode,
       fingerprint: entry.fingerprint,
       ...(entry.trustedFingerprint ? { trustedFingerprint: entry.trustedFingerprint } : {}),
-      certificateChanged: entry.certificateChanged,
+      certificateChanged,
       routes: entry.routes.map((r) => ({
         kind: r.kind === 'tailscale' ? 'tailscale' : r.kind === 'manual' ? 'manual' : 'lan',
         endpoint: r.endpoint,
@@ -648,14 +766,16 @@ export class HostDesktopServiceController {
         active: r.active,
       })),
       discoveryStatus: 'saved',
-      reachabilityStatus: entry.certificateChanged ? 'tls_mismatch' : 'reachable',
-      connectionStatus: entry.authorizationStatus === 'authorized' ? 'connected' : 'disconnected',
-      authorizationStatus: entry.authorizationStatus,
+      reachabilityStatus,
+      connectionStatus,
+      authorizationStatus,
       ...(entry.devicePublicKeySha256
         ? { devicePublicKeySha256: entry.devicePublicKeySha256 }
         : {}),
       capabilities: entry.capabilities,
       ...(entry.lastVerifiedAt ? { lastVerifiedAt: entry.lastVerifiedAt } : {}),
+      ...(live?.lastError ? { lastError: live.lastError } : {}),
+      ...(live?.lastErrorCode ? { lastErrorCode: live.lastErrorCode } : {}),
     };
   }
 
@@ -752,6 +872,9 @@ export class HostDesktopServiceController {
     merged.sort((a, b) => {
       const localDiff = Number(Boolean(b.isLocalMachine)) - Number(Boolean(a.isLocalMachine));
       if (localDiff !== 0) return localDiff;
+      const connectedDiff =
+        Number(b.connectionStatus === 'connected') - Number(a.connectionStatus === 'connected');
+      if (connectedDiff !== 0) return connectedDiff;
       const authDiff =
         Number(b.authorizationStatus === 'authorized') -
         Number(a.authorizationStatus === 'authorized');
@@ -777,12 +900,32 @@ export class HostDesktopServiceController {
     const inStore = this.store.listPeers().some((p) => p.id === peerId);
     if (inStore) {
       const verified = await this.peers.verifyPeer(peerId);
-      if (this.unifiedRegistry) {
-        try {
-          await probeUnifiedPeer(this.unifiedRegistry, verified.target.hostId);
-        } catch {
-          /* Best-effort Antigravity v2 metadata enrichment. */
+      const now = new Date().toISOString();
+      if (verified.connectionStatus === 'connected') {
+        this.unifiedLiveState.set(verified.target.hostId, {
+          reachabilityStatus: 'reachable',
+          connectionStatus: 'connected',
+          checkedAt: now,
+        });
+        if (this.unifiedRegistry) {
+          try {
+            await probeUnifiedPeer(this.unifiedRegistry, verified.target.hostId);
+          } catch {
+            /* Best-effort Antigravity v2 metadata enrichment. */
+          }
         }
+      } else {
+        this.unifiedLiveState.set(verified.target.hostId, {
+          reachabilityStatus: verified.reachabilityStatus,
+          connectionStatus: verified.connectionStatus,
+          ...(verified.authorizationStatus !== 'authorized'
+            ? { authorizationStatusOverride: verified.authorizationStatus }
+            : {}),
+          ...(verified.certificateChanged ? { certificateChanged: true } : {}),
+          ...(verified.lastError ? { lastError: verified.lastError } : {}),
+          ...(verified.lastErrorCode ? { lastErrorCode: verified.lastErrorCode } : {}),
+          checkedAt: now,
+        });
       }
       this.options.onStateChanged?.();
       const snap = await this.getPeersSnapshot();
@@ -793,7 +936,24 @@ export class HostDesktopServiceController {
         .listPeers()
         .find((p) => p.id === peerId || p.target.hostId === peerId);
       if (target) {
-        await probeUnifiedPeer(this.unifiedRegistry, target.target.hostId);
+        try {
+          await probeUnifiedPeer(this.unifiedRegistry, target.target.hostId);
+          this.unifiedLiveState.set(target.target.hostId, {
+            reachabilityStatus: 'reachable',
+            connectionStatus: 'connected',
+            checkedAt: new Date().toISOString(),
+          });
+        } catch (error) {
+          const failed = classifyUnifiedVerifyError(error);
+          this.unifiedLiveState.set(target.target.hostId, failed);
+          this.store.addDiagnostic({
+            scope: 'peer-verify',
+            stage: 'probe',
+            level: 'warn',
+            targetHostId: target.target.hostId,
+            message: `${target.name} 核验失败：${failed.lastError ?? '连接不可达'}`,
+          });
+        }
         this.options.onStateChanged?.();
         const snap = await this.getPeersSnapshot();
         const found = snap.peers.find((p) => p.target.hostId === target.target.hostId);
@@ -934,11 +1094,51 @@ export class HostDesktopServiceController {
   }
 
   async closePeerConnection(peerId: string): Promise<PeerComputerDto> {
+    const inStore = this.store.listPeers().some((p) => p.id === peerId);
+    if (inStore) {
+      const closed = this.peers.closePeerConnection(peerId);
+      this.unifiedLiveState.set(closed.target.hostId, {
+        reachabilityStatus: 'unknown',
+        connectionStatus: 'disconnected',
+        checkedAt: new Date().toISOString(),
+      });
+      this.options.onStateChanged?.();
+      return closed;
+    }
+    if (this.unifiedRegistry) {
+      const target = this.unifiedRegistry
+        .listPeers()
+        .find((p) => p.id === peerId || p.target.hostId === peerId);
+      if (target) {
+        this.unifiedLiveState.set(target.target.hostId, {
+          reachabilityStatus: 'unknown',
+          connectionStatus: 'disconnected',
+          checkedAt: new Date().toISOString(),
+        });
+        this.options.onStateChanged?.();
+        const snap = await this.getPeersSnapshot();
+        const found = snap.peers.find((p) => p.target.hostId === target.target.hostId);
+        if (found) return found;
+      }
+    }
     return this.peers.closePeerConnection(peerId);
   }
 
   async forgetPeer(peerId: string): Promise<{ removed: boolean }> {
-    return this.peers.forgetPeer(peerId);
+    const res = this.peers.forgetPeer(peerId);
+    if (res.removed) return res;
+    if (this.unifiedRegistry) {
+      const target = this.unifiedRegistry
+        .listPeers()
+        .find((p) => p.id === peerId || p.target.hostId === peerId);
+      if (target) {
+        const removed = this.unifiedRegistry.removePeer(target.id);
+        this.unifiedLiveState.delete(target.target.hostId);
+        if (removed) this.options.onStateChanged?.();
+        return { removed };
+      }
+    }
+    return res;
   }
 
   async setPeerAlias(peerId: string, alias: string): Promise<PeerComputerDto> {

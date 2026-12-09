@@ -432,7 +432,9 @@ export function HostDetailDrawer({
               <div className="cell-sub" style={{ marginTop: 4 }}>
                 {peer.trustedFingerprint
                   ? '已固定可信指纹；每次连接均校验对端实际证书。'
-                  : '候选证书指纹，请与目标电脑确认后再提交配对。'}
+                  : peer.fingerprint
+                    ? '候选证书指纹，请与目标电脑确认后再提交配对。'
+                    : '未保存可信证书指纹，无法进行 TLS 证书固定核验，请用最新地址重新配对。'}
               </div>
             </div>
           </div>

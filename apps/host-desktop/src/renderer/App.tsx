@@ -102,16 +102,29 @@ export function App() {
   useEffect(() => {
     void refreshAll().then(() => {
       void window.hostDesktop.confirmRendererReady();
-      // Non-blocking background refresh of Antigravity v2 status for authorized peers
+      // Non-blocking startup connectivity check for authorized peers (Codex + Antigravity v2)
       void window.hostDesktop
         .getPeersSnapshot()
-        .then((snap) => {
-          const targets = snap.peers.filter(
-            (p) => p.authorizationStatus === 'authorized' && p.supportsAntigravity,
+        .then(async (snap) => {
+          const authorized = snap.peers.filter((p) => p.authorizationStatus === 'authorized');
+          const results = await Promise.allSettled(
+            authorized.map((p) => window.hostDesktop.verifyPeer(p.id)),
           );
-          return Promise.allSettled(
-            targets.map((p) => window.hostDesktop.getPeerAntigravityStatus(p.target.hostId)),
-          );
+          const reachableAgyTargets = results
+            .filter(
+              (r): r is PromiseFulfilledResult<PeerComputerDto> =>
+                r.status === 'fulfilled' &&
+                r.value.connectionStatus === 'connected' &&
+                Boolean(r.value.supportsAntigravity),
+            )
+            .map((r) => r.value);
+          if (reachableAgyTargets.length > 0) {
+            await Promise.allSettled(
+              reachableAgyTargets.map((p) =>
+                window.hostDesktop.getPeerAntigravityStatus(p.target.hostId),
+              ),
+            );
+          }
         })
         .catch(() => {
           /* Best-effort background refresh. */
@@ -233,10 +246,22 @@ export function App() {
     const key = `${peerId}:${kind}`;
     setInlineVerifyStatus(key, { phase: 'verifying' });
     try {
-      await window.hostDesktop.verifyPeer(peerId);
+      const verified = await window.hostDesktop.verifyPeer(peerId);
       await refreshAll();
-      setInlineVerifyStatus(key, { phase: 'ok' }, 2200);
+      if (
+        verified.connectionStatus === 'connected' &&
+        verified.authorizationStatus === 'authorized'
+      ) {
+        setInlineVerifyStatus(key, { phase: 'ok' }, 2200);
+      } else {
+        setInlineVerifyStatus(
+          key,
+          { phase: 'fail', message: verified.lastError || '连接核验失败' },
+          2800,
+        );
+      }
     } catch (err) {
+      void refreshAll();
       setInlineVerifyStatus(
         key,
         { phase: 'fail', message: formatUserVisibleError(err, '连接核验失败') },

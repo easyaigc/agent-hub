@@ -809,3 +809,132 @@ test('Direct discovery advertises Antigravity support on /host and probeHttpsHos
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Unified registry peers never report connected before live verification and record failures cleanly', async () => {
+  const { startDirectDiscovery } = await import('../apps/host-agent/dist/direct-discovery.js');
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const prevBonjour = process.env.HOST_AGENT_DISCOVERY_BONJOUR;
+  process.env.HOST_AGENT_DISCOVERY_BONJOUR = '0';
+
+  const unifiedDir = makeTempPrivateDir('host-unified-live-');
+  const storeDir = makeTempPrivateDir('host-desktop-live-store-');
+  const hostRuntimeDir = makeTempPrivateDir('host-desktop-live-host-');
+  const liveToken = 'live-test-token-abcdef123456';
+  const liveHostId = 'live-unified-host-001';
+  const missingPinHostId = 'legacy-missing-pin-002';
+  const liveTarget = {
+    agentId: 'codex',
+    hostId: liveHostId,
+    workspaceId: liveHostId,
+    runtimeId: 'desktop-runtime',
+  };
+
+  let direct;
+  try {
+    direct = await startDirectDiscovery({
+      directory: hostRuntimeDir,
+      name: 'Live Verified Mac',
+      token: liveToken,
+      target: () => liveTarget,
+      handler: async (req, res) => {
+        if (req.url === '/v1/workspace') {
+          if (req.headers.authorization !== `Bearer ${liveToken}`) {
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'unauthorized' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              host: { id: liveHostId, name: 'Live Verified Mac' },
+              capabilities: ['health', 'projects:read'],
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+      port: 0,
+      bind: '127.0.0.1',
+    });
+    const port = direct.server.address().port;
+    const probed = await probeHttpsHostDescriptor(`https://127.0.0.1:${port}`, {
+      allowLoopback: true,
+    });
+
+    // Seed legacy hosts.json with:
+    // (1) a live pinned Host, and
+    // (2) an outdated temporary entry lacking tlsPin (matching Windows DEV bug report)
+    writeFileSync(
+      join(unifiedDir, 'hosts.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        hosts: [
+          {
+            hostId: liveHostId,
+            name: 'Live Verified Mac',
+            endpoint: `https://127.0.0.1:${port}`,
+            clientKey: liveToken,
+            tlsPin: { sha256: probed.tlsPeerFingerprint },
+          },
+          {
+            hostId: missingPinHostId,
+            name: 'Windows DEV — legacy missing pin',
+            endpoint: 'https://nonexistent.tail.invalid:8443',
+            clientKey: 'legacy-unused-key-12345',
+            temporaryTaskConnection: true,
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+
+    const store = new DesktopManagerStore(storeDir, { allowPlaintextFallback: true });
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir: hostRuntimeDir,
+      unifiedConfigDir: unifiedDir,
+      allowLoopbackDiscovery: true,
+    });
+
+    // Before live verification, NEITHER peer may falsely claim connectionStatus === 'connected'!
+    const before = await controller.getPeersSnapshot();
+    const missingBefore = before.peers.find((p) => p.target.hostId === missingPinHostId);
+    const liveBefore = before.peers.find((p) => p.target.hostId === liveHostId);
+    assert.ok(missingBefore && liveBefore);
+    assert.equal(missingBefore.connectionStatus, 'disconnected');
+    assert.equal(missingBefore.reachabilityStatus, 'unknown');
+    assert.equal(liveBefore.connectionStatus, 'disconnected');
+    assert.equal(liveBefore.reachabilityStatus, 'unknown');
+
+    // Verifying the missing-pin entry records unreachable + clear diagnostic error (never connected)
+    const missingAfter = await controller.verifyPeer(missingBefore.id);
+    assert.equal(missingAfter.connectionStatus, 'disconnected');
+    assert.equal(missingAfter.reachabilityStatus, 'unreachable');
+    assert.equal(missingAfter.lastErrorCode, 'INVALID_TLS_PIN');
+    assert.ok(missingAfter.lastError && missingAfter.lastError.includes('TLS'));
+
+    // Verifying the live pinned peer transitions it to connected + reachable
+    const liveAfter = await controller.verifyPeer(liveBefore.id);
+    assert.equal(liveAfter.connectionStatus, 'connected');
+    assert.equal(liveAfter.reachabilityStatus, 'reachable');
+    assert.equal(liveAfter.lastError, undefined);
+
+    // Subsequent snapshot preserves both states accurately and sorts connected peer ahead
+    const afterSnap = await controller.getPeersSnapshot();
+    assert.equal(afterSnap.peers[0]?.target.hostId, liveHostId);
+    assert.equal(afterSnap.peers[0]?.connectionStatus, 'connected');
+    const persistedMissing = afterSnap.peers.find((p) => p.target.hostId === missingPinHostId);
+    assert.equal(persistedMissing?.connectionStatus, 'disconnected');
+    assert.equal(persistedMissing?.reachabilityStatus, 'unreachable');
+    assert.equal(persistedMissing?.lastErrorCode, 'INVALID_TLS_PIN');
+  } finally {
+    if (direct) await direct.close();
+    if (prevBonjour === undefined) delete process.env.HOST_AGENT_DISCOVERY_BONJOUR;
+    else process.env.HOST_AGENT_DISCOVERY_BONJOUR = prevBonjour;
+    rmSync(unifiedDir, { recursive: true, force: true });
+    rmSync(storeDir, { recursive: true, force: true });
+    rmSync(hostRuntimeDir, { recursive: true, force: true });
+  }
+});

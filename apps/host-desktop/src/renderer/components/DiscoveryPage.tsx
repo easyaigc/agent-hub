@@ -248,7 +248,9 @@ export function DiscoveryPage({
                             </div>
                           </td>
                           <td>
-                            <span className={`pill ${status.cls}`}>{status.label}</span>
+                            <span className={`pill ${status.cls}`} title={effective.lastError}>
+                              {status.label}
+                            </span>
                           </td>
                           <td>
                             <div className="row-actions">

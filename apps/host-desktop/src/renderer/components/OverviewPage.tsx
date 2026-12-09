@@ -25,6 +25,7 @@ export function peerAvatarStatusTone(peer: PeerComputerDto): DeviceStatusTone {
   if (peer.reachabilityStatus === 'tls_mismatch') return 'pending';
   if (peer.authorizationStatus === 'authorized') {
     if (peer.connectionStatus === 'connected') return 'connected';
+    if (peer.reachabilityStatus === 'unreachable') return 'offline';
     return 'pending';
   }
   if (
@@ -96,6 +97,12 @@ export function unifiedAgentStatusPill(
       return { label: '待核对', cls: 'pill-warn' };
     case 'authorized':
       if (kind === 'antigravity') {
+        if (peer.reachabilityStatus === 'unreachable') {
+          return { label: '未连接', cls: 'pill-neutral' };
+        }
+        if (peer.reachabilityStatus === 'timeout') {
+          return { label: '连接超时', cls: 'pill-warn' };
+        }
         if (peer.antigravity?.ready) return { label: '已连接', cls: 'pill-success' };
         if (peer.antigravity && !peer.antigravity.ready) {
           return { label: '未就绪', cls: 'pill-warn' };
@@ -104,6 +111,11 @@ export function unifiedAgentStatusPill(
       }
       if (peer.connectionStatus === 'connected') return { label: '已连接', cls: 'pill-success' };
       if (peer.connectionStatus === 'connecting') return { label: '连接中', cls: 'pill-warn' };
+      if (peer.reachabilityStatus === 'timeout') return { label: '连接超时', cls: 'pill-warn' };
+      if (peer.reachabilityStatus === 'unreachable') {
+        return { label: '未连接', cls: 'pill-neutral' };
+      }
+      if (peer.connectionStatus === 'error') return { label: '连接异常', cls: 'pill-danger' };
       return { label: '待核验', cls: 'pill-warn' };
     default:
       if (peer.reachabilityStatus === 'timeout') return { label: '超时', cls: 'pill-warn' };
@@ -514,7 +526,9 @@ export function OverviewPage({
                             </div>
                           </td>
                           <td>
-                            <span className={`pill ${status.cls}`}>{status.label}</span>
+                            <span className={`pill ${status.cls}`} title={peer.lastError}>
+                              {status.label}
+                            </span>
                           </td>
                           <td>
                             <div className="row-actions">

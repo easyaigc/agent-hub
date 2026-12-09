@@ -59,6 +59,23 @@ const api: HostDesktopApi = {
     ipcRenderer.invoke(IPC_CHANNELS.listPeerAntigravityConversations, hostIdOrPeerId, limit),
   sendPeerAntigravityMessage: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.sendPeerAntigravityMessage, input),
+  resolveAgentInstaller: (agentId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.resolveAgentInstaller, agentId),
+  getAgentInstallStates: () => ipcRenderer.invoke(IPC_CHANNELS.getAgentInstallStates),
+  startAgentInstall: (agentId) => ipcRenderer.invoke(IPC_CHANNELS.startAgentInstall, agentId),
+  cancelAgentInstall: (agentId) => ipcRenderer.invoke(IPC_CHANNELS.cancelAgentInstall, agentId),
+  openAgentInstallerFile: (agentId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.openAgentInstallerFile, agentId),
+  openAgentOfficialPage: (agentId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.openAgentOfficialPage, agentId),
+  onAgentInstallStateChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
+      listener(state);
+    ipcRenderer.on(IPC_CHANNELS.onAgentInstallStateChanged, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.onAgentInstallStateChanged, handler);
+    };
+  },
   onStateChanged: (listener) => {
     const handler = () => listener();
     ipcRenderer.on(IPC_CHANNELS.onStateChanged, handler);

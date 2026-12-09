@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react';
-import type { DiagnosticEntryDto, LocalInstallationDto } from '../../shared/ipc-contract.js';
+import type {
+  DiagnosticEntryDto,
+  InstallableAgentId,
+  LocalInstallationDto,
+} from '../../shared/ipc-contract.js';
 import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
 import { FingerprintGroups } from './HostDetailDrawer.js';
 
@@ -11,6 +15,7 @@ interface Props {
   onToggleAutostart: (enabled: boolean) => void;
   onOpenEasyWork: () => void;
   onOpenAntigravity: () => Promise<void>;
+  onOpenAgentInstall: (agentId: InstallableAgentId) => void;
   onExportDiagnostics: () => void;
 }
 
@@ -73,6 +78,7 @@ export function LocalServicePage({
   onToggleAutostart,
   onOpenEasyWork,
   onOpenAntigravity,
+  onOpenAgentInstall,
   onExportDiagnostics,
 }: Props) {
   const [agyGuide, setAgyGuide] = useState<{
@@ -228,11 +234,20 @@ export function LocalServicePage({
                 <div className="setting-desc">{installation.readiness.codexDesktop.detail}</div>
               </div>
             </div>
-            <span
-              className={`pill ${installation.readiness.codexDesktop.ready ? 'pill-success' : 'pill-warn'}`}
-            >
-              {installation.readiness.codexDesktop.ready ? '已就绪' : '待核对'}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span
+                className={`pill ${installation.readiness.codexDesktop.ready ? 'pill-success' : 'pill-neutral'}`}
+              >
+                {installation.readiness.codexDesktop.ready ? '已就绪' : '未安装'}
+              </span>
+              <button
+                type="button"
+                className={`btn btn-sm ${installation.readiness.codexDesktop.ready ? '' : 'btn-primary'}`}
+                onClick={() => onOpenAgentInstall('codex')}
+              >
+                {installation.readiness.codexDesktop.ready ? '安装包' : '安装'}
+              </button>
+            </div>
           </div>
 
           <div className="setting-row">
@@ -243,9 +258,21 @@ export function LocalServicePage({
                 <div className="setting-desc">{installation.readiness.easyWork.detail}</div>
               </div>
             </div>
-            <button type="button" className="btn btn-sm" onClick={onOpenEasyWork}>
-              原配对入口
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {installation.readiness.easyWork.detected ? (
+                <button type="button" className="btn btn-sm" onClick={onOpenEasyWork}>
+                  原配对入口
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => onOpenAgentInstall('easywork')}
+                >
+                  安装
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="setting-row">
@@ -256,15 +283,26 @@ export function LocalServicePage({
                 <div className="setting-desc">{installation.readiness.antigravity.detail}</div>
               </div>
             </div>
-            <span
-              className={`pill ${installation.readiness.antigravity.sidecarReady ? 'pill-success' : 'pill-neutral'}`}
-            >
-              {installation.readiness.antigravity.sidecarReady
-                ? '运行中'
-                : agyGuide?.installed
-                  ? '已安装'
-                  : '未安装'}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span
+                className={`pill ${installation.readiness.antigravity.sidecarReady ? 'pill-success' : 'pill-neutral'}`}
+              >
+                {installation.readiness.antigravity.sidecarReady
+                  ? '运行中'
+                  : agyGuide?.installed
+                    ? '已安装'
+                    : '未安装'}
+              </span>
+              {!agyGuide?.installed && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => onOpenAgentInstall('antigravity')}
+                >
+                  安装
+                </button>
+              )}
+            </div>
           </div>
 
           {agyGuide && (

@@ -30,12 +30,14 @@ import {
   type UnifiedPeerEntry,
 } from '@codex-manage/service-runtime';
 import type {
+  AgentInstallStateDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
   DiscoverySessionDto,
   DownloadsSnapshotDto,
   InboundBindingsSnapshotDto,
   InboundBindingViewDto,
+  InstallableAgentId,
   InstallPlanDto,
   LocalInstallationDto,
   PairHostInput,
@@ -45,6 +47,7 @@ import type {
   PeerAntigravitySummaryDto,
   PeerComputerDto,
 } from '../shared/ipc-contract.js';
+import { AgentInstallerManager } from './agent-installer.js';
 import { inferPeerPlatform, LanDiscoveryController } from './discovery.js';
 import { PeerConnectionManager } from './peer-client.js';
 import {
@@ -78,12 +81,14 @@ export interface ServiceControllerOptions {
   signedReleaseManifest?: SignedHostReleaseManifest;
   trustAnchors?: readonly TrustAnchorKey[];
   openExternalUrl?: (url: string) => Promise<void>;
+  openInstallerPath?: (filePath: string) => Promise<void>;
   openEasyWorkApp?: () => Promise<{ opened: boolean; message: string }>;
   openAntigravityApp?: () => Promise<{ opened: boolean; message: string }>;
   openLocalNetworkSettings?: () => Promise<{ opened: boolean; message: string }>;
   requestAppQuit?: () => void;
   onStateChanged?: () => void;
   onUpdateStateChanged?: (state: DesktopUpdateStateDto) => void;
+  onAgentInstallStateChanged?: (state: AgentInstallStateDto) => void;
 }
 
 function detectExistingMacHostStateDir(serviceLabel: string, loginAgentsDir: string): string {
@@ -163,6 +168,7 @@ export class HostDesktopServiceController {
   private readonly peers: PeerConnectionManager;
   private readonly unifiedRegistry?: UnifiedPeerRegistry;
   private readonly updater: HostDesktopUpdater;
+  private readonly agentInstaller: AgentInstallerManager;
   private readonly appVersion: string;
   private readonly allowTestOverrides: boolean;
   private readonly allowedReleaseHostnames: Set<string>;
@@ -281,6 +287,13 @@ export class HostDesktopServiceController {
       onStateChanged: (state) => {
         this.options.onUpdateStateChanged?.(state);
         this.options.onStateChanged?.();
+      },
+    });
+    this.agentInstaller = new AgentInstallerManager({
+      ...(options.openInstallerPath ? { openInstallerPath: options.openInstallerPath } : {}),
+      ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
+      onStateChanged: (state) => {
+        this.options.onAgentInstallStateChanged?.(state);
       },
     });
   }
@@ -1248,6 +1261,30 @@ export class HostDesktopServiceController {
       opened: false,
       message: '请在「系统设置 → 隐私与安全性 → 本地网络」中允许 Agent Hub Host Manager。',
     };
+  }
+
+  async resolveAgentInstaller(agentId: InstallableAgentId): Promise<AgentInstallStateDto> {
+    return await this.agentInstaller.resolveInstaller(agentId);
+  }
+
+  async getAgentInstallStates(): Promise<Record<InstallableAgentId, AgentInstallStateDto>> {
+    return this.agentInstaller.getAllStates();
+  }
+
+  async startAgentInstall(agentId: InstallableAgentId): Promise<AgentInstallStateDto> {
+    return await this.agentInstaller.startInstall(agentId);
+  }
+
+  async cancelAgentInstall(agentId: InstallableAgentId): Promise<AgentInstallStateDto> {
+    return this.agentInstaller.cancelInstall(agentId);
+  }
+
+  async openAgentInstallerFile(agentId: InstallableAgentId): Promise<{ opened: boolean }> {
+    return await this.agentInstaller.openDownloadedFile(agentId);
+  }
+
+  async openAgentOfficialPage(agentId: InstallableAgentId): Promise<{ opened: boolean }> {
+    return await this.agentInstaller.openOfficialPage(agentId);
   }
 
   async getAntigravityGuide(): Promise<{

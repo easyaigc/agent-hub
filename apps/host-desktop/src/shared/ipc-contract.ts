@@ -48,8 +48,38 @@ export const IPC_CHANNELS = {
   getPeerAntigravityStatus: 'hostDesktop:getPeerAntigravityStatus',
   listPeerAntigravityConversations: 'hostDesktop:listPeerAntigravityConversations',
   sendPeerAntigravityMessage: 'hostDesktop:sendPeerAntigravityMessage',
+  resolveAgentInstaller: 'hostDesktop:resolveAgentInstaller',
+  getAgentInstallStates: 'hostDesktop:getAgentInstallStates',
+  startAgentInstall: 'hostDesktop:startAgentInstall',
+  cancelAgentInstall: 'hostDesktop:cancelAgentInstall',
+  openAgentInstallerFile: 'hostDesktop:openAgentInstallerFile',
+  openAgentOfficialPage: 'hostDesktop:openAgentOfficialPage',
+  onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
+
+export type InstallableAgentId = 'codex' | 'antigravity' | 'easywork';
+
+export type AgentInstallPhase =
+  'idle' | 'resolving' | 'downloading' | 'verifying' | 'completed' | 'error';
+
+export interface AgentInstallStateDto {
+  agentId: InstallableAgentId;
+  displayName: string;
+  phase: AgentInstallPhase;
+  version?: string;
+  filename?: string;
+  sizeBytes?: number;
+  supportsDirectDownload: boolean;
+  officialPageUrl: string;
+  platformLabel: string;
+  percent: number;
+  transferredBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number;
+  savedFilename?: string;
+  errorMessage?: string;
+}
 
 export type PeerPlatform = 'darwin' | 'win32' | 'linux' | 'unknown';
 
@@ -433,5 +463,12 @@ export interface HostDesktopApi {
   sendPeerAntigravityMessage: (
     input: PeerAntigravitySendInput,
   ) => Promise<PeerAntigravitySendResultDto>;
+  resolveAgentInstaller: (agentId: InstallableAgentId) => Promise<AgentInstallStateDto>;
+  getAgentInstallStates: () => Promise<Record<InstallableAgentId, AgentInstallStateDto>>;
+  startAgentInstall: (agentId: InstallableAgentId) => Promise<AgentInstallStateDto>;
+  cancelAgentInstall: (agentId: InstallableAgentId) => Promise<AgentInstallStateDto>;
+  openAgentInstallerFile: (agentId: InstallableAgentId) => Promise<{ opened: boolean }>;
+  openAgentOfficialPage: (agentId: InstallableAgentId) => Promise<{ opened: boolean }>;
+  onAgentInstallStateChanged: (listener: (state: AgentInstallStateDto) => void) => () => void;
   onStateChanged: (listener: () => void) => () => void;
 }

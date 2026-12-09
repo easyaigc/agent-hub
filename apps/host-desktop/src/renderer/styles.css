@@ -1049,25 +1049,28 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 10px;
-  border: 1px solid var(--border-hairline);
-  background: linear-gradient(145deg, #f7f8fb 0%, #eceff5 100%);
+  border-radius: 11px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: linear-gradient(155deg, #ffffff 0%, #eef2f8 100%);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
   flex-shrink: 0;
 }
 
 .device-avatar-darwin {
-  background: linear-gradient(145deg, #f4f6fb 0%, #e7ecf7 100%);
-  border-color: rgba(29, 29, 31, 0.12);
+  background: linear-gradient(155deg, #ffffff 0%, #edf1f9 100%);
+  border-color: rgba(30, 41, 59, 0.11);
 }
 
 .device-avatar-win32 {
-  background: linear-gradient(145deg, #eff7ff 0%, #dfeffe 100%);
-  border-color: rgba(0, 120, 212, 0.22);
+  background: linear-gradient(155deg, #f8fbff 0%, #e4f1fe 100%);
+  border-color: rgba(0, 120, 212, 0.18);
 }
 
 .device-avatar-linux {
-  background: linear-gradient(145deg, #fff8eb 0%, #fef0d3 100%);
-  border-color: rgba(180, 83, 9, 0.2);
+  background: linear-gradient(155deg, #fafafa 0%, #eceef2 100%);
+  border-color: rgba(39, 39, 42, 0.14);
 }
 
 .device-os-corner {
@@ -1078,12 +1081,12 @@ body,
   height: 17px;
   border-radius: 5px;
   background: #ffffff;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid rgba(15, 23, 42, 0.11);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: #1d1d1f;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
 }
 
 .device-avatar-lg .device-os-corner {
@@ -1092,16 +1095,29 @@ body,
   border-radius: 6px;
 }
 
-.device-online-dot {
+.device-status-dot {
   position: absolute;
   top: -3px;
   right: -3px;
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: #16a34a;
   border: 2px solid #ffffff;
+}
+
+.device-status-dot-connected {
+  background: #16a34a;
   box-shadow: 0 0 0 1px rgba(22, 163, 74, 0.28);
+}
+
+.device-status-dot-pending {
+  background: #d97706;
+  box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.28);
+}
+
+.device-status-dot-offline {
+  background: #a1a1aa;
+  box-shadow: 0 0 0 1px rgba(161, 161, 170, 0.28);
 }
 
 .os-pill {
@@ -1268,6 +1284,11 @@ body,
 
 .local-agent-tile-body {
   min-width: 0;
+  flex: 1;
+}
+
+.local-agent-install-btn {
+  flex-shrink: 0;
 }
 
 .local-agent-tile-title {

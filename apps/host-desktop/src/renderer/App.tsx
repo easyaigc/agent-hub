@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  AgentInstallStateDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
   DiscoverySessionDto,
   InboundBindingsSnapshotDto,
+  InstallableAgentId,
   InstallPlanDto,
   LocalInstallationDto,
   PairHostInput,
   PeerComputerDto,
 } from '../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
+import { AgentInstallModal } from './components/AgentInstallModal.js';
 import { AuthorizationPage } from './components/AuthorizationPage.js';
 import { DiscoveryPage } from './components/DiscoveryPage.js';
 import { HostDetailDrawer } from './components/HostDetailDrawer.js';
@@ -49,6 +52,11 @@ export function App() {
   const [selectedPeerFocus, setSelectedPeerFocus] = useState<PeerAgentKind>('codex');
   const [pairingPeer, setPairingPeer] = useState<PeerComputerDto | null>(null);
   const [installPlan, setInstallPlan] = useState<InstallPlanDto | null>(null);
+  const [agentInstallStates, setAgentInstallStates] = useState<Record<
+    InstallableAgentId,
+    AgentInstallStateDto
+  > | null>(null);
+  const [installModalAgent, setInstallModalAgent] = useState<InstallableAgentId | null>(null);
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   const [autoPromptedPermission, setAutoPromptedPermission] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -68,12 +76,13 @@ export function App() {
   );
 
   const refreshAll = useCallback(async () => {
-    const [inst, peersSnap, inboundSnap, diagSnap, updSnap] = await Promise.all([
+    const [inst, peersSnap, inboundSnap, diagSnap, updSnap, agentInstalls] = await Promise.all([
       window.hostDesktop.inspectInstallation(),
       window.hostDesktop.getPeersSnapshot(),
       window.hostDesktop.listInboundBindings(),
       window.hostDesktop.getDiagnostics(),
       window.hostDesktop.getUpdateState(),
+      window.hostDesktop.getAgentInstallStates(),
     ]);
     setInstallation(inst);
     setDiscovery(peersSnap.discovery);
@@ -81,6 +90,7 @@ export function App() {
     setInbound(inboundSnap);
     setDiagnostics(diagSnap);
     setUpdateState(updSnap);
+    setAgentInstallStates(agentInstalls);
   }, []);
 
   useEffect(() => {
@@ -110,10 +120,18 @@ export function App() {
     const unsubscribeFocusDownloads = window.hostDesktop.onOpenDownloadsFocus(() => {
       setFocusUpdateRequest((n) => n + 1);
     });
+    const unsubscribeAgentInstall = window.hostDesktop.onAgentInstallStateChanged((next) => {
+      setAgentInstallStates((prev) =>
+        prev
+          ? { ...prev, [next.agentId]: next }
+          : ({ [next.agentId]: next } as Record<InstallableAgentId, AgentInstallStateDto>),
+      );
+    });
     return () => {
       unsubscribeState();
       unsubscribeUpdate();
       unsubscribeFocusDownloads();
+      unsubscribeAgentInstall();
     };
   }, [refreshAll]);
 
@@ -242,6 +260,66 @@ export function App() {
     setInstallation(res.installation);
     setInstallPlan(null);
     showToast('已保存本机安装与接管配置');
+  };
+
+  const handleOpenAgentInstall = (agentId: InstallableAgentId) => {
+    setInstallModalAgent(agentId);
+  };
+
+  const handleResolveAgentInstaller = useCallback(async (agentId: InstallableAgentId) => {
+    try {
+      const next = await window.hostDesktop.resolveAgentInstaller(agentId);
+      setAgentInstallStates((prev) =>
+        prev
+          ? { ...prev, [agentId]: next }
+          : ({ [agentId]: next } as Record<InstallableAgentId, AgentInstallStateDto>),
+      );
+    } catch {
+      /* Error state emitted via onAgentInstallStateChanged. */
+    }
+  }, []);
+
+  const handleStartAgentInstall = async (agentId: InstallableAgentId) => {
+    try {
+      const next = await window.hostDesktop.startAgentInstall(agentId);
+      setAgentInstallStates((prev) =>
+        prev
+          ? { ...prev, [agentId]: next }
+          : ({ [agentId]: next } as Record<InstallableAgentId, AgentInstallStateDto>),
+      );
+      if (next.phase === 'completed') {
+        showToast(`${next.displayName} 安装包已下载并打开`);
+      }
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '下载安装包失败'), 'danger');
+    }
+  };
+
+  const handleCancelAgentInstall = async (agentId: InstallableAgentId) => {
+    const next = await window.hostDesktop.cancelAgentInstall(agentId);
+    setAgentInstallStates((prev) =>
+      prev
+        ? { ...prev, [agentId]: next }
+        : ({ [agentId]: next } as Record<InstallableAgentId, AgentInstallStateDto>),
+    );
+    showToast('已取消下载', 'neutral');
+  };
+
+  const handleOpenAgentInstallerFile = async (agentId: InstallableAgentId) => {
+    try {
+      await window.hostDesktop.openAgentInstallerFile(agentId);
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '打开安装包失败'), 'danger');
+    }
+  };
+
+  const handleOpenAgentOfficialPage = async (agentId: InstallableAgentId) => {
+    try {
+      await window.hostDesktop.openAgentOfficialPage(agentId);
+      showToast('已在系统浏览器打开官方下载页', 'neutral');
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '打开官方下载页失败'), 'danger');
+    }
   };
 
   const handleOpenEasyWork = async () => {
@@ -476,6 +554,7 @@ export function App() {
               installation={installation}
               discovery={discovery}
               peers={peers}
+              agentInstallStates={agentInstallStates}
               busyAction={busyAction}
               onToggleListening={(enabled) => void handleToggleListening(enabled)}
               onStartScan={() => void handleStartScan()}
@@ -485,6 +564,7 @@ export function App() {
               onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
               onVerifyAntigravity={(peer) => void handleVerifyAntigravity(peer)}
               onOpenInstall={() => void handleOpenInstall()}
+              onOpenAgentInstall={handleOpenAgentInstall}
               onOpenPermissionGuide={() => setShowPermissionModal(true)}
             />
           )}
@@ -498,6 +578,7 @@ export function App() {
               onToggleAutostart={(enabled) => void handleToggleAutostart(enabled)}
               onOpenEasyWork={() => void handleOpenEasyWork()}
               onOpenAntigravity={() => handleOpenAntigravity()}
+              onOpenAgentInstall={handleOpenAgentInstall}
               onExportDiagnostics={() => void handleExportDiagnostics()}
             />
           )}
@@ -565,6 +646,20 @@ export function App() {
           onRescan={() => void handleStartScan()}
           onOpenManualDiscovery={() => setTab('discovery')}
           onClose={() => setShowPermissionModal(false)}
+        />
+      )}
+
+      {installModalAgent && agentInstallStates?.[installModalAgent] && (
+        <AgentInstallModal
+          agentId={installModalAgent}
+          state={agentInstallStates[installModalAgent]}
+          onResolve={(id) => void handleResolveAgentInstaller(id)}
+          onStartInstall={(id) => void handleStartAgentInstall(id)}
+          onCancelInstall={(id) => void handleCancelAgentInstall(id)}
+          onOpenInstallerFile={(id) => void handleOpenAgentInstallerFile(id)}
+          onOpenOfficialPage={(id) => void handleOpenAgentOfficialPage(id)}
+          onRefreshInstallation={() => void refreshAll()}
+          onClose={() => setInstallModalAgent(null)}
         />
       )}
 

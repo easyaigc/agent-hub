@@ -3,7 +3,12 @@ import type { DiscoverySessionDto, PeerComputerDto } from '../../shared/ipc-cont
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import { AntigravityIcon, CodexIcon, ComputerDeviceAvatar, EasyWorkIcon } from './BrandIcons.js';
 import { formatFingerprint } from './HostDetailDrawer.js';
-import { buildPeerAgentRows, unifiedAgentStatusPill, type PeerAgentKind } from './OverviewPage.js';
+import {
+  buildPeerAgentRows,
+  peerAvatarStatusTone,
+  unifiedAgentStatusPill,
+  type PeerAgentKind,
+} from './OverviewPage.js';
 
 interface Props {
   discovery: DiscoverySessionDto;
@@ -199,7 +204,10 @@ export function DiscoveryPage({
                           {isFirst && (
                             <td rowSpan={agentRows.length} className="peer-group-cell">
                               <div className="peer-identity-cell">
-                                <ComputerDeviceAvatar platform={effective.platform} online />
+                                <ComputerDeviceAvatar
+                                  platform={effective.platform}
+                                  statusTone={peerAvatarStatusTone(effective)}
+                                />
                                 <div className="peer-identity-text">
                                   <div className="cell-primary peer-title-row">
                                     <span>{effective.alias || cand.name}</span>

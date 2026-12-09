@@ -11,6 +11,7 @@ import {
 } from '@codex-manage/service-runtime';
 import {
   IPC_CHANNELS,
+  type InstallableAgentId,
   type PairHostInput,
   type PeerAntigravitySendInput,
 } from '../shared/ipc-contract.js';
@@ -397,6 +398,26 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   );
   handle(IPC_CHANNELS.sendPeerAntigravityMessage, (input: PeerAntigravitySendInput) =>
     controller.sendPeerAntigravityMessage(input),
+  );
+  const parseAgentId = (raw: unknown): InstallableAgentId => {
+    if (raw === 'codex' || raw === 'antigravity' || raw === 'easywork') return raw;
+    throw new Error('Unsupported agentId');
+  };
+  handle(IPC_CHANNELS.resolveAgentInstaller, (agentId: unknown) =>
+    controller.resolveAgentInstaller(parseAgentId(agentId)),
+  );
+  handle(IPC_CHANNELS.getAgentInstallStates, () => controller.getAgentInstallStates());
+  handle(IPC_CHANNELS.startAgentInstall, (agentId: unknown) =>
+    controller.startAgentInstall(parseAgentId(agentId)),
+  );
+  handle(IPC_CHANNELS.cancelAgentInstall, (agentId: unknown) =>
+    controller.cancelAgentInstall(parseAgentId(agentId)),
+  );
+  handle(IPC_CHANNELS.openAgentInstallerFile, (agentId: unknown) =>
+    controller.openAgentInstallerFile(parseAgentId(agentId)),
+  );
+  handle(IPC_CHANNELS.openAgentOfficialPage, (agentId: unknown) =>
+    controller.openAgentOfficialPage(parseAgentId(agentId)),
   );
 }
 
@@ -792,6 +813,11 @@ if (!squirrelEvent.handled) {
           }
           await shell.openExternal(url);
         },
+        openInstallerPath: async (filePath) => {
+          if (acceptanceCaptureDir) return;
+          const errMsg = await shell.openPath(filePath);
+          if (errMsg) throw new Error(errMsg);
+        },
         requestAppQuit: () => {
           isQuitting = true;
           app.quit();
@@ -857,6 +883,11 @@ if (!squirrelEvent.handled) {
         onUpdateStateChanged: (updateState) => {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send(IPC_CHANNELS.onUpdateStateChanged, updateState);
+          }
+        },
+        onAgentInstallStateChanged: (installState) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC_CHANNELS.onAgentInstallStateChanged, installState);
           }
         },
         onStateChanged: () => {

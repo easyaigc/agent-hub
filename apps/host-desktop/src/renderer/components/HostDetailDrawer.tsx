@@ -6,7 +6,11 @@ import type {
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import { AgentBrandChip, AntigravityIcon, ComputerDeviceAvatar } from './BrandIcons.js';
-import { unifiedAgentStatusPill, type PeerAgentKind } from './OverviewPage.js';
+import {
+  peerAvatarStatusTone,
+  unifiedAgentStatusPill,
+  type PeerAgentKind,
+} from './OverviewPage.js';
 
 interface Props {
   peer: PeerComputerDto;
@@ -135,7 +139,7 @@ export function HostDetailDrawer({
     }
   };
 
-  const isOnline = peer.connectionStatus === 'connected' || peer.reachabilityStatus === 'reachable';
+  const statusTone = peerAvatarStatusTone(peer);
   const unifiedStatus = unifiedAgentStatusPill(
     peer,
     focusAgent === 'antigravity'
@@ -332,7 +336,7 @@ export function HostDetailDrawer({
       <aside className="drawer-panel" onClick={(e) => e.stopPropagation()} aria-label="电脑详情">
         <div className="drawer-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            <ComputerDeviceAvatar platform={peer.platform} online={isOnline} size="lg" />
+            <ComputerDeviceAvatar platform={peer.platform} statusTone={statusTone} size="lg" />
             <div style={{ minWidth: 0 }}>
               <div className="cell-primary peer-title-row" style={{ fontSize: 15 }}>
                 <span>{peer.alias || peer.name}</span>

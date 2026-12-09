@@ -1,17 +1,43 @@
 import { Fragment } from 'react';
 import type {
+  AgentInstallStateDto,
   DiscoverySessionDto,
+  InstallableAgentId,
   LocalInstallationDto,
   PeerComputerDto,
 } from '../../shared/ipc-contract.js';
-import { AntigravityIcon, CodexIcon, ComputerDeviceAvatar, EasyWorkIcon } from './BrandIcons.js';
+import {
+  AntigravityIcon,
+  CodexIcon,
+  ComputerDeviceAvatar,
+  EasyWorkIcon,
+  type DeviceStatusTone,
+} from './BrandIcons.js';
 
 export type PeerAgentKind = 'codex' | 'antigravity' | 'easywork';
+
+export function peerAvatarStatusTone(peer: PeerComputerDto): DeviceStatusTone {
+  if (peer.reachabilityStatus === 'tls_mismatch') return 'pending';
+  if (peer.authorizationStatus === 'authorized') {
+    if (peer.connectionStatus === 'connected') return 'connected';
+    return 'pending';
+  }
+  if (
+    peer.authorizationStatus === 'pending_verification' ||
+    peer.authorizationStatus === 'revoked' ||
+    peer.authorizationStatus === 'credentials_rejected' ||
+    peer.authorizationStatus === 'forbidden'
+  ) {
+    return 'pending';
+  }
+  return 'offline';
+}
 
 interface Props {
   installation: LocalInstallationDto | null;
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
+  agentInstallStates: Record<InstallableAgentId, AgentInstallStateDto> | null;
   busyAction: string | null;
   onToggleListening: (enabled: boolean) => void;
   onStartScan: () => void;
@@ -21,6 +47,7 @@ interface Props {
   onVerifyPeer: (peerId: string) => void;
   onVerifyAntigravity: (peer: PeerComputerDto) => void;
   onOpenInstall: () => void;
+  onOpenAgentInstall: (agentId: InstallableAgentId) => void;
   onOpenPermissionGuide: () => void;
 }
 
@@ -109,6 +136,7 @@ export function OverviewPage({
   installation,
   discovery,
   peers,
+  agentInstallStates,
   busyAction,
   onToggleListening,
   onStartScan,
@@ -118,12 +146,21 @@ export function OverviewPage({
   onVerifyPeer,
   onVerifyAntigravity,
   onOpenInstall,
+  onOpenAgentInstall,
   onOpenPermissionGuide,
 }: Props) {
   const pill = installation
     ? serviceStatePill(installation.state)
     : { label: '读取中', cls: 'pill-neutral' };
   const localPeer = peers.find((p) => p.isLocalMachine) ?? null;
+  const localStatusTone: DeviceStatusTone = installation?.running
+    ? 'connected'
+    : installation?.state === 'needs_attention' || installation?.state === 'starting'
+      ? 'pending'
+      : 'offline';
+  const codexDl = agentInstallStates?.codex;
+  const agyDl = agentInstallStates?.antigravity;
+  const ewDl = agentInstallStates?.easywork;
 
   return (
     <div>
@@ -151,7 +188,7 @@ export function OverviewPage({
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
             <ComputerDeviceAvatar
               platform={installation?.platform}
-              online={Boolean(installation?.running)}
+              statusTone={localStatusTone}
               size="lg"
             />
             <div style={{ minWidth: 0 }}>
@@ -219,7 +256,7 @@ export function OverviewPage({
             role={localPeer ? 'button' : undefined}
             tabIndex={localPeer ? 0 : undefined}
           >
-            <CodexIcon size={24} />
+            <CodexIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>Codex</span>
@@ -228,9 +265,25 @@ export function OverviewPage({
                 />
               </div>
               <div className="local-agent-tile-sub">
-                {installation?.readiness.codexDesktop.ready ? '已就绪' : '未检测到'}
+                {codexDl?.phase === 'downloading'
+                  ? `下载中 ${codexDl.percent}%`
+                  : installation?.readiness.codexDesktop.ready
+                    ? '已就绪'
+                    : '未安装'}
               </div>
             </div>
+            {!installation?.readiness.codexDesktop.ready && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary local-agent-install-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAgentInstall('codex');
+                }}
+              >
+                {codexDl?.phase === 'downloading' ? `${codexDl.percent}%` : '安装'}
+              </button>
+            )}
           </div>
 
           <div
@@ -241,7 +294,7 @@ export function OverviewPage({
             role={localPeer?.supportsAntigravity ? 'button' : undefined}
             tabIndex={localPeer?.supportsAntigravity ? 0 : undefined}
           >
-            <AntigravityIcon size={24} />
+            <AntigravityIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>Antigravity</span>
@@ -250,15 +303,31 @@ export function OverviewPage({
                 />
               </div>
               <div className="local-agent-tile-sub">
-                {installation?.readiness.antigravity.sidecarReady
-                  ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
-                  : '待配置'}
+                {agyDl?.phase === 'downloading'
+                  ? `下载中 ${agyDl.percent}%`
+                  : installation?.readiness.antigravity.sidecarReady
+                    ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
+                    : installation?.readiness.antigravity.configured
+                      ? '待配置'
+                      : '未安装'}
               </div>
             </div>
+            {!installation?.readiness.antigravity.sidecarReady && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary local-agent-install-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAgentInstall('antigravity');
+                }}
+              >
+                {agyDl?.phase === 'downloading' ? `${agyDl.percent}%` : '安装'}
+              </button>
+            )}
           </div>
 
           <div className="local-agent-tile">
-            <EasyWorkIcon size={24} />
+            <EasyWorkIcon size={26} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
                 <span>EasyWork</span>
@@ -267,9 +336,22 @@ export function OverviewPage({
                 />
               </div>
               <div className="local-agent-tile-sub">
-                {installation?.readiness.easyWork.detected ? '已安装' : '未安装'}
+                {ewDl?.phase === 'downloading'
+                  ? `下载中 ${ewDl.percent}%`
+                  : installation?.readiness.easyWork.detected
+                    ? '已安装'
+                    : '未安装'}
               </div>
             </div>
+            {!installation?.readiness.easyWork.detected && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary local-agent-install-btn"
+                onClick={() => onOpenAgentInstall('easywork')}
+              >
+                {ewDl?.phase === 'downloading' ? `${ewDl.percent}%` : '安装'}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -318,8 +400,7 @@ export function OverviewPage({
               {peers.map((peer) => {
                 const agentRows = buildPeerAgentRows(peer);
                 const endpointBrief = formatPeerEndpointBrief(peer);
-                const isOnline =
-                  peer.connectionStatus === 'connected' || peer.reachabilityStatus === 'reachable';
+                const statusTone = peerAvatarStatusTone(peer);
                 const agyMeta = formatAntigravityMeta(peer);
 
                 return (
@@ -336,7 +417,10 @@ export function OverviewPage({
                           {isFirst && (
                             <td rowSpan={agentRows.length} className="peer-group-cell">
                               <div className="peer-identity-cell">
-                                <ComputerDeviceAvatar platform={peer.platform} online={isOnline} />
+                                <ComputerDeviceAvatar
+                                  platform={peer.platform}
+                                  statusTone={statusTone}
+                                />
                                 <div className="peer-identity-text">
                                   <div className="cell-primary peer-title-row">
                                     <span>{peer.alias || peer.name}</span>

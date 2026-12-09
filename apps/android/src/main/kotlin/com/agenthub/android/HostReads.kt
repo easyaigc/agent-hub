@@ -37,13 +37,94 @@ data class MobileFile(val id: String, val name: String, val mediaType: String, v
     val documentSource: DocumentFileSource?=null,val documentMessageSource: DocumentMessageSource?=null) {
     val resourceIdentity get()=resourceId ?: id
 }
+data class ClientAuthorizationInfo(
+    val grantType: String,
+    val grantId: String? = null,
+    val grantLabel: String? = null,
+    val allowedAgents: List<String>? = null,
+    val expiresAt: String? = null,
+) {
+    val isTemporary: Boolean get() = grantType == "temporary" || !expiresAt.isNullOrBlank()
+    val expiresAtEpochMillis: Long?
+        get() = expiresAt?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+            try { java.time.Instant.parse(raw).toEpochMilli() } catch (_: Exception) { null }
+        }
+
+    fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        val exp = expiresAtEpochMillis ?: return false
+        return exp <= nowMillis
+    }
+
+    fun isExpiringSoon(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        val exp = expiresAtEpochMillis ?: return false
+        val remaining = exp - nowMillis
+        return remaining in 1..(15 * 60 * 1000L)
+    }
+
+    val scopeLabel: String?
+        get() {
+            val agents = allowedAgents?.map { it.lowercase() }?.toSet().orEmpty()
+            if (agents.isEmpty() || ("codex" in agents && "antigravity" in agents)) return null
+            return when {
+                agents == setOf("codex") -> "仅 Codex"
+                agents == setOf("antigravity") -> "仅 Antigravity"
+                else -> null
+            }
+        }
+
+    fun expirySummary(nowMillis: Long = System.currentTimeMillis(), expiredOverride: Boolean = false): String {
+        val suffix = scopeLabel?.let { " · $it" } ?: ""
+        if (expiredOverride || isExpired(nowMillis)) {
+            return (if (isTemporary) "临时授权 · 已到期" else "授权已失效") + suffix
+        }
+        val exp = expiresAtEpochMillis ?: return "永久授权$suffix"
+        val remainingSeconds = ((exp - nowMillis) / 1000L).coerceAtLeast(0L)
+        val remainingText = when {
+            remainingSeconds >= 86_400L -> {
+                val days = remainingSeconds / 86_400L
+                val hours = (remainingSeconds % 86_400L) / 3_600L
+                if (hours > 0) "${days}天${hours}小时" else "${days}天"
+            }
+            remainingSeconds >= 3_600L -> {
+                val hours = remainingSeconds / 3_600L
+                val minutes = (remainingSeconds % 3_600L) / 60L
+                if (minutes > 0) "${hours}小时${minutes}分" else "${hours}小时"
+            }
+            remainingSeconds >= 60L -> "${remainingSeconds / 60L}分"
+            else -> "不足1分"
+        }
+        val formatter = java.time.format.DateTimeFormatter.ofPattern("MM/dd HH:mm")
+            .withZone(java.time.ZoneId.systemDefault())
+        val clock = formatter.format(java.time.Instant.ofEpochMilli(exp))
+        return "临时授权 · 剩 ${remainingText}（${clock} 到期）$suffix"
+    }
+
+    fun json(): JSONObject = JSONObject().put("grantType", grantType).apply {
+        grantId?.let { put("grantId", it) }
+        grantLabel?.let { put("grantLabel", it) }
+        allowedAgents?.let { put("allowedAgents", JSONArray(it)) }
+        expiresAt?.let { put("expiresAt", it) }
+    }
+
+    companion object {
+        fun decode(json: JSONObject): ClientAuthorizationInfo = ClientAuthorizationInfo(
+            grantType = json.getString("grantType"),
+            grantId = json.optional("grantId"),
+            grantLabel = json.optional("grantLabel"),
+            allowedAgents = json.optJSONArray("allowedAgents")?.strings(),
+            expiresAt = json.optional("expiresAt"),
+        )
+    }
+}
+
 data class MobileWorkspace(val hostId: String, val name: String, val mode: String,
     val projects: List<MobileProject>, val threads: List<MobileThread>,
     val nextProjectCursor: String?, val nextThreadCursor: String?, val scope: TargetScope?,
     val capabilities: List<String>, val wire: String, val runtimeConnected: Boolean? = null,
     val pinnedThreadIds: List<String>? = null, val sidebar: MobileWorkspaceSidebar? = null,
     // Adapter observation only: not a wire field or cached authority. Session accepts it under its read owner.
-    val authenticatedConnection: AgentConnection? = null)
+    val authenticatedConnection: AgentConnection? = null,
+    val authorization: ClientAuthorizationInfo? = null)
 data class MobileHistory(val hostId: String, val threadId: String, val messages: List<MobileMessage>,
     val nextCursor: String?, val scope: TargetScope?, val state: String, val turnId: String?, val wire: String,
     val runtimePresent: Boolean = false, val runtime: MobileRuntime? = null, val epoch: String? = null, val cursor: Long? = null,
@@ -110,7 +191,8 @@ object HostReadCodec {
         return MobileWorkspace(host, it.getString("name"), it.getString("connectionMode"), projects,
             threads, it.optional("nextProjectCursor"), it.optional("nextThreadCursor"), scope,
             SessionPolicies.codexCapabilities(it.optJSONArray("capabilities")?.strings().orEmpty(),it.getString("connectionMode")),wire,it.optJSONObject("agentConnectionState")?.booleanOrNull("runtimeConnected"),
-            MobileWorkspaceMetadata.strings(it,"pinnedThreadIds"), MobileWorkspaceMetadata.sidebar(it))
+            MobileWorkspaceMetadata.strings(it,"pinnedThreadIds"), MobileWorkspaceMetadata.sidebar(it),
+            authorization = it.optJSONObject("authorization")?.let(ClientAuthorizationInfo::decode))
     }
     fun history(wire: String): MobileHistory {
         val it = validated(wire, "history")
@@ -148,7 +230,7 @@ interface AgentReads {
 }
 typealias HostReads = AgentReads
 
-class HostReadError(message: String, cause: Throwable? = null, val transient: Boolean = false, val status: Int? = null): Exception(message, cause)
+class HostReadError(message: String, cause: Throwable? = null, val transient: Boolean = false, val status: Int? = null, val errorCode: String? = null): Exception(message, cause)
 class NativeHostReads(private val token: (String) -> String) : HostReads {
     companion object {
         private val executor = Executors.newFixedThreadPool(4)
@@ -189,11 +271,22 @@ class NativeHostReads(private val token: (String) -> String) : HostReads {
                 connection.setRequestProperty("Accept", "application/json")
                 connection.setRequestProperty("X-Agent-Hub-Approvals", "mcp-v1")
                 val status = connection.responseCode
-                if (status != 200) throw HostReadError(when (status) {
-                    401, 403 -> "客户端密钥无效或未获得读取权限"
-                    in 300..399 -> "连接地址发生重定向，请核对电脑地址"
-                    else -> "电脑请求失败（$status）"
-                }, transient = status in listOf(502,503,504), status = status)
+                if (status != 200) {
+                    val errorBody = runCatching {
+                        connection.errorStream?.use { NativeWireReader.read(it, 4096) { continuation.isActive } }
+                    }.getOrNull()
+                    val errorJson = errorBody?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    val errorCode = errorJson?.optional("code")
+                    val message = when {
+                        status == 401 && errorCode == "AUTH_GRANT_EXPIRED" -> "临时授权已到期，请向电脑端重新获取授权码。"
+                        status == 403 && errorCode == "AGENT_SCOPE_FORBIDDEN" -> "当前授权不包含此应用，请检查电脑端授权范围。"
+                        status == 403 && errorCode == "AUTH_GRANT_REVOKED" -> "此授权已被电脑端撤销，请重新获取授权码。"
+                        status == 401 || status == 403 -> "客户端密钥无效或未获得读取权限"
+                        status in 300..399 -> "连接地址发生重定向，请核对电脑地址"
+                        else -> "电脑请求失败（$status）"
+                    }
+                    throw HostReadError(message, transient = status in listOf(502,503,504), status = status, errorCode = errorCode)
+                }
                 val value = connection.inputStream.use { input -> decode(input) { continuation.isActive } }
                 if (continuation.isActive) continuation.resume(value)
             } catch (error: Exception) {

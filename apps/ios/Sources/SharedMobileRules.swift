@@ -267,6 +267,7 @@ private final class NativeHistoryGateway: NSObject, MobileHistoryGateway {
         if error is CancellationError || (error as? URLError)?.code == .cancelled {
           code = "cancelled"; status = nil
         } else if case HostServiceError.wrongHost = error { code = "wrong-target"; status = nil }
+        else if case HostServiceError.authorizationExpired = error { code = "authorization-expired"; status = KotlinInt(int: 401) }
         else if case HostServiceError.rejected(let value, _) = error { code = "rejected"; status = KotlinInt(int: Int32(value)) }
         else { code = "transport"; status = nil }
         completion(HistoryReply(targetKey: targetKey, json: nil,
@@ -293,6 +294,7 @@ extension SharedMobileRules {
               switch failure.code {
               case "cancelled": continuation.resume(throwing: CancellationError())
               case "wrong-target": continuation.resume(throwing: HostServiceError.wrongHost)
+              case "authorization-expired": continuation.resume(throwing: HostServiceError.authorizationExpired(failure.message))
               case "rejected": continuation.resume(throwing: HostServiceError.rejected(Int(failure.status?.intValue ?? 0), failure.message))
               default: continuation.resume(throwing: gateway.nativeFailure ?? HostServiceError.message(failure.message))
               }

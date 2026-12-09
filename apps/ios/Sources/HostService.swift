@@ -90,20 +90,26 @@ enum NativeReadAcceptanceTiming {
   }
 }
 
-enum HostServiceError: LocalizedError {
+enum HostServiceError: LocalizedError, ConnectionAuthorizationFailure {
   case invalidAddress, invalidResponse, unavailable, wrongHost, hostKeyRequired
   case message(String)
   case rejected(Int, String)
+  case authorizationExpired(String)
   var errorDescription: String? {
     switch self {
     case .invalidAddress: return L10n.tr("使用 HTTPS 电脑地址；本机模拟器可用 http://127.0.0.1:8788。")
     case .invalidResponse: return L10n.tr("连接程序返回了不兼容的数据。")
     case .unavailable: return L10n.tr("无法连接电脑，请检查地址和连接程序。")
     case .wrongHost: return L10n.tr("电脑身份不一致，已停止操作。请重新添加客户端。")
-    case .hostKeyRequired: return L10n.tr("请输入这台电脑的 Host Key")
+    case .hostKeyRequired: return L10n.tr("请输入这台电脑的授权码或 Host Key")
     case .message(let text): return text
     case .rejected(_, let text): return text
+    case .authorizationExpired(let text): return text
     }
+  }
+  var authorizationNoticeKey: String? {
+    if case .authorizationExpired = self { return "authorization-expired" }
+    return nil
   }
 }
 
@@ -205,11 +211,22 @@ struct HostService {
     }
     guard http.statusCode == 200 else {
       let error = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let code = error?["code"] as? String
       var detail = error?["error"] as? String ?? L10n.tr("电脑请求失败（\(http.statusCode)）")
+      if code == "AUTH_GRANT_EXPIRED" {
+        detail = L10n.tr("临时授权已到期，请向电脑端重新获取授权码。")
+      } else if code == "AGENT_SCOPE_FORBIDDEN" {
+        detail = L10n.tr("当前授权不包含此应用，请检查电脑端授权范围。")
+      } else if code == "AUTH_GRANT_REVOKED" {
+        detail = L10n.tr("此授权已被电脑端撤销，请重新获取授权码。")
+      }
       if request.url?.path.hasPrefix("/v1/attachments") == true {
         detail += "\nHTTP \(http.statusCode)"
-        if let code = error?["code"] as? String { detail += " · " + code }
+        if let code { detail += " · " + code }
         if let id = error?["requestId"] as? String { detail += "\n" + L10n.tr("诊断编号") + "：" + id }
+      }
+      if http.statusCode == 401 && code == "AUTH_GRANT_EXPIRED" {
+        throw HostServiceError.authorizationExpired(detail)
       }
       throw HostServiceError.rejected(http.statusCode, detail)
     }
@@ -531,8 +548,12 @@ struct HostService {
     guard let http = response as? HTTPURLResponse else { throw HostServiceError.invalidResponse }
     guard http.statusCode == 200 else {
       let error = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let code = error?["code"] as? String
+      if http.statusCode == 401 && code == "AUTH_GRANT_EXPIRED" {
+        throw HostServiceError.authorizationExpired(L10n.tr("临时授权已到期，请向电脑端重新获取授权码。"))
+      }
       var detail = (error?["error"] as? String ?? L10n.tr("电脑请求失败（\(http.statusCode)）")) + "\nHTTP \(http.statusCode)"
-      if let code = error?["code"] as? String { detail += " · " + code }
+      if let code { detail += " · " + code }
       if let id = error?["requestId"] as? String { detail += "\n" + L10n.tr("诊断编号") + "：" + id }
       throw HostServiceError.rejected(http.statusCode, detail)
     }

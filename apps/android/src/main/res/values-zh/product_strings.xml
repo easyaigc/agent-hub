@@ -62,10 +62,8 @@
     <string name="product_5b28d535ec76f8f052f81b75" formatted="false">"Agent 验收必须使用独立电脑"</string>
     <string name="product_1e9fc358e7f706c7d9cdc7ee" formatted="false">"Agent 验收须使用当前已核对的 Agent 身份"</string>
     <string name="product_b9d311862fa7fa1251caa5f1" formatted="false">"Codex 语音转写"</string>
-    <string name="product_693bb6d5837f11356942bd83" formatted="false">"Codex 账户仅为信息，不作为机器身份或许可范围。证书及已批准客户端密钥仍须核对。"</string>
     <string name="product_46d3c59627e634fad8b9d626" formatted="false">"EasyAI 登录失效，请重新登录"</string>
     <string name="product_738b36ac05c003a98c8ce12e" formatted="false">"EasyAI 登录服务地址"</string>
-    <string name="product_b64b5dd5a377dc81f4883f58" formatted="false">"EasyWork 未开放生成速度设置"</string>
     <string name="product_6464c4f61a11b67bdb2370b3" formatted="false">"HTTPS 地址"</string>
     <string name="product_f9d4db3dc9d0761c1feb8aab" formatted="false">"HTTPS 地址或配对 JSON"</string>
     <string name="product_e1b962366a1a50db397052c8" formatted="false">"Host 尚未找到此操作回执，请先核对桌面历史。原消息和操作 ID 已保留。"</string>
@@ -268,7 +266,6 @@
     <string name="product_22afa9ea735c48eaa9304785" formatted="false">"分支结果待确认"</string>
     <string name="product_14a6a4587985393dd817edcd" formatted="false">"切换客户端，%@，%@"</string>
     <string name="product_52c36037b070288031caae01" formatted="false">"切换客户端，查看项目和对话。"</string>
-    <string name="product_a538755106f58021d591c6b4" formatted="false">"切换签名团队前先导出，并妥善保存密码。Agent Hub 可导入原 Codex Manage 的加密备份，恢复连接、草稿、附件及未确认回执。文件只通过你选择的位置保存；导入适用于尚未添加真实电脑的新安装，导入后需重新开启通知。"</string>
     <string name="product_aedd6814ff8c516cb8815410" formatted="false">"列表"</string>
     <string name="product_d2ff17f44817a3d71c26398c" formatted="false">"创建任务"</string>
     <string name="product_acb94b8ea003a8da35d1639b" formatted="false">"创建关联未保存"</string>
@@ -554,7 +551,6 @@
     <string name="product_af5c2e006e3f05e520b9cc66" formatted="false">"录音已保留，点击重试查询转写"</string>
     <string name="product_f236a7239a80f0a773244908" formatted="false">"录音已暂停并保留，点击重试查询或完成原转写。"</string>
     <string name="product_dbb41d4fd342cbd5bac3a187" formatted="false">"录音目标已变化"</string>
-    <string name="product_2669067094223e832a2fdf73" formatted="false">"录音结束后，原录音文件将发送至这台电脑，再使用 Codex 桌面当前 ChatGPT 账户提交给 OpenAI 的语音转写服务。手机只录音，返回的文字填入输入框，由你确认后发送。"</string>
     <string name="product_204d56d8d2defc580732ccff" formatted="false">"录音超过五分钟或大小限制"</string>
     <string name="product_2b6f8f37f0e9fef1bcb7a5ec" formatted="false">"待上传"</string>
     <string name="product_916bc753ae4deeae90f67cdb" formatted="false">"待回答"</string>
@@ -631,7 +627,6 @@
     <string name="product_02593c31f51b3c634cf2959f" formatted="false">"折叠 %@ 的聊天"</string>
     <string name="product_136de7a8c46fc8031b2243ef" formatted="false">"拒绝"</string>
     <string name="product_7c625bbc30f70def5fc461b5" formatted="false">"拟保存版本"</string>
-    <string name="product_d204e3925cb2b7127f6679a8" formatted="false">"按 EasyWork 风险策略对高风险操作请求确认"</string>
     <string name="product_a0776006a560c994eedb6baf" formatted="false">"按冻结策略补齐所有必要索引。填写引用后仍由服务端核对。"</string>
     <string name="product_e4a9391a2efe92d4b7d686ae" formatted="false">"按实际候选"</string>
     <string name="product_6a60818a29b612055d559940" formatted="false">"按验收角色"</string>
@@ -1094,7 +1089,6 @@
     <string name="product_79989e841c63729c1d5c2a75" formatted="false">"结果待核对"</string>
     <string name="product_fb7e71452c047b3d9cce8a6e" formatted="false">"结果未知"</string>
     <string name="product_025d9f8bd9a091114504b93f" formatted="false">"结果未知时查询相同操作 ID。返回工作区只离开此页面，原意图、附件和回执继续保留，远端执行不会被取消。"</string>
-    <string name="product_f9791df58d2e81db4d138b51" formatted="false">"统一管理局域网内多台电脑上的 Agent 客户端，目前支持 Codex 和 Easy Work，后续可兼容更多客户端。\n\n一键切换客户端，随时发起任务，让 AI 自动完成并交付工作。"</string>
     <string name="product_899c24ab8452804bc59b6d17" formatted="false">"统一组件间距"</string>
     <string name="product_e3aab03ac4312965ca5a4b74" formatted="false">"继承此轮次之前的对话，不发送新消息"</string>
     <string name="product_406682a5e014e1466d1d1f39" formatted="false">"继续上传并创建"</string>
@@ -1174,7 +1168,6 @@
     <string name="product_34e3907c8ddc409277bf8bfa" formatted="false">"请先确认任务 AI 数据共享目标。允许后再次点击原提交按钮；当前内容未提交。"</string>
     <string name="product_4fae0277f2a1da5964f5ae57" formatted="false">"请先结束本机等待或取得回执，再退出账户"</string>
     <string name="product_b83748bd663ef7846200119b" formatted="false">"请先选择任务主服务"</string>
-    <string name="product_f6ae40dcd843c5b82d129956" formatted="false">"请在 EasyWork 桌面确认目录授权，然后重试。"</string>
     <string name="product_8e5a183bc3d877658470a403" formatted="false">"请在尚未添加真实电脑的新安装中导入迁移文件，现有连接未更改。"</string>
     <string name="product_6ab4adf84d7762476784826f" formatted="false">"请在服务设置核对身份。新提交与派发已暂停，原主服务保持绑定。"</string>
     <string name="product_5424c6d1f820721486824c69" formatted="false">"请在系统设置中允许 Agent Hub 的通知。"</string>
@@ -1211,7 +1204,6 @@
     <string name="product_1a9743019730314e2ab85e74" formatted="false">"跟随电脑权限"</string>
     <string name="product_341fe191ea34994ede64e57c" formatted="false">"跟随电脑的许可涵盖该目标的 AI 配置后续调整。撤回只影响本机后续提交，不删除已发送内容，也不停止电脑端已获派发的自动工作流。"</string>
     <string name="product_ccfeed3507b16166b25077ce" formatted="false">"跟随电脑端配置"</string>
-    <string name="product_385cda63adb55d399fd4bd94" formatted="false">"跟随电脑表示允许该目标使用电脑端当前及之后调整的 AI 配置；这里没有承诺某个固定模型或服务商。请在电脑端核对实际服务商、数据保留、训练用途和处理地区。Agent 或机器运行目标变化后需要重新确认；Codex 账户变化不改变机器许可，其他 Agent 的账户规则保持。"</string>
     <string name="product_1e58873d764a1d77f8389f23" formatted="false">"跟随电脑速度"</string>
     <string name="product_217cfe7db1e3d10a734f5a03" formatted="false">"跟随系统"</string>
     <string name="product_308892f1c2800d32b942588b" formatted="false">"跟随默认铃声"</string>
@@ -1677,7 +1669,6 @@
     <string name="product_9b50f54fadefae4ca3d247dc" formatted="false">"预览已中断，请关闭后重新打开。"</string>
     <string name="product_56c719be060ad74c5ec555e0" formatted="false">"需扫码配对"</string>
     <string name="product_f2916483f7b224ba572d9eb3" formatted="false">"改用扫码连接"</string>
-    <string name="product_0d4432b4cf6213d854489227" formatted="false">"这台电脑未提供自动直连，请扫描桌面配对二维码；更新 EasyWork 后可点选连接。"</string>
     <string name="product_fc027ca08f9a594be7fe3ee7" formatted="false">"请选择非空的普通文件。"</string>
     <string name="product_07af35eb503562f07c44be90" formatted="false">"电脑当前版本的文件大小上限为 %@，请更新电脑端。"</string>
     <string name="product_9841324fc7709c269f12fbf6" formatted="false">"原操作已完成，当前修改尚未保存。"</string>
@@ -1916,6 +1907,66 @@
     <string name="product_a410452649b38b31e9df0e8b" formatted="false">"输入消息"</string>
     <string name="product_96e1e26776403667715f71de" formatted="false">"发送系统消息"</string>
     <string name="product_88cf2dc00c34d3d48c286f06" formatted="false">"已中断"</string>
+    <string name="product_feb4ca9e2185774435bfaa64" formatted="false">"连接已授权的电脑，切换客户端，查看项目、会话和任务进度。"</string>
+    <string name="product_e71229f9e5ce30e60d367187" formatted="false">"迁移的连接需要重新配对，请先核对电脑身份。"</string>
+    <string name="product_e3f9db24092c5ac7d2b59c1c" formatted="false">"按电脑端策略确认高风险操作"</string>
+    <string name="product_9c827c9c1c7d4b33c11f4a45" formatted="false">"请在电脑端确认目录授权，然后重试。"</string>
+    <string name="product_56968321f8ff78731117793b" formatted="false">"这台电脑未提供自动直连。请扫描电脑上的配对二维码。"</string>
+    <string name="product_fb8612898cbe8976fb78ca4a" formatted="false">"这台电脑未开放生成速度设置"</string>
+    <string name="product_06904fc71b4f7482d38eed29" formatted="false">"电脑端登录账号仅供参考。连接和许可范围按机器身份核对，仍需验证证书和已授权密钥。"</string>
+    <string name="product_8aac26e7f5a2c3020774420e" formatted="false">"跟随电脑表示允许该目标使用电脑端当前及之后调整的 AI 配置。请在电脑端核对实际服务商、数据保留、训练用途和处理地区。切换客户端或机器运行目标后，需要重新确认。许可绑定机器时，桌面登录账号变化不改变机器许可。"</string>
+    <string name="product_6785101eca7f923016c99f5f" formatted="false">"切换签名团队前请导出并妥善保存密码。可导入旧版加密备份，恢复连接、草稿、附件及未确认回执。文件保存在你选择的位置。请在新安装且尚未添加电脑时导入，之后重新开启通知。"</string>
+    <string name="product_db9fd4b30635971ccb2f101e" formatted="false">"录音结束后，App 将原录音发送至所选电脑，由电脑本地识别，文字返回草稿。"</string>
+    <string name="product_59f94d91d867d531ea5be74c" formatted="false">"录音结束后，App 将原录音发送至所选电脑。此电脑端连接会使用桌面已有的登录会话，将录音转交 OpenAI 语音转写服务。文字返回草稿，由你确认后发送。"</string>
+    <string name="product_40ef35ce485c5e97bca98058" formatted="false">"可连接的客户端"</string>
+    <string name="product_3515a9eb254a21223d719d24" formatted="false">"尚未找到可连接的电脑。可重新查找、扫码或输入地址。"</string>
+    <string name="product_6f590dbf99680998e89deb34" formatted="false">"无法识别连接信息，请使用电脑提供的配对二维码。"</string>
+    <string name="product_39f15bb9e031b2d793ef3aea" formatted="false">"使用密钥重新授权"</string>
+    <string name="product_89cf4c006722ccff553b2631" formatted="false">"输入电脑提供的连接地址。需要密钥时，请使用电脑端提供的密钥。也可以改用扫码连接。"</string>
+    <string name="product_8b66fb6adba970acdeef9912" formatted="false">"此地址对应多个客户端，请从列表选择或扫码连接。"</string>
+    <string name="product_b445060f96c10118496cbe05" formatted="false">"请使用已保存连接的编辑或重新授权入口。"</string>
+    <string name="product_7de8996eef544eed09de944f" formatted="false">"请扫描电脑上的配对二维码以确认连接目标。"</string>
+    <string name="product_63537939034c0860a407c2a0" formatted="false">"电脑端客户端"</string>
+    <string name="product_61aabd8d4a1b36c331321709" formatted="false">"电脑端转写"</string>
+    <string name="product_2ea500e938b589d23ac8425b" formatted="false">"APP 备案号"</string>
+    <string name="product_dd5302f725930efb04957006" formatted="false">"使用地址和密钥连接"</string>
+    <string name="product_9c56f423fb4d83fee99e9dc5" formatted="false">"连接只读历史"</string>
+    <string name="product_350f3e0d86bafffcd9533b05" formatted="false">"这台电脑需要配对或密钥。请扫码、输入密钥，或连接只读历史。"</string>
+    <string name="product_98e5f657cfce8869efdfe7c0" formatted="false">"连接标识 %@"</string>
+    <string name="product_87d6144e0538822ea6fdc96e" formatted="false">"找到的电脑"</string>
+    <string name="product_a7120b98cec7666d7e7b4387" formatted="false">"确认并连接"</string>
+    <string name="product_3a1cf27047a40ec51da8bbd3" formatted="false">"仅 Codex"</string>
+    <string name="product_31a4e376c8ae6bec87f27a5c" formatted="false">"仅 Antigravity"</string>
+    <string name="product_fa9c08e1f740dc1a6b67a423" formatted="false">"临时授权 · 已到期"</string>
+    <string name="product_4d23807b173a4df3b3bc68c4" formatted="false">"授权已失效"</string>
+    <string name="product_7e640496737c0dced596eb7b" formatted="false">"永久授权"</string>
+    <string name="product_2df1cdafa939710acbd2905d" formatted="false">"%@天%@小时"</string>
+    <string name="product_0789fabe9b239b0cb33da2de" formatted="false">"%@天"</string>
+    <string name="product_10a03f004967eb0299a3cb6b" formatted="false">"%@小时%@分"</string>
+    <string name="product_b4f4b24037d30509ccdef879" formatted="false">"%@小时"</string>
+    <string name="product_65e3e080cb23be68c99f989e" formatted="false">"%@分"</string>
+    <string name="product_d34233cd6eb2a2daee8c6d52" formatted="false">"不足1分"</string>
+    <string name="product_11332047dd395ccc18898574" formatted="false">"临时授权 · 剩 %@（%@ 到期）"</string>
+    <string name="product_29317e52918d2d642954a25a" formatted="false">"授权已到期"</string>
+    <string name="product_6a84698a4758f236bd36dd51" formatted="false">"重新授权"</string>
+    <string name="product_49bd0f0c20f592e05a994193" formatted="false">"重新授权%@"</string>
+    <string name="product_149322c2329cc85d873e92d7" formatted="false">"请输入这台电脑的授权码或 Host Key"</string>
+    <string name="product_44c0670dc096ee9b60109609" formatted="false">"授权码或 Host Key"</string>
+    <string name="product_1262fef3274a9c1d31b0d8b0" formatted="false">"授权码或 Host Key 不正确，请在电脑端核对后重试"</string>
+    <string name="product_87bca5a69dc0a66274f401e9" formatted="false">"临时授权已到期，请向电脑端重新获取授权码。"</string>
+    <string name="product_0609c5e54c712d9a8b0ff119" formatted="false">"临时授权已到期，请重新授权；草稿已保留在此对话。"</string>
+    <string name="product_d9328f76b0beee5d1180d3d3" formatted="false">"临时授权已到期，草稿已保留在此对话。"</string>
+    <string name="product_2434e46b297ea7e1a729bca5" formatted="false">"当前临时授权已到期，请粘贴电脑端新生成的授权码或完整分享信息重新授权。"</string>
+    <string name="product_cafb5283d265789c48b9e10a" formatted="false">"当前授权不包含此应用，请检查电脑端授权范围。"</string>
+    <string name="product_0569d8aca0f3ff2ff26cf51c" formatted="false">"此授权已被电脑端撤销，请重新获取授权码。"</string>
+    <string name="product_0609949bbd35eaa1d29709a5" formatted="false">"该临时授权码已过期，请在电脑端重新生成。"</string>
+    <string name="product_45e35668fb711f805e11b0aa" formatted="false">"该授权码已被电脑端撤销。"</string>
+    <string name="product_0de63f69b274400738fc03fb" formatted="false">"该授权码的使用次数已达上限。"</string>
+    <string name="product_e9e6e4faea350915ebea1ca7" formatted="false">"粘贴电脑端分享信息"</string>
+    <string name="product_4ecec7bee8837d43e14ec331" formatted="false">"剪贴板为空，请先在电脑端复制完整配对信息或授权码。"</string>
+    <string name="product_f64051248e6ab1c93554bd2a" formatted="false">"已识别授权码"</string>
+    <string name="product_dc29ba8ff5076752be0ed901" formatted="false">"未识别到有效的分享配对信息或授权码。"</string>
+    <string name="product_e0d3ff69b1f11e9a36e74a5d" formatted="false">"已自动填充电脑端分享信息"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"原有连接、草稿和聊天已保留。请重试读取，恢复前不会保存空数据。"</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"开始一段新对话"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"从侧栏选择项目或继续对话。"</string>

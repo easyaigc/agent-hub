@@ -25,9 +25,101 @@ import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal data class ParsedAccessGrantShare(
+    val name: String? = null,
+    val endpoints: List<String> = emptyList(),
+    val fingerprintPrefix: String? = null,
+    val code: String? = null,
+)
+
+internal object AccessGrantShareParser {
+    private val grantCodeRegex = Regex("\\b(aht|ahp)_[A-Za-z0-9_-]{16,}\\b")
+    private val urlRegex = Regex("https?://[^\\s\\uFF0C,;；）)]+")
+
+    fun isAccessGrantCode(raw: String): Boolean {
+        val trimmed = raw.trim()
+        return trimmed.length in 20..512 && trimmed.none(Char::isWhitespace) &&
+            (trimmed.startsWith("aht_") || trimmed.startsWith("ahp_"))
+    }
+
+    fun extractCode(raw: String): String? {
+        val trimmed = raw.trim()
+        if (isAccessGrantCode(trimmed)) return trimmed
+        for (line in trimmed.lines()) {
+            val value = labeledValue(line.trim(), listOf("授权码", "临时授权码", "永久授权码", "访问口令", "code", "grant", "host key", "key"))
+            if (!value.isNullOrEmpty() && value.none(Char::isWhitespace)) return value
+        }
+        return grantCodeRegex.find(trimmed)?.value
+    }
+
+    fun parse(raw: String): ParsedAccessGrantShare? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        var name: String? = null
+        val endpoints = mutableListOf<String>()
+        var fingerprintPrefix: String? = null
+        var code: String? = null
+        var sawLabel = false
+
+        for (line in trimmed.lines()) {
+            val clean = line.trim()
+            if (clean.isEmpty()) continue
+            labeledValue(clean, listOf("电脑", "设备", "主机", "名称", "host", "computer", "name"))?.let { value ->
+                sawLabel = true
+                if (value.isNotEmpty()) name = value
+                continue
+            }
+            labeledValue(clean, listOf("地址", "主地址", "连接地址", "备用地址", "备用", "address", "endpoint", "backup"))?.let { value ->
+                sawLabel = true
+                value.split(' ', ',', '，', ';', '；').map { it.trim() }.forEach { candidate ->
+                    if ((candidate.startsWith("https://", true) || candidate.startsWith("http://", true)) && candidate !in endpoints) {
+                        endpoints.add(candidate)
+                    }
+                }
+                continue
+            }
+            labeledValue(clean, listOf("指纹前 8 位", "指纹前8位", "证书指纹", "指纹", "fingerprint"))?.let { value ->
+                sawLabel = true
+                val hex = value.lowercase().filter { it in '0'..'9' || it in 'a'..'f' }
+                if (hex.length >= 6) fingerprintPrefix = hex
+                continue
+            }
+            labeledValue(clean, listOf("授权码", "临时授权码", "永久授权码", "访问口令", "code", "grant", "host key", "key"))?.let { value ->
+                sawLabel = true
+                if (value.isNotEmpty() && value.none(Char::isWhitespace)) code = value
+                continue
+            }
+        }
+        if (code == null) code = extractCode(trimmed)
+        if (endpoints.isEmpty()) {
+            urlRegex.findAll(trimmed).forEach { match ->
+                if (match.value !in endpoints) endpoints.add(match.value)
+            }
+        }
+        if (!sawLabel && !(code != null && (endpoints.isNotEmpty() || isAccessGrantCode(trimmed)))) {
+            return null
+        }
+        return ParsedAccessGrantShare(name = name, endpoints = endpoints, fingerprintPrefix = fingerprintPrefix, code = code)
+    }
+
+    private fun labeledValue(line: String, prefixes: List<String>): String? {
+        val lower = line.lowercase()
+        for (prefix in prefixes) {
+            val p = prefix.lowercase()
+            for (sep in listOf("：", ":")) {
+                val full = p + sep
+                if (lower.startsWith(full)) {
+                    return line.substring(full.length).trim()
+                }
+            }
+        }
+        return null
+    }
+}
+
 internal data class CodexPrivateAuthorization(val descriptor: CodexDescriptor, val token: String, val workspace: MobileWorkspace)
 internal data class CodexPublicSource(val target: TargetScope, val fingerprint: String, val endpoints: List<String>)
-internal class CodexHostKeyRequired : IllegalStateException("请输入这台电脑的 Host Key")
+internal class CodexHostKeyRequired : IllegalStateException("请输入这台电脑的授权码或 Host Key")
 
 /** No caller credential enters an unpaired probe. A first certificate is bound to the returned descriptor. */
 internal object CodexDiscoveryAPI {
@@ -81,7 +173,23 @@ internal object CodexDiscoveryAPI {
                     connection.outputStream.use { it.write(bytes) }
                 }
                 val status = connection.responseCode
-                require(status == 200) { if (status == 401 && path == "connection/claim") "Host Key 不正确，请在电脑端核对后重试" else if (status == 403) "此设备已撤销或未获得连接权限" else if (status in 300..399) "电脑地址发生重定向，未保存连接" else "无法连接这台电脑（$status），原连接已保留" }
+                if (status != 200) {
+                    val errorBody = runCatching {
+                        connection.errorStream?.use { NativeWireReader.read(it, 4096) { c.isActive } }
+                    }.getOrNull()
+                    val errorCode = errorBody?.let { runCatching { JSONObject(it).optional("code") }.getOrNull() }
+                    val message = when {
+                        errorCode == "AUTH_GRANT_EXPIRED" && path == "connection/claim" -> "该临时授权码已过期，请在电脑端重新生成。"
+                        errorCode == "AUTH_GRANT_EXPIRED" -> "临时授权已到期，请向电脑端重新获取授权码。"
+                        errorCode == "AUTH_GRANT_REVOKED" -> "该授权码已被电脑端撤销。"
+                        errorCode == "AUTH_GRANT_CLAIM_LIMIT" -> "该授权码的使用次数已达上限。"
+                        status == 401 && path == "connection/claim" -> "授权码或 Host Key 不正确，请在电脑端核对后重试"
+                        status == 403 -> "此设备已撤销或未获得连接权限"
+                        status in 300..399 -> "电脑地址发生重定向，未保存连接"
+                        else -> "无法连接这台电脑（$status），原连接已保留"
+                    }
+                    throw HostReadError(message, status = status, errorCode = errorCode)
+                }
                 val wire = connection.inputStream.use { NativeWireReader.read(it, maximum) { c.isActive } }
                 if (c.isActive) c.resume(Response(wire, observed.get()))
             } catch (failure: Exception) { if (c.isActive) c.resumeWithException(failure) }
@@ -119,16 +227,21 @@ internal object CodexDiscoveryAPI {
             it.getString("name") to addresses
         }
     }
-    suspend fun authorize(host: DiscoveredCodexHost, identity: EasyWorkIdentity, storage: NativeSessionStorage, hostKey: String = "", checkpoint: ()->Unit = {}, accept: (CodexDescriptor)->Unit = {}): CodexPrivateAuthorization {
+    suspend fun authorize(host: DiscoveredCodexHost, identity: EasyWorkIdentity, storage: NativeSessionStorage, hostKey: String = "", expectedFingerprintPrefix: String? = null, checkpoint: ()->Unit = {}, accept: (CodexDescriptor)->Unit = {}): CodexPrivateAuthorization {
         checkpoint()
-        val hostKey = hostKey.trim()
+        val rawInput = hostKey.trim()
+        val hostKey = (AccessGrantShareParser.extractCode(rawInput) ?: rawInput).trim()
         val endpoint = CodexEndpoints.local(host.endpoint)
         val descriptor = discoverForConnection(endpoint)
         require(descriptor.target.hostId == host.id && (host.target == null || sameScope(host.target, descriptor.target)) && (host.fingerprint == null || host.fingerprint == descriptor.fingerprint)) { "电脑身份已变化，请重新查找；原连接已保留" }
+        if (!expectedFingerprintPrefix.isNullOrBlank()) {
+            require(descriptor.fingerprint.lowercase().startsWith(expectedFingerprintPrefix.lowercase())) { "电脑证书指纹不匹配，未保存连接" }
+        }
         require(descriptor.connectionMode in listOf("automatic", "host-key")) { "请更新这台电脑的 Host 后使用密钥授权连接" }
         if(descriptor.connectionMode == "host-key") {
             if(hostKey.isEmpty()) throw CodexHostKeyRequired()
-            require(hostKey.length in 32..512 && hostKey.none(Char::isWhitespace)) { "请输入这台电脑的 Host Key" }
+            val minLen = if (AccessGrantShareParser.isAccessGrantCode(hostKey)) 20 else 32
+            require(hostKey.length in minLen..512 && hostKey.none(Char::isWhitespace)) { "请输入这台电脑的授权码或 Host Key" }
         }
         accept(descriptor)
         checkpoint()

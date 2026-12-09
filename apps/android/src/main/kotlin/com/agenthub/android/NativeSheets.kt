@@ -219,18 +219,51 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
 }
 @Composable private fun ClientsPage(session: MobileSession,navigate: (String) -> Unit,edit: (MobileClient) -> Unit,close: () -> Unit) {
     var removing by remember { mutableStateOf<MobileClient?>(null) }
+    var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(15_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical=8.dp)) {
         GroupCard {
             session.clients.forEach { client ->
+                val expired = client.isAuthorizationExpired(nowMillis)
+                val expirySummary = client.authorizationExpirySummary(nowMillis)
+                val expiringSoon = !expired && client.authorization?.isExpiringSoon(nowMillis) == true
+                val temporary = client.authorization?.isTemporary == true || expired
+                val expiryColor = when {
+                    expired -> MaterialTheme.colorScheme.error
+                    expiringSoon -> androidx.compose.ui.graphics.Color(0xFFFF9500)
+                    temporary -> androidx.compose.ui.graphics.Color(0xFF007AFF)
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f).heightIn(min=48.dp).testTag("client-${client.id}").clickable { session.select(client); close() },verticalAlignment=Alignment.CenterVertically) { ProductIcon("laptop"); Column(Modifier.weight(1f).padding(horizontal=12.dp)) { Text(client.name,fontSize=16.sp); ClientUsageSummary(session,client); val running=session.runningConversationCount(client)
+                    Row(Modifier.weight(1f).heightIn(min=48.dp).testTag("client-${client.id}").clickable { session.select(client); close() },verticalAlignment=Alignment.CenterVertically) { ProductIcon("laptop"); Column(Modifier.weight(1f).padding(horizontal=12.dp)) { Text(client.name,fontSize=16.sp); ClientUsageSummary(session,client)
+                        if (expirySummary != null) {
+                            Text(
+                                expirySummary,
+                                Modifier.testTag("client-auth-expiry-${client.id}"),
+                                fontSize = 11.sp,
+                                fontWeight = if (expired || expiringSoon) FontWeight.SemiBold else FontWeight.Normal,
+                                color = expiryColor,
+                            )
+                        }
+                        val running=session.runningConversationCount(client)
                         val unread=session.unreadConversationCount(client)
                         val runningDescription=clientRunningDescription(client,running)
                         Text(clientRunningText(client,running),Modifier.testTag("client-running-${client.id}").semantics {
                             contentDescription=runningDescription
-                        },fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,style=LocalTextStyle.current.copy(fontFeatureSettings="tnum"))
+                        },fontSize=11.sp,color=if(expired) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,style=LocalTextStyle.current.copy(fontFeatureSettings="tnum"))
                         Text(productText("未读 %@",unread?.toString() ?: "—"),Modifier.testTag("client-unread-${client.id}"),fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,style=LocalTextStyle.current.copy(fontFeatureSettings="tnum")) }; if(client.isConnecting) CircularProgressIndicator(Modifier.size(16.dp),strokeWidth=2.dp); if(session.hasClient && session.selectedClient.id==client.id) ProductIcon("check",Modifier.size(16.dp)) }
-                    if(!client.isDemo) Column { TextButton(onClick={ edit(client) },modifier=Modifier.testTag("edit-client-${client.id}")) { Text(productText("编辑")) }; TextButton(onClick={ removing=client },modifier=Modifier.testTag("remove-client-${client.id}")) { Text(productText("移除"),color=MaterialTheme.colorScheme.error) } }
+                    if(!client.isDemo) Column(horizontalAlignment = Alignment.End) {
+                        if (expired) {
+                            TextButton(onClick={ edit(client) },modifier=Modifier.testTag("reauthorize-client-${client.id}")) { Text(productText("重新授权"), color = androidx.compose.ui.graphics.Color(0xFFFF9500)) }
+                        }
+                        TextButton(onClick={ edit(client) },modifier=Modifier.testTag("edit-client-${client.id}")) { Text(productText("编辑")) }
+                        TextButton(onClick={ removing=client },modifier=Modifier.testTag("remove-client-${client.id}")) { Text(productText("移除"),color=MaterialTheme.colorScheme.error) }
+                    }
                 }
             }
             SettingsRow(productText("添加客户端"),"","add-client",icon="plus") { navigate("add") }
@@ -263,11 +296,46 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
     var authorizationHost by remember { mutableStateOf<DiscoveredCodexHost?>(null) }
     var hostKey by remember { mutableStateOf("") }
     var failedKnownHost by remember { mutableStateOf<DiscoveredCodexHost?>(null) }
+    var backupEndpoints by remember { mutableStateOf<List<String>>(emptyList()) }
+    var expectedFingerprintPrefix by remember { mutableStateOf<String?>(null) }
+    var smartPasteNotice by remember { mutableStateOf<String?>(null) }
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val tasks=rememberCoroutineScope(); val colors=MaterialTheme.colorScheme
     val focus=LocalFocusManager.current; val keyboard=LocalSoftwareKeyboardController.current
     val discovery=session.discovery
     val localPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { discovery?.start() }
-    LaunchedEffect(editing?.id) { if(editing != null) token=session.credential(editing.id) }
+    LaunchedEffect(editing?.id) {
+        if(editing != null) {
+            token = if (editing.isAuthorizationExpired()) "" else session.credential(editing.id)
+        }
+    }
+    fun applyPastedShare(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            error = "剪贴板为空，请先在电脑端复制完整配对信息或授权码。"
+            return
+        }
+        val parsed = AccessGrantShareParser.parse(trimmed)
+        if (parsed == null) {
+            if (AccessGrantShareParser.isAccessGrantCode(trimmed)) {
+                token = trimmed
+                smartPasteNotice = "已识别授权码"
+                error = null
+            } else {
+                error = "未识别到有效的分享配对信息或授权码。"
+            }
+            return
+        }
+        if (editing == null && !parsed.name.isNullOrBlank()) name = parsed.name
+        if (parsed.endpoints.isNotEmpty()) {
+            address = parsed.endpoints.first()
+            backupEndpoints = parsed.endpoints.drop(1)
+        }
+        if (!parsed.fingerprintPrefix.isNullOrBlank()) expectedFingerprintPrefix = parsed.fingerprintPrefix
+        if (!parsed.code.isNullOrBlank()) token = parsed.code
+        error = null
+        smartPasteNotice = "已自动填充电脑端分享信息"
+    }
     fun connectQR(value: String) { connecting=true; session.connectionBusy=true;error=null; tasks.launch { try { session.connectCodexQR(value,name); saved() } catch(cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch(failure: Exception) { error=failure.message ?: "连接失败" } finally { connecting=false;session.connectionBusy=false } } }
     fun connectDiscovered(host: DiscoveredCodexHost) {
         focus.clearFocus();keyboard?.hide()
@@ -295,7 +363,11 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
                 GroupTitle(productText("首次连接授权"))
                 GroupCard {
                     Text(host.name,Modifier.padding(16.dp))
-                    NativeFormField(hostKey,{ hostKey=it },productText("Host Key"),"codex-host-key",!connecting,KeyboardType.Password)
+                    NativeFormField(hostKey,{ value ->
+                        hostKey = if ("\n" in value || "授权码：" in value || "授权码:" in value) {
+                            AccessGrantShareParser.extractCode(value) ?: value
+                        } else value
+                    },productText("授权码或 Host Key"),"codex-host-key",!connecting,KeyboardType.Password)
                     TextButton(onClick={ connectDiscovered(host) },enabled=!connecting&&hostKey.isNotBlank(),modifier=Modifier.fillMaxWidth().testTag("codex-authorize-connect")) { Text(productText("授权并连接")) }
                     TextButton(onClick={ authorizationHost=null;hostKey="";error=null },enabled=!connecting,modifier=Modifier.fillMaxWidth().testTag("codex-authorize-cancel")) { Text(productText("取消")) }
                 }
@@ -336,13 +408,26 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
         if(editing!=null || method=="手动连接") {
         GroupTitle(productText("客户端"))
         GroupCard {
+            if (editing?.isAuthorizationExpired() == true) {
+                Text(productText("当前临时授权已到期，请粘贴电脑端新生成的授权码或完整分享信息重新授权。"), Modifier.padding(horizontal=16.dp,vertical=10.dp).testTag("edit-client-expired-notice"), color = colors.error, fontSize = 13.sp)
+            }
+            TextButton(onClick = { applyPastedShare(clipboard.getText()?.text.orEmpty()) }, enabled = !connecting, modifier = Modifier.fillMaxWidth().testTag("paste-access-grant-share")) {
+                Text(productText("粘贴电脑端分享信息"), Modifier.weight(1f))
+            }
+            smartPasteNotice?.let { notice ->
+                Text(productText(notice), Modifier.padding(horizontal=16.dp,vertical=4.dp).testTag("smart-paste-notice"), color = androidx.compose.ui.graphics.Color(0xFF34C759), fontSize = 13.sp)
+            }
             NativeFormField(name,{ name=it },productText("客户端名称"),"client-name",!connecting)
-            NativeFormField(address,{ address=it },productText("连接地址"),"client-address",!connecting,KeyboardType.Uri)
-            NativeFormField(token,{ token=it },productText("客户端密钥"),"client-token",!connecting,KeyboardType.Password)
+            NativeFormField(address,{ value ->
+                if ("\n" in value || "授权码：" in value || "授权码:" in value) applyPastedShare(value) else address = value
+            },productText("连接地址"),"client-address",!connecting,KeyboardType.Uri)
+            NativeFormField(token,{ value ->
+                if ("\n" in value || "地址：" in value || "地址:" in value) applyPastedShare(value) else token = value
+            },productText("授权码或 Host Key"),"client-token",!connecting,KeyboardType.Password)
         }
         Text(productText("填写电脑上 Host Agent 的 HTTPS 地址和客户端密钥。密钥由系统 Keystore 保护。本机模拟器可使用回环地址；历史只读连接无需密钥。"),Modifier.padding(horizontal=32.dp,vertical=12.dp),fontSize=14.sp,color=colors.onSurfaceVariant)
         error?.let { Text(it,Modifier.padding(horizontal=32.dp).testTag("client-form-error"),color=colors.error,fontSize=14.sp) }
-        GroupCard { TextButton(onClick={ connecting=true;session.connectionBusy=true; error=null; tasks.launch { try { session.connect(name,address,token,editing); saved() } catch(cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch(failure: Exception) { error=failure.message ?: "连接失败" } finally { connecting=false;session.connectionBusy=false } } },enabled=!connecting,modifier=Modifier.fillMaxWidth().testTag(if(editing==null) "connect-client" else "save-client")) { Text(productText(if(connecting) "正在连接…" else if(editing==null) "连接客户端" else "保存修改"),Modifier.weight(1f)) } }
+        GroupCard { TextButton(onClick={ connecting=true;session.connectionBusy=true; error=null; tasks.launch { try { session.connect(name,address,token,editing,backupEndpoints,expectedFingerprintPrefix); saved() } catch(cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch(failure: Exception) { error=failure.message ?: "连接失败" } finally { connecting=false;session.connectionBusy=false } } },enabled=!connecting,modifier=Modifier.fillMaxWidth().testTag(if(editing==null) "connect-client" else "save-client")) { Text(productText(if(connecting) "正在连接…" else if(editing==null) "连接客户端" else "保存修改"),Modifier.weight(1f)) } }
         }
         Spacer(Modifier.height(24.dp))
     }

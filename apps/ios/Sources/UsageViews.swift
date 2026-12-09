@@ -58,6 +58,7 @@ private final class UsageReadConsumers: @unchecked Sendable {
   }
 }
 func usageFailureReason(_ error: Error) -> String {
+  if case HostServiceError.authorizationExpired = error { return UsageReadRules.shared.httpFailure(status: 401) }
   if case HostServiceError.rejected(let status, _) = error { return UsageReadRules.shared.httpFailure(status: Int32(status)) }
   if let rejection = error as? EasyWorkRemoteRejection { return UsageReadRules.shared.remoteFailure(code: rejection.code ?? "") }
   if case HostServiceError.wrongHost = error { return "wrong-target" }

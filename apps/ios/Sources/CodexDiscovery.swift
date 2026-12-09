@@ -5,6 +5,111 @@ import Combine
 import MobileCore
 import Darwin
 
+struct ParsedAccessGrantShare: Equatable, Sendable {
+  var name: String?
+  var endpoints: [String]
+  var fingerprintPrefix: String?
+  var code: String?
+}
+
+enum AccessGrantShareParser {
+  static func isAccessGrantCode(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard (20...512).contains(trimmed.count), !trimmed.contains(where: \.isWhitespace) else { return false }
+    return trimmed.hasPrefix("aht_") || trimmed.hasPrefix("ahp_")
+  }
+
+  static func extractCode(from raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if isAccessGrantCode(trimmed) { return trimmed }
+    for line in trimmed.components(separatedBy: .newlines) {
+      let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let value = labeledValue(clean, prefixes: ["授权码", "临时授权码", "永久授权码", "访问口令", "code", "grant", "host key", "key"]) {
+        let token = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty, !token.contains(where: \.isWhitespace) { return token }
+      }
+    }
+    if let range = trimmed.range(of: "\\b(aht|ahp)_[A-Za-z0-9_-]{16,}\\b", options: .regularExpression) {
+      return String(trimmed[range])
+    }
+    return nil
+  }
+
+  static func parse(_ raw: String) -> ParsedAccessGrantShare? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    var name: String?
+    var endpoints: [String] = []
+    var fingerprintPrefix: String?
+    var code: String?
+    var sawBundleLabel = false
+
+    for line in trimmed.components(separatedBy: .newlines) {
+      let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty else { continue }
+      if let value = labeledValue(clean, prefixes: ["电脑", "设备", "主机", "名称", "host", "computer", "name"]) {
+        sawBundleLabel = true
+        if !value.isEmpty { name = value }
+        continue
+      }
+      if let value = labeledValue(clean, prefixes: ["地址", "主地址", "连接地址", "备用地址", "备用", "address", "endpoint", "backup"]) {
+        sawBundleLabel = true
+        for part in value.components(separatedBy: CharacterSet(charactersIn: " ,，;；")) {
+          let candidate = part.trimmingCharacters(in: .whitespacesAndNewlines)
+          if candidate.lowercased().hasPrefix("https://") || candidate.lowercased().hasPrefix("http://") {
+            if !endpoints.contains(candidate) { endpoints.append(candidate) }
+          }
+        }
+        continue
+      }
+      if let value = labeledValue(clean, prefixes: ["指纹前 8 位", "指纹前8位", "证书指纹", "指纹", "fingerprint"]) {
+        sawBundleLabel = true
+        let hex = value.lowercased().filter { "0123456789abcdef".contains($0) }
+        if hex.count >= 6 { fingerprintPrefix = hex }
+        continue
+      }
+      if let value = labeledValue(clean, prefixes: ["授权码", "临时授权码", "永久授权码", "访问口令", "code", "grant", "host key", "key"]) {
+        sawBundleLabel = true
+        let token = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty, !token.contains(where: \.isWhitespace) { code = token }
+        continue
+      }
+    }
+
+    if code == nil {
+      code = extractCode(from: trimmed)
+    }
+    if endpoints.isEmpty {
+      let pattern = "https?://[^\\s\\u{FF0C},;；）)]+"
+      var searchRange = trimmed.startIndex..<trimmed.endIndex
+      while let range = trimmed.range(of: pattern, options: .regularExpression, range: searchRange) {
+        let candidate = String(trimmed[range])
+        if !endpoints.contains(candidate) { endpoints.append(candidate) }
+        searchRange = range.upperBound..<trimmed.endIndex
+      }
+    }
+    guard sawBundleLabel || (code != nil && (!endpoints.isEmpty || isAccessGrantCode(trimmed))) else {
+      return nil
+    }
+    return ParsedAccessGrantShare(name: name, endpoints: endpoints, fingerprintPrefix: fingerprintPrefix, code: code)
+  }
+
+  private static func labeledValue(_ line: String, prefixes: [String]) -> String? {
+    let lower = line.lowercased()
+    for prefix in prefixes {
+      let p = prefix.lowercased()
+      for sep in ["：", ":"] {
+        let full = p + sep
+        if lower.hasPrefix(full) {
+          let idx = line.index(line.startIndex, offsetBy: full.count)
+          return String(line[idx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      }
+    }
+    return nil
+  }
+}
+
 // Versioned domain binding is shared; CryptoKit remains the native key-agreement/AEAD implementation.
 enum CodexPrivateCredential {
   static func open(_ data: Data, target: TargetScope, privateKey: String, publicKey: String) throws -> String {
@@ -351,16 +456,21 @@ enum CodexDiscoveryAPI {
       return snapshot
     }
   }
-  static func connectDiscovered(_ endpoint: String, hostId: String, name: String, hostKey: String = "", expected: CodexDirectConnection? = nil) async throws -> (CodexHostDescriptor, Client, WorkspaceSnapshot) {
-    let hostKey = hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
+  static func connectDiscovered(_ endpoint: String, hostId: String, name: String, hostKey: String = "", expected: CodexDirectConnection? = nil, expectedFingerprintPrefix: String? = nil) async throws -> (CodexHostDescriptor, Client, WorkspaceSnapshot) {
+    let rawInput = hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hostKey = (AccessGrantShareParser.extractCode(from: rawInput) ?? rawInput).trimmingCharacters(in: .whitespacesAndNewlines)
     // An explicit connection must tolerate a cold VPN/TLS handshake. Keep the
     // short background scan independent from this user-initiated read budget.
     var host = try await read(endpoint, fingerprint: expected?.fingerprint, target: expected?.target, discover: expected == nil, timeout: 8)
     guard host.target.hostId == hostId else { throw HostServiceError.wrongHost }
+    if let prefix = expectedFingerprintPrefix?.lowercased(), !prefix.isEmpty {
+      guard host.fingerprint.lowercased().hasPrefix(prefix) else { throw HostServiceError.wrongHost }
+    }
     guard host.connectionMode == "host-key" || host.connectionMode == "automatic" else { throw HostServiceError.message(L10n.tr("请更新这台电脑的 Host 后使用密钥授权连接")) }
     if host.connectionMode == "host-key" {
       guard !hostKey.isEmpty else { throw HostServiceError.hostKeyRequired }
-      guard (32...512).contains(hostKey.count), !hostKey.contains(where: \.isWhitespace) else { throw HostServiceError.message(L10n.tr("请输入这台电脑的 Host Key")) }
+      let minLength = AccessGrantShareParser.isAccessGrantCode(hostKey) ? 20 : 32
+      guard (minLength...512).contains(hostKey.count), !hostKey.contains(where: \.isWhitespace) else { throw HostServiceError.message(L10n.tr("请输入这台电脑的授权码或 Host Key")) }
     }
     let identity = try EasyWorkIdentity.load()
     struct Claim: Encodable { var version = 1; var target: AgentRuntimeTarget; var publicKey: String }
@@ -372,21 +482,77 @@ enum CodexDiscoveryAPI {
     let claimTarget = host.target
     let request = HostService.request(base.appendingPathComponent("connection/claim"), token: host.connectionMode == "host-key" ? hostKey : "", method: "POST", body: try JSONEncoder().encode(Claim(target: claimTarget, publicKey: identity.publicKey)))
     let (data, response) = try await session.data(for: request)
-    if (response as? HTTPURLResponse)?.statusCode == 401 { throw HostServiceError.message(L10n.tr("Host Key 不正确，请在电脑端核对后重试")) }
-    guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 8192 else { throw HostServiceError.message(L10n.tr("无法连接这台电脑，请检查 Host 的直连访问设置")) }
+    let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+    if statusCode == 401 || statusCode == 403 {
+      let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let code = body?["code"] as? String
+      switch code {
+      case "AUTH_GRANT_EXPIRED":
+        throw HostServiceError.authorizationExpired(L10n.tr("该临时授权码已过期，请在电脑端重新生成。"))
+      case "AUTH_GRANT_REVOKED":
+        throw HostServiceError.message(L10n.tr("该授权码已被电脑端撤销。"))
+      case "AUTH_GRANT_CLAIM_LIMIT":
+        throw HostServiceError.message(L10n.tr("该授权码的使用次数已达上限。"))
+      default:
+        if statusCode == 401 {
+          throw HostServiceError.message(L10n.tr("授权码或 Host Key 不正确，请在电脑端核对后重试"))
+        }
+        throw HostServiceError.message(L10n.tr("此设备已撤销或未获得连接权限"))
+      }
+    }
+    guard statusCode == 200, data.count <= 8192 else { throw HostServiceError.message(L10n.tr("无法连接这台电脑，请检查 Host 的直连访问设置")) }
     let token = try CodexPrivateCredential.open(data, target: SharedMobileRules.scope(claimTarget), privateKey: identity.privateKey, publicKey: identity.publicKey)
     let (workspaceData, workspaceResponse) = try await session.data(for: HostService.request(base.appendingPathComponent("v1/workspace"), token: token))
-    guard (workspaceResponse as? HTTPURLResponse)?.statusCode == 200 else { throw HostServiceError.unavailable }
+    let workspaceStatus = (workspaceResponse as? HTTPURLResponse)?.statusCode ?? 0
+    if workspaceStatus == 401 {
+      let body = (try? JSONSerialization.jsonObject(with: workspaceData)) as? [String: Any]
+      if (body?["code"] as? String) == "AUTH_GRANT_EXPIRED" {
+        throw HostServiceError.authorizationExpired(L10n.tr("临时授权已到期，请向电脑端重新获取授权码。"))
+      }
+      throw HostServiceError.rejected(401, L10n.tr("电脑拒绝了已有设备授权，请核对电脑端的授权状态。"))
+    }
+    guard workspaceStatus == 200 else { throw HostServiceError.unavailable }
     guard let wire = String(data: workspaceData, encoding: .utf8), CodexHttpContract.shared.validate(json: wire, definition: "workspace") == nil else { throw HostServiceError.invalidResponse }
     let workspace = try JSONDecoder().decode(WorkspaceSnapshot.self, from: workspaceData)
     guard workspace.hostId == host.target.hostId, workspace.readTarget == host.target, workspace.connectionMode == "desktop-runtime" else { throw HostServiceError.wrongHost }
     let candidates = try EasyWorkPairing.directCandidates(host.endpoints, hints: host.endpointHints ?? [], fingerprint: host.fingerprint).map { value in var candidate = value; candidate.transportId = "codex-https"; return candidate }
     host.systemEndpoints = await systemEndpoints(session, base: base, token: token, target: host.target)
     host.discoveryNetworks = await networks(session, base: base, token: token, host: host)
-    let client = Client(id: host.target.hostId, name: name.isEmpty ? host.name : name, endpoint: endpoint, isDemo: false, online: false, codexDirect: CodexDirectConnection(target: host.target, candidates: candidates, fingerprint: host.fingerprint.lowercased(), systemEndpoints: host.systemEndpoints, observedEndpoint: endpoint, discoveryNetworks: host.discoveryNetworks))
+    let client = Client(id: host.target.hostId, name: name.isEmpty ? host.name : name, endpoint: endpoint, isDemo: false, online: false, codexDirect: CodexDirectConnection(target: host.target, candidates: candidates, fingerprint: host.fingerprint.lowercased(), systemEndpoints: host.systemEndpoints, observedEndpoint: endpoint, discoveryNetworks: host.discoveryNetworks), authorization: workspace.authorization, authorizationExpired: false)
     host.token = token
     return (host, client, workspace)
   }
+
+  static func connectManualGrant(endpoints: [String], name: String, grantCode: String, expectedFingerprintPrefix: String? = nil, expectedClient: Client? = nil) async throws -> (CodexHostDescriptor, Client, WorkspaceSnapshot) {
+    let normalizedEndpoints = endpoints.map { raw -> String in
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.contains("://") ? trimmed : "https://" + trimmed
+    }.filter { !$0.isEmpty }
+    guard !normalizedEndpoints.isEmpty else { throw HostServiceError.invalidAddress }
+    var lastError: Error = HostServiceError.unavailable
+    for endpoint in normalizedEndpoints {
+      do {
+        let localEndpoint = try EasyWorkPairing.localEndpoint(endpoint).absoluteString
+        let descriptor = try await read(localEndpoint, fingerprint: expectedClient?.codexDirect?.fingerprint, target: expectedClient?.codexDirect?.target, discover: expectedClient?.codexDirect == nil, timeout: 8)
+        if let expectedClient, descriptor.target.hostId != expectedClient.id {
+          throw HostServiceError.wrongHost
+        }
+        if let prefix = expectedFingerprintPrefix?.lowercased(), !prefix.isEmpty {
+          guard descriptor.fingerprint.lowercased().hasPrefix(prefix) else { throw HostServiceError.wrongHost }
+        }
+        return try await connectDiscovered(localEndpoint, hostId: descriptor.target.hostId, name: name, hostKey: grantCode, expected: expectedClient?.codexDirect, expectedFingerprintPrefix: expectedFingerprintPrefix)
+      } catch {
+        // Authorization, grant, or identity errors are definitive — do not mask them behind another endpoint failure.
+        if case HostServiceError.authorizationExpired = error { throw error }
+        if case HostServiceError.wrongHost = error { throw error }
+        if case HostServiceError.message = error { throw error }
+        if case HostServiceError.hostKeyRequired = error { throw error }
+        lastError = error
+      }
+    }
+    throw lastError
+  }
+
   static func connect(_ offer: CodexHostDescriptor, name: String) async throws -> (CodexHostDescriptor, Client, WorkspaceSnapshot) {
     var lastError: Error = HostServiceError.unavailable
     var authorizationError: HostServiceError?
@@ -394,20 +560,26 @@ enum CodexDiscoveryAPI {
       do {
         let host = try await read(candidate.endpoint, fingerprint: offer.fingerprint, target: offer.target, token: offer.token!)
         let merged = try EasyWorkPairing.directCandidates([candidate.endpoint] + host.endpoints + offer.endpoints, hints: (host.endpointHints ?? []) + (offer.endpointHints ?? []), fingerprint: host.fingerprint).map { value in var candidate = value; candidate.transportId = "codex-https"; return candidate }
-        let client = Client(id: host.target.hostId, name: name.isEmpty ? host.name : name, endpoint: candidate.endpoint, isDemo: false, online: false, codexDirect: CodexDirectConnection(target: host.target, candidates: merged, fingerprint: host.fingerprint.lowercased(), systemEndpoints: host.systemEndpoints, discoveryNetworks: host.discoveryNetworks))
         let session = URLSession(configuration: .ephemeral, delegate: PairedHostTrust(endpoint: candidate.endpoint, fingerprint: offer.fingerprint), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: HostService.request(try HostService.baseURL(candidate.endpoint).appendingPathComponent("v1/workspace"), token: offer.token!))
         if (response as? HTTPURLResponse)?.statusCode == 401 {
+          let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+          if (body?["code"] as? String) == "AUTH_GRANT_EXPIRED" {
+            throw HostServiceError.authorizationExpired(L10n.tr("临时授权已到期，请向电脑端重新获取授权码。"))
+          }
           throw HostServiceError.rejected(401, L10n.tr("电脑拒绝了已有设备授权，请核对电脑端的授权状态。"))
         }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw HostServiceError.unavailable }
         guard let wire = String(data: data, encoding: .utf8), CodexHttpContract.shared.validate(json: wire, definition: "workspace") == nil else { throw HostServiceError.invalidResponse }
         let workspace = try JSONDecoder().decode(WorkspaceSnapshot.self, from: data)
         guard workspace.hostId == host.target.hostId, workspace.readTarget == host.target, workspace.connectionMode == "desktop-runtime" else { throw HostServiceError.wrongHost }
+        let client = Client(id: host.target.hostId, name: name.isEmpty ? host.name : name, endpoint: candidate.endpoint, isDemo: false, online: false, codexDirect: CodexDirectConnection(target: host.target, candidates: merged, fingerprint: host.fingerprint.lowercased(), systemEndpoints: host.systemEndpoints, discoveryNetworks: host.discoveryNetworks), authorization: workspace.authorization, authorizationExpired: false)
         return (offer, client, workspace)
       } catch {
-        if case HostServiceError.rejected(401, _) = error, let failure = error as? HostServiceError {
+        if case HostServiceError.authorizationExpired = error, let failure = error as? HostServiceError {
+          authorizationError = failure
+        } else if case HostServiceError.rejected(401, _) = error, let failure = error as? HostServiceError {
           authorizationError = failure
         }
         lastError = error

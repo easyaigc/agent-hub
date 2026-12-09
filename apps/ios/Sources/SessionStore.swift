@@ -218,6 +218,7 @@ final class SessionStore: ObservableObject {
   private var foregroundWorkspaceTask: Task<Void, Never>?
   private var foregroundHistoryTask: Task<Void, Never>?
   private var foregroundBudgetTask: Task<Void, Never>?
+  private var authorizationExpiryTask: Task<Void, Never>?
   @Published private var foregroundCheckTimedOut = false
   private var connectionInBackground = false
   private var lastConnectionSuccess: [String: TimeInterval] = [:]
@@ -311,7 +312,7 @@ private var userRequestedWorkspaceGeneration: UUID?
   private var draftSaveDeadlineTask: Task<Void, Never>?
   private var clientGeneration = UUID() { didSet {
     foregroundReadiness.invalidate()
-    foregroundWorkspaceTask?.cancel(); foregroundHistoryTask?.cancel(); foregroundBudgetTask?.cancel()
+    foregroundWorkspaceTask?.cancel(); foregroundHistoryTask?.cancel(); foregroundBudgetTask?.cancel(); authorizationExpiryTask?.cancel()
     suggestionReadAhead.cancel(); desktopSuggestionReader.clear(reason: "connection-generation")
   } }
   private var historyGeneration = UUID() { didSet { suggestionReadAhead.cancel(); desktopSuggestionReader.clear(reason: "navigation-generation") } }
@@ -1156,8 +1157,12 @@ private var userRequestedWorkspaceGeneration: UUID?
         && current.migrationNeedsVerification != true
     }
   }
+  func isAuthorizationExpired(for host: Client, at now: Date = Date()) -> Bool {
+    host.isAuthorizationExpired(at: now)
+  }
   func connectionLabel(for host: Client) -> String {
     if host.migrationNeedsVerification == true { return L10n.tr("迁移后需重新配对") }
+    if isAuthorizationExpired(for: host) { return L10n.tr("授权已到期") }
     if host.id == client?.id, host.online, !connectionReady(host) {
       return foregroundCheckTimedOut ? L10n.tr("连接未完成 · 查看缓存") : L10n.tr("同步中")
     }
@@ -1202,12 +1207,32 @@ private var userRequestedWorkspaceGeneration: UUID?
         !self.connectionReady(host) else { return }
       self.foregroundCheckTimedOut = true
     }
+    scheduleAuthorizationExpiryWatch()
+  }
+  private func scheduleAuthorizationExpiryWatch() {
+    authorizationExpiryTask?.cancel()
+    authorizationExpiryTask = nil
+    guard !connectionInBackground, let host = client, !host.isDemo,
+      host.authorizationExpired != true,
+      let expires = host.authorization?.expiresDate else { return }
+    let delaySeconds = max(0.5, expires.timeIntervalSinceNow + 1.0)
+    // Avoid scheduling multi-week sleeps; foreground resume re-arms the watch.
+    guard delaySeconds <= 86_400 else { return }
+    let generation = clientGeneration
+    let hostId = host.id
+    authorizationExpiryTask = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(delaySeconds)) } catch { return }
+      guard let self, !Task.isCancelled, !self.connectionInBackground,
+        self.clientGeneration == generation, self.client?.id == hostId else { return }
+      self.objectWillChange.send()
+      await self.refresh(includeHistory: false)
+    }
   }
   func enterConnectionBackground() {
     guard !connectionInBackground else { return }
     connectionInBackground = true
     foregroundReadiness.invalidate()
-    foregroundWorkspaceTask?.cancel(); foregroundHistoryTask?.cancel(); foregroundBudgetTask?.cancel()
+    foregroundWorkspaceTask?.cancel(); foregroundHistoryTask?.cancel(); foregroundBudgetTask?.cancel(); authorizationExpiryTask?.cancel()
     objectWillChange.send()
     suspendEvents()
   }
@@ -1298,18 +1323,43 @@ private var userRequestedWorkspaceGeneration: UUID?
   private func recordConnectionSuccess(_ host: Client) {
     connectionFailures.removeValue(forKey: host.id)
     lastConnectionSuccess[host.id] = ProcessInfo.processInfo.systemUptime
-    if let index = saved.clients.firstIndex(where: { $0.id == host.id }), !saved.clients[index].online { saved.clients[index].online = true }
+    if let index = saved.clients.firstIndex(where: { $0.id == host.id }) {
+      if !saved.clients[index].online { saved.clients[index].online = true }
+      if saved.clients[index].authorizationExpired == true,
+        saved.clients[index].authorization?.isExpired() != true {
+        saved.clients[index].authorizationExpired = false
+      }
+    }
     if connectionPhases[host.id] != nil { connectionPhases.removeValue(forKey: host.id) }
   }
   private func recordConnectionFailure(_ failure: Error, host: Client, displayError: Bool = true, startedAt: TimeInterval? = nil) {
     let transient: Bool
-    if failure is RecoverableConnectionReadFailure { transient = true }
-    else if let url = failure as? URLError {
+    let expiredGrant: Bool
+    if case HostServiceError.authorizationExpired = failure {
+      transient = false
+      expiredGrant = true
+    } else if failure is RecoverableConnectionReadFailure {
+      transient = true
+      expiredGrant = false
+    } else if let url = failure as? URLError {
       transient = [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotFindHost,
         .cannotConnectToHost, .dnsLookupFailed, .resourceUnavailable, .backgroundSessionWasDisconnected].contains(url.code)
-    } else if case HostServiceError.unavailable = failure { transient = true }
-    else if case HostServiceError.rejected(let status, _) = failure { transient = [502, 503, 504].contains(status) }
-    else { transient = false }
+      expiredGrant = false
+    } else if case HostServiceError.unavailable = failure {
+      transient = true
+      expiredGrant = false
+    } else if case HostServiceError.rejected(let status, _) = failure {
+      transient = [502, 503, 504].contains(status)
+      if status == 401, let current = saved.clients.first(where: { $0.id == host.id }),
+        current.authorization?.isTemporary == true && current.authorization?.isExpired() == true {
+        expiredGrant = true
+      } else {
+        expiredGrant = false
+      }
+    } else {
+      transient = false
+      expiredGrant = false
+    }
     // A slow read is independent of the event/receipt connection. A newer,
     // validated response from this Host disproves this request's offline inference.
     // Authentication, identity and protocol failures still fail closed.
@@ -1317,13 +1367,19 @@ private var userRequestedWorkspaceGeneration: UUID?
     foregroundReadiness.invalidateScope(scope: proofScope(host))
     connectionFailures[host.id] = failure
     if host.id == client?.id { suggestionNeedsFreshHistory = transient }
-    if let index = saved.clients.firstIndex(where: { $0.id == host.id }) { saved.clients[index].online = false }
+    if let index = saved.clients.firstIndex(where: { $0.id == host.id }) {
+      saved.clients[index].online = false
+      if expiredGrant {
+        saved.clients[index].authorizationExpired = true
+        persist()
+      }
+    }
     connectionPhases[host.id] = transient ? .waiting : .failed
     if !transient, host.id == client?.id {
       // Terminal authorization/identity errors require the explicit retry path.
       // Stop only automatic readers; submitted operations retain their original receipts.
       eventTask?.cancel(); eventRecoveryTask?.cancel(); replyRecoveryTask?.cancel()
-      foregroundWorkspaceTask?.cancel(); foregroundHistoryTask?.cancel(); foregroundBudgetTask?.cancel()
+      foregroundWorkspaceTask?.cancel(); foregroundHistoryTask?.cancel(); foregroundBudgetTask?.cancel(); authorizationExpiryTask?.cancel()
     }
     #if DEBUG
     if host.id == client?.id {
@@ -1334,7 +1390,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     // A saved keyless binding can require authorization after a Host upgrade.
     // Background reads must not reopen a blocking alert every scan/retry.
     // Explicit connection attempts keep their own inline reauthorization action.
-    if case HostServiceError.rejected(401, _) = failure, host.agentConnection == nil { return }
+    if !expiredGrant, case HostServiceError.rejected(401, _) = failure, host.agentConnection == nil { return }
     if !transient && displayError && client?.id == host.id {
       let show = connectionAuthorizationNotices.shouldPresent(target: host.id,
         identity: host.agentConnection?.authorizationNoticeIdentity,
@@ -1820,7 +1876,12 @@ private var userRequestedWorkspaceGeneration: UUID?
       creationPending: pendingDesktopCreation != nil, importing: isImporting,
       running: isRunning, preferredReplyMode: replyMode)
   }
-  var isWritable: Bool { client?.migrationNeedsVerification != true && conversation?.archived != true && SessionPolicies.shared.writable(access: accessPolicy) }
+  var isWritable: Bool {
+    client?.migrationNeedsVerification != true
+      && client.map { !isAuthorizationExpired(for: $0) } != false
+      && conversation?.archived != true
+      && SessionPolicies.shared.writable(access: accessPolicy)
+  }
   var canCompose: Bool {
     client?.migrationNeedsVerification != true && conversation?.archived != true && codexStorageConflictMessage == nil
       && (client?.isDemo == true || saved.workspaces[client?.id ?? ""]?.capabilities?.contains("reply") == true)
@@ -2031,6 +2092,7 @@ private var userRequestedWorkspaceGeneration: UUID?
         } catch {
           if Task.isCancelled { return }
           recordForkFailure(error, pending: pending)
+          if case HostServiceError.authorizationExpired = error { return }
           if case HostServiceError.rejected(let status, _) = error, [400, 401, 403, 404, 405, 409].contains(status) { return }
           if case HostServiceError.wrongHost = error { return }
         }
@@ -2293,6 +2355,9 @@ private var userRequestedWorkspaceGeneration: UUID?
     }
   }
   var composerUnavailableMessage: String {
+    if let client, isAuthorizationExpired(for: client) {
+      return L10n.tr("临时授权已到期，请重新授权；草稿已保留在此对话。")
+    }
     guard let client, client.online else {
       return L10n.tr("等待重新连接；草稿保存在此对话。")
     }
@@ -2315,7 +2380,7 @@ private var userRequestedWorkspaceGeneration: UUID?
   var runningReplyModes: [String] { SessionPolicies.shared.replyModes(access: accessPolicy) }
   var activeReplyMode: String { SessionPolicies.shared.activeReplyMode(access: accessPolicy, preferred: replyMode) }
   private func canSubmit(_ content: Draft) -> Bool {
-    guard canCompose, !isImporting, !detachingFirstCreationKeys.contains(targetKey) else { return false }
+    guard canCompose, client.map({ !isAuthorizationExpired(for: $0) }) != false, !isImporting, !detachingFirstCreationKeys.contains(targetKey) else { return false }
     return SessionPolicies.shared.submit(access: accessPolicy, state: submissionPolicy,
       text: content.text, attachmentCount: Int32(content.attachments.count))
   }
@@ -3314,11 +3379,14 @@ private var userRequestedWorkspaceGeneration: UUID?
     if let index {
       saved.clients[index].endpoint = address
       saved.clients[index].online = true
+      saved.clients[index].authorization = snapshot.authorization
+      saved.clients[index].authorizationExpired = false
     } else {
       saved.clients.append(
         Client(
           id: snapshot.hostId, name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-          endpoint: address, isDemo: false, online: true))
+          endpoint: address, isDemo: false, online: true,
+          authorization: snapshot.authorization, authorizationExpired: false))
     }
     installWorkspaceDirectory(snapshot, observed: directoryObservation)
     selectVerifiedClient(snapshot.hostId)
@@ -3334,6 +3402,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     selectClient(id, refreshAutomatically: false)
     guard let host = client else { return }
     recordConnectionSuccess(host)
+    scheduleAuthorizationExpiryWatch()
     _ = foregroundReadiness.confirmWorkspace(scope: proofScope(host), observedRevision: foregroundReadiness.revision)
     let generation = clientGeneration
     let initialEvents = saved.workspaces[id]?.capabilities?.contains("events") == true && selectedThreadId != nil
@@ -3382,6 +3451,18 @@ private var userRequestedWorkspaceGeneration: UUID?
     let (offer, incoming, rawSnapshot) = try await CodexDiscoveryAPI.connectDiscovered(host.endpoint, hostId: host.id, name: "", hostKey: hostKey, expected: expected)
     try saveCodexConnection(offer, incoming: incoming, rawSnapshot: rawSnapshot, name: "", observed: directoryObservation)
   }
+
+  func addCodexManualGrant(endpoints: [String], name: String, grantCode: String, expectedFingerprintPrefix: String? = nil, expectedClientId: String? = nil) async throws {
+    let directoryObservation = captureWorkspacePublications()
+    let expectedClient = expectedClientId.flatMap { id in saved.clients.first(where: { $0.id == id }) }
+    let (offer, incoming, rawSnapshot) = try await CodexDiscoveryAPI.connectManualGrant(
+      endpoints: endpoints,
+      name: name,
+      grantCode: grantCode,
+      expectedFingerprintPrefix: expectedFingerprintPrefix,
+      expectedClient: expectedClient)
+    try saveCodexConnection(offer, incoming: incoming, rawSnapshot: rawSnapshot, name: name, observed: directoryObservation)
+  }
   private func saveCodexConnection(_ offer: CodexHostDescriptor, incoming: Client, rawSnapshot: WorkspaceSnapshot, name: String, observed: [String: WorkspacePublication]) throws {
     guard rawSnapshot.projects.allSatisfy({ $0.hostId == incoming.id }), rawSnapshot.threads.allSatisfy({ $0.hostId == incoming.id }) else { throw HostServiceError.wrongHost }
     if let old = saved.clients.first(where: { $0.id == incoming.id }) {
@@ -3408,9 +3489,13 @@ private var userRequestedWorkspaceGeneration: UUID?
     var snapshot = rawSnapshot
     snapshot.capabilities = CodexAgentClient().normalizedCapabilities(snapshot.capabilities ?? [], connectionMode: snapshot.connectionMode)
     var client = incoming; client.online = true
+    client.authorization = rawSnapshot.authorization
+    client.authorizationExpired = false
     if let index = saved.clients.firstIndex(where: { $0.id == incoming.id }) {
       saved.clients[index].endpoint = incoming.endpoint; saved.clients[index].codexDirect = incoming.codexDirect
       saved.clients[index].online = true; if !name.isEmpty { saved.clients[index].name = name }
+      saved.clients[index].authorization = rawSnapshot.authorization
+      saved.clients[index].authorizationExpired = false
       client = saved.clients[index]
     } else { saved.clients.append(client) }
     CodexHostRoutes.shared.register(client)
@@ -3466,12 +3551,31 @@ private var userRequestedWorkspaceGeneration: UUID?
     guard let host = saved.clients.first(where: { $0.id == id }), !host.isDemo else {
       throw HostServiceError.wrongHost
     }
-    if address == host.endpoint, token == CredentialVault.token(id) {
+    if address == host.endpoint, token == CredentialVault.token(id), !isAuthorizationExpired(for: host) {
       // A local nickname change also works while the computer is offline.
       if let index = saved.clients.firstIndex(where: { $0.id == id }) {
         saved.clients[index].name = name
       }
       persist()
+      return
+    }
+    let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    let parsedShare = AccessGrantShareParser.parse(trimmedToken)
+    let extractedGrant = parsedShare?.code ?? AccessGrantShareParser.extractCode(from: trimmedToken)
+    let shouldClaimGrant = extractedGrant != nil
+      || (host.codexDirect != nil && !trimmedToken.isEmpty && trimmedToken != CredentialVault.token(id))
+    if shouldClaimGrant {
+      let grantCode = extractedGrant ?? trimmedToken
+      var endpoints = [address]
+      if let shareEndpoints = parsedShare?.endpoints {
+        for item in shareEndpoints where !endpoints.contains(item) { endpoints.append(item) }
+      }
+      try await addCodexManualGrant(
+        endpoints: endpoints,
+        name: name,
+        grantCode: grantCode,
+        expectedFingerprintPrefix: parsedShare?.fingerprintPrefix,
+        expectedClientId: id)
       return
     }
     var snapshot = try await HostService.workspace(address, token: token)
@@ -3497,6 +3601,8 @@ private var userRequestedWorkspaceGeneration: UUID?
       CodexHostRoutes.shared.register(saved.clients[index])
     }
     saved.clients[index].online = true
+    saved.clients[index].authorization = snapshot.authorization
+    saved.clients[index].authorizationExpired = false
     // Keep loaded pages and the current conversation when editing the connection.
     let previous = saved.workspaces[id]
     let sameReadingTarget = previous?.readTarget == snapshot.readTarget
@@ -3774,7 +3880,12 @@ private var userRequestedWorkspaceGeneration: UUID?
         if ["本机 Codex · 原桌面", "Local Codex · Original desktop"].contains(saved.clients[index].name) {
           saved.clients[index].name = result.name
         }
+        if let authorization = result.authorization {
+          saved.clients[index].authorization = authorization
+        }
+        saved.clients[index].authorizationExpired = false
       }
+      if client?.id == host.id { scheduleAuthorizationExpiryWatch() }
       reconcileReading(host)
       if client?.id == host.id {
         if selectedThreadId == nil { restoreSelection(host.id) }
@@ -5126,7 +5237,9 @@ private var userRequestedWorkspaceGeneration: UUID?
         startObservingCreation(host, key: key, pending: pending)
       } catch {
         let status: KotlinInt?
-        if case HostServiceError.rejected(let code, _) = error { status = KotlinInt(int: Int32(code)) } else { status = nil }
+        if case HostServiceError.authorizationExpired = error { status = KotlinInt(int: 401) }
+        else if case HostServiceError.rejected(let code, _) = error { status = KotlinInt(int: Int32(code)) }
+        else { status = nil }
         let phase = OperationPolicies.shared.creationFailurePhase(current: saved.desktopCreations?[key]?.phase ?? pending.phase,
           mayHaveSubmitted: mayHaveSubmitted, rejectionStatus: status)
         updateCreation(key, pending) { $0.phase = phase }
@@ -5191,6 +5304,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       } catch {
         if Task.isCancelled { return }
         recordCreationFailure(error, key: key, pending: pending)
+        if case HostServiceError.authorizationExpired = error { return }
         if case HostServiceError.rejected(let status, _) = error, [400, 401, 403, 404, 405, 409, 413].contains(status) { return }
         if case HostServiceError.wrongHost = error { return }
         delay = min(max(delay * 2, 1), 10)
@@ -6067,7 +6181,9 @@ private var userRequestedWorkspaceGeneration: UUID?
           } catch { reported = error }
           // These request-validation/authentication/router refusals occur before
           // the create operation. A rejected receipt above is also terminal.
-          if case HostServiceError.rejected(let status, _) = original, [400, 401, 403, 404, 422].contains(status) {
+          if case HostServiceError.authorizationExpired = original {
+            saved.projectCreationIntents?[key]?.rejected = true; persist()
+          } else if case HostServiceError.rejected(let status, _) = original, [400, 401, 403, 404, 422].contains(status) {
             saved.projectCreationIntents?[key]?.rejected = true; persist()
           }
         }
@@ -6256,7 +6372,8 @@ extension SessionStore {
         if let phase = saved.chatActionReceipts?[operation.id]?.phase, ["confirmed", "rejected"].contains(phase) { return phase == "confirmed" }
         saved.chatActionReceipts?[operation.id]?.phase = "outcome-unknown"
         let rejected: Bool
-        if case HostServiceError.rejected(let code, _) = error, [400, 401, 403, 404, 409, 422].contains(code) { rejected = true }
+        if case HostServiceError.authorizationExpired = error { rejected = true }
+        else if case HostServiceError.rejected(let code, _) = error, [400, 401, 403, 404, 409, 422].contains(code) { rejected = true }
         else { rejected = false }
         if rejected { saved.chatActionReceipts?[operation.id]?.phase = "rejected" }
         saved.chatActionReceipts?[operation.id]?.error = error.userFacingDescription

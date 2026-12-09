@@ -62,10 +62,8 @@
     <string name="product_5b28d535ec76f8f052f81b75" formatted="false">"Agent acceptance must use a separate computer"</string>
     <string name="product_1e9fc358e7f706c7d9cdc7ee" formatted="false">"Agent acceptance requires a currently verified Agent identity"</string>
     <string name="product_b9d311862fa7fa1251caa5f1" formatted="false">"Codex transcription"</string>
-    <string name="product_693bb6d5837f11356942bd83" formatted="false">"Codex accounts are informational and do not define machine identity or permission scope. Certificates and approved client keys must still be verified."</string>
     <string name="product_46d3c59627e634fad8b9d626" formatted="false">"Your EasyAI login expired. Sign in again."</string>
     <string name="product_738b36ac05c003a98c8ce12e" formatted="false">"EasyAI login service address"</string>
-    <string name="product_b64b5dd5a377dc81f4883f58" formatted="false">"EasyWork does not support generation speed settings"</string>
     <string name="product_6464c4f61a11b67bdb2370b3" formatted="false">"HTTPS address"</string>
     <string name="product_f9d4db3dc9d0761c1feb8aab" formatted="false">"HTTPS address or pairing JSON"</string>
     <string name="product_e1b962366a1a50db397052c8" formatted="false">"The Host has no receipt for this operation yet. Check desktop history first. The original message and operation ID are preserved."</string>
@@ -268,7 +266,6 @@
     <string name="product_22afa9ea735c48eaa9304785" formatted="false">"Branch result unconfirmed"</string>
     <string name="product_14a6a4587985393dd817edcd" formatted="false">"Switch client, %@, %@"</string>
     <string name="product_52c36037b070288031caae01" formatted="false">"Switch clients to view projects and conversations."</string>
-    <string name="product_a538755106f58021d591c6b4" formatted="false">"Export before changing signing teams and keep the password safe. Agent Hub can import encrypted Codex Manage backups to restore connections, drafts, attachments, and unconfirmed receipts. Files are saved only where you choose. Import into a new installation before adding real computers; enable notifications again afterward."</string>
     <string name="product_aedd6814ff8c516cb8815410" formatted="false">"List"</string>
     <string name="product_d2ff17f44817a3d71c26398c" formatted="false">"Task creation"</string>
     <string name="product_acb94b8ea003a8da35d1639b" formatted="false">"Creation association not saved"</string>
@@ -554,7 +551,6 @@
     <string name="product_af5c2e006e3f05e520b9cc66" formatted="false">"Recording preserved. Tap Retry to check transcription."</string>
     <string name="product_f236a7239a80f0a773244908" formatted="false">"Recording paused and preserved. Tap Retry to check or finish the original transcription."</string>
     <string name="product_dbb41d4fd342cbd5bac3a187" formatted="false">"The recording target has changed"</string>
-    <string name="product_2669067094223e832a2fdf73" formatted="false">"When recording ends, the original audio is sent to this computer, then submitted to OpenAI\'s transcription service using the current ChatGPT account on the Codex desktop. The phone only records. Returned text fills the input field for you to review and send."</string>
     <string name="product_204d56d8d2defc580732ccff" formatted="false">"Recording exceeds five minutes or the size limit"</string>
     <string name="product_2b6f8f37f0e9fef1bcb7a5ec" formatted="false">"Awaiting upload"</string>
     <string name="product_916bc753ae4deeae90f67cdb" formatted="false">"Answer needed"</string>
@@ -631,7 +627,6 @@
     <string name="product_02593c31f51b3c634cf2959f" formatted="false">"Collapse chats for %@"</string>
     <string name="product_136de7a8c46fc8031b2243ef" formatted="false">"Deny"</string>
     <string name="product_7c625bbc30f70def5fc461b5" formatted="false">"Version to save"</string>
-    <string name="product_d204e3925cb2b7127f6679a8" formatted="false">"Ask for confirmation for high-risk operations under EasyWork\'s risk policy"</string>
     <string name="product_a0776006a560c994eedb6baf" formatted="false">"Complete all required indexes under the frozen policy. The server still verifies supplied references."</string>
     <string name="product_e4a9391a2efe92d4b7d686ae" formatted="false">"Based on actual candidate"</string>
     <string name="product_6a60818a29b612055d559940" formatted="false">"Based on acceptance role"</string>
@@ -1094,7 +1089,6 @@
     <string name="product_79989e841c63729c1d5c2a75" formatted="false">"Result needs verification"</string>
     <string name="product_fb7e71452c047b3d9cce8a6e" formatted="false">"Unknown result"</string>
     <string name="product_025d9f8bd9a091114504b93f" formatted="false">"For an unknown result, query the same operation ID. Returning to the workspace only leaves this page. The original intent, attachments, and receipts are preserved; remote execution is not canceled."</string>
-    <string name="product_f9791df58d2e81db4d138b51" formatted="false">"Manage Agent clients across computers on your local network. Codex and Easy Work are supported, with more clients possible in the future.\n\nSwitch clients with a tap and start tasks anywhere. Let AI complete and deliver the work."</string>
     <string name="product_899c24ab8452804bc59b6d17" formatted="false">"Standardize component spacing"</string>
     <string name="product_e3aab03ac4312965ca5a4b74" formatted="false">"Branch from before this turn without sending a new message"</string>
     <string name="product_406682a5e014e1466d1d1f39" formatted="false">"Continue upload and create"</string>
@@ -1174,7 +1168,6 @@
     <string name="product_34e3907c8ddc409277bf8bfa" formatted="false">"Confirm task AI sharing targets first. After allowing, tap the original submit button again. Current content was not submitted."</string>
     <string name="product_4fae0277f2a1da5964f5ae57" formatted="false">"Stop waiting locally or obtain the receipt before signing out"</string>
     <string name="product_b83748bd663ef7846200119b" formatted="false">"Choose a task service first"</string>
-    <string name="product_f6ae40dcd843c5b82d129956" formatted="false">"Approve directory access on the EasyWork desktop, then try again."</string>
     <string name="product_8e5a183bc3d877658470a403" formatted="false">"Import migration files into a new installation before adding real computers. Existing connections were not changed."</string>
     <string name="product_6ab4adf84d7762476784826f" formatted="false">"Check its identity in service settings. New submissions and dispatches are paused; the original service remains bound."</string>
     <string name="product_5424c6d1f820721486824c69" formatted="false">"Allow Agent Hub notifications in system settings."</string>
@@ -1211,7 +1204,6 @@
     <string name="product_1a9743019730314e2ab85e74" formatted="false">"Use computer permissions"</string>
     <string name="product_341fe191ea34994ede64e57c" formatted="false">"Permission to use computer settings covers future AI configuration changes for that target. Revocation only affects later submissions from this device; it neither deletes sent content nor stops dispatched computer workflows."</string>
     <string name="product_ccfeed3507b16166b25077ce" formatted="false">"Use computer settings"</string>
-    <string name="product_385cda63adb55d399fd4bd94" formatted="false">"Using computer settings allows the target\'s current AI configuration and future changes; it does not promise a fixed model or provider. Check the provider, retention, training use, and processing region on the computer. Confirm again when the Agent or machine runtime target changes. Codex account changes do not change machine permission; other Agents retain their own account rules."</string>
     <string name="product_1e58873d764a1d77f8389f23" formatted="false">"Use computer speed"</string>
     <string name="product_217cfe7db1e3d10a734f5a03" formatted="false">"System"</string>
     <string name="product_308892f1c2800d32b942588b" formatted="false">"Use default sound"</string>
@@ -1677,7 +1669,6 @@
     <string name="product_9b50f54fadefae4ca3d247dc" formatted="false">"The preview was interrupted. Close it and open it again."</string>
     <string name="product_56c719be060ad74c5ec555e0" formatted="false">"Scan the desktop QR code to pair"</string>
     <string name="product_f2916483f7b224ba572d9eb3" formatted="false">"Connect with a QR code"</string>
-    <string name="product_0d4432b4cf6213d854489227" formatted="false">"This computer does not offer automatic connections. Scan its pairing QR code, or update EasyWork to connect by tapping."</string>
     <string name="product_fc027ca08f9a594be7fe3ee7" formatted="false">"Choose a nonempty regular file."</string>
     <string name="product_07af35eb503562f07c44be90" formatted="false">"This computer version limits files to %@. Update the computer app."</string>
     <string name="product_9841324fc7709c269f12fbf6" formatted="false">"The original operation completed. Your current changes are not saved."</string>
@@ -1916,6 +1907,66 @@
     <string name="product_a410452649b38b31e9df0e8b" formatted="false">"Enter a message"</string>
     <string name="product_96e1e26776403667715f71de" formatted="false">"Send system message"</string>
     <string name="product_88cf2dc00c34d3d48c286f06" formatted="false">"Interrupted"</string>
+    <string name="product_feb4ca9e2185774435bfaa64" formatted="false">"Connect to authorized computers, switch between clients, and view projects, conversations, and task progress."</string>
+    <string name="product_e71229f9e5ce30e60d367187" formatted="false">"Re-pair this migrated connection after verifying the computer identity."</string>
+    <string name="product_e3f9db24092c5ac7d2b59c1c" formatted="false">"Confirm high-risk actions according to the computer’s policy."</string>
+    <string name="product_9c827c9c1c7d4b33c11f4a45" formatted="false">"Confirm folder access on the computer and try again."</string>
+    <string name="product_56968321f8ff78731117793b" formatted="false">"This computer does not offer automatic direct connections. Scan its pairing QR code."</string>
+    <string name="product_fb8612898cbe8976fb78ca4a" formatted="false">"This computer does not offer generation speed settings."</string>
+    <string name="product_06904fc71b4f7482d38eed29" formatted="false">"The desktop account is shown for reference. Connection and permission scope use the computer identity, verified certificate, and approved key."</string>
+    <string name="product_8aac26e7f5a2c3020774420e" formatted="false">"Following the computer allows its current and future AI configuration. Check the provider, retention, training use, and processing location on the computer. Confirm again after changing the client or runtime target. For machine-scoped permissions, changing the desktop account leaves the machine permission in effect."</string>
+    <string name="product_6785101eca7f923016c99f5f" formatted="false">"Export before changing signing teams and keep the password safe. Import an encrypted backup from the previous app to recover connections, drafts, attachments, and pending receipts. Files are saved where you choose. Import into a fresh installation before adding computers, then enable notifications again."</string>
+    <string name="product_db9fd4b30635971ccb2f101e" formatted="false">"When recording ends, the app sends the original audio to the selected computer for local recognition. The result returns to your draft."</string>
+    <string name="product_59f94d91d867d531ea5be74c" formatted="false">"When recording ends, the app sends the original audio to the selected computer. This desktop connection then forwards it to OpenAI’s transcription service using the desktop’s existing login session. The result returns to your draft for review."</string>
+    <string name="product_40ef35ce485c5e97bca98058" formatted="false">"Available clients"</string>
+    <string name="product_3515a9eb254a21223d719d24" formatted="false">"No computers found. Search again, scan a QR code, or enter an address."</string>
+    <string name="product_6f590dbf99680998e89deb34" formatted="false">"Connection details weren’t recognized. Use the pairing QR code from the computer."</string>
+    <string name="product_39f15bb9e031b2d793ef3aea" formatted="false">"Reauthorize with a key"</string>
+    <string name="product_89cf4c006722ccff553b2631" formatted="false">"Enter the address shown on the computer. If a key is required, use the one provided by the computer. You can also scan its QR code."</string>
+    <string name="product_8b66fb6adba970acdeef9912" formatted="false">"Several clients use this address. Select one from the list or scan its QR code."</string>
+    <string name="product_b445060f96c10118496cbe05" formatted="false">"Edit or reauthorize the saved connection."</string>
+    <string name="product_7de8996eef544eed09de944f" formatted="false">"Scan the computer’s pairing QR code to confirm the target."</string>
+    <string name="product_63537939034c0860a407c2a0" formatted="false">"Desktop client"</string>
+    <string name="product_61aabd8d4a1b36c331321709" formatted="false">"Computer transcription"</string>
+    <string name="product_2ea500e938b589d23ac8425b" formatted="false">"App filing number"</string>
+    <string name="product_dd5302f725930efb04957006" formatted="false">"Connect with address and key"</string>
+    <string name="product_9c56f423fb4d83fee99e9dc5" formatted="false">"Connect to read-only history"</string>
+    <string name="product_350f3e0d86bafffcd9533b05" formatted="false">"This computer requires pairing or a key. Scan its QR code, enter a key, or connect to read-only history."</string>
+    <string name="product_98e5f657cfce8869efdfe7c0" formatted="false">"Connection ID %@"</string>
+    <string name="product_87d6144e0538822ea6fdc96e" formatted="false">"Computer found"</string>
+    <string name="product_a7120b98cec7666d7e7b4387" formatted="false">"Confirm and connect"</string>
+    <string name="product_3a1cf27047a40ec51da8bbd3" formatted="false">"Codex only"</string>
+    <string name="product_31a4e376c8ae6bec87f27a5c" formatted="false">"Antigravity only"</string>
+    <string name="product_fa9c08e1f740dc1a6b67a423" formatted="false">"Temporary access · Expired"</string>
+    <string name="product_4d23807b173a4df3b3bc68c4" formatted="false">"Authorization revoked"</string>
+    <string name="product_7e640496737c0dced596eb7b" formatted="false">"Permanent access"</string>
+    <string name="product_2df1cdafa939710acbd2905d" formatted="false">"%@d %@h"</string>
+    <string name="product_0789fabe9b239b0cb33da2de" formatted="false">"%@d"</string>
+    <string name="product_10a03f004967eb0299a3cb6b" formatted="false">"%@h %@m"</string>
+    <string name="product_b4f4b24037d30509ccdef879" formatted="false">"%@h"</string>
+    <string name="product_65e3e080cb23be68c99f989e" formatted="false">"%@m"</string>
+    <string name="product_d34233cd6eb2a2daee8c6d52" formatted="false">"&lt;1m"</string>
+    <string name="product_11332047dd395ccc18898574" formatted="false">"Temporary access · %@ left (expires %@)"</string>
+    <string name="product_29317e52918d2d642954a25a" formatted="false">"Access expired"</string>
+    <string name="product_6a84698a4758f236bd36dd51" formatted="false">"Reauthorize"</string>
+    <string name="product_49bd0f0c20f592e05a994193" formatted="false">"Reauthorize %@"</string>
+    <string name="product_149322c2329cc85d873e92d7" formatted="false">"Enter the authorization code or Host Key for this computer"</string>
+    <string name="product_44c0670dc096ee9b60109609" formatted="false">"Access code or Host Key"</string>
+    <string name="product_1262fef3274a9c1d31b0d8b0" formatted="false">"Incorrect access code or Host Key. Check it on the computer and try again."</string>
+    <string name="product_87bca5a69dc0a66274f401e9" formatted="false">"Temporary access has expired. Request a new access code from the computer."</string>
+    <string name="product_0609c5e54c712d9a8b0ff119" formatted="false">"Temporary access has expired. Reauthorize to continue; your draft is saved here."</string>
+    <string name="product_d9328f76b0beee5d1180d3d3" formatted="false">"Temporary access expired; draft saved here."</string>
+    <string name="product_2434e46b297ea7e1a729bca5" formatted="false">"This temporary access has expired. Paste a new access code or share bundle from the computer to reauthorize."</string>
+    <string name="product_cafb5283d265789c48b9e10a" formatted="false">"This authorization does not include this app. Check the allowed scope on the computer."</string>
+    <string name="product_0569d8aca0f3ff2ff26cf51c" formatted="false">"This authorization was revoked on the computer. Request a new access code."</string>
+    <string name="product_0609949bbd35eaa1d29709a5" formatted="false">"This temporary access code has expired. Generate a new one on the computer."</string>
+    <string name="product_45e35668fb711f805e11b0aa" formatted="false">"This access code was revoked on the computer."</string>
+    <string name="product_0de63f69b274400738fc03fb" formatted="false">"This access code has reached its device limit."</string>
+    <string name="product_e9e6e4faea350915ebea1ca7" formatted="false">"Paste computer share info"</string>
+    <string name="product_4ecec7bee8837d43e14ec331" formatted="false">"Clipboard is empty. Copy the pairing bundle or access code from the computer first."</string>
+    <string name="product_f64051248e6ab1c93554bd2a" formatted="false">"Access code detected"</string>
+    <string name="product_dc29ba8ff5076752be0ed901" formatted="false">"No valid pairing info or access code found."</string>
+    <string name="product_e0d3ff69b1f11e9a36e74a5d" formatted="false">"Filled pairing info from computer"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"Your connections, drafts, and conversations are preserved. Retry reading. Empty data will not be saved before recovery."</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"Start a new conversation"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"Choose a project or continue a conversation from the sidebar."</string>

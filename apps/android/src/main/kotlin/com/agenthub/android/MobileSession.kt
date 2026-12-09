@@ -21,9 +21,19 @@ data class MobileClient(val id: String, val name: String, val scope: TargetScope
     val connectionPhase: ConnectionPhase = ConnectionPhase.CONNECTING,
     val agentConnection: AgentConnection? = null,
     val storageIdentity: MobileStorageIdentity? = null,
-    val migrationEasyWork: MigratedEasyWorkConnection? = null) {
-    val isConnecting get() = migrationEasyWork==null && !isDemo && !online && connectionPhase != ConnectionPhase.FAILED
-    val connectionLabel get() = if(migrationEasyWork!=null) NativeMigrationEasyWorkGate.STATUS else if(online) "已连接" else if(isDemo) "离线 · 查看缓存" else when(connectionPhase) {
+    val migrationEasyWork: MigratedEasyWorkConnection? = null,
+    val authorization: ClientAuthorizationInfo? = null,
+    val authorizationExpired: Boolean = false) {
+    fun isAuthorizationExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
+        !isDemo && agentConnection == null && (authorizationExpired || authorization?.isExpired(nowMillis) == true)
+    fun authorizationExpirySummary(nowMillis: Long = System.currentTimeMillis()): String? {
+        if (isDemo || agentConnection != null) return null
+        authorization?.let { return it.expirySummary(nowMillis, expiredOverride = authorizationExpired) }
+        if (authorizationExpired) return "临时授权 · 已到期"
+        return "永久授权"
+    }
+    val isConnecting get() = migrationEasyWork==null && !isDemo && !online && !isAuthorizationExpired() && connectionPhase != ConnectionPhase.FAILED
+    val connectionLabel get() = if(migrationEasyWork!=null) NativeMigrationEasyWorkGate.STATUS else if(isAuthorizationExpired()) "授权已到期" else if(online) "已连接" else if(isDemo) "离线 · 查看缓存" else when(connectionPhase) {
         ConnectionPhase.CONNECTING -> "正在连接…"
         ConnectionPhase.WAITING -> "正在重新连接…"
         ConnectionPhase.FAILED -> "连接未完成 · 查看缓存"
@@ -2073,7 +2083,9 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                         observed.copy(candidates=originalConnection.candidates)==originalConnection
                 }
                 replaceClient(selectedClient.copy(online = true, mode = result.mode,
-                    agentConnection=learnedConnection ?: selectedClient.agentConnection))
+                    agentConnection=learnedConnection ?: selectedClient.agentConnection,
+                    authorization = result.authorization ?: selectedClient.authorization,
+                    authorizationExpired = false))
                 clearReadError(userInitiated)
                 failureStage="workspace-post-apply"
                 persistMetadata(); startEvents(); loadModels();refreshPhoneReadingDirectory(seedClient=client,seed=result)
@@ -2139,7 +2151,15 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         foregroundReadiness.invalidateScope(proofScope(client))
         freshWorkspaces[client.cacheKey(null)]=false
         val latest=realClients.firstOrNull { it.id==client.id&&sameScope(it.scope,client.scope) }?:client
-        replaceClient(latest.copy(online=false,connectionPhase=if(transient) ConnectionPhase.WAITING else ConnectionPhase.FAILED))
+        val readError = failure as? HostReadError
+        val expiredGrant = readError?.errorCode == "AUTH_GRANT_EXPIRED" ||
+            (readError?.status == 401 && latest.authorization?.isTemporary == true && latest.authorization.isExpired())
+        replaceClient(latest.copy(
+            online = false,
+            connectionPhase = if (transient) ConnectionPhase.WAITING else ConnectionPhase.FAILED,
+            authorizationExpired = if (expiredGrant) true else latest.authorizationExpired,
+        ))
+        if (expiredGrant) persistMetadata()
         if(!transient && client.id==selectedClient.id && sameScope(client.scope,selectedClient.scope)) {
             // Keep immutable writes/receipts; only passive event/history readers stop.
             eventReadOwner=null;eventJob?.cancel();eventJob=null
@@ -3089,27 +3109,87 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
             }
         }
     }
-    suspend fun connect(name: String, address: String, secret: String, editing: MobileClient? = null): MobileClient {
+    suspend fun connect(name: String, address: String, secret: String, editing: MobileClient? = null, backupEndpoints: List<String> = emptyList(), expectedFingerprintPrefix: String? = null): MobileClient {
         val directoryObservation=captureWorkspacePublications()
         val acceptanceTiming=NativeReadAcceptanceTiming.capture();val startedAt=android.os.SystemClock.elapsedRealtimeNanos()
         require(name.trim().isNotEmpty() && name.length <= 256) { "请输入客户端名称" }
-        NativeHostReads.baseAddress(address)
-        require(secret.isEmpty() || secret.length in 32..512 && secret.none { it.isWhitespace() }) { "客户端密钥格式无效" }
+        val normalizedAddress = address.trim().let { if ("://" in it) it else "https://$it" }
+        NativeHostReads.baseAddress(normalizedAddress)
+        val trimmedSecret = secret.trim()
+        val parsedShare = AccessGrantShareParser.parse(trimmedSecret)
+        val extractedGrant = parsedShare?.code ?: AccessGrantShareParser.extractCode(trimmedSecret)
+        val priorSecret = editing?.let { withContext(Dispatchers.IO) { storage?.token(it.id).orEmpty() } }.orEmpty()
+        val shouldClaimGrant = extractedGrant != null ||
+            (editing?.codexDirect != null && trimmedSecret.isNotEmpty() && trimmedSecret != priorSecret)
+        if (shouldClaimGrant) {
+            val candidates = (listOf(normalizedAddress) + backupEndpoints + parsedShare?.endpoints.orEmpty()).distinct()
+            return connectCodexManualGrant(
+                endpoints = candidates,
+                name = name.trim(),
+                grantCode = extractedGrant ?: trimmedSecret,
+                expectedFingerprintPrefix = expectedFingerprintPrefix ?: parsedShare?.fingerprintPrefix,
+                editing = editing,
+            )
+        }
+        require(trimmedSecret.isEmpty() || trimmedSecret.length in 32..512 && trimmedSecret.none { it.isWhitespace() }) { "客户端密钥格式无效" }
         val generation = editing?.let { revisions[it.id] ?: 0 }
-        val candidate = editing?.copy(name = name.trim(), endpoint = address.trim()) ?: MobileClient("", name.trim(), endpoint = address.trim(), isDemo = false)
-        val transport = providers.initialCodexReads(secret)
+        val candidate = editing?.copy(name = name.trim(), endpoint = normalizedAddress) ?: MobileClient("", name.trim(), endpoint = normalizedAddress, isDemo = false)
+        val transport = providers.initialCodexReads(trimmedSecret)
         val result = transport.workspace(candidate)
         require(editing == null || result.hostId == editing.id) { "电脑身份不匹配，未修改原连接" }
         require(editing == null || (revisions[editing.id] ?: 0) == generation) { "连接已改变，请重试" }
         val scope = result.scope ?: TargetScope("codex", null, null, result.hostId, result.hostId, result.mode)
         val prior = realClients.firstOrNull { it.id == result.hostId && sameScope(it.scope, scope) }
         val client = candidate.copy(id = result.hostId, scope = scope, online = true, mode = result.mode,
-            readerId = editing?.readerId ?: prior?.readerId ?: UUID.randomUUID().toString(), requiresReadTarget=result.scope != null)
+            readerId = editing?.readerId ?: prior?.readerId ?: UUID.randomUUID().toString(), requiresReadTarget=result.scope != null,
+            authorization = result.authorization, authorizationExpired = false)
         invalidatePanelNoticeCredential(client.id);chatNotifications?.connectionsWillChange()
-        withContext(Dispatchers.IO) { storage?.setToken(client.id, secret) }
+        withContext(Dispatchers.IO) { storage?.setToken(client.id, trimmedSecret) }
         revisions[client.id] = (revisions[client.id] ?: 0) + 1
         val remembered = replaceClient(client); installWorkspaceDirectory(remembered.cacheKey(null),result,observed=directoryObservation)
         selectVerifiedClient(remembered);acceptanceTiming?.record(NativeReadAcceptanceTiming.Point.CONNECTION_SUCCESS,remembered.id,startedAtNanos=startedAt); return remembered
+    }
+    suspend fun connectCodexManualGrant(
+        endpoints: List<String>,
+        name: String,
+        grantCode: String,
+        expectedFingerprintPrefix: String? = null,
+        editing: MobileClient? = null,
+    ): MobileClient {
+        val candidates = endpoints.map { raw ->
+            val t = raw.trim()
+            if ("://" in t) t else "https://$t"
+        }.filter { it.isNotEmpty() }.distinct()
+        require(candidates.isNotEmpty()) { "连接地址无效" }
+        var lastError: Exception = HostReadError("无法连接电脑，请检查地址和连接程序。")
+        for (endpoint in candidates) {
+            try {
+                val localEndpoint = CodexEndpoints.local(endpoint)
+                val expected = editing?.codexDirect?.let { CodexPublicSource(it.target, it.fingerprint, it.routes.map { r -> r.endpoint }) }
+                val descriptor = CodexDiscoveryAPI.discoverForConnection(localEndpoint, expected)
+                require(editing == null || descriptor.target.hostId == editing.id) { "电脑身份不匹配，未修改原连接" }
+                if (!expectedFingerprintPrefix.isNullOrBlank()) {
+                    require(descriptor.fingerprint.lowercase().startsWith(expectedFingerprintPrefix.lowercase())) { "电脑证书指纹不匹配，未保存连接" }
+                }
+                val discovered = DiscoveredCodexHost(
+                    id = descriptor.target.hostId,
+                    name = name.ifBlank { descriptor.name },
+                    endpoint = localEndpoint,
+                    known = false,
+                    reachable = true,
+                    target = descriptor.target,
+                    fingerprint = descriptor.fingerprint,
+                )
+                return connectCodexDiscovered(discovered, hostKey = grantCode, customName = name.ifBlank { null }, expectedFingerprintPrefix = expectedFingerprintPrefix)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                val readErr = failure as? HostReadError
+                if (readErr?.status in listOf(401, 403) || failure is IllegalArgumentException) throw failure
+                lastError = failure
+            }
+        }
+        throw lastError
     }
     private fun replaceClient(client: MobileClient): MobileClient {
         val index = realClients.indexOfFirst { it.id == client.id }
@@ -3359,12 +3439,12 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val snapshot = reads.workspace(client)
         checkpoint()
         require(selectionRevision == selection && targetKey == sourceKey && version(sourceKey) == sourceVersion && (revisions[host.id] ?: 0) == revision && realClients.any { it == client }) { "所选目标或连接已改变" }
-        val connected = replaceClient(client.copy(online = true))
+        val connected = replaceClient(client.copy(online = true, authorization = snapshot.authorization ?: client.authorization, authorizationExpired = false))
         installWorkspaceDirectory(connected.cacheKey(null),snapshot,observed=directoryObservation)
         selectVerifiedClient(connected)
         }
     }
-    suspend fun connectCodexDiscovered(host: DiscoveredCodexHost, hostKey: String = ""): MobileClient {
+    suspend fun connectCodexDiscovered(host: DiscoveredCodexHost, hostKey: String = "", customName: String? = null, expectedFingerprintPrefix: String? = null): MobileClient {
         val directoryObservation=captureWorkspacePublications()
         check(android.os.Looper.myLooper()==android.os.Looper.getMainLooper())
         check(localReady&&codexDiscoveryAllowed)
@@ -3381,7 +3461,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         }
         return NativeCodexFormAction.run(tasks,migrationIo,::checkpoint) {
         val identity = EasyWorkIdentity.load(store)
-        val authorized = CodexDiscoveryAPI.authorize(host, identity, store, hostKey, checkpoint=::checkpoint) { descriptor ->
+        val authorized = CodexDiscoveryAPI.authorize(host, identity, store, hostKey, expectedFingerprintPrefix = expectedFingerprintPrefix, checkpoint=::checkpoint) { descriptor ->
             require(prior == null || sameScope(prior.scope, descriptor.target)) { "电脑运行时身份已变化，原连接已保留" }
             require(prior?.codexDirect == null || prior.codexDirect.fingerprint == descriptor.fingerprint) { "已配对电脑证书发生变化，原连接已保留" }
             require((revisions[host.id] ?: 0) == revision && selectionRevision == selection && targetKey == sourceKey && version(sourceKey) == sourceVersion) { "连接或所选目标已改变，未申请凭据" }
@@ -3392,10 +3472,12 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         require(prior?.codexDirect == null || prior.codexDirect.fingerprint == authorized.descriptor.fingerprint) { "已配对电脑证书发生变化，原连接已保留" }
         require((revisions[host.id] ?: 0) == revision && selectionRevision == selection && targetKey == sourceKey && version(sourceKey) == sourceVersion) { "连接或所选目标已改变，未替换原连接" }
         val routes = (listOf(CodexRoute(CodexEndpoints.local(host.endpoint), host.networkKind ?: "unknown")) + authorized.descriptor.routes).distinctBy { it.endpoint }.take(32)
-        val client = MobileClient(id=host.id, name=prior?.name ?: authorized.descriptor.name, scope=target, endpoint=routes.first().endpoint,
+        val resolvedName = customName?.trim()?.takeIf { it.isNotEmpty() } ?: prior?.name ?: authorized.descriptor.name
+        val client = MobileClient(id=host.id, name=resolvedName, scope=target, endpoint=routes.first().endpoint,
             online=true, mode="desktop-runtime", isDemo=false, readerId=prior?.readerId ?: UUID.randomUUID().toString(), requiresReadTarget=true,
             codexDirect=PairedCodexConnection(target, authorized.descriptor.fingerprint, (routes + prior?.codexDirect?.routes.orEmpty()).distinctBy { it.endpoint }.take(32),
-                com.agenthub.core.CodexRouteRules.mergeSystemEndpoints(prior?.codexDirect?.systemEndpoints.orEmpty(), authorized.descriptor.systemEndpoints, prior?.endpoint?.takeIf { address -> prior.codexDirect?.routes?.none { it.endpoint == address } != false })), storageIdentity=prior?.storageIdentity)
+                com.agenthub.core.CodexRouteRules.mergeSystemEndpoints(prior?.codexDirect?.systemEndpoints.orEmpty(), authorized.descriptor.systemEndpoints, prior?.endpoint?.takeIf { address -> prior.codexDirect?.routes?.none { it.endpoint == address } != false })),
+            storageIdentity=prior?.storageIdentity, authorization = authorized.workspace.authorization, authorizationExpired = false)
         // No suspension between the final generation check, atomic credential/client publication and UI commit.
         invalidatePanelNoticeCredential(host.id);chatNotifications?.connectionsWillChange()
         CodexConnectionVault(store).save(client, authorized.token)
@@ -3752,7 +3834,9 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
 
 internal fun encodeClient(client: MobileClient) = JSONObject().put("id", client.id).put("name", client.name).put("endpoint", client.endpoint).put("requiresReadTarget", client.requiresReadTarget).put("codexDirect", client.codexDirect?.let(::encodeCodexDirect)).put("agentConnection",client.agentConnection?.json()).put("migrationEasyWork",client.migrationEasyWork?.json())
     .put("storageIdentity",client.storageIdentity?.json() ?: JSONObject.NULL).put("mode", client.mode).put("readerId", client.readerId).put("scope", client.scope?.let { s -> JSONObject().put("agentId", s.agentId).put("hostId", s.hostId).put("workspaceId", s.workspaceId).put("runtimeId", s.runtimeId).apply { if (s.accountAuthority != null) put("account", JSONObject().put("authority", s.accountAuthority).put("subject", s.accountSubject)) } })
-internal fun decodeClient(json: JSONObject) = MobileClient(json.getString("id"), json.getString("name"), HostReadCodec.target(json.optJSONObject("scope")), json.getString("endpoint"), false, json.getString("mode"), false, json.optional("readerId"), json.optBoolean("requiresReadTarget"), json.optJSONObject("codexDirect")?.let(::decodeCodexDirect),agentConnection=json.optJSONObject("agentConnection")?.let(AgentConnection::decode),migrationEasyWork=json.optJSONObject("migrationEasyWork")?.let(MigratedEasyWorkConnection::decode),storageIdentity=json.optJSONObject("storageIdentity")?.let(MobileStorageIdentity::decode) ?: if(json.has("storageIdentity")) null else HostReadCodec.target(json.optJSONObject("scope"))?.takeIf { it.agentId=="codex" }?.let { MobileStorageIdentity(it,emptyList()) }).also { require(it.codexDirect == null || sameScope(it.scope, it.codexDirect.target));require(it.agentConnection==null||sameScope(it.scope,it.agentConnection.target));NativeMigrationEasyWorkGate.validate(it) }
+    .put("authorization", client.authorization?.json() ?: JSONObject.NULL)
+    .put("authorizationExpired", client.authorizationExpired)
+internal fun decodeClient(json: JSONObject) = MobileClient(json.getString("id"), json.getString("name"), HostReadCodec.target(json.optJSONObject("scope")), json.getString("endpoint"), false, json.getString("mode"), false, json.optional("readerId"), json.optBoolean("requiresReadTarget"), json.optJSONObject("codexDirect")?.let(::decodeCodexDirect),agentConnection=json.optJSONObject("agentConnection")?.let(AgentConnection::decode),migrationEasyWork=json.optJSONObject("migrationEasyWork")?.let(MigratedEasyWorkConnection::decode),storageIdentity=json.optJSONObject("storageIdentity")?.let(MobileStorageIdentity::decode) ?: if(json.has("storageIdentity")) null else HostReadCodec.target(json.optJSONObject("scope"))?.takeIf { it.agentId=="codex" }?.let { MobileStorageIdentity(it,emptyList()) }, authorization = json.optJSONObject("authorization")?.let(ClientAuthorizationInfo::decode), authorizationExpired = json.optBoolean("authorizationExpired", false)).also { require(it.codexDirect == null || sameScope(it.scope, it.codexDirect.target));require(it.agentConnection==null||sameScope(it.scope,it.agentConnection.target));NativeMigrationEasyWorkGate.validate(it) }
 internal fun encodeWorkspace(w: MobileWorkspace) = MobileWorkspaceMetadata.encode(w)
 internal fun encodeMessage(m: MobileMessage) = JSONObject().put("id", m.id).put("role", m.role).put("text", m.text).put("status", m.status).put("kind", m.kind).put("detail", m.detail).put("runId", m.runId).put("replyPhase", m.replyPhase).put("replyMessageId", m.replyMessageId).put("files", JSONArray(m.files)).put("blocks", m.blocks?.let(::JSONArray)).put("attachments", JSONArray(m.attachments.map { f -> JSONObject().put("id", f.id).put("name", f.name).put("mediaType", f.mediaType).put("sizeBytes", f.sizeBytes).put("hostId", f.hostId).put("threadId", f.threadId).put("sha256", f.sha256).put("resourceId",f.resourceId) }))
 

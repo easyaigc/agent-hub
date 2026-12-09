@@ -536,6 +536,68 @@
               "const": null
             }
           ]
+        },
+        "authorization": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": true,
+              "required": ["grantType"],
+              "properties": {
+                "grantType": {
+                  "type": "string",
+                  "enum": ["master", "permanent", "temporary"]
+                },
+                "grantId": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "const": null
+                    }
+                  ]
+                },
+                "grantLabel": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "const": null
+                    }
+                  ]
+                },
+                "allowedAgents": {
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": ["codex", "antigravity"]
+                      }
+                    },
+                    {
+                      "const": null
+                    }
+                  ]
+                },
+                "expiresAt": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "const": null
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "const": null
+            }
+          ]
         }
       }
     },

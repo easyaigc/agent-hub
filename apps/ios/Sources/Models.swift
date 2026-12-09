@@ -21,6 +21,83 @@ struct HostDiscoveryObservation: Codable, Equatable, Sendable {
   }
 }
 
+struct ClientAuthorizationInfo: Codable, Equatable, Sendable {
+  var grantType: String
+  var grantId: String? = nil
+  var grantLabel: String? = nil
+  var allowedAgents: [String]? = nil
+  var expiresAt: String? = nil
+
+  var isTemporary: Bool {
+    grantType == "temporary" || expiresAt != nil
+  }
+
+  var expiresDate: Date? {
+    guard let raw = expiresAt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    let withFractional = ISO8601DateFormatter()
+    withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let parsed = withFractional.date(from: raw) { return parsed }
+    let standard = ISO8601DateFormatter()
+    standard.formatOptions = [.withInternetDateTime]
+    return standard.date(from: raw)
+  }
+
+  func isExpired(at now: Date = Date()) -> Bool {
+    guard let expires = expiresDate else { return false }
+    return expires <= now
+  }
+
+  func isExpiringSoon(at now: Date = Date()) -> Bool {
+    guard let expires = expiresDate else { return false }
+    let remaining = expires.timeIntervalSince(now)
+    return remaining > 0 && remaining <= 15 * 60
+  }
+
+  var scopeLabel: String? {
+    guard let agents = allowedAgents, !agents.isEmpty else { return nil }
+    let normalized = Set(agents.map { $0.lowercased() })
+    if normalized.contains("codex") && normalized.contains("antigravity") { return nil }
+    if normalized == ["codex"] { return L10n.tr("仅 Codex") }
+    if normalized == ["antigravity"] { return L10n.tr("仅 Antigravity") }
+    return nil
+  }
+
+  func expirySummary(now: Date = Date(), expiredOverride: Bool = false) -> String {
+    let suffix = scopeLabel.map { " · \($0)" } ?? ""
+    if expiredOverride || isExpired(at: now) {
+      let base = isTemporary ? L10n.tr("临时授权 · 已到期") : L10n.tr("授权已失效")
+      return base + suffix
+    }
+    guard let expires = expiresDate else {
+      return L10n.tr("永久授权") + suffix
+    }
+    let remainingSeconds = max(0, Int(expires.timeIntervalSince(now)))
+    let remainingText: String
+    if remainingSeconds >= 86_400 {
+      let days = remainingSeconds / 86_400
+      let hours = (remainingSeconds % 86_400) / 3_600
+      remainingText = hours > 0 ? L10n.tr("\(days)天\(hours)小时") : L10n.tr("\(days)天")
+    } else if remainingSeconds >= 3_600 {
+      let hours = remainingSeconds / 3_600
+      let minutes = (remainingSeconds % 3_600) / 60
+      remainingText = minutes > 0 ? L10n.tr("\(hours)小时\(minutes)分") : L10n.tr("\(hours)小时")
+    } else if remainingSeconds >= 60 {
+      let minutes = remainingSeconds / 60
+      remainingText = L10n.tr("\(minutes)分")
+    } else {
+      remainingText = L10n.tr("不足1分")
+    }
+    let formatter = DateFormatter()
+    formatter.locale = L10n.locale
+    formatter.timeZone = .current
+    formatter.dateFormat = "MM/dd HH:mm"
+    let clock = formatter.string(from: expires)
+    return L10n.tr("临时授权 · 剩 \(remainingText)（\(clock) 到期）") + suffix
+  }
+}
+
 struct Client: Identifiable, Codable, Equatable, Sendable {
   let id: String
   var name: String
@@ -33,6 +110,8 @@ struct Client: Identifiable, Codable, Equatable, Sendable {
   var codexDirect: CodexDirectConnection? = nil
   var migrationNeedsVerification: Bool? = nil
   var hostDiscoveryObservation: HostDiscoveryObservation? = nil
+  var authorization: ClientAuthorizationInfo? = nil
+  var authorizationExpired: Bool? = nil
   var displayName: String {
     switch name {
     case "EasyWork", "本机 Codex · 原桌面", "Local Codex · Original desktop":
@@ -40,6 +119,22 @@ struct Client: Identifiable, Codable, Equatable, Sendable {
     default:
       return name
     }
+  }
+
+  func isAuthorizationExpired(at now: Date = Date()) -> Bool {
+    guard !isDemo, agentConnection == nil else { return false }
+    return authorizationExpired == true || authorization?.isExpired(at: now) == true
+  }
+
+  func authorizationExpirySummary(now: Date = Date()) -> String? {
+    guard !isDemo, agentConnection == nil else { return nil }
+    if let authorization {
+      return authorization.expirySummary(now: now, expiredOverride: authorizationExpired == true)
+    }
+    if authorizationExpired == true {
+      return L10n.tr("临时授权 · 已到期")
+    }
+    return L10n.tr("永久授权")
   }
 
   var authenticatedDiscoveryNetworks: [HostDiscoveryNetwork] {
@@ -512,6 +607,7 @@ struct WorkspaceSnapshot: Codable {
   var readTarget: AgentRuntimeTarget? = nil
   var pinnedThreadIds: [String]? = nil
   var sidebar: WorkspaceSidebar? = nil
+  var authorization: ClientAuthorizationInfo? = nil
 }
 
 struct SubagentHistorySnapshot: Decodable {

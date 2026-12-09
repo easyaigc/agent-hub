@@ -317,6 +317,8 @@ private struct SubagentDetailView: View {
   }
   private func parentLineageError(_ error: Error) -> String {
     switch error {
+    case HostServiceError.authorizationExpired:
+      return L10n.tr("临时授权已到期，请向电脑端重新获取授权码。")
     case HostServiceError.rejected(401, _), HostServiceError.rejected(403, _):
       return L10n.tr("电脑未允许读取所选子任务，请刷新连接后重试")
     case HostServiceError.rejected(404, _):

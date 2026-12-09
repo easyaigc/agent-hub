@@ -2086,7 +2086,11 @@ struct RootView: View {
           if let client = store.client, store.isConnecting(client) {
             ProgressView().controlSize(.mini).accessibilityLabel(store.connectionLabel(for: client))
           } else {
-            Circle().fill(store.client?.online == true ? Color.green : Color.gray).frame(width: 6, height: 6)
+            let dotColor: Color = {
+              if let client = store.client, store.isAuthorizationExpired(for: client) { return .red }
+              return store.client?.online == true ? .green : .gray
+            }()
+            Circle().fill(dotColor).frame(width: 6, height: 6)
           }
           VStack(alignment: .leading, spacing: 1) {
             Text(store.client?.displayName ?? L10n.tr("添加电脑")).font(.caption).lineLimit(1)
@@ -5302,6 +5306,14 @@ private struct ComposerView: View,Equatable {
         Text(L10n.tr("迁移的连接需要重新配对，请先核对电脑身份。"))
           .font(.caption2).foregroundStyle(Palette.secondary)
           .accessibilityIdentifier("migration-verification-required")
+      } else if let client = store.client, store.isAuthorizationExpired(for: client) {
+        HStack(spacing: 8) {
+          Label(L10n.tr("临时授权已到期，草稿已保留在此对话。"), systemImage: "exclamationmark.triangle.fill")
+            .font(.caption2).foregroundStyle(.red)
+          Button(L10n.tr("重新授权")) { store.sheet = .clients }
+            .font(.caption2.weight(.semibold))
+            .accessibilityIdentifier("expired-auth-reauthorize")
+        }.accessibilityIdentifier("authorization-expired-banner")
       } else if let client = store.client, store.isConnecting(client) {
         HStack(spacing: 5) {
           ProgressView().controlSize(.mini)

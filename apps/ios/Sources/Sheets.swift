@@ -7,62 +7,83 @@ struct ClientPickerView: View {
     @State private var editingClient: Client?
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(store.saved.clients) { client in
-                    let target = store.mobileReadingTarget(client)
-                    HStack(spacing: 12) {
-                        Button {
-                            store.selectClient(client.id)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "laptopcomputer").font(.title3)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(client.displayName)
-                                    ClientUsageSummary(client: client, target: target, active: store.allowsPassiveClientRead(client))
-                                    let running = store.runningConversationCount(for: client).map { $0.formatted() } ?? "—"
-                                    let unread = store.unreadCount(for: client, snapshot: notifications.unreadSnapshot)
-                                    ViewThatFits(in: .horizontal) {
-                                        HStack(spacing: 6) {
-                                            Text(store.connectionLabel(for: client)).foregroundStyle(Palette.secondary)
-                                            clientCounts(client, running: running, unread: unread)
-                                        }
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(store.connectionLabel(for: client)).foregroundStyle(Palette.secondary)
-                                            clientCounts(client, running: running, unread: unread)
-                                        }
-                                    }.font(.caption2)
-                                }
-                                Spacer()
-                                if client.id == store.client?.id { Image(systemName: "checkmark") }
-                            }.frame(minHeight: 48).contentShape(Rectangle())
-                        }.buttonStyle(.plain).foregroundStyle(Color.primary)
-                            .accessibilityIdentifier("client-\(client.id)")
-                            .accessibilityAddTraits(client.id == store.client?.id ? .isSelected : [])
-                            .accessibilityValue(L10n.tr("\(store.unreadCount(for: client, snapshot: notifications.unreadSnapshot))个未读对话，\(store.connectionLabel(for: client))，\(store.runningConversationCount(for: client).map { L10n.tr("\($0)个会话进行中") } ?? L10n.tr("进行中数量未知"))"))
-                        if !client.isDemo {
-                            Button(L10n.tr("编辑")) { editingClient = client }
-                                .buttonStyle(.borderless).frame(minHeight: 44)
-                                .accessibilityLabel(L10n.tr("编辑\(client.displayName)"))
-                                .accessibilityIdentifier("edit-client-\(client.id)")
-                        }
-                    }.swipeActions(edge: .leading, allowsFullSwipe: false) {
-                        if !client.isDemo {
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                List {
+                    ForEach(store.saved.clients) { client in
+                        let target = store.mobileReadingTarget(client)
+                        let expired = client.isAuthorizationExpired(at: context.date)
+                        HStack(spacing: 12) {
                             Button {
-                                store.clearMobileUnread(for: client, target: target)
+                                store.selectClient(client.id)
                             } label: {
-                                Label(L10n.tr("清理未读"), systemImage: "checkmark.message")
-                            }.tint(.blue)
-                                .accessibilityIdentifier("clear-client-unread-\(client.id)")
+                                HStack(spacing: 12) {
+                                    Image(systemName: "laptopcomputer").font(.title3)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(client.displayName)
+                                        ClientUsageSummary(client: client, target: target, active: store.allowsPassiveClientRead(client))
+                                        if let expirySummary = client.authorizationExpirySummary(now: context.date) {
+                                            clientAuthorizationBadge(client, summary: expirySummary, now: context.date)
+                                        }
+                                        let running = store.runningConversationCount(for: client).map { $0.formatted() } ?? "—"
+                                        let unread = store.unreadCount(for: client, snapshot: notifications.unreadSnapshot)
+                                        ViewThatFits(in: .horizontal) {
+                                            HStack(spacing: 6) {
+                                                Text(store.connectionLabel(for: client))
+                                                    .foregroundStyle(expired ? Color.red : Palette.secondary)
+                                                clientCounts(client, running: running, unread: unread)
+                                            }
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(store.connectionLabel(for: client))
+                                                    .foregroundStyle(expired ? Color.red : Palette.secondary)
+                                                clientCounts(client, running: running, unread: unread)
+                                            }
+                                        }.font(.caption2)
+                                    }
+                                    Spacer()
+                                    if client.id == store.client?.id { Image(systemName: "checkmark") }
+                                }.frame(minHeight: 48).contentShape(Rectangle())
+                            }.buttonStyle(.plain).foregroundStyle(Color.primary)
+                                .accessibilityIdentifier("client-\(client.id)")
+                                .accessibilityAddTraits(client.id == store.client?.id ? .isSelected : [])
+                                .accessibilityValue(L10n.tr("\(store.unreadCount(for: client, snapshot: notifications.unreadSnapshot))个未读对话，\(store.connectionLabel(for: client))，\(store.runningConversationCount(for: client).map { L10n.tr("\($0)个会话进行中") } ?? L10n.tr("进行中数量未知"))"))
+                            if !client.isDemo {
+                                if expired {
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        Button(L10n.tr("重新授权")) { editingClient = client }
+                                            .buttonStyle(.borderedProminent).tint(.orange).controlSize(.small)
+                                            .accessibilityLabel(L10n.tr("重新授权\(client.displayName)"))
+                                            .accessibilityIdentifier("reauthorize-client-\(client.id)")
+                                        Button(L10n.tr("编辑")) { editingClient = client }
+                                            .buttonStyle(.borderless).font(.caption)
+                                            .accessibilityLabel(L10n.tr("编辑\(client.displayName)"))
+                                            .accessibilityIdentifier("edit-client-\(client.id)")
+                                    }
+                                } else {
+                                    Button(L10n.tr("编辑")) { editingClient = client }
+                                        .buttonStyle(.borderless).frame(minHeight: 44)
+                                        .accessibilityLabel(L10n.tr("编辑\(client.displayName)"))
+                                        .accessibilityIdentifier("edit-client-\(client.id)")
+                                }
+                            }
+                        }.swipeActions(edge: .leading, allowsFullSwipe: false) {
+                            if !client.isDemo {
+                                Button {
+                                    store.clearMobileUnread(for: client, target: target)
+                                } label: {
+                                    Label(L10n.tr("清理未读"), systemImage: "checkmark.message")
+                                }.tint(.blue)
+                                    .accessibilityIdentifier("clear-client-unread-\(client.id)")
+                            }
+                        }.swipeActions {
+                            Button(L10n.tr("移除连接"), role: .destructive) { store.removeClient(client.id) }
                         }
-                    }.swipeActions {
-                        Button(L10n.tr("移除连接"), role: .destructive) { store.removeClient(client.id) }
                     }
+                    Button {
+                        store.sheet = .addClient
+                    } label: {
+                        Label(L10n.tr("添加客户端"), systemImage: "plus")
+                    }.accessibilityIdentifier("add-client")
                 }
-                Button {
-                    store.sheet = .addClient
-                } label: {
-                    Label(L10n.tr("添加客户端"), systemImage: "plus")
-                }.accessibilityIdentifier("add-client")
             }.navigationTitle(L10n.tr("客户端")).navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
@@ -73,6 +94,20 @@ struct ClientPickerView: View {
             .sheet(item: $editingClient) { client in
                 AddClientView(store: store, clientToEdit: client)
             }
+    }
+    @ViewBuilder private func clientAuthorizationBadge(_ client: Client, summary: String, now: Date) -> some View {
+        let expired = client.isAuthorizationExpired(at: now)
+        let expiringSoon = !expired && client.authorization?.isExpiringSoon(at: now) == true
+        let temporary = client.authorization?.isTemporary == true || expired
+        let color: Color = expired ? .red : (expiringSoon ? .orange : (temporary ? .blue : Palette.secondary))
+        let symbol = expired ? "exclamationmark.triangle.fill" : (expiringSoon ? "clock.badge.exclamationmark" : (temporary ? "clock" : "checkmark.shield"))
+        HStack(spacing: 4) {
+            Image(systemName: symbol).font(.caption2)
+            Text(summary).font(.caption2).fontWeight(expired || expiringSoon ? .semibold : .regular)
+        }
+        .foregroundStyle(color)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("client-auth-expiry-\(client.id)")
     }
     private func clientCounts(_ client: Client, running: String, unread: Int) -> some View {
         HStack(spacing: 6) {
@@ -377,6 +412,9 @@ struct CodexConnectionForm: View {
     @State private var authorizationHost: CodexHostDiscovery.Host?
     @State private var hostKey = ""
     @State private var failedKnownHost: CodexHostDiscovery.Host?
+    @State private var backupEndpoints: [String] = []
+    @State private var expectedFingerprintPrefix: String?
+    @State private var smartPasteNotice: String?
 
     init(store: SessionStore, clientToEdit: Client?, discoveryOnly: Bool, connecting: Binding<Bool>, useQR: (() -> Void)? = nil) {
         self.store = store
@@ -386,7 +424,13 @@ struct CodexConnectionForm: View {
         _connecting = connecting
         _name = State(initialValue: clientToEdit?.displayName ?? "")
         _address = State(initialValue: clientToEdit?.endpoint ?? "")
-        _token = State(initialValue: clientToEdit.map { CredentialVault.token($0.id) } ?? "")
+        let initialToken: String
+        if let clientToEdit, !clientToEdit.isAuthorizationExpired() {
+            initialToken = CredentialVault.token(clientToEdit.id)
+        } else {
+            initialToken = ""
+        }
+        _token = State(initialValue: initialToken)
     }
 
     var body: some View {
@@ -394,14 +438,32 @@ struct CodexConnectionForm: View {
             if discoveryOnly { discoveredHosts }
             else { manualConnection }
         }.disabled(connecting)
-            .onChange(of: address) { _, _ in clearManualTarget() }
-            .onChange(of: token) { _, _ in clearManualTarget() }
+            .onChange(of: address) { _, newValue in
+                if newValue.contains("\n") || newValue.contains("授权码：") || newValue.contains("授权码:") {
+                    applyPastedShareBundle(newValue)
+                } else {
+                    clearManualTarget()
+                }
+            }
+            .onChange(of: token) { _, newValue in
+                if newValue.contains("\n") || newValue.contains("地址：") || newValue.contains("地址:") {
+                    applyPastedShareBundle(newValue)
+                } else {
+                    clearManualTarget()
+                }
+            }
+            .onChange(of: hostKey) { _, newValue in
+                if (newValue.contains("\n") || newValue.contains("授权码：") || newValue.contains("授权码:")),
+                   let extracted = AccessGrantShareParser.extractCode(from: newValue), extracted != newValue {
+                    hostKey = extracted
+                }
+            }
     }
 
     @ViewBuilder private var discoveredHosts: some View {
         if let host = authorizationHost {
             Text(host.name)
-            SecureField(L10n.tr("客户端密钥"), text: $hostKey)
+            SecureField(L10n.tr("授权码或 Host Key"), text: $hostKey)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .accessibilityIdentifier("codex-host-key")
             if let formError {
@@ -509,20 +571,70 @@ struct CodexConnectionForm: View {
                     authorizationHost = host; hostKey = ""; formError = nil
                 } else {
                     formError = error.userFacingDescription
-                    if host.known, case HostServiceError.rejected(401, _) = error { failedKnownHost = host }
+                    if host.known {
+                        if case HostServiceError.authorizationExpired = error { failedKnownHost = host }
+                        else if case HostServiceError.rejected(401, _) = error { failedKnownHost = host }
+                    }
                 }
             }
             connecting = false
         }
     }
 
+    private func applyPastedShareBundle(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            formError = L10n.tr("剪贴板为空，请先在电脑端复制完整配对信息或授权码。")
+            return
+        }
+        guard let parsed = AccessGrantShareParser.parse(trimmed) else {
+            if AccessGrantShareParser.isAccessGrantCode(trimmed) {
+                token = trimmed
+                smartPasteNotice = L10n.tr("已识别授权码")
+                formError = nil
+            } else {
+                formError = L10n.tr("未识别到有效的分享配对信息或授权码。")
+            }
+            return
+        }
+        if clientToEdit == nil, let parsedName = parsed.name, !parsedName.isEmpty {
+            name = parsedName
+        }
+        if let primary = parsed.endpoints.first {
+            address = primary
+            backupEndpoints = Array(parsed.endpoints.dropFirst())
+        }
+        if let prefix = parsed.fingerprintPrefix {
+            expectedFingerprintPrefix = prefix
+        }
+        if let code = parsed.code {
+            token = code
+        }
+        formError = nil
+        smartPasteNotice = L10n.tr("已自动填充电脑端分享信息")
+    }
+
     private var manualConnection: some View {
         Section {
+            if let clientToEdit, clientToEdit.isAuthorizationExpired() {
+                Label(L10n.tr("当前临时授权已到期，请粘贴电脑端新生成的授权码或完整分享信息重新授权。"), systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.red)
+                    .accessibilityIdentifier("edit-client-expired-notice")
+            }
+            Button {
+                applyPastedShareBundle(UIPasteboard.general.string ?? "")
+            } label: {
+                Label(L10n.tr("粘贴电脑端分享信息"), systemImage: "doc.on.clipboard")
+            }.accessibilityIdentifier("paste-access-grant-share")
+            if let smartPasteNotice {
+                Text(smartPasteNotice).font(.caption).foregroundStyle(.green)
+                    .accessibilityIdentifier("smart-paste-notice")
+            }
             TextField(L10n.tr("客户端名称"), text: $name).accessibilityIdentifier("client-name")
             TextField(L10n.tr("连接地址"), text: $address).keyboardType(.URL)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .accessibilityIdentifier("client-address")
-            SecureField(L10n.tr("客户端密钥"), text: $token).textInputAutocapitalization(.never)
+            SecureField(L10n.tr("授权码或 Host Key"), text: $token).textInputAutocapitalization(.never)
                 .autocorrectionDisabled().accessibilityIdentifier("client-token")
             if let formError {
                 Text(formError).foregroundStyle(.red).accessibilityIdentifier("client-form-error")
@@ -614,8 +726,33 @@ struct CodexConnectionForm: View {
         guard saved.count <= 1 else {
             throw HostServiceError.message(L10n.tr("此地址对应多个客户端，请从列表选择或扫码连接。"))
         }
-        if let known = saved.first, token.isEmpty || known.agentConnection != nil || known.codexDirect != nil {
-            guard token.isEmpty else {
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extractedGrantCode = AccessGrantShareParser.extractCode(from: trimmedToken)
+        if let grantCode = extractedGrantCode {
+            var candidates = [normalized]
+            for backup in backupEndpoints where !candidates.contains(backup) {
+                candidates.append(backup)
+            }
+            let existing = saved.first
+            try await store.addCodexManualGrant(
+                endpoints: candidates,
+                name: label,
+                grantCode: grantCode,
+                expectedFingerprintPrefix: expectedFingerprintPrefix,
+                expectedClientId: existing?.id)
+            return true
+        }
+        if let known = saved.first, trimmedToken.isEmpty || known.agentConnection != nil || known.codexDirect != nil {
+            guard trimmedToken.isEmpty else {
+                if known.codexDirect != nil {
+                    try await store.addCodexManualGrant(
+                        endpoints: [normalized] + backupEndpoints,
+                        name: label,
+                        grantCode: trimmedToken,
+                        expectedFingerprintPrefix: expectedFingerprintPrefix,
+                        expectedClientId: known.id)
+                    return true
+                }
                 throw HostServiceError.message(L10n.tr("请使用已保存连接的编辑或重新授权入口。"))
             }
             store.selectClient(known.id, refreshAutomatically: false)
@@ -623,6 +760,16 @@ struct CodexConnectionForm: View {
             guard store.client?.id == known.id, store.client?.online == true else {
                 throw store.connectionFailure(for: known.id) ?? HostServiceError.unavailable
             }
+            return true
+        }
+        if !trimmedToken.isEmpty, let easyWorkAddress,
+           let direct = try? await CodexDiscoveryAPI.read(easyWorkAddress, fingerprint: nil, target: nil, discover: true, timeout: 4),
+           direct.connectionMode == "host-key" {
+            try await store.addCodexManualGrant(
+                endpoints: [easyWorkAddress] + backupEndpoints,
+                name: label,
+                grantCode: trimmedToken,
+                expectedFingerprintPrefix: expectedFingerprintPrefix)
             return true
         }
         // A typed address and key is an explicit request for the legacy address/key

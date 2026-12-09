@@ -1,6 +1,7 @@
 import { Fragment } from 'react';
 import type {
   AgentInstallStateDto,
+  CompanionStatusDto,
   DiscoverySessionDto,
   InstallableAgentId,
   LocalInstallationDto,
@@ -36,6 +37,7 @@ interface Props {
   initialLoading?: boolean;
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
+  companion: CompanionStatusDto | null;
   agentInstallStates: Record<InstallableAgentId, AgentInstallStateDto> | null;
   verifyStatuses: Record<string, VerifyButtonStatus>;
   checkingPeerIds: ReadonlySet<string>;
@@ -52,6 +54,7 @@ interface Props {
   onOpenInstall: () => void;
   onOpenCreateGrant: () => void;
   onOpenAgentInstall: (agentId: InstallableAgentId) => void;
+  onOpenAgentSetup: (agentId: InstallableAgentId) => void;
   onOpenInstalledAgentApp: (agentId: InstallableAgentId) => void;
   onOpenPermissionGuide: () => void;
 }
@@ -117,6 +120,7 @@ export function OverviewPage({
   initialLoading = false,
   discovery,
   peers,
+  companion,
   agentInstallStates,
   verifyStatuses,
   checkingPeerIds,
@@ -129,6 +133,7 @@ export function OverviewPage({
   onOpenInstall,
   onOpenCreateGrant,
   onOpenAgentInstall,
+  onOpenAgentSetup,
   onOpenInstalledAgentApp,
   onOpenPermissionGuide,
 }: Props) {
@@ -145,11 +150,28 @@ export function OverviewPage({
         ? 'pending'
         : 'offline';
   const codexInstalled = Boolean(installation?.readiness.codexDesktop.ready);
+  const codexSkillReady = companion
+    ? Boolean(
+        companion.cli.upToDate &&
+        (companion.skills.find((s) => s.id === 'codex')?.upToDate ?? true),
+      )
+    : true;
+  const codexReady = Boolean(
+    codexInstalled && installation?.installed && installation?.running && codexSkillReady,
+  );
   const agyInstalled = Boolean(
     installation?.readiness.antigravity.installed ||
     installation?.readiness.antigravity.sidecarReady,
   );
+  const agyReady = Boolean(agyInstalled && installation?.readiness.antigravity.sidecarReady);
   const ewInstalled = Boolean(installation?.readiness.easyWork.detected);
+  const ewConnected = peers.some(
+    (p) =>
+      p.agentId === 'easywork' &&
+      p.authorizationStatus === 'authorized' &&
+      p.connectionStatus === 'connected',
+  );
+  const ewReady = Boolean(ewInstalled && ewConnected);
   const codexDl = agentInstallStates?.codex;
   const agyDl = agentInstallStates?.antigravity;
   const ewDl = agentInstallStates?.easywork;
@@ -256,6 +278,7 @@ export function OverviewPage({
         <div className="local-agent-strip">
           <div
             className={`local-agent-tile ${localReady && codexInstalled ? 'is-clickable' : ''}`}
+            data-testid="overview-agent-card-codex"
             title={localReady && codexInstalled ? '点击打开 Codex 或切换到前台' : undefined}
             onClick={() => {
               if (localReady && codexInstalled) onOpenInstalledAgentApp('codex');
@@ -263,51 +286,83 @@ export function OverviewPage({
             role={localReady && codexInstalled ? 'button' : undefined}
             tabIndex={localReady && codexInstalled ? 0 : undefined}
           >
-            <CodexIcon size={26} />
-            <div className="local-agent-tile-body">
-              <div className="local-agent-tile-title">
-                <span>Codex</span>
-                <span
-                  className={`dot ${!localReady ? 'dot-warn' : codexInstalled ? 'dot-success' : 'dot-neutral'}`}
-                />
-              </div>
-              <div className="local-agent-tile-sub">
-                {!localReady
-                  ? '检测中...'
-                  : codexDl?.phase === 'downloading'
-                    ? `下载中 ${codexDl.percent}%`
-                    : codexInstalled
-                      ? '已就绪'
-                      : '未安装'}
+            <div className="local-agent-tile-top">
+              <CodexIcon size={24} />
+              <div className="local-agent-tile-body">
+                <div className="local-agent-tile-title">
+                  <span>Codex</span>
+                  <span
+                    className={`dot ${
+                      !localReady
+                        ? 'dot-warn'
+                        : codexReady
+                          ? 'dot-success'
+                          : codexInstalled
+                            ? 'dot-warn'
+                            : 'dot-neutral'
+                    }`}
+                  />
+                </div>
+                <div className="local-agent-tile-sub">
+                  {!localReady
+                    ? '检测中...'
+                    : codexDl?.phase === 'downloading'
+                      ? `下载中 ${codexDl.percent}%`
+                      : codexReady
+                        ? '已就绪'
+                        : codexInstalled
+                          ? '待配置'
+                          : '未安装'}
+                </div>
               </div>
             </div>
-            {!localReady ? null : codexInstalled ? (
-              <button
-                type="button"
-                className="btn btn-sm local-agent-install-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenInstalledAgentApp('codex');
-                }}
-              >
-                打开
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary local-agent-install-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenAgentInstall('codex');
-                }}
-              >
-                {codexDl?.phase === 'downloading' ? `${codexDl.percent}%` : '安装'}
-              </button>
+            {localReady && (
+              <div className="local-agent-tile-actions">
+                {!codexInstalled ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    data-testid="overview-agent-install-codex"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenAgentInstall('codex');
+                    }}
+                  >
+                    {codexDl?.phase === 'downloading' ? `下载 ${codexDl.percent}%` : '下载安装'}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${codexReady ? '' : 'btn-primary'}`}
+                      data-testid="overview-agent-setup-codex"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenAgentSetup('codex');
+                      }}
+                    >
+                      一键配置
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-testid="overview-agent-open-codex"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenInstalledAgentApp('codex');
+                      }}
+                    >
+                      打开
+                    </button>
+                  </>
+                )}
+              </div>
             )}
           </div>
 
           <div
             className={`local-agent-tile ${localReady && agyInstalled ? 'is-clickable' : ''}`}
+            data-testid="overview-agent-card-antigravity"
             title={localReady && agyInstalled ? '点击打开 Antigravity 或切换到前台' : undefined}
             onClick={() => {
               if (localReady && agyInstalled) onOpenInstalledAgentApp('antigravity');
@@ -315,61 +370,83 @@ export function OverviewPage({
             role={localReady && agyInstalled ? 'button' : undefined}
             tabIndex={localReady && agyInstalled ? 0 : undefined}
           >
-            <AntigravityIcon size={26} />
-            <div className="local-agent-tile-body">
-              <div className="local-agent-tile-title">
-                <span>Antigravity</span>
-                <span
-                  className={`dot ${
-                    !localReady
-                      ? 'dot-warn'
-                      : installation.readiness.antigravity.sidecarReady
-                        ? 'dot-success'
+            <div className="local-agent-tile-top">
+              <AntigravityIcon size={24} />
+              <div className="local-agent-tile-body">
+                <div className="local-agent-tile-title">
+                  <span>Antigravity</span>
+                  <span
+                    className={`dot ${
+                      !localReady
+                        ? 'dot-warn'
+                        : agyReady
+                          ? 'dot-success'
+                          : agyInstalled
+                            ? 'dot-warn'
+                            : 'dot-neutral'
+                    }`}
+                  />
+                </div>
+                <div className="local-agent-tile-sub">
+                  {!localReady
+                    ? '检测中...'
+                    : agyDl?.phase === 'downloading'
+                      ? `下载中 ${agyDl.percent}%`
+                      : agyReady
+                        ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
                         : agyInstalled
-                          ? 'dot-warn'
-                          : 'dot-neutral'
-                  }`}
-                />
-              </div>
-              <div className="local-agent-tile-sub">
-                {!localReady
-                  ? '检测中...'
-                  : agyDl?.phase === 'downloading'
-                    ? `下载中 ${agyDl.percent}%`
-                    : installation.readiness.antigravity.sidecarReady
-                      ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
-                      : agyInstalled
-                        ? '已安装'
-                        : '未安装'}
+                          ? '待配置'
+                          : '未安装'}
+                </div>
               </div>
             </div>
-            {!localReady ? null : agyInstalled ? (
-              <button
-                type="button"
-                className="btn btn-sm local-agent-install-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenInstalledAgentApp('antigravity');
-                }}
-              >
-                打开
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary local-agent-install-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenAgentInstall('antigravity');
-                }}
-              >
-                {agyDl?.phase === 'downloading' ? `${agyDl.percent}%` : '安装'}
-              </button>
+            {localReady && (
+              <div className="local-agent-tile-actions">
+                {!agyInstalled ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    data-testid="overview-agent-install-antigravity"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenAgentInstall('antigravity');
+                    }}
+                  >
+                    {agyDl?.phase === 'downloading' ? `下载 ${agyDl.percent}%` : '下载安装'}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${agyReady ? '' : 'btn-primary'}`}
+                      data-testid="overview-agent-setup-antigravity"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenAgentSetup('antigravity');
+                      }}
+                    >
+                      一键配置
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-testid="overview-agent-open-antigravity"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenInstalledAgentApp('antigravity');
+                      }}
+                    >
+                      打开
+                    </button>
+                  </>
+                )}
+              </div>
             )}
           </div>
 
           <div
             className={`local-agent-tile ${localReady && ewInstalled ? 'is-clickable' : ''}`}
+            data-testid="overview-agent-card-easywork"
             title={localReady && ewInstalled ? '点击打开 EasyWork 或切换到前台' : undefined}
             onClick={() => {
               if (localReady && ewInstalled) onOpenInstalledAgentApp('easywork');
@@ -377,46 +454,77 @@ export function OverviewPage({
             role={localReady && ewInstalled ? 'button' : undefined}
             tabIndex={localReady && ewInstalled ? 0 : undefined}
           >
-            <EasyWorkIcon size={26} />
-            <div className="local-agent-tile-body">
-              <div className="local-agent-tile-title">
-                <span>EasyWork</span>
-                <span
-                  className={`dot ${!localReady ? 'dot-warn' : ewInstalled ? 'dot-success' : 'dot-neutral'}`}
-                />
-              </div>
-              <div className="local-agent-tile-sub">
-                {!localReady
-                  ? '检测中...'
-                  : ewDl?.phase === 'downloading'
-                    ? `下载中 ${ewDl.percent}%`
-                    : ewInstalled
-                      ? '已安装'
-                      : '未安装'}
+            <div className="local-agent-tile-top">
+              <EasyWorkIcon size={24} />
+              <div className="local-agent-tile-body">
+                <div className="local-agent-tile-title">
+                  <span>EasyWork</span>
+                  <span
+                    className={`dot ${
+                      !localReady
+                        ? 'dot-warn'
+                        : ewReady
+                          ? 'dot-success'
+                          : ewInstalled
+                            ? 'dot-warn'
+                            : 'dot-neutral'
+                    }`}
+                  />
+                </div>
+                <div className="local-agent-tile-sub">
+                  {!localReady
+                    ? '检测中...'
+                    : ewDl?.phase === 'downloading'
+                      ? `下载中 ${ewDl.percent}%`
+                      : ewReady
+                        ? '已接入'
+                        : ewInstalled
+                          ? '待配置'
+                          : '未安装'}
+                </div>
               </div>
             </div>
-            {!localReady ? null : ewInstalled ? (
-              <button
-                type="button"
-                className="btn btn-sm local-agent-install-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenInstalledAgentApp('easywork');
-                }}
-              >
-                打开
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary local-agent-install-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenAgentInstall('easywork');
-                }}
-              >
-                {ewDl?.phase === 'downloading' ? `${ewDl.percent}%` : '安装'}
-              </button>
+            {localReady && (
+              <div className="local-agent-tile-actions">
+                {!ewInstalled ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    data-testid="overview-agent-install-easywork"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenAgentInstall('easywork');
+                    }}
+                  >
+                    {ewDl?.phase === 'downloading' ? `下载 ${ewDl.percent}%` : '下载安装'}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${ewReady ? '' : 'btn-primary'}`}
+                      data-testid="overview-agent-setup-easywork"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenAgentSetup('easywork');
+                      }}
+                    >
+                      一键配置
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-testid="overview-agent-open-easywork"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenInstalledAgentApp('easywork');
+                      }}
+                    >
+                      打开
+                    </button>
+                  </>
+                )}
+              </div>
             )}
           </div>
         </div>

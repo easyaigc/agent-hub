@@ -11,6 +11,7 @@ interface Props {
   onOpenInstallerFile: (agentId: InstallableAgentId) => void;
   onOpenOfficialPage: (agentId: InstallableAgentId) => void;
   onRefreshInstallation: () => void;
+  onProceedToSetup?: (agentId: InstallableAgentId) => void;
   onClose: () => void;
 }
 
@@ -39,6 +40,7 @@ export function AgentInstallModal({
   onOpenInstallerFile,
   onOpenOfficialPage,
   onRefreshInstallation,
+  onProceedToSetup,
   onClose,
 }: Props) {
   useEffect(() => {
@@ -186,14 +188,27 @@ export function AgentInstallModal({
                   </button>
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className="btn"
                     onClick={() => {
                       onRefreshInstallation();
                       onClose();
                     }}
                   >
-                    已安装，刷新状态
+                    刷新状态
                   </button>
+                  {onProceedToSetup && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="agent-install-next-setup-btn"
+                      onClick={() => {
+                        onRefreshInstallation();
+                        onProceedToSetup(agentId);
+                      }}
+                    >
+                      已安装，去一键配置
+                    </button>
+                  )}
                 </>
               ) : !isBusy ? (
                 <button

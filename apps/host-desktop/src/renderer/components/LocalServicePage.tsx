@@ -19,6 +19,7 @@ interface Props {
   onOpenEasyWork: () => void;
   onOpenAntigravity: () => Promise<void>;
   onOpenAgentInstall: (agentId: InstallableAgentId) => void;
+  onOpenAgentSetup: (agentId: InstallableAgentId) => void;
   onOpenInstalledAgentApp: (agentId: InstallableAgentId) => void;
   onExportDiagnostics: () => void;
 }
@@ -85,6 +86,7 @@ export function LocalServicePage({
   onOpenEasyWork,
   onOpenAntigravity,
   onOpenAgentInstall,
+  onOpenAgentSetup,
   onOpenInstalledAgentApp,
   onExportDiagnostics,
 }: Props) {
@@ -354,20 +356,30 @@ export function LocalServicePage({
                 {installation.readiness.codexDesktop.ready ? '已就绪' : '未安装'}
               </span>
               {installation.readiness.codexDesktop.ready ? (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onOpenInstalledAgentApp('codex')}
-                >
-                  打开
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="service-agent-setup-codex"
+                    onClick={() => onOpenAgentSetup('codex')}
+                  >
+                    一键配置
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onOpenInstalledAgentApp('codex')}
+                  >
+                    打开
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() => onOpenAgentInstall('codex')}
                 >
-                  安装
+                  下载安装
                 </button>
               )}
             </div>
@@ -383,16 +395,26 @@ export function LocalServicePage({
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               {installation.readiness.easyWork.detected ? (
-                <button type="button" className="btn btn-sm" onClick={onOpenEasyWork}>
-                  打开
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="service-agent-setup-easywork"
+                    onClick={() => onOpenAgentSetup('easywork')}
+                  >
+                    一键配置
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={onOpenEasyWork}>
+                    打开
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() => onOpenAgentInstall('easywork')}
                 >
-                  安装
+                  下载安装
                 </button>
               )}
             </div>
@@ -417,20 +439,30 @@ export function LocalServicePage({
                     : '未安装'}
               </span>
               {agyGuide?.installed || installation.readiness.antigravity.installed ? (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onOpenInstalledAgentApp('antigravity')}
-                >
-                  打开
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="service-agent-setup-antigravity"
+                    onClick={() => onOpenAgentSetup('antigravity')}
+                  >
+                    一键配置
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onOpenInstalledAgentApp('antigravity')}
+                  >
+                    打开
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() => onOpenAgentInstall('antigravity')}
                 >
-                  安装
+                  下载安装
                 </button>
               )}
             </div>

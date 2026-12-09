@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AccessGrantsSnapshotDto,
   AgentInstallStateDto,
+  CompanionStatusDto,
   CreateAccessGrantInputDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
@@ -15,6 +16,7 @@ import type {
 } from '../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
 import { AgentInstallModal } from './components/AgentInstallModal.js';
+import { AgentSetupModal } from './components/AgentSetupModal.js';
 import { AuthorizationPage } from './components/AuthorizationPage.js';
 import { CreateGrantModal } from './components/CreateGrantModal.js';
 import { DiscoveryPage } from './components/DiscoveryPage.js';
@@ -75,7 +77,9 @@ export function App() {
     InstallableAgentId,
     AgentInstallStateDto
   > | null>(null);
+  const [companion, setCompanion] = useState<CompanionStatusDto | null>(null);
   const [installModalAgent, setInstallModalAgent] = useState<InstallableAgentId | null>(null);
+  const [setupModalAgent, setSetupModalAgent] = useState<InstallableAgentId | null>(null);
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   const [autoPromptedPermission, setAutoPromptedPermission] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -105,16 +109,25 @@ export function App() {
         return Promise.reject(err);
       }
     };
-    const [instRes, peersRes, inboundRes, grantsRes, diagRes, updRes, agentInstallsRes] =
-      await Promise.allSettled([
-        safe(() => window.hostDesktop.inspectInstallation()),
-        safe(() => window.hostDesktop.getPeersSnapshot()),
-        safe(() => window.hostDesktop.listInboundBindings()),
-        safe(() => window.hostDesktop.listAccessGrants()),
-        safe(() => window.hostDesktop.getDiagnostics()),
-        safe(() => window.hostDesktop.getUpdateState()),
-        safe(() => window.hostDesktop.getAgentInstallStates()),
-      ]);
+    const [
+      instRes,
+      peersRes,
+      inboundRes,
+      grantsRes,
+      diagRes,
+      updRes,
+      agentInstallsRes,
+      companionRes,
+    ] = await Promise.allSettled([
+      safe(() => window.hostDesktop.inspectInstallation()),
+      safe(() => window.hostDesktop.getPeersSnapshot()),
+      safe(() => window.hostDesktop.listInboundBindings()),
+      safe(() => window.hostDesktop.listAccessGrants()),
+      safe(() => window.hostDesktop.getDiagnostics()),
+      safe(() => window.hostDesktop.getUpdateState()),
+      safe(() => window.hostDesktop.getAgentInstallStates()),
+      safe(() => window.hostDesktop.getCompanionStatus()),
+    ]);
     if (instRes.status === 'fulfilled') setInstallation(instRes.value);
     if (peersRes.status === 'fulfilled') {
       setDiscovery(peersRes.value.discovery);
@@ -125,6 +138,7 @@ export function App() {
     if (diagRes.status === 'fulfilled') setDiagnostics(diagRes.value);
     if (updRes.status === 'fulfilled') setUpdateState(updRes.value);
     if (agentInstallsRes.status === 'fulfilled') setAgentInstallStates(agentInstallsRes.value);
+    if (companionRes.status === 'fulfilled') setCompanion(companionRes.value);
     setInitialLoading(false);
   }, []);
 
@@ -511,7 +525,24 @@ export function App() {
   };
 
   const handleOpenAgentInstall = (agentId: InstallableAgentId) => {
+    setSetupModalAgent(null);
     setInstallModalAgent(agentId);
+  };
+
+  const handleOpenAgentSetup = (agentId: InstallableAgentId) => {
+    setInstallModalAgent(null);
+    setSetupModalAgent(agentId);
+  };
+
+  const handleSyncCompanion = async () => {
+    try {
+      const res = await window.hostDesktop.installCompanion();
+      setCompanion(res.status);
+      showToast('CLI 与配套 SKILL 已完成同步');
+      await refreshAll();
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '同步 CLI 与 SKILL 失败'), 'danger');
+    }
   };
 
   const handleResolveAgentInstaller = useCallback(async (agentId: InstallableAgentId) => {
@@ -822,6 +853,7 @@ export function App() {
               initialLoading={initialLoading}
               discovery={discovery}
               peers={peers}
+              companion={companion}
               agentInstallStates={agentInstallStates}
               verifyStatuses={verifyStatuses}
               checkingPeerIds={checkingPeerIds}
@@ -834,6 +866,7 @@ export function App() {
               onOpenInstall={() => void handleOpenInstall()}
               onOpenCreateGrant={() => setShowCreateGrantModal(true)}
               onOpenAgentInstall={handleOpenAgentInstall}
+              onOpenAgentSetup={handleOpenAgentSetup}
               onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
               onOpenPermissionGuide={() => setShowPermissionModal(true)}
             />
@@ -851,6 +884,7 @@ export function App() {
               onOpenEasyWork={() => void handleOpenEasyWork()}
               onOpenAntigravity={() => handleOpenAntigravity()}
               onOpenAgentInstall={handleOpenAgentInstall}
+              onOpenAgentSetup={handleOpenAgentSetup}
               onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
               onExportDiagnostics={() => void handleExportDiagnostics()}
             />
@@ -956,7 +990,24 @@ export function App() {
           onOpenInstallerFile={(id) => void handleOpenAgentInstallerFile(id)}
           onOpenOfficialPage={(id) => void handleOpenAgentOfficialPage(id)}
           onRefreshInstallation={() => void refreshAll()}
+          onProceedToSetup={(id) => handleOpenAgentSetup(id)}
           onClose={() => setInstallModalAgent(null)}
+        />
+      )}
+
+      {setupModalAgent && (
+        <AgentSetupModal
+          agentId={setupModalAgent}
+          onCopyPrompt={async (text) => {
+            await handleCopyText(text);
+            showToast('已复制配置提示词，请粘贴发送到对应客户端');
+          }}
+          onOpenInstalledAgentApp={(id) => handleOpenInstalledAgentApp(id)}
+          onOpenAgentInstall={handleOpenAgentInstall}
+          onSyncCompanion={() => handleSyncCompanion()}
+          onOpenInstallHost={() => void handleOpenInstall()}
+          onRefreshAll={() => refreshAll()}
+          onClose={() => setSetupModalAgent(null)}
         />
       )}
 

@@ -448,6 +448,9 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.openInstalledAgentApp, (agentId: unknown) =>
     controller.openInstalledAgentApp(parseAgentId(agentId)),
   );
+  handle(IPC_CHANNELS.getAgentSetupGuide, (agentId: unknown) =>
+    controller.getAgentSetupGuide(parseAgentId(agentId)),
+  );
   handle(IPC_CHANNELS.getCompanionStatus, () => controller.getCompanionStatus());
   handle(IPC_CHANNELS.installCompanion, () => controller.installCompanion());
 }

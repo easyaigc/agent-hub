@@ -57,6 +57,7 @@ export const IPC_CHANNELS = {
   openAntigravityApp: 'hostDesktop:openAntigravityApp',
   openLocalNetworkSettings: 'hostDesktop:openLocalNetworkSettings',
   getAntigravityGuide: 'hostDesktop:getAntigravityGuide',
+  getAgentSetupGuide: 'hostDesktop:getAgentSetupGuide',
   getPeerAntigravityStatus: 'hostDesktop:getPeerAntigravityStatus',
   listPeerAntigravityConversations: 'hostDesktop:listPeerAntigravityConversations',
   sendPeerAntigravityMessage: 'hostDesktop:sendPeerAntigravityMessage',
@@ -74,6 +75,31 @@ export const IPC_CHANNELS = {
 } as const;
 
 export type InstallableAgentId = 'codex' | 'antigravity' | 'easywork';
+
+export type AgentSetupStage = 'not_installed' | 'needs_config' | 'ready';
+
+export interface AgentSetupCheckDto {
+  label: string;
+  ok: boolean;
+  detail: string;
+  action?: 'sync_companion' | 'install_host';
+}
+
+export interface AgentSetupGuideDto {
+  agentId: InstallableAgentId;
+  displayName: string;
+  installed: boolean;
+  configured: boolean;
+  ready: boolean;
+  stage: AgentSetupStage;
+  statusLabel: string;
+  summary: string;
+  targetAppName: string;
+  promptTitle: string;
+  agentPrompt: string;
+  steps: readonly string[];
+  checks: readonly AgentSetupCheckDto[];
+}
 
 export type AgentInstallPhase =
   'idle' | 'resolving' | 'downloading' | 'verifying' | 'completed' | 'error';
@@ -565,6 +591,7 @@ export interface HostDesktopApi {
     agentPrompt: string;
     steps: readonly string[];
   }>;
+  getAgentSetupGuide: (agentId: InstallableAgentId) => Promise<AgentSetupGuideDto>;
   getPeerAntigravityStatus: (hostIdOrPeerId: string) => Promise<PeerAntigravitySummaryDto>;
   listPeerAntigravityConversations: (
     hostIdOrPeerId: string,

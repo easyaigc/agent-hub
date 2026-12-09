@@ -1261,13 +1261,29 @@ body,
 
 .local-agent-tile {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 11px;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-hairline);
   background: var(--bg-subtle);
   min-width: 0;
+}
+
+.local-agent-tile-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.local-agent-tile-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 2px;
 }
 
 .local-agent-tile.is-clickable {
@@ -1307,6 +1323,160 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   margin-top: 1px;
+}
+
+/* Agent One-Click Setup Modal */
+.setup-modal-card {
+  max-width: 620px;
+  width: min(620px, calc(100vw - 48px));
+}
+
+.setup-modal-header {
+  margin-bottom: 10px;
+}
+
+.setup-steps-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  margin-bottom: 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.setup-step-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.setup-step-item.is-active {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.setup-step-item.is-done {
+  color: var(--success, #1a7f37);
+  font-weight: 550;
+}
+
+.setup-step-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(0, 0, 0, 0.06);
+  color: var(--text-secondary);
+}
+
+.setup-step-item.is-active .setup-step-num {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.setup-step-item.is-done .setup-step-num {
+  background: rgba(26, 127, 55, 0.14);
+  color: #1a7f37;
+}
+
+.setup-step-arrow {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.setup-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.setup-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: #ffffff;
+}
+
+.setup-check-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.setup-check-info .dot {
+  margin-top: 4px;
+  flex-shrink: 0;
+}
+
+.setup-check-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.setup-check-detail {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+  line-height: 1.4;
+}
+
+.setup-prompt-section {
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(0, 113, 227, 0.22);
+  background: #f5f9ff;
+  padding: 10px 12px;
+}
+
+.setup-prompt-header {
+  margin-bottom: 8px;
+}
+
+.setup-prompt-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.setup-prompt-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.setup-prompt-pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: #ffffff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 155px;
+  overflow-y: auto;
+  user-select: text;
 }
 
 /* Remote Antigravity Panel in HostDetailDrawer */

@@ -38,6 +38,8 @@ import {
 import type {
   AccessGrantsSnapshotDto,
   AgentInstallStateDto,
+  AgentSetupCheckDto,
+  AgentSetupGuideDto,
   CompanionInstallResultDto,
   CompanionStatusDto,
   CreateAccessGrantInputDto,
@@ -1823,6 +1825,215 @@ export class HostDesktopServiceController {
     return result;
   }
 
+  async getAgentSetupGuide(agentId: InstallableAgentId): Promise<AgentSetupGuideDto> {
+    const snap = await this.inspectInstallation();
+    const companion = await this.getCompanionStatus();
+
+    if (agentId === 'codex') {
+      const installed = Boolean(snap.readiness.codexDesktop.ready);
+      const hostRunning = Boolean(snap.installed && snap.running);
+      const codexSkill = companion.skills.find((s) => s.id === 'codex');
+      const companionReady = Boolean(
+        companion.cli.upToDate && (codexSkill ? codexSkill.upToDate : true),
+      );
+      const configured = hostRunning && companionReady;
+      const ready = installed && configured;
+      const stage = !installed ? 'not_installed' : ready ? 'ready' : 'needs_config';
+      const checks: AgentSetupCheckDto[] = [
+        {
+          label: 'Codex 桌面客户端 / CLI',
+          ok: installed,
+          detail: installed
+            ? snap.readiness.codexDesktop.detail
+            : '未检测到 Codex 安装，请先完成下载安装',
+        },
+        {
+          label: '本机 Host 服务',
+          ok: hostRunning,
+          detail: hostRunning
+            ? `监听中（127.0.0.1:${snap.httpPort}${snap.discoveryPort ? ` · LAN HTTPS ${snap.discoveryPort}` : ''}）`
+            : snap.installed
+              ? '本机 Host 已安装但尚未启动监听'
+              : '尚未安装本机 Host 服务',
+          ...(!hostRunning ? { action: 'install_host' as const } : {}),
+        },
+        {
+          label: 'agent-hub CLI 与 Codex 配套 SKILL',
+          ok: companionReady,
+          detail: companionReady
+            ? `已同步（v${companion.bundledVersion ?? 'latest'}）`
+            : companion.summary || 'CLI 或 Codex 配套 SKILL 待同步',
+          ...(!companionReady && companion.sourceAvailable
+            ? { action: 'sync_companion' as const }
+            : {}),
+        },
+      ];
+      const agentPrompt = [
+        '请帮我核验并完成本机 Codex 与 Agent Hub Host 的桌面接入与跨机协作配置：',
+        '1. 运行 `agent-hub version` 与 `agent-hub peers`（如未加入 PATH，优先使用 `~/.local/bin/agent-hub`），确认统一 CLI 与 `~/.codex/skills/agent-hub/SKILL.md` 配套技能均已就绪。',
+        `2. 对本机 Host（本地端口 ${snap.httpPort}${snap.discoveryPort ? `，LAN HTTPS ${snap.discoveryPort}` : ''}）执行 \`agent-hub probe\`，确认具备 \`desktop:creations\`、\`desktop:creations:projectless\` 与 \`desktop:open\` 能力。`,
+        '3. 若本机 Host 尚未启动或尚未配对，指导我在「Agent Hub Host 桌面管理器」完成启用或配对；完成后汇报所有在线电脑、可用能力及可协作节点。',
+      ].join('\n');
+      const summary = !installed
+        ? '未检测到本机 Codex：先一键下载安装，安装完成后再复制配置提示词给 Codex 完成接入核验。'
+        : ready
+          ? 'Codex、本机 Host 与协作 CLI/SKILL 均已就绪；如需复验能力或引导跨机配置，仍可一键复制提示词发送给 Codex。'
+          : '已检测到 Codex：一键复制下方配置提示词并粘贴发送给 Codex，即可自动完成接入核验与跨机协作配置。';
+      return {
+        agentId: 'codex',
+        displayName: 'Codex',
+        installed,
+        configured,
+        ready,
+        stage,
+        statusLabel: !installed ? '未安装' : ready ? '已就绪' : '待配置',
+        summary,
+        targetAppName: 'Codex',
+        promptTitle: '复制给 Codex 的一键配置提示词',
+        agentPrompt,
+        steps: [
+          '如尚未安装 Codex，先点击「下载安装」完成桌面客户端安装。',
+          '点击下方「复制提示词并打开 Codex」，将提示词粘贴发送给 Codex。',
+          '等待 Codex 自动核验本机 Host、CLI 与 SKILL 能力后，点击「刷新检测」确认状态变为已就绪。',
+        ],
+        checks,
+      };
+    }
+
+    if (agentId === 'antigravity') {
+      const installed =
+        Boolean(snap.readiness.antigravity.installed || snap.readiness.antigravity.sidecarReady) ||
+        (process.platform === 'darwin'
+          ? existsSync('/Applications/Antigravity.app') ||
+            existsSync(join(homedir(), 'Applications/Antigravity.app')) ||
+            existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi'))
+          : existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat')));
+      const agySkill = companion.skills.find((s) => s.id === 'antigravity');
+      const skillReady = Boolean(companion.cli.upToDate && (agySkill ? agySkill.upToDate : true));
+      const configured = Boolean(snap.readiness.antigravity.configured);
+      const sidecarReady = Boolean(snap.readiness.antigravity.sidecarReady);
+      const ready = installed && sidecarReady;
+      const stage = !installed ? 'not_installed' : ready ? 'ready' : 'needs_config';
+      const checks: AgentSetupCheckDto[] = [
+        {
+          label: 'Antigravity 桌面客户端',
+          ok: installed,
+          detail: installed
+            ? '已检测到本机 Antigravity 安装'
+            : '未检测到 Antigravity 客户端，请先下载安装',
+        },
+        {
+          label: '整机 v2 绑定与 Sidecar 服务',
+          ok: sidecarReady,
+          detail: sidecarReady
+            ? 'Sidecar 正在运行（整机免建会话 v2 模式已就绪）'
+            : configured
+              ? '已写入绑定文件，等待 Antigravity 启动并运行 Sidecar'
+              : '尚未完成 Antigravity v2 绑定与 Sidecar 注册',
+        },
+        {
+          label: 'agent-hub CLI 与 Antigravity SKILL',
+          ok: skillReady,
+          detail: skillReady
+            ? `已同步（v${companion.bundledVersion ?? 'latest'}）`
+            : companion.summary || 'CLI 或 Antigravity 配套 SKILL 待同步',
+          ...(!skillReady && companion.sourceAvailable
+            ? { action: 'sync_companion' as const }
+            : {}),
+        },
+      ];
+      const agentPrompt = [
+        '请帮我自动完成本机 Antigravity v2（整机免建会话模式）与 Agent Hub Host 的桌面接入配置：',
+        '1. 创建本机用户私有绑定文件（0600 权限，无需预先创建 UUID 会话、无需配置工作区 Hook），内容为：{"mode":"machine-v2","directory":"<本机私有spool目录绝对路径>"}。',
+        '2. 在 Antigravity Sidecar 目录（~/.gemini/config/sidecars/agent-hub-machine-v2/sidecar.json）注册 Sidecar，使用本机 Node 执行当前已部署版本的 apps/host-agent/dist/antigravity/sidecar-entry.js 并传入该绑定文件，确认 heartbeat.json 与 conversations.json 正常刷新。',
+        '3. 将 HOST_ANTIGRAVITY_BINDING_FILE 写入本机 Host 服务配置并重启 Host 服务，核验 GET /v1/antigravity 返回 mode: "machine-v2"、ready: true 且 GET /v1/antigravity/conversations 可正常列出本机会话；同时确认 `~/.gemini/antigravity/skills/agent-hub` 技能与 `agent-hub` CLI 可用。',
+      ].join('\n');
+      const summary = !installed
+        ? '未检测到本机 Antigravity 客户端：先一键下载安装，安装后再复制配置提示词交由 Agent 自动完成接入。'
+        : sidecarReady
+          ? 'Antigravity Sidecar 正在运行，已准备好通过本机 Host 联动桌面与手机端。'
+          : '已检测到 Antigravity 客户端：一键复制下方配置提示词并打开 Antigravity（或粘贴给 Codex），即可自动完成全部接入配置。';
+      return {
+        agentId: 'antigravity',
+        displayName: 'Antigravity',
+        installed,
+        configured,
+        ready,
+        stage,
+        statusLabel: !installed ? '未安装' : sidecarReady ? '运行中' : '待配置',
+        summary,
+        targetAppName: 'Antigravity',
+        promptTitle: '复制给 Antigravity / Codex 的一键配置提示词',
+        agentPrompt,
+        steps: [
+          '如尚未安装 Antigravity，先点击「下载安装」完成客户端安装。',
+          '点击下方「复制提示词并打开 Antigravity」（也可复制后发送给 Codex），由 Agent 自动注册 v2 Sidecar 并接入本机 Host。',
+          '配置完成后点击「刷新检测」，确认状态变为「运行中」。',
+        ],
+        checks,
+      };
+    }
+
+    // easywork
+    const installed = Boolean(snap.readiness.easyWork.detected);
+    const easyWorkPeers = this.store.listPeers().filter((p) => p.agentId === 'easywork');
+    const easyWorkPaired = easyWorkPeers.some((p) => p.authorizationStatus === 'authorized');
+    const easyWorkConnected = easyWorkPeers.some(
+      (p) => p.authorizationStatus === 'authorized' && p.connectionStatus === 'connected',
+    );
+    const configured = installed && easyWorkPaired;
+    const ready = installed && easyWorkConnected;
+    const stage = !installed ? 'not_installed' : ready ? 'ready' : 'needs_config';
+    const checks: AgentSetupCheckDto[] = [
+      {
+        label: 'EasyWork 桌面客户端',
+        ok: installed,
+        detail: installed
+          ? snap.readiness.easyWork.detail
+          : '未检测到本机 EasyWork 安装，请先下载安装',
+      },
+      {
+        label: 'EasyWork 局域网发现与配对接入',
+        ok: easyWorkConnected,
+        detail: easyWorkConnected
+          ? '已配对并实时在线，可在总览与手机端直接使用'
+          : easyWorkPaired
+            ? '已完成配对，等待 EasyWork 保持前台或后台运行在线'
+            : '请打开 EasyWork 开启局域网/远程连接，并在总览点击「扫描局域网」完成配对',
+      },
+    ];
+    const agentPrompt = [
+      '请帮我核验并完成本机 EasyWork 与 Agent Hub 的桌面接入配置：',
+      '1. 确认本机 EasyWork 客户端已安装并正常运行，且在 EasyWork 设置中已开启局域网服务 / 远程连接入口。',
+      '2. 检查本机局域网广播（Bonjour / mDNS）与本地网络权限正常，确认在「Agent Hub Host 桌面管理器 → 总览 / 局域网发现」中可扫描到本机或局域网 EasyWork 节点。',
+      '3. 如尚未完成配对，请引导我在 EasyWork 中生成连接授权码，并在「Agent Hub Host 桌面管理器」或手机端粘贴完成配对与连接核验。',
+    ].join('\n');
+    const summary = !installed
+      ? '未检测到本机 EasyWork：先一键下载安装，安装后再按引导完成局域网开启与配对接入。'
+      : ready
+        ? 'EasyWork 已安装并在线接入，可直接快速打开或通过手机端访问。'
+        : '已检测到 EasyWork：一键复制下方配置提示词并打开 EasyWork（或粘贴给 Codex），完成局域网开启与配对接入。';
+    return {
+      agentId: 'easywork',
+      displayName: 'EasyWork',
+      installed,
+      configured,
+      ready,
+      stage,
+      statusLabel: !installed ? '未安装' : ready ? '已接入' : '待配置',
+      summary,
+      targetAppName: 'EasyWork',
+      promptTitle: '复制给 EasyWork / Codex 的一键配置提示词',
+      agentPrompt,
+      steps: [
+        '如尚未安装 EasyWork，先点击「下载安装」完成桌面客户端安装。',
+        '点击下方「复制提示词并打开 EasyWork」（或复制后发送给 Codex），开启局域网接入并获取授权码。',
+        '回到首页总览点击「扫描局域网」完成配对，随后点击「刷新检测」确认接入状态。',
+      ],
+      checks,
+    };
+  }
+
   async getAntigravityGuide(): Promise<{
     installed: boolean;
     configured: boolean;
@@ -1831,33 +2042,14 @@ export class HostDesktopServiceController {
     agentPrompt: string;
     steps: readonly string[];
   }> {
-    const snap = await this.inspectInstallation();
-    const installed =
-      process.platform === 'darwin'
-        ? existsSync('/Applications/Antigravity.app') ||
-          existsSync(join(homedir(), 'Applications/Antigravity.app')) ||
-          existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi'))
-        : existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat'));
-    const agentPrompt = [
-      '请帮我自动完成本机 Antigravity v2（整机免建会话模式）与 Agent Hub Host 的桌面接入配置：',
-      '1. 创建本机用户私有绑定文件（0600 权限，无需预先创建 UUID 会话、无需配置工作区 Hook），内容为：{"mode":"machine-v2","directory":"<本机私有spool目录绝对路径>"}。',
-      '2. 在 Antigravity Sidecar 目录（~/.gemini/config/sidecars/agent-hub-machine-v2/sidecar.json）注册 Sidecar，使用本机 Node 执行当前已部署版本的 apps/host-agent/dist/antigravity/sidecar-entry.js 并传入该绑定文件，确认 heartbeat.json 与 conversations.json 正常刷新。',
-      '3. 将 HOST_ANTIGRAVITY_BINDING_FILE 写入本机 Host 服务配置并重启 Host 服务，核验 GET /v1/antigravity 返回 mode: "machine-v2"、ready: true 且 GET /v1/antigravity/conversations 可正常列出本机会话。',
-    ].join('\n');
-    const summary = snap.readiness.antigravity.sidecarReady
-      ? 'Antigravity Sidecar 正在运行，已准备好通过本机 Host 联动手机端。'
-      : installed
-        ? '已检测到 Antigravity 客户端：一键复制下方 Agent 提示词并打开 Antigravity（或粘贴给 Codex），即可自动完成全部配置。'
-        : '未检测到本机 Antigravity 客户端：安装后可一键复制配置提示词交由 Agent 自动完成配置。';
+    const guide = await this.getAgentSetupGuide('antigravity');
     return {
-      installed,
-      configured: snap.readiness.antigravity.configured,
-      sidecarReady: snap.readiness.antigravity.sidecarReady,
-      summary,
-      agentPrompt,
-      steps: [
-        '点击「复制提示词并打开 Antigravity」（或复制后粘贴给 Codex），直接发送即可由 Agent 自动完成绑定与 Sidecar 配置。',
-      ],
+      installed: guide.installed,
+      configured: guide.configured,
+      sidecarReady: guide.ready,
+      summary: guide.summary,
+      agentPrompt: guide.agentPrompt,
+      steps: guide.steps,
     };
   }
 }

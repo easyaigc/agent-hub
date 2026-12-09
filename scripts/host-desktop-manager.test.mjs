@@ -1259,3 +1259,50 @@ test('Blank-state macOS Host fresh install -> keep-state uninstall -> reinstall 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('getAgentSetupGuide returns unified one-click setup guides for Codex, Antigravity, and EasyWork', async () => {
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const storeDir = makeTempPrivateDir('host-desktop-setup-store-');
+  const unifiedDir = makeTempPrivateDir('host-desktop-setup-unified-');
+  const hostStateDir = makeTempPrivateDir('host-desktop-setup-host-');
+  try {
+    const store = new DesktopManagerStore(storeDir, { allowPlaintextFallback: true });
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir,
+      unifiedConfigDir: unifiedDir,
+    });
+
+    const codexGuide = await controller.getAgentSetupGuide('codex');
+    assert.equal(codexGuide.agentId, 'codex');
+    assert.equal(codexGuide.displayName, 'Codex');
+    assert.equal(codexGuide.targetAppName, 'Codex');
+    assert.ok(['not_installed', 'needs_config', 'ready'].includes(codexGuide.stage));
+    assert.ok(codexGuide.agentPrompt.includes('agent-hub'));
+    assert.ok(codexGuide.checks.length >= 3);
+    assert.ok(codexGuide.steps.length >= 3);
+
+    const agyGuide = await controller.getAgentSetupGuide('antigravity');
+    const legacyAgyGuide = await controller.getAntigravityGuide();
+    assert.equal(agyGuide.agentId, 'antigravity');
+    assert.equal(agyGuide.displayName, 'Antigravity');
+    assert.equal(agyGuide.agentPrompt, legacyAgyGuide.agentPrompt);
+    assert.equal(agyGuide.installed, legacyAgyGuide.installed);
+    assert.equal(agyGuide.configured, legacyAgyGuide.configured);
+    assert.equal(agyGuide.ready, legacyAgyGuide.sidecarReady);
+    assert.ok(agyGuide.agentPrompt.includes('machine-v2'));
+    assert.ok(agyGuide.checks.length >= 3);
+
+    const ewGuide = await controller.getAgentSetupGuide('easywork');
+    assert.equal(ewGuide.agentId, 'easywork');
+    assert.equal(ewGuide.displayName, 'EasyWork');
+    assert.equal(ewGuide.targetAppName, 'EasyWork');
+    assert.ok(['not_installed', 'needs_config', 'ready'].includes(ewGuide.stage));
+    assert.ok(ewGuide.agentPrompt.includes('EasyWork'));
+    assert.ok(ewGuide.checks.length >= 2);
+  } finally {
+    rmSync(storeDir, { recursive: true, force: true });
+    rmSync(unifiedDir, { recursive: true, force: true });
+    rmSync(hostStateDir, { recursive: true, force: true });
+  }
+});

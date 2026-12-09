@@ -8,17 +8,19 @@ import {
   peerAvatarStatusTone,
   unifiedAgentStatusPill,
   type PeerAgentKind,
+  type VerifyButtonStatus,
 } from './OverviewPage.js';
 
 interface Props {
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
+  verifyStatuses: Record<string, VerifyButtonStatus>;
   onStartScan: () => void;
   onStopScan: () => void;
   onProbeManual: (url: string) => Promise<void>;
   onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
   onPairPeer: (peer: PeerComputerDto) => void;
-  onVerifyPeer: (peerId: string) => void;
+  onVerifyPeer: (peerId: string, kind?: PeerAgentKind) => void;
   onVerifyAntigravity: (peer: PeerComputerDto) => void;
   onOpenPermissionGuide: () => void;
   onOpenLocalNetworkSettings: () => void;
@@ -27,6 +29,7 @@ interface Props {
 export function DiscoveryPage({
   discovery,
   peers,
+  verifyStatuses,
   onStartScan,
   onStopScan,
   onProbeManual,
@@ -250,17 +253,40 @@ export function DiscoveryPage({
                           <td>
                             <div className="row-actions">
                               {isAuthorized ? (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  onClick={() =>
-                                    agentKind === 'antigravity'
-                                      ? onVerifyAntigravity(effective)
-                                      : onVerifyPeer(effective.id)
-                                  }
-                                >
-                                  核验
-                                </button>
+                                (() => {
+                                  const vState = verifyStatuses[`${effective.id}:${agentKind}`];
+                                  const cls =
+                                    vState?.phase === 'verifying'
+                                      ? 'btn btn-sm btn-verifying'
+                                      : vState?.phase === 'ok'
+                                        ? 'btn btn-sm btn-verify-ok'
+                                        : vState?.phase === 'fail'
+                                          ? 'btn btn-sm btn-verify-fail'
+                                          : 'btn btn-sm';
+                                  const label =
+                                    vState?.phase === 'verifying'
+                                      ? '核验中...'
+                                      : vState?.phase === 'ok'
+                                        ? '已核验 ✓'
+                                        : vState?.phase === 'fail'
+                                          ? '核验失败'
+                                          : '核验';
+                                  return (
+                                    <button
+                                      type="button"
+                                      className={cls}
+                                      disabled={vState?.phase === 'verifying'}
+                                      title={vState?.message}
+                                      onClick={() =>
+                                        agentKind === 'antigravity'
+                                          ? onVerifyAntigravity(effective)
+                                          : onVerifyPeer(effective.id, agentKind)
+                                      }
+                                    >
+                                      {label}
+                                    </button>
+                                  );
+                                })()
                               ) : (
                                 <button
                                   type="button"

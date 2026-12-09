@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AgentInstallStateDto,
   DesktopUpdateStateDto,
@@ -18,7 +18,11 @@ import { DiscoveryPage } from './components/DiscoveryPage.js';
 import { HostDetailDrawer } from './components/HostDetailDrawer.js';
 import { LocalNetworkPermissionModal } from './components/LocalNetworkPermissionModal.js';
 import { LocalServicePage } from './components/LocalServicePage.js';
-import { OverviewPage, type PeerAgentKind } from './components/OverviewPage.js';
+import {
+  OverviewPage,
+  type PeerAgentKind,
+  type VerifyButtonStatus,
+} from './components/OverviewPage.js';
 import { PairingModal } from './components/PairingModal.js';
 import { SidebarUpdateControl } from './components/SidebarUpdateControl.js';
 
@@ -60,6 +64,8 @@ export function App() {
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   const [autoPromptedPermission, setAutoPromptedPermission] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [verifyStatuses, setVerifyStatuses] = useState<Record<string, VerifyButtonStatus>>({});
+  const verifyTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const [toast, setToast] = useState<{
     text: string;
     tone: 'success' | 'danger' | 'neutral';
@@ -200,26 +206,62 @@ export function App() {
     setSelectedPeerFocus(focus);
   };
 
-  const handleVerifyPeer = async (peerId: string) => {
+  const setInlineVerifyStatus = useCallback(
+    (key: string, status: VerifyButtonStatus, resetAfterMs?: number) => {
+      const existingTimer = verifyTimersRef.current[key];
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        delete verifyTimersRef.current[key];
+      }
+      setVerifyStatuses((prev) => ({ ...prev, [key]: status }));
+      if (resetAfterMs) {
+        verifyTimersRef.current[key] = setTimeout(() => {
+          delete verifyTimersRef.current[key];
+          setVerifyStatuses((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        }, resetAfterMs);
+      }
+    },
+    [],
+  );
+
+  const handleVerifyPeer = async (peerId: string, kind: PeerAgentKind = 'codex') => {
+    const key = `${peerId}:${kind}`;
+    setInlineVerifyStatus(key, { phase: 'verifying' });
     try {
       await window.hostDesktop.verifyPeer(peerId);
       await refreshAll();
-      showToast('Codex 连接核验成功');
+      setInlineVerifyStatus(key, { phase: 'ok' }, 2200);
     } catch (err) {
-      showToast(formatUserVisibleError(err, '连接核验失败'), 'danger');
+      setInlineVerifyStatus(
+        key,
+        { phase: 'fail', message: formatUserVisibleError(err, '连接核验失败') },
+        2800,
+      );
     }
   };
 
   const handleVerifyAntigravity = async (peer: PeerComputerDto) => {
+    const key = `${peer.id}:antigravity`;
+    setInlineVerifyStatus(key, { phase: 'verifying' });
     try {
       const summary = await window.hostDesktop.getPeerAntigravityStatus(peer.target.hostId);
       await refreshAll();
-      const detail = summary.ready
-        ? `${summary.mode === 'machine-v2' ? 'v2' : 'v1'}${typeof summary.conversationCount === 'number' ? ` · ${summary.conversationCount} 会话` : ''}`
-        : 'Sidecar 未就绪';
-      showToast(`${peer.alias || peer.name} · Antigravity 已核验（${detail}）`);
+      if (summary.ready) {
+        setInlineVerifyStatus(key, { phase: 'ok' }, 2200);
+      } else {
+        setInlineVerifyStatus(key, { phase: 'fail', message: 'Sidecar 未就绪' }, 2800);
+      }
     } catch (err) {
-      showToast(formatUserVisibleError(err, 'Antigravity 核验失败'), 'danger');
+      setInlineVerifyStatus(
+        key,
+        { phase: 'fail', message: formatUserVisibleError(err, 'Antigravity 核验失败') },
+        2800,
+      );
     }
   };
 
@@ -555,13 +597,14 @@ export function App() {
               discovery={discovery}
               peers={peers}
               agentInstallStates={agentInstallStates}
+              verifyStatuses={verifyStatuses}
               busyAction={busyAction}
               onToggleListening={(enabled) => void handleToggleListening(enabled)}
               onStartScan={() => void handleStartScan()}
               onStopScan={() => void handleStopScan()}
               onSelectPeer={handleSelectPeer}
               onPairPeer={(peer) => setPairingPeer(peer)}
-              onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
+              onVerifyPeer={(peerId, kind) => void handleVerifyPeer(peerId, kind)}
               onVerifyAntigravity={(peer) => void handleVerifyAntigravity(peer)}
               onOpenInstall={() => void handleOpenInstall()}
               onOpenAgentInstall={handleOpenAgentInstall}
@@ -587,12 +630,13 @@ export function App() {
             <DiscoveryPage
               discovery={discovery}
               peers={peers}
+              verifyStatuses={verifyStatuses}
               onStartScan={() => void handleStartScan()}
               onStopScan={() => void handleStopScan()}
               onProbeManual={handleProbeManual}
               onSelectPeer={handleSelectPeer}
               onPairPeer={(peer) => setPairingPeer(peer)}
-              onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
+              onVerifyPeer={(peerId, kind) => void handleVerifyPeer(peerId, kind)}
               onVerifyAntigravity={(peer) => void handleVerifyAntigravity(peer)}
               onOpenPermissionGuide={() => setShowPermissionModal(true)}
               onOpenLocalNetworkSettings={() => void handleOpenLocalNetworkSettings()}
@@ -620,12 +664,22 @@ export function App() {
         <HostDetailDrawer
           peer={selectedPeer}
           focusAgent={selectedPeerFocus}
+          verifyStatus={
+            verifyStatuses[
+              `${selectedPeer.id}:${selectedPeer.agentId === 'easywork' ? 'easywork' : 'codex'}`
+            ]
+          }
           onClose={() => setSelectedPeerId(null)}
           onPair={(peer) => {
             setSelectedPeerId(null);
             setPairingPeer(peer);
           }}
-          onVerify={(peerId) => void handleVerifyPeer(peerId)}
+          onVerify={(peerId) =>
+            void handleVerifyPeer(
+              peerId,
+              selectedPeer.agentId === 'easywork' ? 'easywork' : 'codex',
+            )
+          }
           onDisconnect={(peerId) => void handleDisconnectPeer(peerId)}
           onForget={(peerId) => void handleForgetPeer(peerId)}
         />

@@ -16,6 +16,11 @@ import {
 
 export type PeerAgentKind = 'codex' | 'antigravity' | 'easywork';
 
+export interface VerifyButtonStatus {
+  phase: 'verifying' | 'ok' | 'fail';
+  message?: string;
+}
+
 export function peerAvatarStatusTone(peer: PeerComputerDto): DeviceStatusTone {
   if (peer.reachabilityStatus === 'tls_mismatch') return 'pending';
   if (peer.authorizationStatus === 'authorized') {
@@ -38,13 +43,14 @@ interface Props {
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
   agentInstallStates: Record<InstallableAgentId, AgentInstallStateDto> | null;
+  verifyStatuses: Record<string, VerifyButtonStatus>;
   busyAction: string | null;
   onToggleListening: (enabled: boolean) => void;
   onStartScan: () => void;
   onStopScan: () => void;
   onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
   onPairPeer: (peer: PeerComputerDto) => void;
-  onVerifyPeer: (peerId: string) => void;
+  onVerifyPeer: (peerId: string, kind?: PeerAgentKind) => void;
   onVerifyAntigravity: (peer: PeerComputerDto) => void;
   onOpenInstall: () => void;
   onOpenAgentInstall: (agentId: InstallableAgentId) => void;
@@ -137,6 +143,7 @@ export function OverviewPage({
   discovery,
   peers,
   agentInstallStates,
+  verifyStatuses,
   busyAction,
   onToggleListening,
   onStartScan,
@@ -462,17 +469,40 @@ export function OverviewPage({
                           <td>
                             <div className="row-actions">
                               {peer.authorizationStatus === 'authorized' ? (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  onClick={() =>
-                                    agentKind === 'antigravity'
-                                      ? onVerifyAntigravity(peer)
-                                      : onVerifyPeer(peer.id)
-                                  }
-                                >
-                                  核验
-                                </button>
+                                (() => {
+                                  const vState = verifyStatuses[`${peer.id}:${agentKind}`];
+                                  const cls =
+                                    vState?.phase === 'verifying'
+                                      ? 'btn btn-sm btn-verifying'
+                                      : vState?.phase === 'ok'
+                                        ? 'btn btn-sm btn-verify-ok'
+                                        : vState?.phase === 'fail'
+                                          ? 'btn btn-sm btn-verify-fail'
+                                          : 'btn btn-sm';
+                                  const label =
+                                    vState?.phase === 'verifying'
+                                      ? '核验中...'
+                                      : vState?.phase === 'ok'
+                                        ? '已核验 ✓'
+                                        : vState?.phase === 'fail'
+                                          ? '核验失败'
+                                          : '核验';
+                                  return (
+                                    <button
+                                      type="button"
+                                      className={cls}
+                                      disabled={vState?.phase === 'verifying'}
+                                      title={vState?.message}
+                                      onClick={() =>
+                                        agentKind === 'antigravity'
+                                          ? onVerifyAntigravity(peer)
+                                          : onVerifyPeer(peer.id, agentKind)
+                                      }
+                                    >
+                                      {label}
+                                    </button>
+                                  );
+                                })()
                               ) : (
                                 <button
                                   type="button"

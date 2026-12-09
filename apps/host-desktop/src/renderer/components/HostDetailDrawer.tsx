@@ -10,11 +10,13 @@ import {
   peerAvatarStatusTone,
   unifiedAgentStatusPill,
   type PeerAgentKind,
+  type VerifyButtonStatus,
 } from './OverviewPage.js';
 
 interface Props {
   peer: PeerComputerDto;
   focusAgent?: PeerAgentKind;
+  verifyStatus?: VerifyButtonStatus | undefined;
   onClose: () => void;
   onPair: (peer: PeerComputerDto) => void;
   onVerify: (peerId: string) => void;
@@ -52,6 +54,7 @@ function runStateLabel(runState: string): { label: string; cls: string } {
 export function HostDetailDrawer({
   peer,
   focusAgent = 'codex',
+  verifyStatus,
   onClose,
   onPair,
   onVerify,
@@ -502,8 +505,26 @@ export function HostDetailDrawer({
               </button>
             ) : (
               <>
-                <button type="button" className="btn btn-primary" onClick={() => onVerify(peer.id)}>
-                  重新核验连接
+                <button
+                  type="button"
+                  className={
+                    verifyStatus?.phase === 'ok'
+                      ? 'btn btn-verify-ok'
+                      : verifyStatus?.phase === 'fail'
+                        ? 'btn btn-verify-fail'
+                        : 'btn btn-primary'
+                  }
+                  disabled={verifyStatus?.phase === 'verifying'}
+                  title={verifyStatus?.message}
+                  onClick={() => onVerify(peer.id)}
+                >
+                  {verifyStatus?.phase === 'verifying'
+                    ? '核验中...'
+                    : verifyStatus?.phase === 'ok'
+                      ? '已核验 ✓'
+                      : verifyStatus?.phase === 'fail'
+                        ? '核验失败'
+                        : '重新核验连接'}
                 </button>
                 <button type="button" className="btn" onClick={() => onDisconnect(peer.id)}>
                   断开连接

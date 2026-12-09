@@ -1474,3 +1474,32 @@ body,
   border-radius: 999px;
   background: var(--neutral-bg);
 }
+
+/* Inline Verify Button States */
+.btn-verifying {
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+}
+
+.btn-verify-ok {
+  color: var(--success);
+  background: var(--success-bg);
+  border-color: rgba(22, 128, 60, 0.32);
+  font-weight: 550;
+}
+
+.btn-verify-ok:hover:not(:disabled) {
+  background: #dff3e6;
+}
+
+.btn-verify-fail {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: rgba(200, 30, 30, 0.34);
+  font-weight: 550;
+}
+
+.btn-verify-fail:hover:not(:disabled) {
+  background: #fbdada;
+}

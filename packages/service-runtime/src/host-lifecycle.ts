@@ -15,7 +15,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   HOST_LIFECYCLE_INTENT_VERSION,
@@ -616,6 +616,29 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
         httpsEndpoints = parsed.filter((x): x is string => typeof x === 'string');
     } catch {
       /* Ignore invalid JSON env. */
+    }
+  }
+  if (discoveryPort) {
+    const lanUrls: string[] = [];
+    const tailscaleUrls: string[] = [];
+    const ifaces = networkInterfaces();
+    for (const entries of Object.values(ifaces)) {
+      for (const info of entries ?? []) {
+        if (!info || info.internal || info.family !== 'IPv4') continue;
+        const ip = info.address;
+        const parts = ip.split('.').map(Number);
+        if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n))) continue;
+        const [a, b] = parts;
+        const url = `https://${ip}:${discoveryPort}`;
+        if (a === 100 && b! >= 64 && b! <= 127) {
+          if (!tailscaleUrls.includes(url)) tailscaleUrls.push(url);
+        } else if (a === 10 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168)) {
+          if (!lanUrls.includes(url)) lanUrls.push(url);
+        }
+      }
+    }
+    for (const url of [...lanUrls, ...tailscaleUrls]) {
+      if (!httpsEndpoints.includes(url)) httpsEndpoints.push(url);
     }
   }
 

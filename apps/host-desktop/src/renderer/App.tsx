@@ -694,15 +694,23 @@ export function App() {
           <div className="sidebar-status-row">
             <span
               className={`dot ${
-                installation?.running
-                  ? 'dot-success'
-                  : installation?.state === 'needs_attention'
-                    ? 'dot-danger'
-                    : 'dot-neutral'
+                !installation
+                  ? 'dot-warn'
+                  : installation.running
+                    ? 'dot-success'
+                    : installation.state === 'needs_attention'
+                      ? 'dot-danger'
+                      : 'dot-neutral'
               }`}
             />
             <span>
-              {installation?.running ? '监听中' : installation?.installed ? '已停止' : '未安装'}
+              {!installation
+                ? '读取中'
+                : installation.running
+                  ? '监听中'
+                  : installation.installed
+                    ? '已停止'
+                    : '未安装'}
             </span>
           </div>
           <div className="sidebar-status-meta">

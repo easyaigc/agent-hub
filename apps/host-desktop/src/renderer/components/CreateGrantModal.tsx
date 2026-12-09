@@ -166,12 +166,15 @@ export function CreateGrantModal({ installation, onClose, onCreate, onCopy }: Pr
     const scopeLabel = result.grant.allowedAgents
       .map((a) => (a === 'codex' ? 'Codex' : 'Antigravity'))
       .join(' + ');
-    const endpoint = installation?.httpsEndpoints[0];
+    const endpoints = installation?.httpsEndpoints ?? [];
+    const primaryEndpoint = endpoints[0];
+    const extraEndpoints = endpoints.slice(1, 3);
     const fp = installation?.discoveryFingerprint;
     const lines = [
       `Agent Hub ${result.grant.grantType === 'temporary' ? '临时授权' : '永久授权'}`,
       `电脑：${installation?.hostName ?? '本机 Host'}`,
-      ...(endpoint ? [`地址：${endpoint}`] : []),
+      ...(primaryEndpoint ? [`地址：${primaryEndpoint}`] : []),
+      ...(extraEndpoints.length > 0 ? [`备用地址：${extraEndpoints.join(' / ')}`] : []),
       ...(fp ? [`指纹前 8 位：${fp.slice(0, 8).toUpperCase()}`] : []),
       `授权范围：${scopeLabel}`,
       `有效期：${

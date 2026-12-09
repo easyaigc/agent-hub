@@ -149,7 +149,18 @@ try {
     const zipName = `Agent-Hub-Host-Manager-${rootPkg.version}-${targetPlatform}-${targetArch}.zip`;
     const zipPath = join(outDir, zipName);
     rmSync(zipPath, { force: true });
-    execFileSync('/usr/bin/zip', ['-qr', zipPath, bundleFolderName], { cwd: outDir });
+    if (process.platform === 'darwin' && targetPlatform === 'darwin') {
+      execFileSync('/usr/bin/ditto', [
+        '-c',
+        '-k',
+        '--sequesterRsrc',
+        '--keepParent',
+        join(outDir, bundleFolderName, 'Agent Hub Host Manager.app'),
+        zipPath,
+      ]);
+    } else {
+      execFileSync('/usr/bin/zip', ['-qr', zipPath, bundleFolderName], { cwd: outDir });
+    }
     const buf = readFileSync(zipPath);
     const sha256 = createHash('sha256').update(buf).digest('hex');
     console.log(

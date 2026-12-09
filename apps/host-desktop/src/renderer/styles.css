@@ -78,6 +78,20 @@ body,
   padding: 2px 14px 12px;
 }
 
+.sidebar-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.sidebar-brand-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  flex-shrink: 0;
+  display: block;
+}
+
 .sidebar-brand-title {
   font-size: 13px;
   font-weight: 600;

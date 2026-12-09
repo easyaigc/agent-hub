@@ -249,14 +249,30 @@ function createTrayIcon(): Electron.NativeImage {
   return img;
 }
 
+function resolveWindowIconPath(): string | undefined {
+  const candidates = [
+    ...(process.platform === 'win32'
+      ? [
+          join(process.resourcesPath, 'icon.ico'),
+          resolve(import.meta.dirname, '../../build/icon.ico'),
+        ]
+      : []),
+    join(process.resourcesPath, 'icon.png'),
+    resolve(import.meta.dirname, '../../build/icon.png'),
+  ];
+  return candidates.find((p) => existsSync(p));
+}
+
 function createMainWindow(): BrowserWindow {
   const preloadPath = resolve(import.meta.dirname, '../../dist-preload/preload/index.cjs');
+  const iconPath = resolveWindowIconPath();
   const win = new BrowserWindow({
     width: 1080,
     height: 700,
     minWidth: 880,
     minHeight: 560,
     title: 'Agent Hub Host Manager',
+    ...(iconPath ? { icon: iconPath } : {}),
     backgroundColor: '#f5f5f7',
     ...(process.platform === 'darwin'
       ? {

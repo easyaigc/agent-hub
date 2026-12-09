@@ -15,6 +15,7 @@ import type {
   PeerComputerDto,
 } from '../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
+import agentHubBrandIcon from './assets/agent-hub-icon.png';
 import { AgentInstallModal } from './components/AgentInstallModal.js';
 import { AgentSetupModal } from './components/AgentSetupModal.js';
 import { AuthorizationPage } from './components/AuthorizationPage.js';
@@ -696,8 +697,19 @@ export function App() {
       <aside className="sidebar" aria-label="主导航">
         <div className="sidebar-drag-region" />
         <div className="sidebar-brand">
-          <div className="sidebar-brand-title">Agent Hub Host</div>
-          <div className="sidebar-brand-sub">桌面管理器</div>
+          <div className="sidebar-brand-row">
+            <img
+              src={agentHubBrandIcon}
+              alt="Agent Hub"
+              className="sidebar-brand-icon"
+              width={28}
+              height={28}
+            />
+            <div style={{ minWidth: 0 }}>
+              <div className="sidebar-brand-title">Agent Hub Host</div>
+              <div className="sidebar-brand-sub">桌面管理器</div>
+            </div>
+          </div>
         </div>
 
         <nav className="sidebar-nav">

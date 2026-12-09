@@ -9,16 +9,21 @@ const appleTeamId = process.env.APPLE_TEAM_ID;
 const nwHelperBinary = join(import.meta.dirname, 'dist/native/nw-bonjour-browser');
 const companionBundleDir = join(import.meta.dirname, 'dist/companion');
 const hostRuntimeBundleDir = join(import.meta.dirname, 'dist/host-runtime');
+const windowIconPng = join(import.meta.dirname, 'build/icon.png');
+const windowIconIco = join(import.meta.dirname, 'build/icon.ico');
 const extraResource = [
   ...(existsSync(nwHelperBinary) ? [nwHelperBinary] : []),
   ...(existsSync(companionBundleDir) ? [companionBundleDir] : []),
   ...(existsSync(hostRuntimeBundleDir) ? [hostRuntimeBundleDir] : []),
+  ...(existsSync(windowIconPng) ? [windowIconPng] : []),
+  ...(existsSync(windowIconIco) ? [windowIconIco] : []),
 ];
 
 export default {
   packagerConfig: {
     name: 'Agent Hub Host Manager',
     executableName: 'AgentHubHostManager',
+    icon: join(import.meta.dirname, 'build/icon'),
     appBundleId: 'com.bcai.agenthub.hostmanager',
     appCategoryType: 'public.app-category.developer-tools',
     asar: true,
@@ -86,6 +91,7 @@ export default {
         name: 'AgentHubHostManager',
         authors: 'Hefei Bocui Artificial Intelligence Technology Co., Ltd.',
         description: 'Agent Hub Host Desktop Manager',
+        setupIcon: join(import.meta.dirname, 'build/icon.ico'),
       },
     },
   ],

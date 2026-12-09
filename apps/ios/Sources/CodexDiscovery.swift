@@ -530,6 +530,7 @@ enum CodexDiscoveryAPI {
     }.filter { !$0.isEmpty }
     guard !normalizedEndpoints.isEmpty else { throw HostServiceError.invalidAddress }
     var lastError: Error = HostServiceError.unavailable
+    var protocolError: Error?
     for endpoint in normalizedEndpoints {
       do {
         let localEndpoint = try EasyWorkPairing.localEndpoint(endpoint).absoluteString
@@ -547,10 +548,11 @@ enum CodexDiscoveryAPI {
         if case HostServiceError.wrongHost = error { throw error }
         if case HostServiceError.message = error { throw error }
         if case HostServiceError.hostKeyRequired = error { throw error }
+        if case HostServiceError.invalidResponse = error { protocolError = error }
         lastError = error
       }
     }
-    throw lastError
+    throw protocolError ?? lastError
   }
 
   static func connect(_ offer: CodexHostDescriptor, name: String) async throws -> (CodexHostDescriptor, Client, WorkspaceSnapshot) {

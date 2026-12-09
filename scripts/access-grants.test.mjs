@@ -359,6 +359,27 @@ test('End-to-end HTTPS pairing with shared temporary grant, scope filtering, exp
     const port = direct.server.address().port;
     const endpoint = `https://127.0.0.1:${port}`;
     const probed = await probeHttpsHostDescriptor(endpoint, { allowLoopback: true });
+    // Verify /host v1 JSON payload strictly conforms to codex-host-discovery-v1.schema.json (no extra keys breaking shipped iOS/Android MobileCore)
+    const { readFile } = await import('node:fs/promises');
+    const httpsMod = await import('node:https');
+    const { default: Ajv } = await import('ajv');
+    const discoverySchema = JSON.parse(
+      await readFile('packages/protocol/schemas/codex-host-discovery-v1.schema.json', 'utf8'),
+    );
+    const validateDiscovery = new Ajv({ allErrors: true }).compile(discoverySchema);
+    const rawHostDesc = await new Promise((res, rej) => {
+      httpsMod
+        .get(`${endpoint}/host`, { rejectUnauthorized: false }, (r) => {
+          let s = '';
+          r.setEncoding('utf8');
+          r.on('data', (c) => (s += c));
+          r.on('end', () => res(JSON.parse(s)));
+        })
+        .on('error', rej);
+    });
+    assert.equal(validateDiscovery(rawHostDesc), true, JSON.stringify(validateDiscovery.errors));
+    assert.equal('platform' in rawHostDesc, false);
+    assert.equal('supportedAgents' in rawHostDesc, false);
 
     // Issue a short-lived (1.3s) multi-device temporary grant scoped ONLY to Antigravity
     const created = grants.create(

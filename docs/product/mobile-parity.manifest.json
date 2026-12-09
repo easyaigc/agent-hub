@@ -26917,6 +26917,16 @@
         "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "c81dc13c3ff8ece68aff612ba93f561bb2a21b66adfba89a120fb391257187c9",
         "apps/ios/Sources/Sheets.swift": "da810aa962d077574724c3bdab7547075f583c9a0209fc986671d1c1fa56283f"
       }
+    },
+    {
+      "id": "host-discovery-v1-strict-compat-20261209",
+      "baseCommit": "7e009235efae7251b1281e7f12eb88efcff9b7b6",
+      "features": ["F03", "F04", "F57"],
+      "summary": "Keep /host v1 JSON payload strictly compliant with codex-host-discovery-v1.schema.json (additionalProperties: false) while advertising antigravity and platform via HTTP headers, and preserve protocol errors across manual grant fallback endpoints.",
+      "files": {
+        "apps/host-agent/src/direct-discovery.ts": "12bbc2bbeee66d5fa6c39c1a100580b2de8cf4f1735b8ae31406a5012310e94f",
+        "apps/ios/Sources/CodexDiscovery.swift": "da28815f76a68caa4fe30c0dde27f8b263a193b93cda8da62b65228876a84baf"
+      }
     }
   ]
 }

@@ -39,13 +39,11 @@ export type CodexHostDescriptor = {
   version: 1;
   agentId: 'codex';
   name: string;
-  platform?: 'darwin' | 'win32' | 'linux';
   target: Target;
   fingerprint: string;
   endpoints: string[];
   endpointHints: DirectEndpoint[];
   connectionMode?: 'host-key';
-  supportedAgents?: ('codex' | 'antigravity')[];
 };
 const execute = promisify(execFile);
 
@@ -187,18 +185,18 @@ export async function startDirectDiscovery(options: {
       ? process.platform
       : undefined;
   const descriptor = (): CodexHostDescriptor => {
-    const antigravityEnabled = Boolean(options.supportsAntigravity?.());
+    // Keep the /host v1 JSON payload strictly compliant with codex-host-discovery-v1.schema.json
+    // (additionalProperties: false) so shipped iOS/Android clients always validate it.
+    // Extended metadata (antigravity capability, host platform) is advertised via HTTP headers.
     return {
       version: 1,
       agentId: 'codex',
       name: options.name,
-      ...(hostPlatform ? { platform: hostPlatform } : {}),
       target: options.target(),
       fingerprint,
       endpoints: endpoints.map((item) => item.endpoint),
       endpointHints: endpoints,
       ...(options.claim ? { connectionMode: 'host-key' as const } : {}),
-      ...(antigravityEnabled ? { supportedAgents: ['codex', 'antigravity'] as const } : {}),
     };
   };
   const server = createServer({ cert, key }, (request, response) => {
@@ -213,7 +211,7 @@ export async function startDirectDiscovery(options: {
         'content-type': 'application/json',
         'cache-control': 'no-store',
       };
-      if (desc.supportedAgents?.includes('antigravity')) {
+      if (options.supportsAntigravity?.()) {
         headers['x-agent-hub-antigravity'] = '1';
       }
       if (hostPlatform) {

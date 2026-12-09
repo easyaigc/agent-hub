@@ -1990,3 +1990,4 @@
 "已识别授权码" = "Access code detected";
 "未识别到有效的分享配对信息或授权码。" = "No valid pairing info or access code found.";
 "已自动填充电脑端分享信息" = "Filled pairing info from computer";
+"或直接粘贴电脑端完整分享信息" = "Or paste full computer share info here";

@@ -289,8 +289,18 @@ export async function startDirectDiscovery(options: {
           });
           response.end(JSON.stringify(reply));
         } catch (error) {
-          response.writeHead(error instanceof RuntimeError ? error.status : 500);
-          response.end();
+          if (error instanceof RuntimeError) {
+            const payload: Record<string, string> = { error: error.message };
+            if (error.code) payload.code = error.code;
+            response.writeHead(error.status, {
+              'content-type': 'application/json',
+              'cache-control': 'no-store',
+            });
+            response.end(JSON.stringify(payload));
+          } else {
+            response.writeHead(500, { 'cache-control': 'no-store' });
+            response.end();
+          }
         }
       })();
       return;

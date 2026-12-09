@@ -1967,6 +1967,7 @@
     <string name="product_f64051248e6ab1c93554bd2a" formatted="false">"已识别授权码"</string>
     <string name="product_dc29ba8ff5076752be0ed901" formatted="false">"未识别到有效的分享配对信息或授权码。"</string>
     <string name="product_e0d3ff69b1f11e9a36e74a5d" formatted="false">"已自动填充电脑端分享信息"</string>
+    <string name="product_698baaa9f564f9af90c9fd88" formatted="false">"或直接粘贴电脑端完整分享信息"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"原有连接、草稿和聊天已保留。请重试读取，恢复前不会保存空数据。"</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"开始一段新对话"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"从侧栏选择项目或继续对话。"</string>

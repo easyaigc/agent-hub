@@ -26902,6 +26902,21 @@
         "scripts/windows-desktop-worker.mjs": "8f0fe69a233e0444ef1e699d4430b5675f5c36a3e39dc6945abd187c0c0a8504",
         "scripts/windows-host-environment.mjs": "4120302cd4243fc6064a25273ec85d1a4dee0c55f1e17c2801658069423da78c"
       }
+    },
+    {
+      "id": "mobile-pastebutton-claim-error-20261209",
+      "baseCommit": "2b011d108e49d3c2aa4e49a591e09a072992897c",
+      "features": ["F03", "F04", "F57"],
+      "summary": "Use iOS native PasteButton and dedicated share-bundle input field to avoid iOS 16+ UIPasteboard privacy nil, and return structured JSON { error, code } on POST /connection/claim RuntimeError (AUTH_GRANT_EXPIRED/REVOKED).",
+      "files": {
+        "apps/android/src/androidTest/assets/localization-catalog.json": "b3c26140e28fdde2bc40ab406f7a24abd708ffb20e72a046416ed7fddcb53a34",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "0f45242d0917547edf5c7cc84ca29218711c78e422e5ed3bb8028fd119a61397",
+        "apps/android/src/main/res/values/product_strings.xml": "db06b8c1667e04e1c38963334436aab8dd4efd4e61d985091bdd917931301f20",
+        "apps/host-agent/src/direct-discovery.ts": "b17d3a7a1b09ca2529de196b8ee26bc5aa1fddba156cb9fb91c7a86eacee79e3",
+        "apps/ios/Resources/en.lproj/Localizable.strings": "ab3fede7f315a93d0575533600116582a6816ece20ebdc1b45a215e8470e8be6",
+        "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "c81dc13c3ff8ece68aff612ba93f561bb2a21b66adfba89a120fb391257187c9",
+        "apps/ios/Sources/Sheets.swift": "da810aa962d077574724c3bdab7547075f583c9a0209fc986671d1c1fa56283f"
+      }
     }
   ]
 }

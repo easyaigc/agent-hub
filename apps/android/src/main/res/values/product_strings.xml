@@ -1967,6 +1967,7 @@
     <string name="product_f64051248e6ab1c93554bd2a" formatted="false">"Access code detected"</string>
     <string name="product_dc29ba8ff5076752be0ed901" formatted="false">"No valid pairing info or access code found."</string>
     <string name="product_e0d3ff69b1f11e9a36e74a5d" formatted="false">"Filled pairing info from computer"</string>
+    <string name="product_698baaa9f564f9af90c9fd88" formatted="false">"Or paste full computer share info here"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"Your connections, drafts, and conversations are preserved. Retry reading. Empty data will not be saved before recovery."</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"Start a new conversation"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"Choose a project or continue a conversation from the sidebar."</string>

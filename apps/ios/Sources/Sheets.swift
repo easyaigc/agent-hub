@@ -415,6 +415,7 @@ struct CodexConnectionForm: View {
     @State private var backupEndpoints: [String] = []
     @State private var expectedFingerprintPrefix: String?
     @State private var smartPasteNotice: String?
+    @State private var shareBundleInput = ""
 
     init(store: SessionStore, clientToEdit: Client?, discoveryOnly: Bool, connecting: Binding<Bool>, useQR: (() -> Void)? = nil) {
         self.store = store
@@ -621,11 +622,24 @@ struct CodexConnectionForm: View {
                     .font(.caption).foregroundStyle(.red)
                     .accessibilityIdentifier("edit-client-expired-notice")
             }
-            Button {
-                applyPastedShareBundle(UIPasteboard.general.string ?? "")
-            } label: {
-                Label(L10n.tr("粘贴电脑端分享信息"), systemImage: "doc.on.clipboard")
-            }.accessibilityIdentifier("paste-access-grant-share")
+            PasteButton(payloadType: String.self) { items in
+                applyPastedShareBundle(items.first ?? "")
+            }
+            .buttonBorderShape(.roundedRectangle)
+            .accessibilityLabel(L10n.tr("粘贴电脑端分享信息"))
+            .accessibilityIdentifier("paste-access-grant-share")
+            TextField(L10n.tr("或直接粘贴电脑端完整分享信息"), text: $shareBundleInput, axis: .vertical)
+                .lineLimit(1...4)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .accessibilityIdentifier("share-bundle-input")
+                .onChange(of: shareBundleInput) { _, newValue in
+                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    if AccessGrantShareParser.parse(trimmed) != nil || AccessGrantShareParser.isAccessGrantCode(trimmed) {
+                        applyPastedShareBundle(trimmed)
+                        shareBundleInput = ""
+                    }
+                }
             if let smartPasteNotice {
                 Text(smartPasteNotice).font(.caption).foregroundStyle(.green)
                     .accessibilityIdentifier("smart-paste-notice")

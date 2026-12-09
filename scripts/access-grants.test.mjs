@@ -418,6 +418,41 @@ test('End-to-end HTTPS pairing with shared temporary grant, scope filtering, exp
     assert.equal(pres.statusLabel, '授权已到期');
     assert.equal(pres.actionKind, 'repair');
     assert.equal(pres.actionLabel, '重新配对');
+
+    // Claiming an expired grant code via POST /connection/claim must return HTTP 401 with JSON code AUTH_GRANT_EXPIRED
+    const https = await import('node:https');
+    const claimResp = await new Promise((resolveReq, rejectReq) => {
+      const req = https.request(
+        `${endpoint}/connection/claim`,
+        {
+          method: 'POST',
+          rejectUnauthorized: false,
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${created.code}`,
+          },
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => resolveReq({ status: res.statusCode, body }));
+        },
+      );
+      req.on('error', rejectReq);
+      req.end(
+        JSON.stringify({
+          version: 1,
+          target,
+          publicKey: Buffer.alloc(32, 7).toString('base64url'),
+        }),
+      );
+    });
+    assert.equal(claimResp.status, 401);
+    const claimJson = JSON.parse(claimResp.body);
+    assert.equal(claimJson.code, 'AUTH_GRANT_EXPIRED');
   } finally {
     if (direct) await direct.close();
     connections.close();

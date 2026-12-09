@@ -138,7 +138,7 @@ async function pinnedHttpsJsonRequest(options: {
         let size = 0;
         res.on('data', (chunk: Buffer) => {
           size += chunk.length;
-          if (size > 262_144) {
+          if (size > 4 * 1024 * 1024) {
             req.destroy();
             finish(Object.assign(new Error('响应过大'), { code: 'RESPONSE_TOO_LARGE' }));
             return;

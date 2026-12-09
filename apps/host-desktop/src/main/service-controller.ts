@@ -508,11 +508,17 @@ export class HostDesktopServiceController {
 
   async inspectInstallation(): Promise<LocalInstallationDto> {
     const snap = this.inspectRaw();
-    // If local admin socket is live, query real in-process health to verify PID & hostId!
-    if (snap.localAdminEndpoint && snap.localAdminAvailable) {
+    // On macOS, probe when Unix socket exists; on Windows, Named Pipes cannot be detected via existsSync
+    // and localized schtasks output may fail to report Running, so always probe live Named Pipe health().
+    const shouldProbeAdmin =
+      Boolean(snap.localAdminEndpoint) && (snap.localAdminAvailable || snap.platform === 'win32');
+    if (shouldProbeAdmin && snap.localAdminEndpoint) {
       try {
         const client = new HostLocalAdminClient(snap.localAdminEndpoint, 2_500);
         const health = await client.health();
+        const cleanedWarnings = snap.warnings.filter(
+          (w) => w !== '监听意图为开启，但 Host 进程当前未运行',
+        );
         return toLocalInstallationDto({
           ...snap,
           installed: true,
@@ -521,9 +527,10 @@ export class HostDesktopServiceController {
           pid: health.pid,
           hostId: health.hostId,
           localAdminAvailable: true,
+          warnings: cleanedWarnings,
         });
       } catch {
-        /* Socket might be stale or transitioning; keep raw inspection. */
+        /* Socket/pipe might be stale or transitioning; keep raw inspection. */
       }
     }
     return toLocalInstallationDto(snap);

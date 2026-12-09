@@ -515,6 +515,41 @@ export function detectExistingWindowsHostStateDir(homeDir = homedir()): string |
 }
 
 function defaultWindowsTaskInspector(taskName: string): WindowsScheduledTaskStatus {
+  const escaped = taskName.replaceAll("'", "''");
+  try {
+    const psOut = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `$t = Get-ScheduledTask -TaskName '${escaped}' -ErrorAction SilentlyContinue; if ($null -eq $t) { '{"installed":false}' } else { @{ installed = $true; state = [int]$t.State; enabled = [bool]$t.Settings.Enabled } | ConvertTo-Json -Compress }`,
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 4_000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    ).trim();
+    if (psOut) {
+      const parsed = JSON.parse(psOut) as {
+        installed?: boolean;
+        state?: number;
+        enabled?: boolean;
+      };
+      if (!parsed.installed) {
+        return { installed: false, running: false, enabled: false };
+      }
+      // Windows ScheduledTask State enum: 0=Unknown, 1=Disabled, 2=Queued, 3=Ready, 4=Running
+      return {
+        installed: true,
+        running: parsed.state === 4,
+        enabled: parsed.enabled !== false && parsed.state !== 1,
+      };
+    }
+  } catch {
+    /* Fall back to schtasks.exe when PowerShell ScheduledTasks module is unavailable. */
+  }
   try {
     const out = execFileSync('schtasks.exe', ['/Query', '/TN', taskName, '/FO', 'LIST'], {
       encoding: 'utf8',

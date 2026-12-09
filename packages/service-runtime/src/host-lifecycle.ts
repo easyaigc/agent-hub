@@ -927,7 +927,10 @@ export function resolveHostRuntimeBundleDir(
   }
   for (const candidate of candidates) {
     const resolved = resolve(candidate);
-    if (existsSync(join(resolved, 'dist', 'runtime-entry.js'))) {
+    if (
+      existsSync(join(resolved, 'host-runtime.tar.gz')) ||
+      existsSync(join(resolved, 'dist', 'runtime-entry.js'))
+    ) {
       return resolved;
     }
   }
@@ -1105,7 +1108,20 @@ export function installMacOsHostRuntime(options: InstallMacOsHostOptions): {
     const stageBundleDir = join(stateDir, `.runtime-bundle.stage-${randomUUID()}`);
     const backupBundleDir = join(stateDir, `.runtime-bundle.bak-${randomUUID()}`);
     try {
-      cpSync(bundleSource, stageBundleDir, { recursive: true });
+      const archivePath = join(bundleSource, 'host-runtime.tar.gz');
+      if (existsSync(archivePath)) {
+        mkdirSync(stageBundleDir, { recursive: true, mode: 0o700 });
+        execFileSync('/usr/bin/tar', ['-xzf', archivePath, '-C', stageBundleDir], {
+          stdio: 'pipe',
+        });
+      } else {
+        cpSync(bundleSource, stageBundleDir, { recursive: true });
+      }
+      if (!existsSync(join(stageBundleDir, 'dist', 'runtime-entry.js'))) {
+        throw Object.assign(new Error('Host 运行包缺少 dist/runtime-entry.js'), {
+          code: 'HOST_RUNTIME_BUNDLE_INVALID',
+        });
+      }
       const hadExisting = existsSync(installedBundleDir);
       if (hadExisting) renameSync(installedBundleDir, backupBundleDir);
       try {

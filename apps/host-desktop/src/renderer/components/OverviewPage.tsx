@@ -355,18 +355,18 @@ export function OverviewPage({
                             <div className="agent-row-cell">
                               {agentKind === 'codex' ? (
                                 <>
-                                  <CodexIcon size={18} />
+                                  <CodexIcon size={16} />
                                   <span className="agent-row-name">Codex</span>
                                 </>
                               ) : agentKind === 'antigravity' ? (
                                 <>
-                                  <AntigravityIcon size={18} />
+                                  <AntigravityIcon size={16} />
                                   <span className="agent-row-name">Antigravity</span>
                                   {agyMeta && <span className="agent-row-meta">{agyMeta}</span>}
                                 </>
                               ) : (
                                 <>
-                                  <EasyWorkIcon size={18} />
+                                  <EasyWorkIcon size={16} />
                                   <span className="agent-row-name">EasyWork</span>
                                 </>
                               )}

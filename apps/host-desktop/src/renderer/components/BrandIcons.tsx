@@ -335,10 +335,10 @@ export function AgentBrandChip({
 }: {
   kind: 'codex' | 'antigravity' | 'easywork';
   label: string;
-  detail?: string;
+  detail?: string | undefined;
   active?: boolean;
-  onClick?: () => void;
-  title?: string;
+  onClick?: (() => void) | undefined;
+  title?: string | undefined;
 }) {
   const icon =
     kind === 'codex' ? (

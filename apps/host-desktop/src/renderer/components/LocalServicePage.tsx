@@ -252,7 +252,7 @@ export function LocalServicePage({
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <AntigravityIcon size={24} />
               <div>
-                <div className="setting-label">Antigravity（反重力）</div>
+                <div className="setting-label">Antigravity</div>
                 <div className="setting-desc">{installation.readiness.antigravity.detail}</div>
               </div>
             </div>

@@ -15,7 +15,7 @@ import { DiscoveryPage } from './components/DiscoveryPage.js';
 import { HostDetailDrawer } from './components/HostDetailDrawer.js';
 import { LocalNetworkPermissionModal } from './components/LocalNetworkPermissionModal.js';
 import { LocalServicePage } from './components/LocalServicePage.js';
-import { OverviewPage } from './components/OverviewPage.js';
+import { OverviewPage, type PeerAgentKind } from './components/OverviewPage.js';
 import { PairingModal } from './components/PairingModal.js';
 import { SidebarUpdateControl } from './components/SidebarUpdateControl.js';
 
@@ -46,6 +46,7 @@ export function App() {
   const [dismissedNoticeAt, setDismissedNoticeAt] = useState<string | null>(null);
   const [focusUpdateRequest, setFocusUpdateRequest] = useState(0);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
+  const [selectedPeerFocus, setSelectedPeerFocus] = useState<PeerAgentKind>('codex');
   const [pairingPeer, setPairingPeer] = useState<PeerComputerDto | null>(null);
   const [installPlan, setInstallPlan] = useState<InstallPlanDto | null>(null);
   const [showPermissionModal, setShowPermissionModal] = useState(false);
@@ -176,9 +177,32 @@ export function App() {
     showToast('配对成功，已保存独立设备凭据并完成连接核验');
   };
 
+  const handleSelectPeer = (peer: PeerComputerDto, focus: PeerAgentKind = 'codex') => {
+    setSelectedPeerId(peer.id);
+    setSelectedPeerFocus(focus);
+  };
+
   const handleVerifyPeer = async (peerId: string) => {
-    await window.hostDesktop.verifyPeer(peerId);
-    await refreshAll();
+    try {
+      await window.hostDesktop.verifyPeer(peerId);
+      await refreshAll();
+      showToast('Codex 连接核验成功');
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '连接核验失败'), 'danger');
+    }
+  };
+
+  const handleVerifyAntigravity = async (peer: PeerComputerDto) => {
+    try {
+      const summary = await window.hostDesktop.getPeerAntigravityStatus(peer.target.hostId);
+      await refreshAll();
+      const detail = summary.ready
+        ? `${summary.mode === 'machine-v2' ? 'v2' : 'v1'}${typeof summary.conversationCount === 'number' ? ` · ${summary.conversationCount} 会话` : ''}`
+        : 'Sidecar 未就绪';
+      showToast(`${peer.alias || peer.name} · Antigravity 已核验（${detail}）`);
+    } catch (err) {
+      showToast(formatUserVisibleError(err, 'Antigravity 核验失败'), 'danger');
+    }
   };
 
   const handleDisconnectPeer = async (peerId: string) => {
@@ -456,9 +480,10 @@ export function App() {
               onToggleListening={(enabled) => void handleToggleListening(enabled)}
               onStartScan={() => void handleStartScan()}
               onStopScan={() => void handleStopScan()}
-              onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
+              onSelectPeer={handleSelectPeer}
               onPairPeer={(peer) => setPairingPeer(peer)}
               onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
+              onVerifyAntigravity={(peer) => void handleVerifyAntigravity(peer)}
               onOpenInstall={() => void handleOpenInstall()}
               onOpenPermissionGuide={() => setShowPermissionModal(true)}
             />
@@ -484,8 +509,10 @@ export function App() {
               onStartScan={() => void handleStartScan()}
               onStopScan={() => void handleStopScan()}
               onProbeManual={handleProbeManual}
-              onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
+              onSelectPeer={handleSelectPeer}
               onPairPeer={(peer) => setPairingPeer(peer)}
+              onVerifyPeer={(peerId) => void handleVerifyPeer(peerId)}
+              onVerifyAntigravity={(peer) => void handleVerifyAntigravity(peer)}
               onOpenPermissionGuide={() => setShowPermissionModal(true)}
               onOpenLocalNetworkSettings={() => void handleOpenLocalNetworkSettings()}
             />
@@ -511,6 +538,7 @@ export function App() {
       {selectedPeer && (
         <HostDetailDrawer
           peer={selectedPeer}
+          focusAgent={selectedPeerFocus}
           onClose={() => setSelectedPeerId(null)}
           onPair={(peer) => {
             setSelectedPeerId(null);

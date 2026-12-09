@@ -1413,3 +1413,43 @@ body,
   color: var(--success);
   border: 1px solid rgba(22, 128, 60, 0.24);
 }
+
+/* Merged Computer Cell + Per-Agent Sub-Rows */
+.grouped-peer-table td {
+  vertical-align: middle;
+}
+
+.grouped-peer-table tr:not(.peer-group-end) td:not(.peer-group-cell) {
+  border-bottom: 1px dashed rgba(0, 0, 0, 0.06);
+}
+
+.grouped-peer-table tr.peer-group-end td,
+.grouped-peer-table td.peer-group-cell {
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.grouped-peer-table td.peer-group-cell {
+  border-right: 1px solid rgba(0, 0, 0, 0.05);
+  padding-right: 14px;
+}
+
+.agent-row-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.agent-row-name {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-primary);
+}
+
+.agent-row-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--neutral-bg);
+}

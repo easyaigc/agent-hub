@@ -5,10 +5,12 @@ import type {
   PeerComputerDto,
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
-import { AgentBrandChip, AntigravityIcon, ComputerDeviceAvatar, OsPill } from './BrandIcons.js';
+import { AgentBrandChip, AntigravityIcon, ComputerDeviceAvatar } from './BrandIcons.js';
+import { unifiedAgentStatusPill, type PeerAgentKind } from './OverviewPage.js';
 
 interface Props {
   peer: PeerComputerDto;
+  focusAgent?: PeerAgentKind;
   onClose: () => void;
   onPair: (peer: PeerComputerDto) => void;
   onVerify: (peerId: string) => void;
@@ -36,55 +38,6 @@ export function FingerprintGroups({ fingerprint }: { fingerprint: string }) {
   );
 }
 
-function reachabilityLabel(status: PeerComputerDto['reachabilityStatus']): string {
-  switch (status) {
-    case 'reachable':
-      return '可达';
-    case 'unreachable':
-      return '不可达';
-    case 'timeout':
-      return '连接超时';
-    case 'permission_denied':
-      return '本地网络权限受限';
-    case 'tls_mismatch':
-      return 'TLS 证书变化';
-    case 'target_mismatch':
-      return '目标身份不符';
-    default:
-      return '待核验';
-  }
-}
-
-function connectionLabel(status: PeerComputerDto['connectionStatus']): string {
-  switch (status) {
-    case 'connected':
-      return '已连接';
-    case 'connecting':
-      return '连接中';
-    case 'error':
-      return '连接异常';
-    default:
-      return '未连接';
-  }
-}
-
-function authorizationLabel(status: PeerComputerDto['authorizationStatus']): string {
-  switch (status) {
-    case 'authorized':
-      return '已授权';
-    case 'pending_verification':
-      return '待核对';
-    case 'revoked':
-      return '授权已撤销';
-    case 'credentials_rejected':
-      return '凭据被拒 (401)';
-    case 'forbidden':
-      return '访问受限 (403)';
-    default:
-      return '未配对';
-  }
-}
-
 function runStateLabel(runState: string): { label: string; cls: string } {
   if (runState === 'RUN_STATE_RUNNING') return { label: '运行中', cls: 'pill-warn' };
   if (runState === 'RUN_STATE_IDLE') return { label: '空闲', cls: 'pill-success' };
@@ -94,6 +47,7 @@ function runStateLabel(runState: string): { label: string; cls: string } {
 
 export function HostDetailDrawer({
   peer,
+  focusAgent = 'codex',
   onClose,
   onPair,
   onVerify,
@@ -133,7 +87,7 @@ export function HostDetailDrawer({
         setSelectedConvId(data.conversations[0]!.id);
       }
     } catch (err) {
-      setAgyError(formatUserVisibleError(err, '读取远端 Antigravity 状态失败'));
+      setAgyError(formatUserVisibleError(err, '读取对端 Antigravity 状态失败'));
     } finally {
       setAgyLoading(false);
     }
@@ -182,6 +136,196 @@ export function HostDetailDrawer({
   };
 
   const isOnline = peer.connectionStatus === 'connected' || peer.reachabilityStatus === 'reachable';
+  const unifiedStatus = unifiedAgentStatusPill(
+    peer,
+    focusAgent === 'antigravity'
+      ? 'antigravity'
+      : peer.agentId === 'easywork'
+        ? 'easywork'
+        : 'codex',
+  );
+
+  const antigravitySection =
+    peer.supportsAntigravity || peer.antigravity ? (
+      <div className="drawer-section agy-panel" data-testid="peer-antigravity-panel">
+        <div className="agy-panel-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <AntigravityIcon size={20} />
+            <div>
+              <div className="agy-panel-title">Antigravity</div>
+              <div className="cell-sub">
+                {agyData
+                  ? `${agyData.mode === 'machine-v2' ? 'v2 整机模式' : 'v1 单会话模式'} · ${
+                      agyData.ready ? 'Sidecar 就绪' : 'Sidecar 未就绪'
+                    }${agyData.updatedAt ? ` · ${new Date(agyData.updatedAt).toLocaleTimeString()}` : ''}`
+                  : peer.authorizationStatus === 'authorized'
+                    ? '正在读取 Antigravity 状态...'
+                    : '配对后可查看全部 Antigravity 会话'}
+              </div>
+            </div>
+          </div>
+          {canQueryAntigravity && (
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={agyLoading}
+                onClick={() => void loadAntigravity()}
+              >
+                {agyLoading ? '刷新中...' : '刷新'}
+              </button>
+              {agyData?.ready && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    setComposerOpen((v) => !v);
+                    if (agyData.mode === 'machine-v2' && !selectedConvId) {
+                      setComposerMode('create');
+                    }
+                  }}
+                >
+                  {composerOpen ? '收起' : '发消息 / 新建'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {peer.authorizationStatus !== 'authorized' ? (
+          <div className="agy-unpaired-note">
+            <span>配对后即可直接查看并操作该电脑的 Antigravity 会话。</span>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => onPair(peer)}>
+              配对
+            </button>
+          </div>
+        ) : agyError ? (
+          <div className="banner banner-danger" style={{ marginTop: 8, marginBottom: 0 }}>
+            <div>{agyError}</div>
+          </div>
+        ) : agyLoading && !agyData ? (
+          <div className="cell-sub" style={{ padding: '10px 0' }}>
+            正在读取对端 Antigravity 会话...
+          </div>
+        ) : agyData ? (
+          <>
+            {agyData.conversations.length > 0 ? (
+              <div className="agy-conv-list">
+                {agyData.conversations.map((conv) => {
+                  const rs = runStateLabel(conv.runState);
+                  const isSelected = selectedConvId === conv.id;
+                  return (
+                    <div
+                      key={conv.id}
+                      className={`agy-conv-item ${isSelected ? 'is-selected' : ''}`}
+                      onClick={() => {
+                        setSelectedConvId(conv.id);
+                        setComposerMode('send');
+                      }}
+                    >
+                      <div className="agy-conv-top">
+                        <span className="agy-conv-title">{conv.title || '未命名会话'}</span>
+                        <span className={`pill ${rs.cls}`}>{rs.label}</span>
+                      </div>
+                      {conv.summary && <div className="agy-conv-summary">{conv.summary}</div>}
+                      <div className="agy-conv-meta">
+                        <span className="mono">{conv.id.slice(0, 8)}…</span>
+                        {conv.updateTime && (
+                          <span>{new Date(conv.updateTime).toLocaleString()}</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="cell-sub" style={{ padding: '8px 0' }}>
+                {agyData.mode === 'bound-v1' && agyData.conversationId
+                  ? `v1 已绑定会话 ${agyData.conversationId}`
+                  : '当前暂无活动会话，点击「发消息 / 新建」可发起新会话。'}
+              </div>
+            )}
+
+            {composerOpen && (
+              <form className="agy-composer" onSubmit={(e) => void handleSendAntigravity(e)}>
+                {agyData.mode === 'machine-v2' && (
+                  <div className="agy-composer-tabs">
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${composerMode === 'send' ? 'btn-primary' : ''}`}
+                      disabled={!selectedConvId}
+                      onClick={() => setComposerMode('send')}
+                    >
+                      续发到所选会话
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${composerMode === 'create' ? 'btn-primary' : ''}`}
+                      onClick={() => setComposerMode('create')}
+                    >
+                      新建会话
+                    </button>
+                  </div>
+                )}
+                {composerMode === 'create' && agyData.mode === 'machine-v2' && (
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="可选：新会话标题"
+                    value={composerTitle}
+                    onChange={(e) => setComposerTitle(e.target.value)}
+                  />
+                )}
+                <textarea
+                  className="input agy-textarea"
+                  rows={3}
+                  placeholder={
+                    composerMode === 'create'
+                      ? `在 ${peer.alias || peer.name} 上新建 Antigravity 会话...`
+                      : `向会话 ${selectedConvId?.slice(0, 8) ?? ''}… 发送指令...`
+                  }
+                  value={composerText}
+                  onChange={(e) => setComposerText(e.target.value)}
+                  required
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setComposerOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-sm btn-primary"
+                    disabled={sending || !composerText.trim()}
+                  >
+                    {sending ? '提交中...' : composerMode === 'create' ? '新建并发送' : '发送消息'}
+                  </button>
+                </div>
+                {sendError && (
+                  <div className="banner banner-danger" style={{ marginBottom: 0 }}>
+                    <div>{sendError}</div>
+                  </div>
+                )}
+                {sendResult && (
+                  <div className="banner banner-success" style={{ marginBottom: 0 }}>
+                    <div>
+                      <strong>已提交到 Antigravity</strong>（状态：{sendResult.state}
+                      {sendResult.conversationId
+                        ? ` · 会话 ${sendResult.conversationId.slice(0, 8)}…`
+                        : ''}
+                      ）
+                    </div>
+                  </div>
+                )}
+              </form>
+            )}
+          </>
+        ) : null}
+      </div>
+    ) : null;
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
@@ -193,7 +337,7 @@ export function HostDetailDrawer({
               <div className="cell-primary peer-title-row" style={{ fontSize: 15 }}>
                 <span>{peer.alias || peer.name}</span>
                 {peer.isLocalMachine && <span className="pill pill-neutral">本机</span>}
-                <OsPill platform={peer.platform} />
+                <span className={`pill ${unifiedStatus.cls}`}>{unifiedStatus.label}</span>
               </div>
               <div className="cell-sub" style={{ marginTop: 2 }}>
                 Host ID <span className="mono">{peer.target.hostId}</span>
@@ -212,8 +356,8 @@ export function HostDetailDrawer({
                           agyData?.mode === 'machine-v2'
                             ? `v2 · ${agyData.conversations.length} 会话`
                             : peer.antigravity?.mode === 'machine-v2'
-                              ? 'v2 整机'
-                              : '已支持'
+                              ? 'v2'
+                              : undefined
                         }
                       />
                     )}
@@ -251,226 +395,28 @@ export function HostDetailDrawer({
             </div>
           )}
 
-          {/* Remote / Local Antigravity Live Panel */}
-          {(peer.supportsAntigravity || peer.antigravity) && (
-            <div className="drawer-section agy-panel" data-testid="peer-antigravity-panel">
-              <div className="agy-panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <AntigravityIcon size={20} />
-                  <div>
-                    <div className="agy-panel-title">Antigravity（反重力）</div>
-                    <div className="cell-sub">
-                      {agyData
-                        ? `${agyData.mode === 'machine-v2' ? 'v2 整机免建会话模式' : 'v1 单会话模式'} · ${
-                            agyData.ready ? 'Sidecar 就绪' : 'Sidecar 未就绪'
-                          }${agyData.updatedAt ? ` · 同步于 ${new Date(agyData.updatedAt).toLocaleTimeString()}` : ''}`
-                        : peer.authorizationStatus === 'authorized'
-                          ? '正在连接对端 Antigravity...'
-                          : '配对授权后可直连查看该电脑的全部 Antigravity 会话'}
-                    </div>
-                  </div>
-                </div>
-                {canQueryAntigravity && (
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={agyLoading}
-                      onClick={() => void loadAntigravity()}
-                    >
-                      {agyLoading ? '刷新中...' : '刷新'}
-                    </button>
-                    {agyData?.ready && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        onClick={() => {
-                          setComposerOpen((v) => !v);
-                          if (agyData.mode === 'machine-v2' && !selectedConvId) {
-                            setComposerMode('create');
-                          }
-                        }}
-                      >
-                        {composerOpen ? '收起发送' : '发消息 / 新建'}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {peer.authorizationStatus !== 'authorized' ? (
-                <div className="agy-unpaired-note">
-                  <span>
-                    完成本机与该电脑的 Host 配对后，无需重复授权即可直接读取与操作其 Antigravity。
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={() => onPair(peer)}
-                  >
-                    立即配对
-                  </button>
-                </div>
-              ) : agyError ? (
-                <div className="banner banner-danger" style={{ marginTop: 8, marginBottom: 0 }}>
-                  <div>{agyError}</div>
-                </div>
-              ) : agyLoading && !agyData ? (
-                <div className="cell-sub" style={{ padding: '10px 0' }}>
-                  正在通过零弹窗加密通道读取对端 Antigravity 会话...
-                </div>
-              ) : agyData ? (
-                <>
-                  {agyData.conversations.length > 0 ? (
-                    <div className="agy-conv-list">
-                      {agyData.conversations.map((conv) => {
-                        const rs = runStateLabel(conv.runState);
-                        const isSelected = selectedConvId === conv.id;
-                        return (
-                          <div
-                            key={conv.id}
-                            className={`agy-conv-item ${isSelected ? 'is-selected' : ''}`}
-                            onClick={() => {
-                              setSelectedConvId(conv.id);
-                              setComposerMode('send');
-                            }}
-                          >
-                            <div className="agy-conv-top">
-                              <span className="agy-conv-title">{conv.title || '未命名会话'}</span>
-                              <span className={`pill ${rs.cls}`}>{rs.label}</span>
-                            </div>
-                            {conv.summary && <div className="agy-conv-summary">{conv.summary}</div>}
-                            <div className="agy-conv-meta">
-                              <span className="mono">{conv.id.slice(0, 8)}…</span>
-                              {conv.updateTime && (
-                                <span>{new Date(conv.updateTime).toLocaleString()}</span>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="cell-sub" style={{ padding: '8px 0' }}>
-                      {agyData.mode === 'bound-v1' && agyData.conversationId
-                        ? `v1 已绑定会话 ${agyData.conversationId}`
-                        : '当前暂无活动会话，点击右上角「发消息 / 新建」可直接发起新会话。'}
-                    </div>
-                  )}
-
-                  {composerOpen && (
-                    <form className="agy-composer" onSubmit={(e) => void handleSendAntigravity(e)}>
-                      {agyData.mode === 'machine-v2' && (
-                        <div className="agy-composer-tabs">
-                          <button
-                            type="button"
-                            className={`btn btn-sm ${composerMode === 'send' ? 'btn-primary' : ''}`}
-                            disabled={!selectedConvId}
-                            onClick={() => setComposerMode('send')}
-                          >
-                            续发到所选会话
-                          </button>
-                          <button
-                            type="button"
-                            className={`btn btn-sm ${composerMode === 'create' ? 'btn-primary' : ''}`}
-                            onClick={() => setComposerMode('create')}
-                          >
-                            新建会话（免预建 UUID）
-                          </button>
-                        </div>
-                      )}
-                      {composerMode === 'create' && agyData.mode === 'machine-v2' && (
-                        <input
-                          type="text"
-                          className="input"
-                          placeholder="可选：新会话标题"
-                          value={composerTitle}
-                          onChange={(e) => setComposerTitle(e.target.value)}
-                        />
-                      )}
-                      <textarea
-                        className="input agy-textarea"
-                        rows={3}
-                        placeholder={
-                          composerMode === 'create'
-                            ? `在 ${peer.alias || peer.name} 上新建 Antigravity 会话并发送指令...`
-                            : `向所选会话（${selectedConvId?.slice(0, 8) ?? '未选择'}…）发送指令...`
-                        }
-                        value={composerText}
-                        onChange={(e) => setComposerText(e.target.value)}
-                        required
-                      />
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => setComposerOpen(false)}
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="submit"
-                          className="btn btn-sm btn-primary"
-                          disabled={sending || !composerText.trim()}
-                        >
-                          {sending
-                            ? '提交中...'
-                            : composerMode === 'create'
-                              ? '新建并发送'
-                              : '发送消息'}
-                        </button>
-                      </div>
-                      {sendError && (
-                        <div className="banner banner-danger" style={{ marginBottom: 0 }}>
-                          <div>{sendError}</div>
-                        </div>
-                      )}
-                      {sendResult && (
-                        <div className="banner banner-success" style={{ marginBottom: 0 }}>
-                          <div>
-                            <strong>已提交到对端 Antigravity</strong>（状态：{sendResult.state}
-                            {sendResult.conversationId
-                              ? ` · 会话 ${sendResult.conversationId.slice(0, 8)}…`
-                              : ''}
-                            ）
-                          </div>
-                        </div>
-                      )}
-                    </form>
-                  )}
-                </>
-              ) : null}
-            </div>
-          )}
+          {focusAgent === 'antigravity' && antigravitySection}
 
           <div className="drawer-section">
-            <h3 className="drawer-section-title">身份与核验状态</h3>
+            <h3 className="drawer-section-title">身份与连接状态</h3>
             <div className="kv-grid">
+              <div className="kv-key">状态</div>
+              <div className="kv-val">
+                <span className={`pill ${unifiedStatus.cls}`}>{unifiedStatus.label}</span>
+              </div>
               <div className="kv-key">完整机器目标</div>
               <div className="kv-val mono">
                 {peer.target.agentId} / {peer.target.hostId} / {peer.target.workspaceId} /{' '}
                 {peer.target.runtimeId}
               </div>
-              <div className="kv-key">发现状态</div>
-              <div className="kv-val">
-                {peer.discoveryStatus === 'saved'
-                  ? '已保存'
-                  : peer.discoveryStatus === 'manual'
-                    ? '手动核验'
-                    : '已发现'}
-              </div>
-              <div className="kv-key">可达状态</div>
-              <div className="kv-val">{reachabilityLabel(peer.reachabilityStatus)}</div>
-              <div className="kv-key">连接状态</div>
-              <div className="kv-val">{connectionLabel(peer.connectionStatus)}</div>
-              <div className="kv-key">授权状态</div>
-              <div className="kv-val">{authorizationLabel(peer.authorizationStatus)}</div>
               <div className="kv-key">最后核验</div>
               <div className="kv-val">
                 {peer.lastVerifiedAt ? new Date(peer.lastVerifiedAt).toLocaleString() : '尚未核验'}
               </div>
             </div>
           </div>
+
+          {focusAgent !== 'antigravity' && antigravitySection}
 
           <div className="drawer-section">
             <h3 className="drawer-section-title">TLS 证书指纹（SHA-256）</h3>

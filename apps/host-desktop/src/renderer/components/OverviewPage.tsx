@@ -1,16 +1,12 @@
+import { Fragment } from 'react';
 import type {
   DiscoverySessionDto,
   LocalInstallationDto,
   PeerComputerDto,
 } from '../../shared/ipc-contract.js';
-import {
-  AgentBrandChip,
-  AntigravityIcon,
-  CodexIcon,
-  ComputerDeviceAvatar,
-  EasyWorkIcon,
-  OsPill,
-} from './BrandIcons.js';
+import { AntigravityIcon, CodexIcon, ComputerDeviceAvatar, EasyWorkIcon } from './BrandIcons.js';
+
+export type PeerAgentKind = 'codex' | 'antigravity' | 'easywork';
 
 interface Props {
   installation: LocalInstallationDto | null;
@@ -20,9 +16,10 @@ interface Props {
   onToggleListening: (enabled: boolean) => void;
   onStartScan: () => void;
   onStopScan: () => void;
-  onSelectPeer: (peer: PeerComputerDto) => void;
+  onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
   onPairPeer: (peer: PeerComputerDto) => void;
   onVerifyPeer: (peerId: string) => void;
+  onVerifyAntigravity: (peer: PeerComputerDto) => void;
   onOpenInstall: () => void;
   onOpenPermissionGuide: () => void;
 }
@@ -46,30 +43,43 @@ function serviceStatePill(state: LocalInstallationDto['state']): { label: string
   }
 }
 
-function connectionPill(peer: PeerComputerDto): { label: string; cls: string } {
-  if (peer.reachabilityStatus === 'tls_mismatch') return { label: '证书变化', cls: 'pill-danger' };
-  if (peer.connectionStatus === 'connected') return { label: '已连接', cls: 'pill-success' };
-  if (peer.connectionStatus === 'connecting') return { label: '连接中', cls: 'pill-warn' };
-  if (peer.reachabilityStatus === 'reachable') return { label: '已发现', cls: 'pill-neutral' };
-  if (peer.reachabilityStatus === 'timeout') return { label: '超时', cls: 'pill-warn' };
-  return { label: '未连接', cls: 'pill-neutral' };
-}
-
-function authPill(peer: PeerComputerDto): { label: string; cls: string } {
+/** Single unified status for Codex / EasyWork or Antigravity row (connected implies authorized). */
+export function unifiedAgentStatusPill(
+  peer: PeerComputerDto,
+  kind: PeerAgentKind,
+): { label: string; cls: string } {
+  if (peer.reachabilityStatus === 'tls_mismatch') {
+    return { label: '证书变化', cls: 'pill-danger' };
+  }
   switch (peer.authorizationStatus) {
-    case 'authorized':
-      return { label: '已授权', cls: 'pill-success' };
-    case 'pending_verification':
-      return { label: '待核对', cls: 'pill-warn' };
     case 'revoked':
       return { label: '授权已撤销', cls: 'pill-danger' };
     case 'credentials_rejected':
-      return { label: '凭据被拒 (401)', cls: 'pill-danger' };
+      return { label: '凭据被拒', cls: 'pill-danger' };
     case 'forbidden':
-      return { label: '访问受限 (403)', cls: 'pill-danger' };
+      return { label: '访问受限', cls: 'pill-danger' };
+    case 'pending_verification':
+      return { label: '待核对', cls: 'pill-warn' };
+    case 'authorized':
+      if (kind === 'antigravity') {
+        if (peer.antigravity?.ready) return { label: '已连接', cls: 'pill-success' };
+        if (peer.antigravity && !peer.antigravity.ready) {
+          return { label: '未就绪', cls: 'pill-warn' };
+        }
+        return { label: '待核验', cls: 'pill-warn' };
+      }
+      if (peer.connectionStatus === 'connected') return { label: '已连接', cls: 'pill-success' };
+      if (peer.connectionStatus === 'connecting') return { label: '连接中', cls: 'pill-warn' };
+      return { label: '待核验', cls: 'pill-warn' };
     default:
+      if (peer.reachabilityStatus === 'timeout') return { label: '超时', cls: 'pill-warn' };
       return { label: '未配对', cls: 'pill-neutral' };
   }
+}
+
+export function buildPeerAgentRows(peer: PeerComputerDto): PeerAgentKind[] {
+  if (peer.agentId === 'easywork') return ['easywork'];
+  return peer.supportsAntigravity ? ['codex', 'antigravity'] : ['codex'];
 }
 
 function formatPeerEndpointBrief(peer: PeerComputerDto): string | null {
@@ -83,22 +93,16 @@ function formatPeerEndpointBrief(peer: PeerComputerDto): string | null {
   }
 }
 
-function formatAntigravityChipDetail(peer: PeerComputerDto): string {
+function formatAntigravityMeta(peer: PeerComputerDto): string | null {
   const agy = peer.antigravity;
-  if (agy) {
-    const modeTag = agy.mode === 'machine-v2' ? 'v2' : agy.mode === 'bound-v1' ? 'v1' : '';
-    if (typeof agy.conversationCount === 'number' && agy.conversationCount > 0) {
-      return modeTag
-        ? `${modeTag} · ${agy.conversationCount} 会话`
-        : `${agy.conversationCount} 会话`;
-    }
-    if (agy.ready) {
-      return modeTag ? `${modeTag} · 就绪` : '就绪';
-    }
-    return '待连接';
+  if (!agy) return null;
+  const parts: string[] = [];
+  if (agy.mode === 'machine-v2') parts.push('v2');
+  else if (agy.mode === 'bound-v1') parts.push('v1');
+  if (typeof agy.conversationCount === 'number' && agy.conversationCount > 0) {
+    parts.push(`${agy.conversationCount} 会话`);
   }
-  if (peer.capabilities.includes('antigravity:desktop:v2')) return 'v2';
-  return '已支持';
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 export function OverviewPage({
@@ -112,6 +116,7 @@ export function OverviewPage({
   onSelectPeer,
   onPairPeer,
   onVerifyPeer,
+  onVerifyAntigravity,
   onOpenInstall,
   onOpenPermissionGuide,
 }: Props) {
@@ -119,16 +124,13 @@ export function OverviewPage({
     ? serviceStatePill(installation.state)
     : { label: '读取中', cls: 'pill-neutral' };
   const localPeer = peers.find((p) => p.isLocalMachine) ?? null;
-  const antigravityPeerCount = peers.filter((p) => p.supportsAntigravity).length;
 
   return (
     <div>
       <div className="page-header">
         <div>
           <h1 className="page-title">总览</h1>
-          <p className="page-subtitle">
-            直观查看本机与局域网电脑的系统类型、Codex 与 Antigravity（反重力）状态及实时会话。
-          </p>
+          <p className="page-subtitle">管理本机 Host 与局域网电脑上的 Codex、Antigravity 连接。</p>
         </div>
         <div className="header-actions">
           {discovery.scanning ? (
@@ -143,7 +145,7 @@ export function OverviewPage({
         </div>
       </div>
 
-      {/* Local Host Visual Hero Card */}
+      {/* Local Host Summary Card */}
       <div className="card local-hero-card">
         <div className="card-header" style={{ marginBottom: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
@@ -157,7 +159,6 @@ export function OverviewPage({
                 <span className="card-title" style={{ fontSize: 15 }}>
                   {installation?.hostName ?? '本机 Host'}
                 </span>
-                <OsPill platform={installation?.platform} arch={installation?.arch} />
                 <span className={`pill ${pill.cls}`}>
                   <span
                     className={`dot ${
@@ -179,7 +180,7 @@ export function OverviewPage({
                         : installation.autostartMode === 'session-only'
                           ? '仅当前会话运行'
                           : installation.autostartMode === 'stopped-autostart-suspended'
-                            ? '已停止（自启暂挂，开启后恢复）'
+                            ? '已停止（自启暂挂）'
                             : '登录自启已关闭'
                     }`
                   : '尚未接管或安装本机 Host，点击右侧引导完成初始化。'}
@@ -210,7 +211,14 @@ export function OverviewPage({
 
         {/* Local Agents Visual Strip */}
         <div className="local-agent-strip">
-          <div className="local-agent-tile">
+          <div
+            className={`local-agent-tile ${localPeer ? 'is-clickable' : ''}`}
+            onClick={() => {
+              if (localPeer) onSelectPeer(localPeer, 'codex');
+            }}
+            role={localPeer ? 'button' : undefined}
+            tabIndex={localPeer ? 0 : undefined}
+          >
             <CodexIcon size={24} />
             <div className="local-agent-tile-body">
               <div className="local-agent-tile-title">
@@ -220,9 +228,7 @@ export function OverviewPage({
                 />
               </div>
               <div className="local-agent-tile-sub">
-                {installation?.readiness.codexDesktop.ready
-                  ? '原桌面运行时已就绪'
-                  : '未检测到 Codex'}
+                {installation?.readiness.codexDesktop.ready ? '已就绪' : '未检测到'}
               </div>
             </div>
           </div>
@@ -230,15 +236,10 @@ export function OverviewPage({
           <div
             className={`local-agent-tile ${localPeer?.supportsAntigravity ? 'is-clickable' : ''}`}
             onClick={() => {
-              if (localPeer?.supportsAntigravity) onSelectPeer(localPeer);
+              if (localPeer?.supportsAntigravity) onSelectPeer(localPeer, 'antigravity');
             }}
             role={localPeer?.supportsAntigravity ? 'button' : undefined}
             tabIndex={localPeer?.supportsAntigravity ? 0 : undefined}
-            onKeyDown={(e) => {
-              if ((e.key === 'Enter' || e.key === ' ') && localPeer?.supportsAntigravity) {
-                onSelectPeer(localPeer);
-              }
-            }}
           >
             <AntigravityIcon size={24} />
             <div className="local-agent-tile-body">
@@ -250,10 +251,8 @@ export function OverviewPage({
               </div>
               <div className="local-agent-tile-sub">
                 {installation?.readiness.antigravity.sidecarReady
-                  ? localPeer?.antigravity?.mode === 'machine-v2'
-                    ? `v2 整机就绪${typeof localPeer.antigravity.conversationCount === 'number' ? ` · ${localPeer.antigravity.conversationCount} 会话` : ''}`
-                    : 'Sidecar 运行中'
-                  : '待配置接入'}
+                  ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
+                  : '待配置'}
               </div>
             </div>
           </div>
@@ -268,30 +267,22 @@ export function OverviewPage({
                 />
               </div>
               <div className="local-agent-tile-sub">
-                {installation?.readiness.easyWork.detected ? '已安装原桌面端' : '未检测到安装'}
+                {installation?.readiness.easyWork.detected ? '已安装' : '未安装'}
               </div>
             </div>
           </div>
         </div>
       </div>
 
-      {/* LAN & Connected Computers List */}
+      {/* Merged-Computer / Per-Agent Table */}
       <div className="card">
         <div className="card-header">
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <h2 className="card-title">局域网与已配对电脑</h2>
-              {antigravityPeerCount > 0 && (
-                <AgentBrandChip
-                  kind="antigravity"
-                  label={`${antigravityPeerCount} 台支持 Antigravity`}
-                />
-              )}
-            </div>
+            <h2 className="card-title">局域网电脑</h2>
             <div className="card-subtitle">
               {discovery.scanning
-                ? '正在扫描并核验局域网 Host（随时可停止并保留已发现结果）...'
-                : discovery.message || `共 ${peers.length} 台已发现或已授权的电脑`}
+                ? '正在扫描并核验局域网 Host...'
+                : discovery.message || `共 ${peers.length} 台电脑`}
             </div>
           </div>
           {discovery.permissionStatus === 'policy_denied' && (
@@ -311,117 +302,117 @@ export function OverviewPage({
 
         {peers.length === 0 ? (
           <div className="empty-state">
-            暂无已发现或已保存的局域网电脑。点击「扫描局域网」或前往「局域网发现」手动录入 HTTPS
-            地址。
+            暂无电脑。点击「扫描局域网」或前往「局域网发现」手动录入 HTTPS 地址。
           </div>
         ) : (
-          <table className="data-table">
+          <table className="data-table grouped-peer-table">
             <thead>
               <tr>
-                <th>电脑与系统</th>
-                <th>已接入 Agent</th>
-                <th>连接 / 授权</th>
+                <th>电脑</th>
+                <th>客户端</th>
+                <th>状态</th>
                 <th style={{ textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
             <tbody>
               {peers.map((peer) => {
-                const conn = connectionPill(peer);
-                const auth = authPill(peer);
+                const agentRows = buildPeerAgentRows(peer);
                 const endpointBrief = formatPeerEndpointBrief(peer);
                 const isOnline =
                   peer.connectionStatus === 'connected' || peer.reachabilityStatus === 'reachable';
+                const agyMeta = formatAntigravityMeta(peer);
+
                 return (
-                  <tr key={peer.id}>
-                    <td>
-                      <div className="peer-identity-cell">
-                        <ComputerDeviceAvatar platform={peer.platform} online={isOnline} />
-                        <div className="peer-identity-text">
-                          <div className="cell-primary peer-title-row">
-                            <span>{peer.alias || peer.name}</span>
-                            {peer.isLocalMachine && <span className="pill pill-neutral">本机</span>}
-                            <OsPill platform={peer.platform} />
-                          </div>
-                          <div className="cell-sub">
-                            {endpointBrief ? <span className="mono">{endpointBrief}</span> : null}
-                            {endpointBrief && peer.lastVerifiedAt ? ' · ' : ''}
-                            {peer.lastVerifiedAt
-                              ? `核验于 ${new Date(peer.lastVerifiedAt).toLocaleTimeString()}`
-                              : ''}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="agent-chip-row">
-                        {peer.agentId === 'easywork' ? (
-                          <AgentBrandChip kind="easywork" label="EasyWork" />
-                        ) : (
-                          <>
-                            <AgentBrandChip kind="codex" label="Codex" />
-                            {peer.supportsAntigravity && (
-                              <AgentBrandChip
-                                kind="antigravity"
-                                label="Antigravity"
-                                detail={formatAntigravityChipDetail(peer)}
-                                onClick={() => onSelectPeer(peer)}
-                                title="点击查看该电脑的 Antigravity 会话与状态"
-                              />
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </td>
-                    <td>
-                      <div
-                        style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
-                      >
-                        <span className={`pill ${conn.cls}`}>{conn.label}</span>
-                        <span className={`pill ${auth.cls}`}>{auth.label}</span>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="row-actions">
-                        {peer.authorizationStatus === 'authorized' && peer.supportsAntigravity && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-antigravity"
-                            data-testid="peer-antigravity-btn"
-                            onClick={() => onSelectPeer(peer)}
-                          >
-                            <AntigravityIcon size={13} />
-                            <span>反重力</span>
-                          </button>
-                        )}
-                        {peer.authorizationStatus === 'authorized' ? (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => onVerifyPeer(peer.id)}
-                          >
-                            核验
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            data-testid="open-pair-modal-btn"
-                            onClick={() => onPairPeer(peer)}
-                          >
-                            {peer.authorizationStatus === 'revoked' ? '重新授权' : '配对'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          data-testid="peer-detail-btn"
-                          onClick={() => onSelectPeer(peer)}
-                        >
-                          详情
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
+                  <Fragment key={peer.id}>
+                    {agentRows.map((agentKind, idx) => {
+                      const status = unifiedAgentStatusPill(peer, agentKind);
+                      const isFirst = idx === 0;
+                      const isLast = idx === agentRows.length - 1;
+                      const rowClass =
+                        `${!isFirst ? 'peer-sub-row' : ''} ${isLast ? 'peer-group-end' : ''}`.trim();
+
+                      return (
+                        <tr key={`${peer.id}:${agentKind}`} className={rowClass}>
+                          {isFirst && (
+                            <td rowSpan={agentRows.length} className="peer-group-cell">
+                              <div className="peer-identity-cell">
+                                <ComputerDeviceAvatar platform={peer.platform} online={isOnline} />
+                                <div className="peer-identity-text">
+                                  <div className="cell-primary peer-title-row">
+                                    <span>{peer.alias || peer.name}</span>
+                                    {peer.isLocalMachine && (
+                                      <span className="pill pill-neutral">本机</span>
+                                    )}
+                                  </div>
+                                  {endpointBrief && (
+                                    <div className="cell-sub mono">{endpointBrief}</div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                          )}
+                          <td>
+                            <div className="agent-row-cell">
+                              {agentKind === 'codex' ? (
+                                <>
+                                  <CodexIcon size={18} />
+                                  <span className="agent-row-name">Codex</span>
+                                </>
+                              ) : agentKind === 'antigravity' ? (
+                                <>
+                                  <AntigravityIcon size={18} />
+                                  <span className="agent-row-name">Antigravity</span>
+                                  {agyMeta && <span className="agent-row-meta">{agyMeta}</span>}
+                                </>
+                              ) : (
+                                <>
+                                  <EasyWorkIcon size={18} />
+                                  <span className="agent-row-name">EasyWork</span>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                          <td>
+                            <span className={`pill ${status.cls}`}>{status.label}</span>
+                          </td>
+                          <td>
+                            <div className="row-actions">
+                              {peer.authorizationStatus === 'authorized' ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() =>
+                                    agentKind === 'antigravity'
+                                      ? onVerifyAntigravity(peer)
+                                      : onVerifyPeer(peer.id)
+                                  }
+                                >
+                                  核验
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  data-testid={isFirst ? 'open-pair-modal-btn' : undefined}
+                                  onClick={() => onPairPeer(peer)}
+                                >
+                                  {peer.authorizationStatus === 'revoked' ? '重新授权' : '配对'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                data-testid={isFirst ? 'peer-detail-btn' : undefined}
+                                onClick={() => onSelectPeer(peer, agentKind)}
+                              >
+                                详情
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </Fragment>
                 );
               })}
             </tbody>

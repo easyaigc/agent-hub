@@ -14,6 +14,7 @@ import {
   applyMacOsHostLifecycle,
   compareSemver,
   DEFAULT_MACOS_HOST_LABEL,
+  detectExistingWindowsHostStateDir,
   fetchPeerAntigravityStatus,
   HostLocalAdminClient,
   inspectCompanionStatus,
@@ -110,7 +111,7 @@ export interface ServiceControllerOptions {
   onAgentInstallStateChanged?: (state: AgentInstallStateDto) => void;
 }
 
-function detectExistingMacHostStateDir(serviceLabel: string, loginAgentsDir: string): string {
+function detectExistingHostStateDir(serviceLabel: string, loginAgentsDir: string): string {
   const loginPlist = join(loginAgentsDir, `${serviceLabel}.plist`);
   if (process.platform === 'darwin' && existsSync(loginPlist)) {
     try {
@@ -124,6 +125,10 @@ function detectExistingMacHostStateDir(serviceLabel: string, loginAgentsDir: str
     } catch {
       /* Fall back to default state path. */
     }
+  }
+  if (process.platform === 'win32') {
+    const winStateDir = detectExistingWindowsHostStateDir();
+    if (winStateDir) return winStateDir;
   }
   return join(homedir(), '.local/share/agent-hub/host-runtime');
 }
@@ -315,7 +320,7 @@ export class HostDesktopServiceController {
     this.hostStateDir = resolve(
       options.hostStateDir ??
         (this.allowTestOverrides ? process.env.HOST_DESKTOP_STATE_DIR : undefined) ??
-        detectExistingMacHostStateDir(this.serviceLabel, this.loginAgentsDir),
+        detectExistingHostStateDir(this.serviceLabel, this.loginAgentsDir),
     );
     this.appVersion = options.appVersion ?? '0.1.0';
     const allowLoopback =
@@ -1901,13 +1906,19 @@ export class HostDesktopServiceController {
     }
 
     if (agentId === 'antigravity') {
+      const localAppData = process.env.LOCALAPPDATA ?? '';
       const installed =
         Boolean(snap.readiness.antigravity.installed || snap.readiness.antigravity.sidecarReady) ||
         (process.platform === 'darwin'
           ? existsSync('/Applications/Antigravity.app') ||
             existsSync(join(homedir(), 'Applications/Antigravity.app')) ||
             existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi'))
-          : existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat')));
+          : Boolean(
+              (localAppData &&
+                (existsSync(join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe')) ||
+                  existsSync(join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe')))) ||
+              existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat')),
+            ));
       const agySkill = companion.skills.find((s) => s.id === 'antigravity');
       const skillReady = Boolean(companion.cli.upToDate && (agySkill ? agySkill.upToDate : true));
       const configured = Boolean(snap.readiness.antigravity.configured);

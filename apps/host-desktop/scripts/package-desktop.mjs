@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   cpSync,
@@ -6,17 +7,28 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+
+function readArgValue(prefix) {
+  const hit = process.argv.find((a) => a.startsWith(prefix));
+  return hit ? hit.slice(prefix.length) : null;
+}
 
 const appRoot = resolve(import.meta.dirname, '..');
 const repoRoot = resolve(appRoot, '../..');
 const outDir = join(appRoot, 'out');
 const stageDir = mkdtempSync(join(tmpdir(), 'agent-hub-host-desktop-stage-'));
 const mode = process.argv.includes('--make') ? 'make' : 'package';
-const signingIdentity = process.env.MACOS_CODESIGN_IDENTITY;
+const targetPlatform = readArgValue('--platform=') || process.platform;
+const targetArch = readArgValue('--arch=') || process.arch;
+const produceZip = process.argv.includes('--zip');
+const signingIdentity =
+  targetPlatform === 'darwin' ? process.env.MACOS_CODESIGN_IDENTITY : undefined;
+const bundleFolderName = `Agent Hub Host Manager-${targetPlatform}-${targetArch}`;
 
 try {
   // 0. Build standalone zero-dependency agent-hub CLI + companion SKILL bundle
@@ -31,8 +43,8 @@ try {
     stdio: 'inherit',
   });
 
-  // 1. Compile macOS native NWBrowser helper if on darwin
-  if (process.platform === 'darwin') {
+  // 1. Compile macOS native NWBrowser helper only when targeting darwin on macOS
+  if (process.platform === 'darwin' && targetPlatform === 'darwin') {
     const nativeOutDir = join(appRoot, 'dist/native');
     const swiftSrc = join(appRoot, 'native/macos/nw-bonjour-browser.swift');
     const swiftBin = join(nativeOutDir, 'nw-bonjour-browser');
@@ -58,6 +70,10 @@ try {
 
   // Copy built assets, entitlements, and Forge config into clean stage
   cpSync(join(appRoot, 'dist'), join(stageDir, 'dist'), { recursive: true });
+  // Never bundle macOS Mach-O native helper into non-darwin targets
+  if (targetPlatform !== 'darwin') {
+    rmSync(join(stageDir, 'dist/native'), { recursive: true, force: true });
+  }
   cpSync(join(appRoot, 'dist-preload'), join(stageDir, 'dist-preload'), { recursive: true });
   if (existsSync(join(appRoot, 'build'))) {
     cpSync(join(appRoot, 'build'), join(stageDir, 'build'), { recursive: true });
@@ -84,7 +100,7 @@ try {
   const forgeBin = join(appRoot, 'node_modules/.bin/electron-forge');
 
   // Pre-sign native Swift helper before Forge bundles it into Resources
-  if (process.platform === 'darwin' && signingIdentity) {
+  if (process.platform === 'darwin' && targetPlatform === 'darwin' && signingIdentity) {
     const stagedHelper = join(stageDir, 'dist/native/nw-bonjour-browser');
     if (existsSync(stagedHelper)) {
       execFileSync(
@@ -104,7 +120,8 @@ try {
     }
   }
 
-  execFileSync(forgeBin, [mode], {
+  const forgeArgs = [mode, `--platform=${targetPlatform}`, `--arch=${targetArch}`];
+  execFileSync(forgeBin, forgeArgs, {
     cwd: stageDir,
     stdio: 'inherit',
     env: {
@@ -118,7 +135,7 @@ try {
   // Move final artifacts from stage/out to app out/ and clean stage
   const stageOut = join(stageDir, 'out');
   if (existsSync(stageOut)) {
-    for (const name of ['make', `Agent Hub Host Manager-${process.platform}-${process.arch}`]) {
+    for (const name of ['make', bundleFolderName]) {
       const src = join(stageOut, name);
       const dst = join(outDir, name);
       if (existsSync(src)) {
@@ -127,16 +144,30 @@ try {
       }
     }
   }
+
+  if (produceZip && existsSync(join(outDir, bundleFolderName))) {
+    const zipName = `Agent-Hub-Host-Manager-${rootPkg.version}-${targetPlatform}-${targetArch}.zip`;
+    const zipPath = join(outDir, zipName);
+    rmSync(zipPath, { force: true });
+    execFileSync('/usr/bin/zip', ['-qr', zipPath, bundleFolderName], { cwd: outDir });
+    const buf = readFileSync(zipPath);
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    console.log(
+      JSON.stringify({
+        zipPath,
+        sizeBytes: statSync(zipPath).size,
+        sha256,
+        targetPlatform,
+        targetArch,
+      }),
+    );
+  }
 } finally {
   rmSync(stageDir, { recursive: true, force: true });
 }
 
-if (process.platform === 'darwin' && signingIdentity) {
-  const appPath = join(
-    outDir,
-    `Agent Hub Host Manager-darwin-${process.arch}`,
-    'Agent Hub Host Manager.app',
-  );
+if (process.platform === 'darwin' && targetPlatform === 'darwin' && signingIdentity) {
+  const appPath = join(outDir, bundleFolderName, 'Agent Hub Host Manager.app');
   if (existsSync(appPath)) {
     execFileSync('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath], {
       stdio: 'inherit',

@@ -861,9 +861,21 @@ if (!squirrelEvent.handled) {
             execFile('/usr/bin/open', ['-a', '/Applications/EasyWork.app']);
             return { opened: true, message: '已打开 EasyWork 原桌面端' };
           }
+          if (process.platform === 'win32') {
+            const localAppData = process.env.LOCALAPPDATA ?? '';
+            const winPaths = [
+              join(localAppData, 'Programs', 'EasyWork', 'EasyWork.exe'),
+              join(localAppData, 'EasyWork', 'EasyWork.exe'),
+            ];
+            const found = winPaths.find((p) => localAppData && existsSync(p));
+            if (found) {
+              const errMsg = await shell.openPath(found);
+              if (!errMsg) return { opened: true, message: '已打开 EasyWork 原桌面端' };
+            }
+          }
           return {
             opened: false,
-            message: '未在本机找到 EasyWork.app，请安装或手动打开 EasyWork 进行原配对授权',
+            message: '未在本机找到 EasyWork，请安装或手动打开 EasyWork 进行原配对授权',
           };
         },
         openAntigravityApp: async () => {
@@ -879,6 +891,23 @@ if (!squirrelEvent.handled) {
                 opened: true,
                 message: '已打开 Antigravity，直接粘贴提示词发送即可自动配置',
               };
+            }
+          }
+          if (process.platform === 'win32') {
+            const localAppData = process.env.LOCALAPPDATA ?? '';
+            const winPaths = [
+              join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
+              join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+            ];
+            const found = winPaths.find((p) => localAppData && existsSync(p));
+            if (found) {
+              const errMsg = await shell.openPath(found);
+              if (!errMsg) {
+                return {
+                  opened: true,
+                  message: '已打开 Antigravity，直接粘贴提示词发送即可自动配置',
+                };
+              }
             }
           }
           return {
@@ -915,15 +944,40 @@ if (!squirrelEvent.handled) {
           if (process.platform === 'win32') {
             const localAppData = process.env.LOCALAPPDATA ?? '';
             const candidates: Record<InstallableAgentId, string[]> = {
-              codex: [join(localAppData, 'Programs', 'ChatGPT', 'ChatGPT.exe')],
-              antigravity: [join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe')],
-              easywork: [join(localAppData, 'Programs', 'EasyWork', 'EasyWork.exe')],
+              codex: [
+                join(localAppData, 'Programs', 'Codex', 'Codex.exe'),
+                join(localAppData, 'Programs', 'ChatGPT', 'ChatGPT.exe'),
+              ],
+              antigravity: [
+                join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
+                join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+              ],
+              easywork: [
+                join(localAppData, 'Programs', 'EasyWork', 'EasyWork.exe'),
+                join(localAppData, 'EasyWork', 'EasyWork.exe'),
+              ],
             };
-            const found = candidates[agentId].find((p) => p && existsSync(p));
+            const found = candidates[agentId].find((p) => localAppData && existsSync(p));
             if (found) {
               const errMsg = await shell.openPath(found);
               if (errMsg) return { opened: false, message: errMsg };
               return { opened: true };
+            }
+            if (agentId === 'codex' && localAppData) {
+              const packagesDir = join(localAppData, 'Packages');
+              if (existsSync(packagesDir)) {
+                try {
+                  const codexFamily = readdirSync(packagesDir).find((entry) =>
+                    /^OpenAI\.Codex_/i.test(entry),
+                  );
+                  if (codexFamily) {
+                    execFile('explorer.exe', [`shell:AppsFolder\\${codexFamily}!App`]);
+                    return { opened: true };
+                  }
+                } catch {
+                  /* Fall through if Packages cannot be enumerated. */
+                }
+              }
             }
           }
           return { opened: false, message: `未在本机找到已安装的 ${agentId} 应用` };

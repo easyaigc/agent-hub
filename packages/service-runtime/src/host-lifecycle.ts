@@ -27,6 +27,7 @@ import {
 } from '@codex-manage/protocol';
 
 export const DEFAULT_MACOS_HOST_LABEL = 'com.codexmanage.host.desktop';
+export const DEFAULT_WINDOWS_HOST_TASK_NAME = 'CodexManage Host Agent';
 export const HOST_INTENT_FILENAME = 'host-manager-intent-v1.json';
 export const HOST_LOCK_FILENAME = 'lifecycle.lock';
 export const HOST_OPERATIONS_DIRNAME = 'lifecycle-operations';
@@ -432,19 +433,135 @@ const defaultLaunchctl: LaunchctlExecutor = {
     ) as Record<string, unknown>,
 };
 
+export interface WindowsScheduledTaskStatus {
+  installed: boolean;
+  running: boolean;
+  enabled: boolean;
+  pid?: number | null;
+}
+
 export interface InspectHostOptions {
   stateDir: string;
   serviceLabel?: string;
   loginAgentsDir?: string;
   platform?: NodeJS.Platform;
   launchctl?: LaunchctlExecutor;
+  homeDir?: string;
+  localAppDataDir?: string;
+  windowsTaskName?: string;
+  windowsTaskInspector?: (taskName: string) => WindowsScheduledTaskStatus;
+}
+
+function readJsonRecordSafe(filePath: string): Record<string, unknown> | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function detectExistingWindowsHostStateDir(homeDir = homedir()): string | null {
+  const baseDir = join(homeDir, '.config/agent-hub/windows-host-v1');
+  const current = readJsonRecordSafe(join(baseDir, 'current.json'));
+  if (current) {
+    if (typeof current.state === 'string' && current.state.trim() && existsSync(current.state)) {
+      return current.state;
+    }
+    const cfgPath =
+      typeof current.configuration === 'string' && current.configuration.trim()
+        ? current.configuration
+        : typeof current.hostId === 'string' && current.hostId.trim()
+          ? join(baseDir, 'instances', current.hostId, 'windows-host.json')
+          : null;
+    if (cfgPath) {
+      const cfg = readJsonRecordSafe(cfgPath);
+      const envObj =
+        (cfg?.environment as Record<string, unknown> | undefined) ??
+        (cfg?.env as Record<string, unknown> | undefined);
+      if (
+        typeof envObj?.HOST_AGENT_STATE_DIR === 'string' &&
+        envObj.HOST_AGENT_STATE_DIR.trim() &&
+        existsSync(envObj.HOST_AGENT_STATE_DIR)
+      ) {
+        return envObj.HOST_AGENT_STATE_DIR;
+      }
+    }
+  }
+  const instancesDir = join(baseDir, 'instances');
+  if (existsSync(instancesDir)) {
+    try {
+      for (const entry of readdirSync(instancesDir)) {
+        const cfg = readJsonRecordSafe(join(instancesDir, entry, 'windows-host.json'));
+        const envObj =
+          (cfg?.environment as Record<string, unknown> | undefined) ??
+          (cfg?.env as Record<string, unknown> | undefined);
+        if (
+          typeof envObj?.HOST_AGENT_STATE_DIR === 'string' &&
+          envObj.HOST_AGENT_STATE_DIR.trim() &&
+          existsSync(envObj.HOST_AGENT_STATE_DIR)
+        ) {
+          return envObj.HOST_AGENT_STATE_DIR;
+        }
+      }
+    } catch {
+      /* Best-effort instance scan. */
+    }
+  }
+  return null;
+}
+
+function defaultWindowsTaskInspector(taskName: string): WindowsScheduledTaskStatus {
+  try {
+    const out = execFileSync('schtasks.exe', ['/Query', '/TN', taskName, '/FO', 'LIST'], {
+      encoding: 'utf8',
+      timeout: 2_500,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const running = /(?:Status|状态)\s*:\s*(?:Running|正在运行)/i.test(out);
+    const disabled = /(?:Status|状态)\s*:\s*(?:Disabled|已禁用)/i.test(out);
+    return { installed: true, running, enabled: !disabled };
+  } catch {
+    return { installed: false, running: false, enabled: false };
+  }
+}
+
+function detectWindowsCodexInstalled(
+  env: Record<string, string>,
+  localAppDataDir: string,
+): boolean {
+  if (env.CODEX_EXECUTABLE && existsSync(env.CODEX_EXECUTABLE)) return true;
+  if (localAppDataDir) {
+    const directCandidates = [
+      join(localAppDataDir, 'Programs', 'ChatGPT', 'ChatGPT.exe'),
+      join(localAppDataDir, 'Programs', 'Codex', 'Codex.exe'),
+      join(localAppDataDir, 'Microsoft', 'WindowsApps', 'codex.exe'),
+    ];
+    if (directCandidates.some((p) => existsSync(p))) return true;
+    const packagesDir = join(localAppDataDir, 'Packages');
+    if (existsSync(packagesDir)) {
+      try {
+        if (readdirSync(packagesDir).some((entry) => /^OpenAI\.Codex_/i.test(entry))) {
+          return true;
+        }
+      } catch {
+        /* Ignore unreadable Packages dir. */
+      }
+    }
+  }
+  return false;
 }
 
 export function inspectHostInstallation(options: InspectHostOptions): HostInstallationSnapshot {
   const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? homedir();
+  const localAppDataDir = options.localAppDataDir ?? process.env.LOCALAPPDATA ?? '';
   const stateDir = resolve(options.stateDir);
   const serviceLabel = options.serviceLabel ?? DEFAULT_MACOS_HOST_LABEL;
-  const loginAgentsDir = options.loginAgentsDir ?? join(homedir(), 'Library/LaunchAgents');
+  const loginAgentsDir = options.loginAgentsDir ?? join(homeDir, 'Library/LaunchAgents');
   const loginPlist = join(loginAgentsDir, `${serviceLabel}.plist`);
   const privatePlist = join(stateDir, 'host-agent.plist');
   const launchctl = options.launchctl ?? defaultLaunchctl;
@@ -455,6 +572,8 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
   let pid: number | null = null;
   let env: Record<string, string> = {};
   let programArgs: string[] = [];
+  let winLoginAutostartRegistered = false;
+  let winFallbackHostId: string | null = null;
 
   if (platform === 'darwin') {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
@@ -489,23 +608,81 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
       }
     }
   } else if (platform === 'win32') {
-    const windowsConfig = join(stateDir, 'windows-host.json');
-    if (existsSync(windowsConfig)) {
-      try {
-        const parsed = JSON.parse(readFileSync(windowsConfig, 'utf8')) as {
-          environment?: Record<string, string>;
-          program?: string;
-        };
-        env = parsed.environment ?? {};
-        if (parsed.program) programArgs = [process.execPath, parsed.program];
-        launchInstalled = true;
-      } catch {
+    const windowsV1Base = join(homeDir, '.config/agent-hub/windows-host-v1');
+    const current = readJsonRecordSafe(join(windowsV1Base, 'current.json'));
+    const stateWinConfigPath = join(stateDir, 'windows-host.json');
+    let instanceConfigPath: string | null = null;
+    if (current) {
+      if (typeof current.hostId === 'string' && current.hostId.trim()) {
+        winFallbackHostId = current.hostId.trim();
+      }
+      if (typeof current.configuration === 'string' && current.configuration.trim()) {
+        instanceConfigPath = current.configuration;
+      } else if (winFallbackHostId) {
+        instanceConfigPath = join(
+          windowsV1Base,
+          'instances',
+          winFallbackHostId,
+          'windows-host.json',
+        );
+      }
+      if (typeof current.program === 'string' && current.program.trim()) {
+        const nodeBin = join(current.program, 'bin', 'node.exe');
+        const hostEntry = join(current.program, 'apps', 'host-agent', 'dist', 'index.js');
+        programArgs = [existsSync(nodeBin) ? nodeBin : process.execPath, hostEntry];
+      }
+    }
+
+    const candidateConfigs = [
+      ...(instanceConfigPath ? [instanceConfigPath] : []),
+      stateWinConfigPath,
+    ];
+    for (const cfgPath of candidateConfigs) {
+      if (!existsSync(cfgPath)) continue;
+      const parsed = readJsonRecordSafe(cfgPath);
+      if (!parsed) {
         warnings.push('无法解析 windows-host.json');
+        continue;
+      }
+      const envObj =
+        (parsed.environment as Record<string, unknown> | undefined) ??
+        (parsed.env as Record<string, unknown> | undefined);
+      if (envObj && typeof envObj === 'object') {
+        for (const [k, v] of Object.entries(envObj)) {
+          if (typeof v === 'string' && !(k in env)) env[k] = v;
+        }
+      }
+      if (programArgs.length === 0 && typeof parsed.program === 'string' && parsed.program.trim()) {
+        programArgs = [process.execPath, parsed.program];
+      }
+      if (pid === null && typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) {
+        pid = parsed.pid;
+      }
+      launchInstalled = true;
+    }
+
+    const taskName = options.windowsTaskName ?? DEFAULT_WINDOWS_HOST_TASK_NAME;
+    const taskInspector = options.windowsTaskInspector ?? defaultWindowsTaskInspector;
+    const taskStatus = taskInspector(taskName);
+    if (taskStatus.installed) {
+      launchInstalled = true;
+      winLoginAutostartRegistered = taskStatus.enabled;
+      if (taskStatus.running) running = true;
+      if (typeof taskStatus.pid === 'number' && Number.isInteger(taskStatus.pid)) {
+        pid = taskStatus.pid;
+      }
+    }
+    if (!running && pid !== null && pid > 0) {
+      try {
+        process.kill(pid, 0);
+        running = true;
+      } catch {
+        /* Recorded PID is not alive. */
       }
     }
   }
 
-  let hostId: string | null = null;
+  let hostId: string | null = winFallbackHostId;
   const runtimeJsonPath = join(stateDir, 'runtime.json');
   if (existsSync(runtimeJsonPath)) {
     try {
@@ -559,7 +736,12 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
     }
   }
 
-  const loginAutostartRegistered = platform === 'darwin' ? existsSync(loginPlist) : false;
+  const loginAutostartRegistered =
+    platform === 'darwin'
+      ? existsSync(loginPlist)
+      : platform === 'win32'
+        ? winLoginAutostartRegistered
+        : false;
   const savedIntent = readHostLifecycleIntent(stateDir);
   const intent: HostLifecycleIntent = savedIntent ?? {
     version: HOST_LIFECYCLE_INTENT_VERSION,
@@ -650,20 +832,38 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
   const codexBin =
     env.CODEX_EXECUTABLE ??
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
-  const codexReady = existsSync(codexBin);
+  const codexReady =
+    platform === 'win32' ? detectWindowsCodexInstalled(env, localAppDataDir) : existsSync(codexBin);
   const easyWorkDetected =
     platform === 'darwin'
       ? existsSync('/Applications/EasyWork.app') ||
-        existsSync(join(homedir(), 'Applications/EasyWork.app'))
-      : false;
+        existsSync(join(homeDir, 'Applications/EasyWork.app'))
+      : platform === 'win32' && localAppDataDir
+        ? existsSync(join(localAppDataDir, 'Programs', 'EasyWork', 'EasyWork.exe')) ||
+          existsSync(join(localAppDataDir, 'EasyWork', 'EasyWork.exe'))
+        : false;
+  const defaultWinAgyV2Binding = join(
+    homeDir,
+    '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json',
+  );
   const agyBindingPath =
-    env.HOST_ANTIGRAVITY_BINDING_FILE ?? join(stateDir, 'antigravity-binding.json');
+    env.HOST_ANTIGRAVITY_BINDING_FILE ??
+    (existsSync(defaultWinAgyV2Binding)
+      ? defaultWinAgyV2Binding
+      : join(stateDir, 'antigravity-binding.json'));
   const agyAppInstalled =
     platform === 'darwin'
       ? existsSync('/Applications/Antigravity.app') ||
-        existsSync(join(homedir(), 'Applications/Antigravity.app')) ||
-        existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi'))
-      : existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat'));
+        existsSync(join(homeDir, 'Applications/Antigravity.app')) ||
+        existsSync(join(homeDir, '.gemini/antigravity/bin/agentapi'))
+      : platform === 'win32'
+        ? Boolean(
+            (localAppDataDir &&
+              (existsSync(join(localAppDataDir, 'Programs', 'antigravity', 'Antigravity.exe')) ||
+                existsSync(join(localAppDataDir, 'Programs', 'Antigravity', 'Antigravity.exe')))) ||
+            existsSync(join(homeDir, '.gemini/antigravity/bin/agentapi.bat')),
+          )
+        : existsSync(join(homeDir, '.gemini/antigravity/bin/agentapi'));
 
   let agySidecarRunning = false;
   if (existsSync(agyBindingPath)) {

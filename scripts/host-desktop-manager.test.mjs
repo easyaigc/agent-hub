@@ -1306,3 +1306,94 @@ test('getAgentSetupGuide returns unified one-click setup guides for Codex, Antig
     rmSync(hostStateDir, { recursive: true, force: true });
   }
 });
+
+test('Windows Host inspection detects windows-host-v1 current.json, Scheduled Task, Named Pipe, and all 3 Windows clients', async () => {
+  const { detectExistingWindowsHostStateDir, inspectHostInstallation } =
+    await import('../packages/service-runtime/dist/host-lifecycle.js');
+  const root = makeTempPrivateDir('win-host-inspect-');
+  const homeDir = join(root, 'home');
+  const localAppDataDir = join(root, 'localappdata');
+  const stateDir = join(root, 'state');
+  const hostId = 'feba17ab-d91c-41eb-8dcb-0b1da3386eab';
+  const programDir = join(homeDir, '.config/agent-hub/windows-host-v1/programs', 'a'.repeat(64));
+  const instanceDir = join(homeDir, '.config/agent-hub/windows-host-v1/instances', hostId);
+  const agySpoolDir = join(root, 'agy-spool');
+
+  try {
+    mkdirSync(join(programDir, 'bin'), { recursive: true });
+    mkdirSync(instanceDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(agySpoolDir, { recursive: true });
+    mkdirSync(join(localAppDataDir, 'Packages', 'OpenAI.Codex_2p2nqsd0c76g0'), {
+      recursive: true,
+    });
+    mkdirSync(join(localAppDataDir, 'Programs', 'antigravity'), { recursive: true });
+    mkdirSync(join(localAppDataDir, 'Programs', 'EasyWork'), { recursive: true });
+    writeFileSync(join(localAppDataDir, 'Programs', 'antigravity', 'Antigravity.exe'), '');
+    writeFileSync(join(localAppDataDir, 'Programs', 'EasyWork', 'EasyWork.exe'), '');
+    writeFileSync(join(programDir, 'bin', 'node.exe'), '');
+    writeFileSync(join(stateDir, 'runtime.json'), JSON.stringify({ hostId }));
+
+    const agyBindingFile = join(
+      homeDir,
+      '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json',
+    );
+    mkdirSync(join(homeDir, '.config/agent-hub/antigravity-machine-v2'), { recursive: true });
+    writeFileSync(agyBindingFile, JSON.stringify({ mode: 'machine-v2', directory: agySpoolDir }));
+    writeFileSync(join(agySpoolDir, 'heartbeat.json'), JSON.stringify({ ok: true }));
+
+    const instanceConfigPath = join(instanceDir, 'windows-host.json');
+    writeFileSync(
+      instanceConfigPath,
+      JSON.stringify({
+        environment: {
+          HOST_AGENT_STATE_DIR: stateDir,
+          HOST_AGENT_PORT: '8794',
+          HOST_AGENT_DISCOVERY_PORT: '8796',
+          HOST_AGENT_NAME: 'Windows / LAPTOP-F0OKUIVU',
+          HOST_ANTIGRAVITY_BINDING_FILE: agyBindingFile,
+        },
+      }),
+    );
+    writeFileSync(
+      join(homeDir, '.config/agent-hub/windows-host-v1/current.json'),
+      JSON.stringify({
+        format: 'windows-host-regular-installation-v1',
+        hostId,
+        program: programDir,
+        state: stateDir,
+        configuration: instanceConfigPath,
+      }),
+    );
+
+    assert.equal(detectExistingWindowsHostStateDir(homeDir), stateDir);
+
+    const snap = inspectHostInstallation({
+      stateDir,
+      platform: 'win32',
+      homeDir,
+      localAppDataDir,
+      windowsTaskInspector: () => ({ installed: true, running: true, enabled: true, pid: 4728 }),
+    });
+    assert.equal(snap.installed, true);
+    assert.equal(snap.running, true);
+    assert.equal(snap.state, 'listening');
+    assert.equal(snap.hostId, hostId);
+    assert.equal(snap.hostName, 'Windows / LAPTOP-F0OKUIVU');
+    assert.equal(snap.httpPort, 8794);
+    assert.equal(snap.discoveryPort, 8796);
+    assert.equal(snap.loginAutostartRegistered, true);
+    assert.equal(snap.localAdminAvailable, true);
+    assert.equal(
+      snap.localAdminEndpoint,
+      '\\\\.\\pipe\\agent-hub-host-admin-fc51bfbe588bf2ac64671d33',
+    );
+    assert.equal(snap.readiness.codexDesktop.ready, true);
+    assert.equal(snap.readiness.easyWork.detected, true);
+    assert.equal(snap.readiness.antigravity.installed, true);
+    assert.equal(snap.readiness.antigravity.configured, true);
+    assert.equal(snap.readiness.antigravity.sidecarReady, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

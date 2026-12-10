@@ -9,28 +9,25 @@ import type { TrustAnchorKey } from '@codex-manage/service-runtime';
  *   are strictly disabled in packaged production builds (app.isPackaged === true).
  */
 export const PRODUCTION_RELEASE_FEED_URL =
-  'https://github.com/easyaigc/agent-hub/releases/latest/download/host-desktop-manifest-v1.json';
+  'https://qiniucloud.51easyai.com/agent-hub/host-desktop/host-desktop-manifest-v1.json';
 
 export const PRODUCTION_RELEASE_TAG_BASE_URL =
-  'https://github.com/easyaigc/agent-hub/releases/tag/';
+  'https://qiniucloud.51easyai.com/agent-hub/host-desktop/releases/';
 
-export const PRODUCTION_ALLOWED_RELEASE_HOSTS = [
-  'github.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-  'git.51easyai.com',
-] as const;
+export const PRODUCTION_ALLOWED_RELEASE_HOSTS = ['qiniucloud.51easyai.com'] as const;
 
 export function buildTrustedReleasePageUrl(tag: string): string {
   const safeTag = encodeURIComponent(tag.trim());
-  return `${PRODUCTION_RELEASE_TAG_BASE_URL}${safeTag}`;
+  return `${PRODUCTION_RELEASE_TAG_BASE_URL}${safeTag}/index.html`;
 }
 
-/**
- * Built-in Ed25519 release signing trust anchors.
- * NOTE: Empty in pre-GA local verification builds until formal release signing keys are provisioned
- * in CI / offline release vault. Because this array is empty pre-GA, uninjected builds fail closed
- * (never accepting unsigned or self-declared feeds) and honestly report that formal trust anchors
- * are not yet provisioned.
- */
-export const PRODUCTION_TRUST_ANCHORS: readonly TrustAnchorKey[] = [];
+/** Built-in Ed25519 trust anchors for the official release feed. */
+export const PRODUCTION_TRUST_ANCHORS: readonly TrustAnchorKey[] = [
+  {
+    keyId: 'agent-hub-host-desktop-stable-8913cdf87b2c9887',
+    publicKeyPem: `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAgCWmh00X3PApU5v9fA/hXbeYimxmg/e3M6J0+3DG3Ko=
+-----END PUBLIC KEY-----
+`,
+  },
+];

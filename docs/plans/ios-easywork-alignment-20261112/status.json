@@ -30536,9 +30536,7 @@
       "date": "2026-11-28",
       "kind": "real-wifi-lan-one-text-physical",
       "scope": "补记 EasyWork 真机局域网二维码配对、工作区读取、一次文字任务执行和双窗回显，保留相关范围的原有状态及其他未覆盖断言。",
-      "evidence": [
-        "EASYWORK-IOS-LAN-QR-ONE-TEXT-PHYSICAL-20261128"
-      ],
+      "evidence": ["EASYWORK-IOS-LAN-QR-ONE-TEXT-PHYSICAL-20261128"],
       "newProductAcceptancePasses": 1,
       "newProductAcceptanceModelTurns": 1
     }

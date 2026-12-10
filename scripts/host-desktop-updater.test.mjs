@@ -903,7 +903,9 @@ test('security invariants: manifest minSecurityVersion enforcement, missing exec
   });
   await assert.rejects(
     () =>
-      controller.openTrustedReleaseUrl('https://github.com/easyaigc/agent-hub/releases/tag/v0.1.0'),
+      controller.openTrustedReleaseUrl(
+        'https://qiniucloud.51easyai.com/agent-hub/host-desktop/releases/v0.1.0/index.html',
+      ),
     /不在当前已验签发布清单范围内/,
   );
 
@@ -5014,7 +5016,10 @@ exit 1
     },
   });
   await assert.rejects(
-    () => v2Ctrl.openTrustedReleaseUrl('https://github.com/easyaigc/agent-hub/releases/tag/v0.1.2'),
+    () =>
+      v2Ctrl.openTrustedReleaseUrl(
+        'https://qiniucloud.51easyai.com/agent-hub/host-desktop/releases/v0.1.2/index.html',
+      ),
     /防重放|不可用|拒绝|待确认/,
   );
 });

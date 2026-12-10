@@ -110,25 +110,16 @@ export function App() {
         return Promise.reject(err);
       }
     };
-    const [
-      instRes,
-      peersRes,
-      inboundRes,
-      grantsRes,
-      diagRes,
-      updRes,
-      agentInstallsRes,
-      companionRes,
-    ] = await Promise.allSettled([
-      safe(() => window.hostDesktop.inspectInstallation()),
-      safe(() => window.hostDesktop.getPeersSnapshot()),
-      safe(() => window.hostDesktop.listInboundBindings()),
-      safe(() => window.hostDesktop.listAccessGrants()),
-      safe(() => window.hostDesktop.getDiagnostics()),
-      safe(() => window.hostDesktop.getUpdateState()),
-      safe(() => window.hostDesktop.getAgentInstallStates()),
-      safe(() => window.hostDesktop.getCompanionStatus()),
-    ]);
+    const [instRes, peersRes, inboundRes, grantsRes, diagRes, agentInstallsRes, companionRes] =
+      await Promise.allSettled([
+        safe(() => window.hostDesktop.inspectInstallation()),
+        safe(() => window.hostDesktop.getPeersSnapshot()),
+        safe(() => window.hostDesktop.listInboundBindings()),
+        safe(() => window.hostDesktop.listAccessGrants()),
+        safe(() => window.hostDesktop.getDiagnostics()),
+        safe(() => window.hostDesktop.getAgentInstallStates()),
+        safe(() => window.hostDesktop.getCompanionStatus()),
+      ]);
     if (instRes.status === 'fulfilled') setInstallation(instRes.value);
     if (peersRes.status === 'fulfilled') {
       setDiscovery(peersRes.value.discovery);
@@ -137,10 +128,30 @@ export function App() {
     if (inboundRes.status === 'fulfilled') setInbound(inboundRes.value);
     if (grantsRes.status === 'fulfilled') setGrants(grantsRes.value);
     if (diagRes.status === 'fulfilled') setDiagnostics(diagRes.value);
-    if (updRes.status === 'fulfilled') setUpdateState(updRes.value);
     if (agentInstallsRes.status === 'fulfilled') setAgentInstallStates(agentInstallsRes.value);
     if (companionRes.status === 'fulfilled') setCompanion(companionRes.value);
     setInitialLoading(false);
+  }, []);
+
+  useEffect(() => {
+    let acceptInitialSnapshot = true;
+    const unsubscribe = window.hostDesktop.onUpdateStateChanged((nextState) => {
+      acceptInitialSnapshot = false;
+      setUpdateState(nextState);
+    });
+    // A live update can arrive before the initial IPC read resolves.
+    void window.hostDesktop.getUpdateState().then(
+      (snapshot) => {
+        if (acceptInitialSnapshot) setUpdateState(snapshot);
+      },
+      () => {
+        /* Later updater events can still populate the sidebar. */
+      },
+    );
+    return () => {
+      acceptInitialSnapshot = false;
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -184,9 +195,6 @@ export function App() {
     const unsubscribeState = window.hostDesktop.onStateChanged(() => {
       void refreshAll();
     });
-    const unsubscribeUpdate = window.hostDesktop.onUpdateStateChanged((nextState) => {
-      setUpdateState(nextState);
-    });
     const unsubscribeFocusDownloads = window.hostDesktop.onOpenDownloadsFocus(() => {
       setFocusUpdateRequest((n) => n + 1);
     });
@@ -199,7 +207,6 @@ export function App() {
     });
     return () => {
       unsubscribeState();
-      unsubscribeUpdate();
       unsubscribeFocusDownloads();
       unsubscribeAgentInstall();
     };
@@ -642,11 +649,23 @@ export function App() {
     }
   };
 
+  const handleCancelUpdate = async () => {
+    try {
+      const state = await window.hostDesktop.cancelUpdateDownload();
+      if (state.status === 'available') {
+        showToast('已取消更新下载', 'neutral');
+      } else if (state.status === 'error') {
+        showToast(state.errorMessage ?? '取消更新下载失败', 'danger');
+      }
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '取消更新下载失败'), 'danger');
+    }
+  };
+
   const handleInstallUpdate = async () => {
     setToast(null);
     try {
       const res = await window.hostDesktop.installDownloadedUpdate();
-      setUpdateState(res.state);
       if (!res.accepted) {
         showToast(res.state.errorMessage ?? '当前暂无法自动安装，请重试或手动下载', 'danger');
       }
@@ -725,6 +744,7 @@ export function App() {
           <SidebarUpdateControl
             updateState={updateState}
             focusUpdateRequest={focusUpdateRequest}
+            onCancelUpdate={() => void handleCancelUpdate()}
             onInstallUpdate={() => void handleInstallUpdate()}
             onOpenManualUrl={(url) => void handleOpenReleaseUrl(url)}
           />

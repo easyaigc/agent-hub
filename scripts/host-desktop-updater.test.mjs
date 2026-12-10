@@ -781,6 +781,33 @@ test('failure modes: untrusted redirect, replay invalidation, dual-volume disk p
   ].filter((f) => f.includes('.part'));
   assert.deepEqual(leftoverParts, []);
 
+  mode = 'good';
+  const verifying = Promise.withResolvers();
+  const finishVerification = Promise.withResolvers();
+  const verifyCancelStateDir = join(workDir, 'state-cancel-verification');
+  const verifyCancelUpdater = makeUpdater({
+    stateDir: verifyCancelStateDir,
+    verifyStagedPackageOverride: async () => {
+      verifying.resolve();
+      await finishVerification.promise;
+    },
+  });
+  assert.equal((await verifyCancelUpdater.checkForUpdates()).status, 'available');
+  const verifyingDownload = verifyCancelUpdater.downloadUpdate();
+  await verifying.promise;
+  const cancelVerification = verifyCancelUpdater.cancelDownload();
+  finishVerification.resolve();
+  const [downloadOutcome, cancelOutcome] = await Promise.all([
+    verifyingDownload,
+    cancelVerification,
+  ]);
+  assert.equal(downloadOutcome.status, 'available');
+  assert.equal(cancelOutcome.installReady, false);
+  assert.deepEqual(
+    readdirSync(join(verifyCancelStateDir, 'desktop-updates', DESKTOP_UPDATE_CACHE_DIRNAME)),
+    [],
+  );
+
   // 9. Staged file tampered between download and install is rejected before launch
   mode = 'good';
   const tamperStateDir = join(workDir, 'state-tamper');

@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   accessSync,
@@ -19,6 +19,7 @@ import {
 } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import {
   acquireAtomicSwapLock,
@@ -516,11 +517,12 @@ export function verifyMacOsStagedZipArchive(
 /**
  * Verifies Windows Setup.exe Authenticode signature & signer identity via PowerShell when required.
  */
-function verifyWindowsAuthenticodeSignature(
+async function verifyWindowsAuthenticodeSignature(
   exePath: string,
   asset: ReleaseManifestAsset,
   requireSignedBundle: boolean,
-): void {
+  signal?: AbortSignal,
+): Promise<void> {
   if (requireSignedBundle && !asset.signatureIdentity) {
     throw Object.assign(
       new Error('正式版更新清单缺少 Windows Authenticode 签名主体声明，已拒绝安装'),
@@ -532,26 +534,49 @@ function verifyWindowsAuthenticodeSignature(
   if (!asset.signatureIdentity) return;
 
   const escapedPath = exePath.replaceAll("'", "''");
-  const psScript = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $sig = Get-AuthenticodeSignature -FilePath '${escapedPath}'; [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; SimpleName = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' } } | ConvertTo-Json -Compress`;
-  const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 20_000,
-  });
-  if (res.error || res.status !== 0) {
-    throw Object.assign(new Error('无法完成 Windows Authenticode 签名核验，已中止安装'), {
-      code: 'AUTHENTICODE_CHECK_FAILED',
-    });
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    '[Console]::OutputEncoding = [System.Text.Encoding]::ASCII',
+    "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')",
+    `$sig = Get-AuthenticodeSignature -LiteralPath '${escapedPath}'`,
+    "$json = [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; SimpleName = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' } } | ConvertTo-Json -Compress",
+    '[Console]::WriteLine([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json)))',
+  ].join('; ');
+  // Electron can inherit incompatible PowerShell 7 module paths from its launcher.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => name.toUpperCase() !== 'PSMODULEPATH'),
+  );
+  let stdout: string;
+  try {
+    ({ stdout } = await promisify(execFile)(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      { env, encoding: 'utf8', windowsHide: true, timeout: 20_000, ...(signal ? { signal } : {}) },
+    ));
+  } catch (cause) {
+    signal?.throwIfAborted();
+    throw Object.assign(
+      new Error('无法运行 Windows Authenticode 签名核验，已中止安装', { cause }),
+      {
+        code: 'AUTHENTICODE_CHECK_FAILED',
+      },
+    );
   }
   let parsed: { Status?: string; Subject?: string; SimpleName?: string };
   try {
-    parsed = JSON.parse((res.stdout ?? '').trim()) as {
+    // Keep the child's stdout ASCII so Windows console code pages cannot alter publisher names.
+    parsed = JSON.parse(Buffer.from(stdout.trim(), 'base64').toString('utf8')) as {
       Status?: string;
       Subject?: string;
       SimpleName?: string;
     };
   } catch {
     throw Object.assign(new Error('Authenticode 核验输出格式无效，已中止安装'), {
+      code: 'AUTHENTICODE_CHECK_FAILED',
+    });
+  }
+  if (!parsed?.Status) {
+    throw Object.assign(new Error('Authenticode 核验未返回 Windows 签名状态，已中止安装'), {
       code: 'AUTHENTICODE_CHECK_FAILED',
     });
   }
@@ -2185,6 +2210,7 @@ export class HostDesktopUpdater {
     stagedFilePath: string,
     asset: ReleaseManifestAsset,
     targetVersion: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (this.options.verifyStagedPackageOverride) {
       await this.options.verifyStagedPackageOverride({
@@ -2213,7 +2239,12 @@ export class HostDesktopUpdater {
         this.options.appBundlePath ? basename(this.options.appBundlePath) : undefined,
       );
     } else if (this.platform === 'win32') {
-      verifyWindowsAuthenticodeSignature(stagedFilePath, asset, this.requireSignedBundle);
+      await verifyWindowsAuthenticodeSignature(
+        stagedFilePath,
+        asset,
+        this.requireSignedBundle,
+        signal,
+      );
     }
   }
 
@@ -2930,7 +2961,8 @@ export class HostDesktopUpdater {
         // Rename verified file atomically, then verify OS archive / Executable / Bundle ID / Version / Signature
         renameSync(partPath, finalPath);
         try {
-          await this.verifyStagedPackage(finalPath, asset, targetVersion);
+          await this.verifyStagedPackage(finalPath, asset, targetVersion, abortController.signal);
+          abortController.signal.throwIfAborted();
           // Re-verify candidate hasn't expired during download/verification
           this.assertCandidateNotExpired();
         } catch (verifyErr) {
@@ -3021,7 +3053,9 @@ export class HostDesktopUpdater {
     const partToVerify = this.activePartPath;
     const pending = this.activeDownloadPromise;
     this.emit({ status: 'canceling' });
-    this.downloadAbortController.abort();
+    this.downloadAbortController.abort(
+      Object.assign(new Error('用户已取消更新下载'), { code: 'ABORTED' }),
+    );
     const settledState = await pending;
     if (partToVerify && existsSync(partToVerify)) {
       const cleanup = this.removePartFileStrict(partToVerify);
@@ -3288,7 +3322,7 @@ export class HostDesktopUpdater {
         );
         acquiredInstallLock = false;
       } else if (this.platform === 'win32') {
-        verifyWindowsAuthenticodeSignature(
+        await verifyWindowsAuthenticodeSignature(
           pinnedStagedFilePath,
           pinnedAsset,
           this.requireSignedBundle,

@@ -144,7 +144,7 @@ Main 对每条连接或操作保留目标、稳定 ID、阶段、请求 ID 与�
    - **事务与开机对账**：发起安装前落盘原子更新事务 `desktop-update-transaction-v1.json`（记录 `transactionId`、`fromVersion`、`targetVersion`、`assetSha256`、`prevBackupPath`、`stage`）；macOS 换名后保留 `.prev` 备份直至新版本启动并按事务确认就绪后才清理，若新版本拉起失败立即自动回退 `.prev`；下次启动自动对账为 `succeeded`／`failed`／`outcome-unknown` 并清理已确认的旧备份与暂存包。
 3. **双端安装包与系统边界考量**：
    - **macOS（DMG 首装 + ZIP 应用内更新）**：配置 Hardened Runtime 所需最小权限集（`entitlements.mac.plist` 仅含 Electron 运行所需的 JIT / unsigned-executable-memory / library-validation，内嵌 `nw-bonjour-browser` 单独签名且不申请音视频权限）；发现阶段即按实际挂载与目录可写权限检测 App Translocation 或只读卷并提前引导移入「应用程序」目录；开放重启按钮前先通过 `ditto`、`Info.plist`（精确 `CFBundleIdentifier` 与必选 `CFBundleShortVersionString`）及正式版强制 `codesign --verify --deep --strict` + 签名主体核验。正式发布支持签名 profile 与钥匙串自动锁前重载。
-   - **Windows（用户级签名 Squirrel Setup.exe）**：应用主进程首入口处理 `--squirrel-install`、`--squirrel-updated`、`--squirrel-uninstall`、`--squirrel-obsolete` 并核对 `Update.exe` 退出码后立即退出，确保安装/更新/卸载仅维护外壳快捷方式而不触碰独立 Host 与计划任务；应用内更新下载已验签的同盘用户级 `Setup.exe`，校验 SHA-256 与 Authenticode 签名及签名主体，确认子进程 `spawn` 成功后再退出当前桌面窗口，拦截杀软占用或权限失败并给出重试与发布页手动安装入口。
+   - **Windows（用户级签名 Squirrel Setup.exe）**：应用主进程首入口处理 `--squirrel-install`、`--squirrel-updated`、`--squirrel-uninstall`、`--squirrel-obsolete` 并核对 `Update.exe` 退出码后立即退出，确保安装/更新/卸载仅维护外壳快捷方式而不触碰独立 Host 与计划任务；应用内更新下载同盘用户级 `Setup.exe`，校验 SHA-256 后由独立的原生 Windows PowerShell 进程核验 Authenticode 和发布者。该进程使用 Windows 自带安全模块，不继承启动应用时的 PowerShell 7 模块搜索路径，确认子进程 `spawn` 成功后再退出当前桌面窗口，拦截杀软占用或权限失败并给出重试与发布页手动安装入口。
 
 分发沿用 [仓库统一分发规范](../development.md#host桥接工具与-skill-的统一分发)。签名配置来源见 [Electron 代码签名](https://www.electronjs.org/docs/latest/tutorial/code-signing) 和 [Forge 打包参数](https://js.electronforge.io/interfaces/_electron-forge_shared-types.ForgePackagerOptions.html)。本方案中的下载清单与桌面安装包属于拟交付物。
 

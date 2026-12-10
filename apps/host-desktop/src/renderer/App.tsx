@@ -642,39 +642,6 @@ export function App() {
     }
   };
 
-  const handleCheckUpdates = async () => {
-    setToast(null);
-    try {
-      const next = await window.hostDesktop.checkForUpdates();
-      setUpdateState(next);
-    } catch (err) {
-      showToast(formatUserVisibleError(err, '检查更新失败'), 'danger');
-    }
-  };
-
-  const handleDownloadUpdate = async () => {
-    setToast(null);
-    try {
-      const next = await window.hostDesktop.downloadUpdate();
-      setUpdateState(next);
-    } catch (err) {
-      showToast(formatUserVisibleError(err, '下载更新失败'), 'danger');
-    }
-  };
-
-  const handleCancelUpdate = async () => {
-    setToast(null);
-    try {
-      const next = await window.hostDesktop.cancelUpdateDownload();
-      setUpdateState(next);
-      if (next.status === 'available') {
-        showToast('已取消下载并确认清理临时文件', 'neutral');
-      }
-    } catch (err) {
-      showToast(formatUserVisibleError(err, '取消下载失败'), 'danger');
-    }
-  };
-
   const handleInstallUpdate = async () => {
     setToast(null);
     try {
@@ -758,9 +725,6 @@ export function App() {
           <SidebarUpdateControl
             updateState={updateState}
             focusUpdateRequest={focusUpdateRequest}
-            onCheckUpdates={() => void handleCheckUpdates()}
-            onDownloadUpdate={() => void handleDownloadUpdate()}
-            onCancelUpdate={() => void handleCancelUpdate()}
             onInstallUpdate={() => void handleInstallUpdate()}
             onOpenManualUrl={(url) => void handleOpenReleaseUrl(url)}
           />
@@ -838,15 +802,6 @@ export function App() {
                   <div>{updateState.reconciledNotice.message}</div>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                  {updateState.reconciledNotice.outcome !== 'succeeded' && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => void handleCheckUpdates()}
-                    >
-                      重试更新
-                    </button>
-                  )}
                   <button
                     type="button"
                     className="btn btn-sm"

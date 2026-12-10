@@ -1,4 +1,15 @@
-import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  ipcMain,
+  Menu,
+  MenuItem,
+  nativeImage,
+  powerMonitor,
+  shell,
+  Tray,
+} from 'electron';
 import { execFile } from 'node:child_process';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -12,6 +23,8 @@ import {
 import {
   IPC_CHANNELS,
   type CreateAccessGrantInputDto,
+  type DesktopUpdateStateDto,
+  type LocalInstallationDto,
   type InstallableAgentId,
   type PairHostInput,
   type PeerAntigravitySendInput,
@@ -471,65 +484,36 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.installCompanion, () => controller.installCompanion());
 }
 
-async function updateTrayMenu(controller: HostDesktopServiceController): Promise<void> {
+let trayInstallation: LocalInstallationDto | undefined;
+
+async function updateTrayMenu(
+  controller: HostDesktopServiceController,
+  updateOnly?: DesktopUpdateStateDto,
+): Promise<void> {
   if (!tray) return;
-  const [inst, updateState] = await Promise.all([
-    controller.inspectInstallation(),
-    controller.getUpdateState(),
-  ]);
+  if (!updateOnly) trayInstallation = await controller.inspectInstallation();
+  const inst = trayInstallation;
+  if (!inst) return;
+  const updateState = updateOnly ?? (await controller.getUpdateState());
   const statusLabel = inst.running
     ? `本机 Host：监听中（端口 ${inst.httpPort}）`
     : inst.installed
       ? '本机 Host：已停止'
       : '本机 Host：未安装';
-  const focusDownloadsView = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.show();
-    mainWindow.focus();
-    mainWindow.webContents.send(IPC_CHANNELS.onOpenDownloadsFocus);
-  };
-  const updateItems: Electron.MenuItemConstructorOptions[] =
-    updateState.status === 'downloaded' && updateState.installReady && updateState.available
-      ? [
-          {
-            label: `新版本 v${updateState.available.version} 就绪（前往确认安装）`,
-            click: () => {
-              focusDownloadsView();
-            },
-          },
-        ]
-      : updateState.status === 'available' && updateState.available
-        ? updateState.available.deliveryMode === 'in_app'
-          ? [
-              {
-                label: `发现新版本 v${updateState.available.version}（点击下载）`,
-                click: () => {
-                  focusDownloadsView();
-                  void controller.downloadUpdate().catch(() => {
-                    /* Failure state is emitted to UI via onUpdateStateChanged before rejection. */
-                  });
-                },
-              },
-            ]
-          : [
-              {
-                label: `发现新版本 v${updateState.available.version}（查看手动安装说明）`,
-                click: () => {
-                  focusDownloadsView();
-                },
-              },
-            ]
-        : [
-            {
-              label: '检查桌面管理器更新',
-              click: () => {
-                focusDownloadsView();
-                void controller.checkForUpdates().catch(() => {
-                  /* Failure state is emitted to UI via onUpdateStateChanged. */
-                });
-              },
-            },
-          ];
+  const updateItems: Electron.MenuItemConstructorOptions[] = [
+    { label: '检查更新', click: () => void controller.checkAndDownloadUpdate().catch(() => {}) },
+  ];
+  if (updateState.status === 'downloaded' && updateState.installReady && updateState.available) {
+    updateItems.unshift({
+      label: `新版本 v${updateState.available.version} 已就绪`,
+      click: () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.show();
+        mainWindow.focus();
+        mainWindow.webContents.send(IPC_CHANNELS.onOpenDownloadsFocus);
+      },
+    });
+  }
   const menu = Menu.buildFromTemplate([
     { label: statusLabel, enabled: false },
     { type: 'separator' },
@@ -827,6 +811,7 @@ if (!squirrelEvent.handled) {
           : allowTestOverrides && process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
             ? process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
             : resolveAgentHubConfigDir();
+      let lastTrayUpdateReady = false;
       const controller = new HostDesktopServiceController(store, {
         appVersion: app.getVersion(),
         unifiedConfigDir,
@@ -1029,6 +1014,11 @@ if (!squirrelEvent.handled) {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send(IPC_CHANNELS.onUpdateStateChanged, updateState);
           }
+          const updateReady = updateState.status === 'downloaded' && updateState.installReady;
+          if (updateReady !== lastTrayUpdateReady) {
+            lastTrayUpdateReady = updateReady;
+            void updateTrayMenu(controller, updateState);
+          }
         },
         onAgentInstallStateChanged: (installState) => {
           if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1058,6 +1048,25 @@ if (!squirrelEvent.handled) {
 
       if (!acceptanceCaptureDir && !prereleaseE2eConfig) {
         controller.startBackgroundUpdateChecks();
+        const onResume = () => controller.resumeBackgroundUpdateChecks();
+        powerMonitor.on('resume', onResume);
+        app.once('before-quit', () => {
+          powerMonitor.removeListener('resume', onResume);
+          controller.stopBackgroundUpdateChecks();
+        });
+        const applicationMenu = Menu.getApplicationMenu() ?? new Menu();
+        applicationMenu.append(
+          new MenuItem({
+            label: '更新',
+            submenu: [
+              {
+                label: '检查更新',
+                click: () => void controller.checkAndDownloadUpdate().catch(() => {}),
+              },
+            ],
+          }),
+        );
+        Menu.setApplicationMenu(applicationMenu);
         void controller
           .getCompanionStatus()
           .then((status) => {

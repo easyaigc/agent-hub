@@ -416,7 +416,6 @@ export class HostDesktopServiceController {
       onDiagnostic: (entry) => this.store.addDiagnostic(entry),
       onStateChanged: (state) => {
         this.options.onUpdateStateChanged?.(state);
-        this.options.onStateChanged?.();
       },
     });
     this.agentInstaller = new AgentInstallerManager({
@@ -458,6 +457,14 @@ export class HostDesktopServiceController {
 
   startBackgroundUpdateChecks(): void {
     this.updater.startBackgroundChecks();
+  }
+
+  resumeBackgroundUpdateChecks(): void {
+    this.updater.resumeBackgroundChecks();
+  }
+
+  async checkAndDownloadUpdate(): Promise<DesktopUpdateStateDto> {
+    return await this.updater.checkAndDownloadUpdate();
   }
 
   stopBackgroundUpdateChecks(): void {

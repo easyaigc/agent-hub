@@ -298,7 +298,9 @@ test('full local HTTPS auto-update E2E with real macOS .app ZIP, Host preservati
     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' });
     res.end(gzipSync(JSON.stringify(signed)));
   });
+  let downloads = 0;
   routes.set('/assets/AgentHubHostManager-0.1.1-arm64.zip', (_req, res) => {
+    downloads++;
     res.writeHead(200, { 'Content-Length': String(validZip.buf.length) });
     res.end(validZip.buf);
   });
@@ -353,13 +355,17 @@ test('full local HTTPS auto-update E2E with real macOS .app ZIP, Host preservati
     },
   });
 
-  const checked = await updater.checkForUpdates();
-  assert.equal(checked.status, 'available');
-  assert.equal(checked.available?.deliveryMode, 'in_app');
-  assert.equal(checked.available?.version, '0.1.1');
+  const [downloaded, concurrent] = await Promise.all([
+    updater.checkAndDownloadUpdate(),
+    updater.checkAndDownloadUpdate(),
+  ]);
+  assert.equal(concurrent.status, 'downloaded');
+  assert.equal(downloads, 1);
+  assert.equal(downloaded.available?.deliveryMode, 'in_app');
+  assert.equal(downloaded.available?.version, '0.1.1');
   assert.equal(sharedSequence, 5);
-
-  const downloaded = await updater.downloadUpdate();
+  assert.equal(installInvoked, false);
+  assert.equal(quitRequested, false);
   assert.equal(downloaded.status, 'downloaded');
   assert.equal(downloaded.installReady, true);
   assert.equal(downloaded.stagedFileVerified, true);
@@ -384,7 +390,8 @@ test('full local HTTPS auto-update E2E with real macOS .app ZIP, Host preservati
   assert.ok(seenStatuses.includes('verifying'));
 
   // Re-checking reuses already-verified staged archive cleanly
-  const rechecked = await updater.checkForUpdates();
+  const rechecked = await updater.checkAndDownloadUpdate();
+  assert.equal(downloads, 1);
   assert.equal(rechecked.status, 'downloaded');
   assert.equal(rechecked.stagedFileVerified, true);
 

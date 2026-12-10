@@ -532,7 +532,7 @@ function verifyWindowsAuthenticodeSignature(
   if (!asset.signatureIdentity) return;
 
   const escapedPath = exePath.replaceAll("'", "''");
-  const psScript = `$sig = Get-AuthenticodeSignature -FilePath '${escapedPath}'; [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; SimpleName = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' } } | ConvertTo-Json -Compress`;
+  const psScript = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $sig = Get-AuthenticodeSignature -FilePath '${escapedPath}'; [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; SimpleName = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' } } | ConvertTo-Json -Compress`;
   const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
     encoding: 'utf8',
     windowsHide: true,
@@ -1574,6 +1574,7 @@ export class HostDesktopUpdater {
   private installInProgress = false;
   private downloadAbortController: AbortController | null = null;
   private backgroundTimer: ReturnType<typeof setInterval> | null = null;
+  private lastBackgroundCheckAt = 0;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
   private reconcileFollowUpTimer: ReturnType<typeof setTimeout> | null = null;
   private reconcileTrackedTxId: string | null = null;
@@ -3450,21 +3451,31 @@ export class HostDesktopUpdater {
     }
   }
 
+  async checkAndDownloadUpdate(): Promise<DesktopUpdateStateDto> {
+    this.lastBackgroundCheckAt = Date.now();
+    const state = await this.checkForUpdates();
+    if (state.status === 'available' && state.available?.deliveryMode === 'in_app') {
+      return await this.downloadUpdate();
+    }
+    return state;
+  }
+
+  resumeBackgroundChecks(): void {
+    if (!this.state.feedConfigured || Date.now() - this.lastBackgroundCheckAt < 15 * 60_000) {
+      return;
+    }
+    void this.checkAndDownloadUpdate().catch(() => {});
+  }
+
   startBackgroundChecks(intervalMs = 6 * 60 * 60 * 1000): void {
     this.stopBackgroundChecks();
     if (!this.state.feedConfigured) return;
     this.initialTimer = setTimeout(() => {
-      void this.checkForUpdates();
+      void this.checkAndDownloadUpdate().catch(() => {});
     }, 15_000);
     this.initialTimer.unref();
     this.backgroundTimer = setInterval(() => {
-      if (
-        this.state.status === 'idle' ||
-        this.state.status === 'up_to_date' ||
-        this.state.status === 'error'
-      ) {
-        void this.checkForUpdates();
-      }
+      void this.checkAndDownloadUpdate().catch(() => {});
     }, intervalMs);
     this.backgroundTimer.unref();
   }

@@ -55,6 +55,50 @@ body,
   overflow: hidden;
 }
 
+.app-shell-windows {
+  --windows-titlebar-height: max(28px, env(titlebar-area-height, 36px));
+  position: relative;
+  padding-top: var(--windows-titlebar-height);
+}
+
+.windows-titlebar {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: env(titlebar-area-width, calc(100% - 148px));
+  height: var(--windows-titlebar-height);
+  display: flex;
+  padding-left: 8px;
+  user-select: none;
+  -webkit-app-region: drag;
+}
+
+.windows-titlebar-menu {
+  display: flex;
+  align-items: stretch;
+  -webkit-app-region: no-drag;
+}
+
+.windows-titlebar-menu button {
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.windows-titlebar-menu button:hover,
+.windows-titlebar-menu button:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.windows-titlebar-menu button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 /* Sidebar */
 .sidebar {
   width: 212px;
@@ -76,6 +120,10 @@ body,
 
 .sidebar-brand {
   padding: 2px 14px 12px;
+}
+
+.app-shell-windows .sidebar-brand {
+  padding-top: 12px;
 }
 
 .sidebar-brand-row {
@@ -846,6 +894,30 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.sidebar-update {
+  font-size: 12px;
+}
+
+.sidebar-update-install,
+.sidebar-update-status,
+.sidebar-update-manual,
+.sidebar-update .sidebar-update-card {
+  margin-top: 6px;
+}
+
+.sidebar-update-install {
+  width: 100%;
+}
+
+.sidebar-update-install:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sidebar-update-status {
+  color: var(--text-secondary);
+}
+
 .sidebar-link-btn {
   border: none;
   background: transparent;
@@ -881,17 +953,6 @@ body,
   background: rgba(0, 113, 227, 0.05);
 }
 
-.sidebar-update-ready {
-  border-color: rgba(22, 128, 60, 0.32);
-  background: rgba(22, 128, 60, 0.06);
-  outline: none;
-}
-
-.sidebar-update-ready.is-focused,
-.sidebar-update-ready:focus {
-  box-shadow: 0 0 0 2px rgba(22, 128, 60, 0.28);
-}
-
 .sidebar-update-error {
   border-color: rgba(180, 83, 9, 0.24);
   background: var(--warn-bg);
@@ -904,36 +965,16 @@ body,
   gap: 6px;
 }
 
-.sidebar-update-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
 .sidebar-update-title-sm {
   font-size: 11px;
   font-weight: 500;
   color: var(--text-primary);
 }
 
-.sidebar-update-full-btn {
-  width: 100%;
-  justify-content: center;
-}
-
 .sidebar-update-actions {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
-}
-
-.sidebar-update-hint {
-  font-size: 10.5px;
-  color: var(--text-muted);
-  text-align: center;
 }
 
 .update-progress-track {

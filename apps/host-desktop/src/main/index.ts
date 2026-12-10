@@ -22,6 +22,7 @@ import {
 } from '@codex-manage/service-runtime';
 import {
   IPC_CHANNELS,
+  WINDOWS_TITLEBAR_MENUS,
   type CreateAccessGrantInputDto,
   type DesktopUpdateStateDto,
   type LocalInstallationDto,
@@ -49,6 +50,7 @@ const acceptanceCaptureDir = allowTestOverrides
   ? process.env.HOST_DESKTOP_ACCEPTANCE_CAPTURE_DIR
   : undefined;
 const acceptanceOpenedUrls: string[] = [];
+const WINDOWS_TITLEBAR_HEIGHT = 36;
 
 interface PrereleasePackagedE2eConfig {
   hostStateDir: string;
@@ -294,6 +296,16 @@ function createMainWindow(): BrowserWindow {
           vibrancy: 'sidebar' as const,
         }
       : {}),
+    ...(process.platform === 'win32'
+      ? {
+          titleBarStyle: 'hidden' as const,
+          titleBarOverlay: {
+            height: WINDOWS_TITLEBAR_HEIGHT,
+            color: '#f5f5f7',
+            symbolColor: '#1d1d1f',
+          },
+        }
+      : {}),
     webPreferences: {
       preload: preloadPath,
       sandbox: true,
@@ -304,6 +316,7 @@ function createMainWindow(): BrowserWindow {
       webviewTag: false,
     },
   });
+  if (process.platform === 'win32') win.setMenuBarVisibility(false);
 
   // Security hardening (§3): deny arbitrary navigation, window.open, and webview attachment.
   win.webContents.on('will-navigate', (event, targetUrl) => {
@@ -344,6 +357,31 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
       return await fn(...(args as Args));
     });
   };
+
+  handle(IPC_CHANNELS.openWindowsTitlebarMenu, async (id: unknown, x: unknown, y: unknown) => {
+    const win = mainWindow;
+    if (process.platform !== 'win32' || !win || !win.isFocused()) return;
+    if (typeof id !== 'string' || !Object.hasOwn(WINDOWS_TITLEBAR_MENUS, id)) {
+      throw new Error('Invalid titlebar menu');
+    }
+    if (
+      typeof x !== 'number' ||
+      typeof y !== 'number' ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y)
+    ) {
+      throw new Error('Invalid titlebar menu position');
+    }
+    const { width, height } = win.getContentBounds();
+    const zoom = win.webContents.getZoomFactor();
+    Menu.getApplicationMenu()
+      ?.getMenuItemById(id)
+      ?.submenu?.popup({
+        window: win,
+        x: Math.min(width - 1, Math.max(0, Math.round(x * zoom))),
+        y: Math.min(height - 1, Math.max(0, Math.round(y * zoom))),
+      });
+  });
 
   handle(IPC_CHANNELS.inspectInstallation, () => controller.inspectInstallation());
   handle(IPC_CHANNELS.planInstall, () => controller.planInstall());
@@ -482,6 +520,58 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   );
   handle(IPC_CHANNELS.getCompanionStatus, () => controller.getCompanionStatus());
   handle(IPC_CHANNELS.installCompanion, () => controller.installCompanion());
+}
+
+function configureWindowsTitlebarMenu(controller: HostDesktopServiceController): void {
+  const menu = Menu.buildFromTemplate([
+    {
+      id: 'file',
+      label: WINDOWS_TITLEBAR_MENUS.file,
+      submenu: [
+        { label: '关闭窗口', role: 'close' },
+        { label: '退出桌面管理器', role: 'quit' },
+      ],
+    },
+    {
+      id: 'edit',
+      label: WINDOWS_TITLEBAR_MENUS.edit,
+      submenu: [
+        { label: '撤销', role: 'undo' },
+        { label: '重做', role: 'redo' },
+        { type: 'separator' },
+        { label: '剪切', role: 'cut' },
+        { label: '复制', role: 'copy' },
+        { label: '粘贴', role: 'paste' },
+        { label: '全选', role: 'selectAll' },
+      ],
+    },
+    {
+      id: 'view',
+      label: WINDOWS_TITLEBAR_MENUS.view,
+      submenu: [
+        { label: '重新载入', role: 'reload' },
+        { label: '强制重新载入', role: 'forceReload' },
+        { label: '开发者工具', role: 'toggleDevTools' },
+        { type: 'separator' },
+        { label: '实际大小', role: 'resetZoom' },
+        { label: '放大', role: 'zoomIn' },
+        { label: '缩小', role: 'zoomOut' },
+        { type: 'separator' },
+        { label: '切换全屏', role: 'togglefullscreen' },
+      ],
+    },
+    {
+      id: 'help',
+      label: WINDOWS_TITLEBAR_MENUS.help,
+      submenu: [
+        {
+          label: '检查更新',
+          click: () => void controller.checkAndDownloadUpdate().catch(() => {}),
+        },
+      ],
+    },
+  ]);
+  Menu.setApplicationMenu(menu);
 }
 
 let trayInstallation: LocalInstallationDto | undefined;
@@ -1034,6 +1124,7 @@ if (!squirrelEvent.handled) {
       });
 
       registerSecureIpc(controller);
+      if (process.platform === 'win32') configureWindowsTitlebarMenu(controller);
       mainWindow = createMainWindow();
       mainWindow.webContents.once('did-finish-load', () => {
         if (acceptanceCaptureDir) {
@@ -1054,19 +1145,21 @@ if (!squirrelEvent.handled) {
           powerMonitor.removeListener('resume', onResume);
           controller.stopBackgroundUpdateChecks();
         });
-        const applicationMenu = Menu.getApplicationMenu() ?? new Menu();
-        applicationMenu.append(
-          new MenuItem({
-            label: '更新',
-            submenu: [
-              {
-                label: '检查更新',
-                click: () => void controller.checkAndDownloadUpdate().catch(() => {}),
-              },
-            ],
-          }),
-        );
-        Menu.setApplicationMenu(applicationMenu);
+        if (process.platform !== 'win32') {
+          const applicationMenu = Menu.getApplicationMenu() ?? new Menu();
+          applicationMenu.append(
+            new MenuItem({
+              label: '更新',
+              submenu: [
+                {
+                  label: '检查更新',
+                  click: () => void controller.checkAndDownloadUpdate().catch(() => {}),
+                },
+              ],
+            }),
+          );
+          Menu.setApplicationMenu(applicationMenu);
+        }
         void controller
           .getCompanionStatus()
           .then((status) => {

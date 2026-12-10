@@ -13,6 +13,7 @@ import type {
 } from '@codex-manage/protocol';
 
 export const IPC_CHANNELS = {
+  openWindowsTitlebarMenu: 'hostDesktop:openWindowsTitlebarMenu',
   inspectInstallation: 'hostDesktop:inspectInstallation',
   planInstall: 'hostDesktop:planInstall',
   applyInstall: 'hostDesktop:applyInstall',
@@ -73,6 +74,15 @@ export const IPC_CHANNELS = {
   onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
+
+export const WINDOWS_TITLEBAR_MENUS = {
+  file: '文件',
+  edit: '编辑',
+  view: '视图',
+  help: '帮助',
+} as const;
+
+export type WindowsTitlebarMenu = keyof typeof WINDOWS_TITLEBAR_MENUS;
 
 export type InstallableAgentId = 'codex' | 'antigravity' | 'easywork';
 
@@ -505,6 +515,8 @@ export interface CompanionInstallResultDto {
 }
 
 export interface HostDesktopApi {
+  readonly platform: string;
+  openWindowsTitlebarMenu: (menu: WindowsTitlebarMenu, x: number, y: number) => Promise<void>;
   inspectInstallation: () => Promise<LocalInstallationDto>;
   planInstall: () => Promise<InstallPlanDto>;
   applyInstall: (options: {

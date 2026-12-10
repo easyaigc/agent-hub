@@ -33,6 +33,7 @@ import {
 import { isPeerConfigInvalid } from './components/peer-status.js';
 import { PairingModal } from './components/PairingModal.js';
 import { SidebarUpdateControl } from './components/SidebarUpdateControl.js';
+import { WindowsTitlebar } from './components/WindowsTitlebar.js';
 
 type NavTab = 'overview' | 'service' | 'discovery' | 'authorization';
 
@@ -58,6 +59,7 @@ const INITIAL_GRANTS: AccessGrantsSnapshotDto = {
 };
 
 export function App() {
+  const windowsChrome = window.hostDesktop.platform === 'win32';
   const [tab, setTab] = useState<NavTab>('overview');
   const [installation, setInstallation] = useState<LocalInstallationDto | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -68,6 +70,8 @@ export function App() {
   const [showCreateGrantModal, setShowCreateGrantModal] = useState(false);
   const [diagnostics, setDiagnostics] = useState<readonly DiagnosticEntryDto[]>([]);
   const [updateState, setUpdateState] = useState<DesktopUpdateStateDto | null>(null);
+  const [installUpdatePending, setInstallUpdatePending] = useState(false);
+  const installUpdateInFlight = useRef(false);
   const [dismissedNoticeAt, setDismissedNoticeAt] = useState<string | null>(null);
   const [focusUpdateRequest, setFocusUpdateRequest] = useState(0);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
@@ -663,6 +667,9 @@ export function App() {
   };
 
   const handleInstallUpdate = async () => {
+    if (installUpdateInFlight.current) return;
+    installUpdateInFlight.current = true;
+    setInstallUpdatePending(true);
     setToast(null);
     try {
       const res = await window.hostDesktop.installDownloadedUpdate();
@@ -671,6 +678,9 @@ export function App() {
       }
     } catch (err) {
       showToast(formatUserVisibleError(err, '启动安装更新失败'), 'danger');
+    } finally {
+      installUpdateInFlight.current = false;
+      setInstallUpdatePending(false);
     }
   };
 
@@ -679,9 +689,10 @@ export function App() {
   const savedPeers = peers.filter((p) => p.discoveryStatus === 'saved');
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${windowsChrome ? ' app-shell-windows' : ''}`}>
+      {windowsChrome && <WindowsTitlebar />}
       <aside className="sidebar" aria-label="主导航">
-        <div className="sidebar-drag-region" />
+        {!windowsChrome && <div className="sidebar-drag-region" />}
         <div className="sidebar-brand">
           <div className="sidebar-brand-row">
             <img
@@ -744,6 +755,8 @@ export function App() {
           <SidebarUpdateControl
             updateState={updateState}
             focusUpdateRequest={focusUpdateRequest}
+            showDownloadProgress={!windowsChrome}
+            installPending={installUpdatePending}
             onCancelUpdate={() => void handleCancelUpdate()}
             onInstallUpdate={() => void handleInstallUpdate()}
             onOpenManualUrl={(url) => void handleOpenReleaseUrl(url)}

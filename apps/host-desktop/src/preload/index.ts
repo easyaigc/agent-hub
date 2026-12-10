@@ -2,6 +2,9 @@ import { contextBridge, ipcRenderer } from 'electron';
 import { IPC_CHANNELS, type HostDesktopApi } from '../shared/ipc-contract.js';
 
 const api: HostDesktopApi = {
+  platform: process.platform,
+  openWindowsTitlebarMenu: (menu, x, y) =>
+    ipcRenderer.invoke(IPC_CHANNELS.openWindowsTitlebarMenu, menu, x, y),
   inspectInstallation: () => ipcRenderer.invoke(IPC_CHANNELS.inspectInstallation),
   planInstall: () => ipcRenderer.invoke(IPC_CHANNELS.planInstall),
   applyInstall: (options) => ipcRenderer.invoke(IPC_CHANNELS.applyInstall, options),

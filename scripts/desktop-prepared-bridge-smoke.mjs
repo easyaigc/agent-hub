@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DesktopPreparedBridge } from '../packages/codex-adapter/dist/desktop-prepared-bridge.js';
 import { DesktopThreadPreparer } from '../packages/codex-adapter/dist/desktop-thread-preparer.js';
-import { DesktopSharedControl } from '../packages/codex-adapter/dist/desktop-shared-control.js';
+import {
+  DESKTOP_SHARED_LISTENER_TIMEOUT,
+  DesktopSharedControl,
+} from '../packages/codex-adapter/dist/desktop-shared-control.js';
+import { DesktopCommandNotSubmitted } from '../packages/codex-adapter/dist/desktop-ipc.js';
 
 // Exercise a real child process and durable journals; never contacts a desktop.
 if (process.platform === 'win32')
@@ -264,6 +268,24 @@ try {
   assert.equal(proofRecord.phase, 'released');
   assert.equal(proofRecord.exitCode, 0);
   assert.equal(proofRecord.inputBoundary, undefined);
+  assert.deepEqual(proofRecord.diagnostic, {
+    stage: 'owner',
+    code: 'owner-not-observed',
+    disposition: 'observe-only',
+  });
+  // An old journal is also confirmation-only after durable owner failure.
+  await writeFile(
+    recoveryFile,
+    JSON.stringify({
+      ...proofRecord,
+      diagnostic: { ...proofRecord.diagnostic, code: 'owner-unconfirmed' },
+    }),
+  );
+  recovery.open = async () => {
+    assert.fail('Status queries must not reopen an observe-only handoff');
+  };
+  assert.equal(await recovery.reconcile(recoveryPlan), threadId);
+  await writeFile(recoveryFile, proofBytes);
   const callsBeforeRecovery = await readFile(calls, 'utf8');
   const metadata = await recovery.preparedThreadMetadata(recoveryPlan, threadId);
   assert.equal(metadata.id, threadId);
@@ -309,8 +331,21 @@ try {
   // bridge. A mocked follower state hides missing workspace normalization.
   for (const sharedProjectId of [projectId, null]) {
     const sharedCalls = [];
+    let originalThreadLoaded = false;
+    let listenerTimedOut = false;
+    let openCalls = 0;
     const shared = new DesktopSharedControl('ws://127.0.0.1:12345', executable, {
-      inspectService: async () => 'synthetic-original-owner',
+      inspectService: async () => {
+        // Initial verification succeeds; the first post-URI observation sees
+        // a transient listener timeout on an already authenticated connection.
+        if (originalThreadLoaded && !listenerTimedOut) {
+          listenerTimedOut = true;
+          throw Object.assign(new DesktopCommandNotSubmitted('listener timeout'), {
+            listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
+          });
+        }
+        return 'synthetic-original-owner';
+      },
       client: {
         async connect() {},
         close() {},
@@ -320,7 +355,8 @@ try {
         respond() {},
         async call(method) {
           sharedCalls.push(method);
-          if (method === 'thread/loaded/list') return { data: [threadId] };
+          if (method === 'thread/loaded/list')
+            return { data: originalThreadLoaded ? [threadId] : [] };
           if (method === 'thread/read')
             return {
               thread: {
@@ -352,6 +388,14 @@ try {
         assert.equal(shared.state(id).workspaceKind, sharedProjectId ? 'project' : 'projectless');
         firstInputs++;
       },
+      undefined,
+      async (id) => {
+        assert.equal(id, threadId);
+        openCalls++;
+        originalThreadLoaded = true;
+        // Age the shared verification cache, without a real desktop or clock delay.
+        shared.verifiedAt = 0;
+      },
     );
     try {
       await shared.connect();
@@ -359,6 +403,8 @@ try {
       assert.equal(await sharedBridge.create(sharedPlan), threadId);
       assert.equal(await sharedBridge.reconcile(sharedPlan), threadId);
       assert.equal(firstInputs, 1);
+      assert.equal(openCalls, 1);
+      assert.equal(listenerTimedOut, true);
       assert(sharedCalls.every((method) => ['thread/loaded/list', 'thread/read'].includes(method)));
     } finally {
       sharedBridge.close();

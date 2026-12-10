@@ -108,6 +108,12 @@ try {
       join(directory, 'packages/codex-adapter/dist'),
       { recursive: true },
     );
+    await mkdir(join(directory, 'packages/service-runtime'), { recursive: true });
+    await cp(
+      new URL('../packages/service-runtime/dist', import.meta.url),
+      join(directory, 'packages/service-runtime/dist'),
+      { recursive: true },
+    );
     await mkdir(join(directory, 'packages/protocol'), { recursive: true });
     await cp(
       new URL('../packages/protocol/dist', import.meta.url),
@@ -238,7 +244,12 @@ syncBuiltinESMExports();
     assert.equal(afterLogout.status, 0, afterLogout.stderr);
     // Bundle diagnostics are additive. Keep the original registration contract
     // exact and ensure observing status never launches a desktop process.
-    const { runtimeBundle, ...registration } = JSON.parse(afterLogout.stdout);
+    const { runtimeBundle, intent, ...registration } = JSON.parse(afterLogout.stdout);
+    assert.equal(intent.version, 1);
+    assert.equal(intent.desiredListening, true);
+    assert.equal(intent.loginAutostartPreference, true);
+    assert.equal(intent.updatedBy, 'cli');
+    assert.equal(new Date(intent.updatedAt).toISOString(), intent.updatedAt);
     assert.equal(runtimeBundle.desktopProcessesStarted, 0);
     assert.deepEqual(registration, {
       service: 'com.codexmanage.host.desktop',

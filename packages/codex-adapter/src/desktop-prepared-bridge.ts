@@ -25,6 +25,7 @@ import {
   type PreparedThreadMetadata,
 } from './desktop-creation.js';
 import { DesktopRuntime } from './desktop-ipc.js';
+import { isDesktopSharedListenerTimeout } from './desktop-shared-control.js';
 import { DesktopThreadPreparer } from './desktop-thread-preparer.js';
 import {
   makePrivateDirectorySync,
@@ -194,6 +195,8 @@ export async function refreshWindowsDesktopOpenState(
   }
 }
 
+class DesktopThreadOpenDispatchError extends Error {}
+
 /** Opens only the official existing-thread URI. No arbitrary command or UI automation. */
 export async function openOriginalDesktopThread(threadId: string): Promise<void> {
   if (!validId(threadId)) throw new Error('准确会话 ID 无效');
@@ -233,7 +236,8 @@ export async function openOriginalDesktopThread(threadId: string): Promise<void>
           windowsHide: true,
           ...(process.platform === 'win32' ? { env: windowsPowerShellEnvironment() } : {}),
         },
-        (error) => (error ? reject(new Error('原桌面打开结果待确认')) : resolve()),
+        (error) =>
+          error ? reject(new DesktopThreadOpenDispatchError('原桌面打开结果待确认')) : resolve(),
       ),
     ),
   );
@@ -270,6 +274,7 @@ export class DesktopPreparedBridge implements DesktopCreationBridge {
       preparationFingerprint: string,
     ) => Promise<void>,
     private readonly rememberPrepared?: (metadata: PreparedThreadMetadata) => void,
+    private readonly openThread = openOriginalDesktopThread,
   ) {
     makePrivateDirectorySync(directory);
     protectWindowsStateDirectory(directory);
@@ -521,6 +526,7 @@ export class DesktopPreparedBridge implements DesktopCreationBridge {
         throw new Error('创建操作已结束，禁止首条输入');
     };
     let stage: CreationDiagnostic['stage'] = 'metadata';
+    let ownerFailure: string | undefined;
     try {
       const metadata = object(
         (
@@ -542,17 +548,27 @@ export class DesktopPreparedBridge implements DesktopCreationBridge {
         throw new Error('独立只读核对未确认空会话目标');
       this.rememberPrepared?.(this.threadMetadata(plan, metadata));
       stage = 'owner';
-      const opened = await this.open(id, plan.clientOperationId);
+      const opened = await this.open(id, plan.clientOperationId).catch((error) => {
+        if (isDesktopSharedListenerTimeout(error)) ownerFailure = 'owner-listener-timeout';
+        if (error instanceof DesktopThreadOpenDispatchError)
+          ownerFailure = 'owner-open-dispatch-unconfirmed';
+        throw error;
+      });
       assertOpen();
-      if (!opened) throw new Error('原桌面接管结果待确认');
+      if (!opened) {
+        ownerFailure = 'owner-not-observed';
+        throw new Error('原桌面接管结果待确认');
+      }
       const owner = this.runtime.ipc.state(id);
       if (
         !owner ||
         owner.workspaceKind !== (plan.projectId ? 'project' : 'projectless') ||
         !Array.isArray(owner.turns) ||
         owner.turns.length !== 0
-      )
+      ) {
+        ownerFailure = 'owner-empty-workspace-unconfirmed';
         throw new Error('原桌面必须接管准确归属的空会话');
+      }
       record.phase = 'input-preparing';
       persist();
       await this.firstInput(
@@ -620,7 +636,7 @@ export class DesktopPreparedBridge implements DesktopCreationBridge {
       } else {
         record.diagnostic = {
           stage,
-          code: record.cancelled ? 'creation-cancelled' : stage + '-unconfirmed',
+          code: record.cancelled ? 'creation-cancelled' : (ownerFailure ?? stage + '-unconfirmed'),
           disposition: 'observe-only',
         };
       }
@@ -638,14 +654,16 @@ export class DesktopPreparedBridge implements DesktopCreationBridge {
       return pending.promise;
     }
     const record = this.record(plan);
-    // A durable released phase proves no input was attempted. Resume only this
-    // known ID after checking the still-empty original owner; never thread/start.
+    // An interrupted release can still finish the original handoff. A durable
+    // observe-only failure permits confirmation reads only, even after restart.
     if (
       !this.closed &&
       !record?.cancelled &&
       record?.exitCode === 0 &&
       record.threadId &&
-      record.phase === 'released'
+      record.phase === 'released' &&
+      !record.inputBoundary &&
+      !record.diagnostic
     ) {
       const work = Promise.resolve().then(() => this.continueReleased(plan, record));
       this.work.set(plan.clientOperationId, { fingerprint: this.fingerprint(plan), promise: work });
@@ -683,20 +701,33 @@ export class DesktopPreparedBridge implements DesktopCreationBridge {
     await this.refresh();
     if (!this.openAvailable || !validId(threadId))
       throw new BeforeDesktopSubmit(this.reason ?? '原桌面打开不可用');
-    const prior = await this.runtime.ipc.follow(threadId, 1000, true);
-    if (prior && this.runtime.ipc.hasOwner(threadId)) return true;
+    let listenerTimeout: unknown;
+    const owner = async () => {
+      try {
+        const state = await this.runtime.ipc.follow(threadId, 1000, true);
+        listenerTimeout = undefined;
+        return (
+          state?.id === threadId && state.hostId === 'local' && this.runtime.ipc.hasOwner(threadId)
+        );
+      } catch (error) {
+        if (!this.runtime.ready || !isDesktopSharedListenerTimeout(error)) throw error;
+        listenerTimeout = error;
+        return false;
+      }
+    };
+    if (await owner()) return true;
     if (process.platform === 'win32')
       await refreshWindowsDesktopOpenState(this.runtime, this.hostId, threadId);
-    await openOriginalDesktopThread(threadId);
+    if (this.closed || !this.runtime.ready) return false;
+    await this.openThread(threadId);
     // The URI handler navigates before the renderer has resumed the thread.
     // no-client-found is an immediate read result, not a 15-second wait.
     const deadline = Date.now() + 30_000;
     while (!this.closed && this.runtime.ready && Date.now() < deadline) {
-      const state = await this.runtime.ipc.follow(threadId, 1000, true);
-      if (state?.id === threadId && state.hostId === 'local' && this.runtime.ipc.hasOwner(threadId))
-        return true;
+      if (await owner()) return true;
       await new Promise<void>((done) => setTimeout(done, 350));
     }
+    if (listenerTimeout) throw listenerTimeout;
     return false;
   }
   close(): void {

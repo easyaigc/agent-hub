@@ -54,6 +54,11 @@ const resolutions = source.slice(
   source.indexOf('  static func download('),
 );
 const downloads = source.slice(source.indexOf('  static func download('), source.lastIndexOf('}'));
+const failureSource = await readFile('apps/ios/Sources/OperationFailure.swift', 'utf8');
+const authorizationFailure = failureSource.match(
+  /^protocol ConnectionAuthorizationFailure:[^\n]*\{[\s\S]*?^\}/m,
+)?.[0];
+assert(authorizationFailure, 'Missing production connection authorization failure protocol');
 const errors = source.slice(
   source.indexOf('enum HostServiceError:'),
   source.indexOf('// Tokens never'),
@@ -257,6 +262,7 @@ import Darwin
 import CryptoKit
 import MobileCore
 enum L10n { static func tr(_ text: String) -> String { text } }
+${authorizationFailure}
 ${errors}
 ${progressTypes}
 ${operation}

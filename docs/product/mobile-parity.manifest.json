@@ -26941,6 +26941,15 @@
         "packages/codex-adapter/src/runtime-persistence.ts": "616c24bc53b0de69049551aea90f08c1277229aefeff4785ccf28451f87136d1",
         "packages/codex-adapter/src/runtime-session.ts": "cc0b057d77508acb06702a7a659f3e211ac214729e1a730be7311a31bab4b399"
       }
+    },
+    {
+      "id": "desktop-prepared-shared-owner-observation-20261210",
+      "baseCommit": "8a29a21ce3c1d782f18f480fc031cf1f05c03ec1",
+      "features": ["F26", "F27", "F28", "F45"],
+      "summary": "限定共享监听超时后的 owner 观测重试。区分深链接、监听校验、owner 与空会话归属失败，已记录的仅观察操作维持只读对账。",
+      "files": {
+        "packages/codex-adapter/src/desktop-prepared-bridge.ts": "259345eaf9fce7fd12f3a0262d0d450ff4b3c06e3008e512146227b46f99285b"
+      }
     }
   ]
 }

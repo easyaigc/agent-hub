@@ -1117,6 +1117,16 @@ export class RuntimeSession {
   }
   notificationObservation(threadId: string): NotificationObservation {
     const thread = this.thread(threadId);
+    const uncertainReceipts = this.state.receipts.filter(
+      (receipt) => receipt.threadId === threadId && receipt.state === 'uncertain',
+    );
+    return this.buildNotificationObservation(thread, uncertainReceipts);
+  }
+  private buildNotificationObservation(
+    thread: Thread,
+    uncertainReceipts: readonly Receipt[],
+  ): NotificationObservation {
+    const threadId = thread.id;
     const base: NotificationObservation = {
       threadId,
       title: thread.title,
@@ -1124,20 +1134,16 @@ export class RuntimeSession {
       readTarget: this.readingTarget(),
       ...(thread.readHead ? { readPosition: { ...thread.readHead } } : {}),
       requests: [],
-      uncertainOperations: this.state.receipts
-        .filter((receipt) => receipt.threadId === threadId && receipt.state === 'uncertain')
-        .map((receipt) => receipt.clientMessageId),
-      uncertainOperationDetails: this.state.receipts
-        .filter((receipt) => receipt.threadId === threadId && receipt.state === 'uncertain')
-        .map((receipt) => ({
-          id: receipt.clientMessageId,
-          ...(receipt.turnId ? { runId: receipt.turnId } : {}),
-          taskSummary: notificationTextSummary(
-            '核对已提交消息是否执行：' +
-              (notificationTextSummary(receipt.reply.text) ||
-                `包含 ${receipt.reply.attachmentIds.length} 个附件的消息`),
-          )!,
-        })),
+      uncertainOperations: uncertainReceipts.map((receipt) => receipt.clientMessageId),
+      uncertainOperationDetails: uncertainReceipts.map((receipt) => ({
+        id: receipt.clientMessageId,
+        ...(receipt.turnId ? { runId: receipt.turnId } : {}),
+        taskSummary: notificationTextSummary(
+          '核对已提交消息是否执行：' +
+            (notificationTextSummary(receipt.reply.text) ||
+              `包含 ${receipt.reply.attachmentIds.length} 个附件的消息`),
+        )!,
+      })),
     };
     if (this.runtime instanceof DesktopRuntime) {
       base.live = this.ready && this.runtime.ipc.hasOwner(threadId);
@@ -1243,8 +1249,23 @@ export class RuntimeSession {
   }
   notificationObservations(): NotificationObservation[] {
     const creations = this.desktopCreation?.notificationOperationDetails() ?? [];
+    const uncertainByThread = new Map<string, Receipt[]>();
+    for (const receipt of this.state.receipts) {
+      if (receipt.state !== 'uncertain') continue;
+      let listForThread = uncertainByThread.get(receipt.threadId);
+      if (!listForThread) {
+        listForThread = [];
+        uncertainByThread.set(receipt.threadId, listForThread);
+      }
+      listForThread.push(receipt);
+    }
+    const threadTitles = creations.length
+      ? new Map(this.state.threads.map((thread) => [thread.id, thread.title]))
+      : undefined;
     return [
-      ...this.state.threads.map((thread) => this.notificationObservation(thread.id)),
+      ...this.state.threads.map((thread) =>
+        this.buildNotificationObservation(thread, uncertainByThread.get(thread.id) ?? []),
+      ),
       {
         threadId: '',
         title: '创建操作',
@@ -1254,7 +1275,7 @@ export class RuntimeSession {
         uncertainOperationDetails: creations.map((record) => ({
           id: record.clientOperationId,
           threadTitle:
-            this.state.threads.find((thread) => thread.id === record.threadId)?.title ??
+            (record.threadId ? threadTitles?.get(record.threadId) : undefined) ??
             '新对话 · ' + (notificationTextSummary(record.text) ?? '附件消息'),
           taskSummary: notificationTextSummary(
             '核对新建对话是否成功：' +
@@ -1650,12 +1671,7 @@ export class RuntimeSession {
       },
     };
   }
-  history(threadId: string, windowed = false, before?: string) {
-    const thread = this.thread(threadId);
-    const currentModel =
-      this.runtime instanceof DesktopRuntime ? this.runtime.ipc.modelSettings(threadId) : undefined;
-    const receipts = this.state.receipts.filter((value) => value.threadId === threadId);
-    const recentReceipts = new Set(receipts.slice(-30).map((value) => value.clientMessageId));
+  private threadSummary(thread: Thread) {
     const {
       plan: _plan,
       proposedPlan: _proposedPlan,
@@ -1677,14 +1693,22 @@ export class RuntimeSession {
       ...summary
     } = this.persistence.historyMetadata(thread);
     return {
+      ...summary,
+      pendingAsyncQuestionCount: this.pendingAsyncQuestionCounts().get(thread.id) ?? 0,
+    };
+  }
+  history(threadId: string, windowed = false, before?: string) {
+    const thread = this.thread(threadId);
+    const currentModel =
+      this.runtime instanceof DesktopRuntime ? this.runtime.ipc.modelSettings(threadId) : undefined;
+    const receipts = this.state.receipts.filter((value) => value.threadId === threadId);
+    const recentReceipts = new Set(receipts.slice(-30).map((value) => value.clientMessageId));
+    return {
       hostId: this.hostId,
       ready: this.ready,
       capabilities: this.capabilities,
       threadId,
-      thread: {
-        ...summary,
-        pendingAsyncQuestionCount: this.pendingAsyncQuestionCounts().get(threadId) ?? 0,
-      },
+      thread: this.threadSummary(thread),
       ...(windowed && this.runtime instanceof DesktopRuntime
         ? this.desktopWindow(thread, before)
         : { messages: thread.messages, nextCursor: thread.historyCursor ?? null }),
@@ -1779,11 +1803,11 @@ export class RuntimeSession {
         if (index >= 0) this.state.projects[index] = project;
         else this.state.projects.push(project);
       }
+      const threadsById = new Map(this.state.threads.map((thread) => [thread.id, thread]));
       for (const metadata of page.threads) {
-        const archived = this.state.threads.find((t) => t.id === metadata.id);
-        if (archived) archived.archived = false;
-        const current = this.state.threads.find((v) => v.id === metadata.id);
+        const current = threadsById.get(metadata.id);
         if (current) {
+          current.archived = false;
           if (Object.hasOwn(current, 'desktopCreationProjectId')) {
             current.projectId = current.desktopCreationProjectId ?? null;
             current.projectIds = current.projectId ? [current.projectId] : [];
@@ -1793,13 +1817,15 @@ export class RuntimeSession {
           }
           current.title = metadata.title;
         } else {
-          this.state.threads.push({
+          const added: Thread = {
             ...metadata,
             turnId: null,
             messages: [],
             plan: [],
             error: null,
-          });
+          };
+          this.state.threads.push(added);
+          threadsById.set(added.id, added);
           // New desktop work must not wait behind the persisted cold-history
           // catalog. The same bounded owner worker still verifies every target.
           if (this.notificationDiscovery)
@@ -1809,7 +1835,7 @@ export class RuntimeSession {
       if (!threadCursor) {
         const firstPageIds = new Set(page.threads.map((v) => v.id));
         this.state.threads = [
-          ...page.threads.map((v) => this.thread(v.id)),
+          ...page.threads.map((v) => threadsById.get(v.id)!),
           ...this.state.threads.filter((v) => !firstPageIds.has(v.id)),
         ];
       }
@@ -1982,6 +2008,7 @@ export class RuntimeSession {
           !runtime.ipc.hasOwner(threadId)
         )
           throw new RuntimeError(503, '完整历史的原 owner 已变化，请重试', 'DESKTOP_OWNER_CHANGED');
+        const cachedById = new Map(thread.messages.map((v) => [v.id, v]));
         const messages = desktopTurns(complete).flatMap((turn) =>
           list(turn.items).flatMap((value) => {
             const wire = object(value);
@@ -2005,7 +2032,7 @@ export class RuntimeSession {
             );
             message.id = historyIdentity(message.id, message.runId);
             if (message.kind === 'reasoning' && !message.text) return [];
-            const cached = thread.messages.find((v) => v.id === message.id);
+            const cached = cachedById.get(message.id);
             return [
               {
                 ...message,
@@ -2549,6 +2576,7 @@ export class RuntimeSession {
           page.historyMode === 'legacy' &&
           observation?.seeded === true &&
           observation.items.some((v) => v.turnId === this.desktopHistoryTips.get(threadId));
+        const previousById = new Map(previous.map((entry) => [entry.id, entry]));
         const messages: Message[] = [];
         for (const value of page.messages) {
           const message: Message = { ...value, attachments: [] };
@@ -2569,7 +2597,7 @@ export class RuntimeSession {
           );
           // Non-link media (for example an uploaded image) is not present in
           // the history renderer. Preserve only those existing media entries.
-          const old = previous.find((entry) => entry.id === value.id);
+          const old = previousById.get(value.id);
           const oldLinkIds = new Set(
             messageLinks(old?.text ?? '').map((link) =>
               link.reference.replace(/^codex-attachment:\/\//, ''),
@@ -2884,6 +2912,10 @@ export class RuntimeSession {
 
   isThreadArchived(id: string): boolean {
     return this.state.threads.some((thread) => thread.id === id && thread.archived);
+  }
+
+  hasDesktopOwner(threadId: string): boolean {
+    return this.runtime instanceof DesktopRuntime && this.runtime.ipc.hasOwner(threadId);
   }
 
   /** Visibility provenance only; every returned project still comes from official project/list. */
@@ -3211,7 +3243,7 @@ export class RuntimeSession {
       this.state.creations[key] = id;
       this.loaded.add(id);
       this.save();
-      return this.history(id).thread;
+      return this.threadSummary(thread);
     } finally {
       this.locks.delete('create:' + key);
     }
@@ -3772,7 +3804,7 @@ export class RuntimeSession {
       uploaded: record.uploaded,
       ...(record.detached ? { detached: true } : {}),
       ...(record.preparation ? { preparation: structuredClone(record.preparation) } : {}),
-      ...(thread ? { thread: this.history(thread.id).thread } : {}),
+      ...(thread ? { thread: this.threadSummary(thread) } : {}),
     };
   }
   private async verifyDesktopCreation(record: CreationRecord, id: string): Promise<boolean> {
@@ -6717,7 +6749,11 @@ export class RuntimeSession {
           while (!this.closed && this.desktopProjections.get(id) === job) {
             const version = job.version;
             const original = this.thread(id);
-            const thread = { ...original, messages: original.messages };
+            const previousMessages = original.messages;
+            const thread: Thread = {
+              ...this.persistence.historyMetadata(original),
+              messages: previousMessages,
+            };
             try {
               await this.projectDesktopMessages(
                 thread,
@@ -6738,7 +6774,9 @@ export class RuntimeSession {
             if (this.runtime instanceof DesktopRuntime && this.runtime.ipc.hasOwner(id)) {
               // Same authoritative projection must not rewrite a full history
               // cache just because the desktop sent another snapshot object.
-              const historyChanged = !isDeepStrictEqual(original.messages, thread.messages);
+              const currentMessages =
+                this.persistence.residentMessages(original) ?? previousMessages;
+              const historyChanged = !isDeepStrictEqual(currentMessages, thread.messages);
               if (historyChanged) original.messages = thread.messages;
               const source = this.desktopReadReply(original, job.state);
               if (source) this.projectReadHead(original, source);

@@ -10,6 +10,7 @@ import { RuntimePersistence } from '../packages/codex-adapter/dist/runtime-persi
 import { startCpuStages } from '../packages/codex-adapter/dist/cpu-stages.js';
 import { CodexHistoryReader } from '../packages/codex-adapter/dist/history-reader.js';
 import { RuntimeSession } from '../packages/codex-adapter/dist/runtime-session.js';
+import { DesktopWorkspaceView } from '../packages/codex-adapter/dist/desktop-workspace-view.js';
 
 const target = {
   agentId: 'codex',
@@ -460,4 +461,171 @@ test('snapshot eligibility does not reduce large-content persistence', async () 
     assert.equal(saved.large.length, state.large.length);
     assert.ok(saved.large.endsWith('tail-kept'));
   });
+});
+
+test('DesktopWorkspaceView refresh and notificationObservations never hydrate cold lazy history bodies', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'workspace-lazy-history-'));
+  await chmod(directory, 0o700);
+  const stateDir = join(directory, 'state');
+  const historyDir = join(stateDir, 'runtime-history-v1');
+  let session;
+  let view;
+  try {
+    const hostId = '11111111-1111-4111-8111-111111111111';
+    const baseThread = (id, archived = false) => ({
+      id,
+      hostId,
+      projectId: null,
+      title: id,
+      state: 'unknown',
+      turnId: null,
+      archived,
+      messages: [],
+      plan: [],
+      error: null,
+    });
+    const threads = [
+      baseThread('listed'),
+      baseThread('unlisted-owned'),
+      baseThread('unlisted-archived-owned', true),
+      ...Array.from({ length: 24 }, (_, index) => baseThread(`unlisted-cold-${index}`)),
+    ];
+    const seed = new RuntimePersistence(join(stateDir, 'runtime.json'), stateDir, {
+      platform: 'darwin',
+    });
+    seed.acquireReplyWriter({
+      agentId: 'codex',
+      hostId,
+      workspaceId: hostId,
+      runtimeId: 'desktop-runtime',
+    });
+    seed.save({
+      hostId,
+      projects: [],
+      threads,
+      attachments: [],
+      receipts: [
+        {
+          clientMessageId: 'op-uncertain-1',
+          hostId,
+          threadId: 'unlisted-cold-3',
+          state: 'uncertain',
+          turnId: null,
+          error: null,
+          reply: {
+            clientMessageId: 'op-uncertain-1',
+            hostId,
+            threadId: 'unlisted-cold-3',
+            text: 'check status',
+            attachmentIds: [],
+            mode: 'next-turn',
+          },
+        },
+      ],
+      creations: {},
+    });
+    seed.close(true);
+    for (const thread of threads) {
+      const digest = createHash('sha256')
+        .update(hostId + '\0' + thread.id)
+        .digest('hex');
+      await writeFile(
+        join(historyDir, digest + '.json'),
+        JSON.stringify({
+          version: 1,
+          hostId,
+          threadId: thread.id,
+          messages: [{ id: `msg-${thread.id}`, role: 'assistant', text: 'x'.repeat(1024) }],
+        }),
+        { mode: 0o600 },
+      );
+    }
+
+    session = new RuntimeSession({
+      root: directory,
+      directory: stateDir,
+      name: 'Lazy Fixture',
+      mode: 'desktop-runtime',
+      socket: join(directory, 'desktop.sock'),
+    });
+    Object.defineProperty(session.runtime, 'ready', { value: true, configurable: true });
+    const owned = new Set(['unlisted-owned', 'unlisted-archived-owned']);
+    session.runtime.ipc.hasOwner = (id) => owned.has(id);
+    session.runtime.ipc.follow = async () => undefined;
+    session.runtime.ipc.refreshSnapshot = () => {};
+    session.runtime.ipc.state = () => ({ id: 'unlisted-owned', hostId: 'local', turns: [] });
+    const listedMeta = {
+      id: 'listed',
+      hostId,
+      projectId: null,
+      projectIds: [],
+      title: 'listed',
+      state: 'unknown',
+      archived: false,
+    };
+    session.runtime.reader.workspace = async () => ({
+      projects: [],
+      threads: [listedMeta],
+      nextProjectCursor: null,
+      nextThreadCursor: null,
+    });
+    session.connectDesktopReader = async () => {};
+
+    let historyBodyReads = 0;
+    const originalReadHistoryBody = session.persistence.readHistoryBody.bind(session.persistence);
+    session.persistence.readHistoryBody = (threadId) => {
+      historyBodyReads++;
+      return originalReadHistoryBody(threadId);
+    };
+
+    view = new DesktopWorkspaceView(
+      session,
+      'Lazy Fixture',
+      undefined,
+      join(directory, '.codex-global-state.json'),
+    );
+    view.reader.desktopWorkspace = async () => ({
+      hostId,
+      projects: [],
+      threads: [listedMeta],
+      nextProjectCursor: null,
+      nextThreadCursor: null,
+    });
+    view.reader.desktopSidebar = () => undefined;
+
+    const refreshed = await view.workspace();
+    assert.deepEqual(
+      refreshed.threads.map((thread) => thread.id).sort(),
+      ['listed', 'unlisted-owned'],
+      'unlisted active desktop owner is retained while unlisted cold/archived threads are excluded',
+    );
+    assert.equal(
+      historyBodyReads,
+      0,
+      'DesktopWorkspaceView refresh must never read lazy history bodies from disk',
+    );
+    assert.equal(
+      session.state.threads.every(
+        (thread) => session.persistence.residentMessages(thread) === undefined,
+      ),
+      true,
+      'every thread must remain cold after catalog refresh',
+    );
+
+    const batch = session.notificationObservations();
+    assert.equal(batch.length, session.state.threads.length + 1);
+    for (let index = 0; index < session.state.threads.length; index++) {
+      const thread = session.state.threads[index];
+      assert.deepEqual(batch[index], session.notificationObservation(thread.id));
+    }
+    assert.equal(
+      historyBodyReads,
+      0,
+      'notificationObservations must never read lazy history bodies from disk',
+    );
+  } finally {
+    view?.close();
+    session?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

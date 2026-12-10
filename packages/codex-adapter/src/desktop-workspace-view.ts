@@ -267,13 +267,12 @@ export class DesktopWorkspaceView {
     });
     const listed = new Set(threads.map((thread) => thread.id));
     for (const thread of workspace.threads) {
-      if (
-        !listed.has(thread.id) &&
-        !this.deleted.has(thread.id) &&
-        !this.session.isThreadArchived(thread.id) &&
-        this.session.history(thread.id).runtime.canControl === true
-      )
-        threads.push(thread);
+      if (listed.has(thread.id) || this.deleted.has(thread.id)) continue;
+      const hasOwner =
+        typeof this.session.hasDesktopOwner === 'function'
+          ? this.session.hasDesktopOwner(thread.id)
+          : this.session.history(thread.id).runtime.canControl === true;
+      if (hasOwner && !this.session.isThreadArchived(thread.id)) threads.push(thread);
     }
     this.summaries = new Map(threads.map((thread) => [thread.id, thread]));
     const sidebar = this.reader.desktopSidebar(projects, { ...catalog, threads });
@@ -282,9 +281,7 @@ export class DesktopWorkspaceView {
       projects,
       threads,
       ...(sidebar ? { sidebar } : {}),
-      pinnedThreadIds: (catalog.pinnedThreadIds ?? []).filter((id) =>
-        threads.some((thread) => thread.id === id),
-      ),
+      pinnedThreadIds: (catalog.pinnedThreadIds ?? []).filter((id) => this.summaries.has(id)),
       nextProjectCursor: null,
       nextThreadCursor: null,
     };

@@ -1,5 +1,13 @@
 # Host 诊断与只读恢复
 
+## 2026-12-10 目录刷新惰性历史水合与通知扫描修复
+
+`DesktopWorkspaceView.refresh()` 在保留未列入最新目录但仍有原桌面 owner 的会话时，先前通过 `session.history(thread.id).runtime.canControl === true` 判断归属。在开启桌面按需历史加载后，该调用会触发未列举会话的惰性 `thread.messages` getter，在 10 秒周期的通知刷新里同步反复 `readFileSync` + `JSON.parse` 冷历史文件，引起主线程事件循环长时间阻塞（数十秒至百秒级）与 JS 堆锯齿暴涨，并连带触发 TLS 握手超时与 `503 CODEX_RUNTIME_DISCONNECTED`。
+
+修复后新增只读 `RuntimeSession.hasDesktopOwner(threadId)`，目录刷新改用 O(1) owner 检查且跳过归档与已删除会话，同时消除 `create()` / `creationView()` / `runDesktopProjections()` / `searchHistoryPage()` 中多余的惰性历史水合，并将 `notificationObservations()`、`workspace()` 与 `open()` 中的线性全表查找优化为单次索引映射。
+
+在包含 3,818 条会话元数据、1,529 条未归档会话（1,479 条未列入当页目录）、1,027 个历史文件（约 1.7 GB）与 1,537 条回执的隔离真实缓存副本上验证：修复后一次完整 `DesktopWorkspaceView.workspace()` 耗时 24.7 ms、`notificationObservations()` 耗时 9.1 ms，冷历史文件读取次数为 0，JS 堆维持在 43–53 MB；对照仅抽样旧逻辑 100 条未列举会话即发生 100 次同步磁盘读取、阻塞 1,172 ms 且堆升至 418 MB。线上正式 Host 仍需按标准流程构建并升级后单独核对持续运行表现。
+
 ## 2026-12-08 对话同步与内存修复
 
 桌面 Host 在启动和目录刷新时只读取会话元数据。按需读取仍使用原 v1 历史文件，已成功落盘的正文按近用顺序最多保留 16 个会话、累计 64 MiB 文件大小。超出预算的正文可按需读取并在请求结束后回收。正在使用的正文保留原对象，未落盘的修改留在原持久化队列，失败继续按原规则重试。其他运行模式沿用原读取策略，命令、回执与设备授权格式沿用现有版本。

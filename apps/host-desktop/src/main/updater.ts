@@ -19,6 +19,7 @@ import {
 } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import {
   acquireAtomicSwapLock,
   acquireSwapMutexAsync,
@@ -2071,7 +2072,11 @@ export class HostDesktopUpdater {
           agent: false,
           rejectUnauthorized: true,
           ...(this.options.testCaCertPem ? { ca: this.options.testCaCertPem } : {}),
-          headers: { Accept: 'application/json', Connection: 'close' },
+          headers: {
+            Accept: 'application/json',
+            'Accept-Encoding': 'gzip, identity',
+            Connection: 'close',
+          },
           timeout: 12_000,
         },
         (res) => {
@@ -2123,7 +2128,35 @@ export class HostDesktopUpdater {
             }
             chunks.push(chunk);
           });
-          res.on('end', () => resolveBuf(Buffer.concat(chunks)));
+          res.on('end', () => {
+            const body = Buffer.concat(chunks);
+            const encoding = res.headers['content-encoding']?.trim().toLowerCase();
+            if (!encoding || encoding === 'identity') {
+              resolveBuf(body);
+              return;
+            }
+            if (encoding !== 'gzip') {
+              rejectBuf(
+                new ReleaseManifestVerificationError('INVALID_FORMAT', '发布清单编码不受支持'),
+              );
+              return;
+            }
+            try {
+              resolveBuf(gunzipSync(body, { maxOutputLength: maxBytes }));
+            } catch (error) {
+              const tooLarge = (error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE';
+              rejectBuf(
+                tooLarge
+                  ? Object.assign(new Error('解压后的发布清单体积超出限制'), {
+                      code: 'MANIFEST_TOO_LARGE',
+                    })
+                  : new ReleaseManifestVerificationError(
+                      'INVALID_FORMAT',
+                      '发布清单 gzip 解压失败',
+                    ),
+              );
+            }
+          });
           res.on('error', rejectBuf);
         },
       );

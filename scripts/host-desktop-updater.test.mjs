@@ -18,6 +18,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
 
 import {
   acquireSwapMutexAsync,
@@ -294,8 +295,8 @@ test('full local HTTPS auto-update E2E with real macOS .app ZIP, Host preservati
       ],
     });
     const signed = createSignedManifest(manifestPayload, 'release-key-2026', privateKey);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(signed));
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' });
+    res.end(gzipSync(JSON.stringify(signed)));
   });
   routes.set('/assets/AgentHubHostManager-0.1.1-arm64.zip', (_req, res) => {
     res.writeHead(200, { 'Content-Length': String(validZip.buf.length) });

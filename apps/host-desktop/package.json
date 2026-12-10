@@ -1,7 +1,7 @@
 {
   "name": "@codex-manage/host-desktop",
   "productName": "Agent Hub Host Manager",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "Agent Hub Host Desktop Manager for macOS and Windows",

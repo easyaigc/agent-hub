@@ -13,6 +13,11 @@
 - 推送及创建 PR 前核对实际远端、源分支和目标主线。本仓库默认配置为 `remote.pushDefault=origin`、`branch.main.pushRemote=origin`，`main` 跟踪 `origin/main`；使用 Gitea 工具或 API 创建 PR，不使用 GitHub PR 接口。
 - 用户另行明确指定的公开发布／分发任务仅按其授权范围执行，不改变默认 PR 与合并目标；既有分发分支先核对任务依赖，不擅自删除。
 
+## 桌面管理器正式发布
+
+- 每次桌面管理器稳定版须使用同一冻结源码，同时交付已签名并公证的 macOS Apple 芯片 DMG、已签名的 Windows x64 Setup.exe 和 macOS 自动更新 ZIP。正式发布页与签名清单须包含完整资产，双端签名及下载校验通过后才提升稳定渠道。
+- 每次正式发布同步更新 README 平台矩阵中的两个安装包直链、版本和发布页，经 Gitea `main` 的既有工作流同步到 GitHub `main` 并读回核对。发布步骤见 [桌面管理器分发与回退](docs/design/host-desktop-manager.md#63-分发与回退)。
+
 ## 项目唯一完整功能清单（用户明确要求，2026-11-18）
 
 - 本轮 iOS × EasyWork 增量对齐按下方专项唯一台账执行；全项目清单保留功能定义与其他平台事实，对该范围引用专项入口，不再维护第二份当前完成数。本例外遵守本轮用户提供的 AGENTS.md 与继续 R509 的指示，不回退既有验收、Android 状态或暂停范围。

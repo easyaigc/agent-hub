@@ -126,8 +126,15 @@ Main 对每条连接或操作保留目标、稳定 ID、阶段、请求 ID 与�
 
 - Gitea 主线是源码基准。冻结输入同时包括主仓提交和 pnpm 锁、独立 Task Hub 的 source／lock／payload SHA-256、包的生产依赖及平台矩阵。按现有 `TASK_HUB_BUNDLE`、`bundle.json` 和冻结构建流程生成统一接入包，记录整包摘要；既有 Windows 受保护环境另核同源 runtime manifest 与闭包摘要。macOS 和 Windows 管理器嵌入或引用同一批准接入包，分别携带受验的平台签名依赖。已有 Task Hub 角色保持，当前适用的新装按原 executor 指南，primary 仅由明确指定的主机配置。桌面管理器为既有受保护安装调用原 prepare／apply／rollback 入口。
 - macOS 交付签名并公证的 App/DMG，验证嵌套 Node 和 helper 的真实签名、Gatekeeper 与登录后启动。Windows 验证安装器、应用程序与 helper 的 Authenticode 签名、当前交互用户的任务权限与 DACL。桌面外壳安装目录与独立 Host 的稳定程序、状态目录分开；处理 Squirrel 安装、更新与卸载事件时只运行所属外壳操作。
-- 公开下载使用现有可信 GitHub Releases。发布清单包含标签、冻结输入、渠道、发布时间与有效期、序号、精确资产、大小、SHA-256、组件摘要、平台与兼容范围。桌面包内置 Ed25519 签名验证公钥及 `keyId`（校验实际密钥类型为 `ed25519`），换钥由现有信任锚授权并定义重叠期，每渠道记录已接受序号及最低安全版本。拒绝过期、降档重放、全零摘要、非法重定向、错渠道、错架构与签名错误。桌面端应用内自动更新与手动下载共用同一签名清单与验签锚，不做无提示强制重启。旧 URL／Skill 流程继续消费相同可信来源。
+- 桌面管理器的公开下载与应用内更新共用 [正式 CDN 签名清单](https://qiniucloud.51easyai.com/agent-hub/host-desktop/host-desktop-manifest-v1.json)。发布清单包含标签、冻结输入、渠道、发布时间与有效期、序号、精确资产、大小、SHA-256、组件摘要、平台与兼容范围。桌面包内置 Ed25519 签名验证公钥及 `keyId`（校验实际密钥类型为 `ed25519`），换钥由现有信任锚授权并定义重叠期，每渠道记录已接受序号及最低安全版本。拒绝过期、降档重放、全零摘要、非法重定向、错渠道、错架构与签名错误。桌面端应用内更新由用户确认重启。Host 接入包的既有 GitHub Releases／Skill 分发入口独立维护。
 - Host 更新采用准备、暂存、检查、切换、验证和确认，逐阶段核对独占写入和实际指针。回退对象限于事务明确修改的程序、静态配置指针和任务定义，回退前核对实际状态、原操作和权限。当前设备绑定文件、撤销墓碑、草稿、队列及新产生的业务和授权回执使用当前权威数据，禁止以准备阶段备份覆盖。可回退版本必须能读取当前状态契约；不兼容版本保留现场并使用能读当前数据的修复版本。卸载外壳保留独立 Host 与其签名责任身份，Host 的停用和移除由原入口管理。
+
+每次桌面稳定版按下列顺序发布。
+
+1. 从同一 Gitea 主线提交构建 macOS Apple 芯片 DMG、macOS 自动更新 ZIP 及 Windows x64 Squirrel Setup.exe。保留 macOS Developer ID 签名、公证和 Windows Authenticode 的原生核验记录，并将签名后文件的身份、字节数和 SHA-256 写入同一签名清单。
+2. 先上传三个资产、签名清单和含双端安装包链接的版本发布页到 CDN 的 `releases/<tag>/`。在候选的源码检出中安装锁定依赖，运行 `pnpm --filter @codex-manage/service-runtime... build` 和 `node scripts/check-host-desktop-release.mjs <tag>`，用应用内置公钥验签，并流式核对三份公开文件的完整摘要。缺少任一资产或校验失败时保留当前稳定版。
+3. 候选通过后按现有发布流程提升稳定清单。运行 `node scripts/check-host-desktop-release.mjs <tag> --stable` 对账版本清单和公开稳定清单。任何公开 Release 条目都列出同版 macOS DMG 与 Windows Setup.exe 的正式下载链接。
+4. 更新 README 平台矩阵中的两个直链、版本和发布页。在 Gitea 合入 `main` 后，核对 GitHub `main` 已同步相同 README 和两个链接可下载。
 
 ### 6.4 桌面端自动更新链路与安装包边界
 

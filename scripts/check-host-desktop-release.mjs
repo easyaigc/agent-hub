@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {
+  PRODUCTION_ALLOWED_RELEASE_HOSTS,
+  PRODUCTION_RELEASE_FEED_URL,
+  PRODUCTION_RELEASE_TAG_BASE_URL,
+  PRODUCTION_TRUST_ANCHORS,
+} from '../apps/host-desktop/src/main/release-trust-config.ts';
+import {
+  isStrictSemver2,
+  verifySignedReleaseManifest,
+} from '../packages/service-runtime/dist/release-manifest.js';
+
+const requiredAssets = [
+  ['darwin', 'arm64', 'dmg'],
+  ['darwin', 'arm64', 'darwin-zip'],
+  ['win32', 'x64', 'setup-exe'],
+];
+
+export function requiredDesktopReleaseAssets(payload, tag) {
+  assert.equal(payload.tag, tag, '发布标签与签名清单不一致');
+  assert.equal(payload.appVersion, tag.slice(1), '安装包版本与发布标签不一致');
+  const releaseUrl = new URL(`${encodeURIComponent(tag)}/`, PRODUCTION_RELEASE_TAG_BASE_URL);
+  return requiredAssets.map(([platform, arch, kind]) => {
+    const target = `${platform}-${arch}`;
+    const matching = payload.assets.filter(
+      (asset) => asset.platform === platform && asset.arch === arch && asset.kind === kind,
+    );
+    assert.equal(matching.length, 1, `稳定版须包含一份 ${target} ${kind}`);
+    const [asset] = matching;
+    assert(payload.compatibility?.supportedOs?.includes(target), `清单缺少支持平台 ${target}`);
+    assert(asset.signatureIdentity?.trim(), `清单缺少签名身份 ${asset.filename}`);
+    assert(
+      Number.isSafeInteger(asset.sizeBytes) && asset.sizeBytes > 0,
+      `无效大小 ${asset.filename}`,
+    );
+    assert.equal(
+      asset.url,
+      new URL(asset.filename, releaseUrl).href,
+      `下载地址与发布标签不一致 ${asset.filename}`,
+    );
+    return asset;
+  });
+}
+
+async function openReleaseUrl(url, timeout) {
+  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(timeout) });
+  assert.equal(response.status, 200, `${url} HTTP ${response.status}`);
+  return response;
+}
+
+async function checkDesktopRelease(args) {
+  const [tag, mode] = args;
+  assert(
+    tag?.startsWith('v') &&
+      isStrictSemver2(tag.slice(1)) &&
+      (args.length === 1 || (args.length === 2 && mode === '--stable')),
+    '用法 node scripts/check-host-desktop-release.mjs <tag> [--stable]',
+  );
+  const releaseUrl = new URL(`${encodeURIComponent(tag)}/`, PRODUCTION_RELEASE_TAG_BASE_URL);
+  const manifestUrl = new URL('host-desktop-manifest-v1.json', releaseUrl);
+  const manifestBytes = await (await openReleaseUrl(manifestUrl, 15_000)).text();
+  const payload = verifySignedReleaseManifest(JSON.parse(manifestBytes), {
+    trustAnchors: PRODUCTION_TRUST_ANCHORS,
+    allowedHostnames: PRODUCTION_ALLOWED_RELEASE_HOSTS,
+    expectedChannel: 'stable',
+    minAcceptedSequence: 1,
+  });
+  const assets = requiredDesktopReleaseAssets(payload, tag);
+  if (mode === '--stable') {
+    const current = await (await openReleaseUrl(PRODUCTION_RELEASE_FEED_URL, 15_000)).text();
+    assert(current === manifestBytes, '公开稳定清单与已签名版本清单不一致');
+  }
+  const checked = await Promise.all(
+    assets.map(async (asset) => {
+      const response = await openReleaseUrl(asset.url, 300_000);
+      const hash = createHash('sha256');
+      let size = 0;
+      for await (const chunk of response.body) {
+        size += chunk.length;
+        assert(size <= asset.sizeBytes, `文件大小超出清单 ${asset.filename}`);
+        hash.update(chunk);
+      }
+      assert.equal(size, asset.sizeBytes, `文件大小不匹配 ${asset.filename}`);
+      assert.equal(hash.digest('hex'), asset.sha256, `文件摘要不匹配 ${asset.filename}`);
+      return { file: asset.filename, sizeBytes: size, sha256: asset.sha256 };
+    }),
+  );
+  console.log(JSON.stringify({ tag, sequence: payload.sequence, checked }, null, 2));
+}
+
+if (import.meta.main) {
+  await checkDesktopRelease(process.argv.slice(2)).catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

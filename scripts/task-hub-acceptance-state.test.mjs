@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { save } from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+import { save } from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 import {
   taskHubAcceptanceState,
   taskHubAcceptanceOutput,

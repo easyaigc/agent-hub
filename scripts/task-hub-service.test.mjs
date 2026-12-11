@@ -44,20 +44,20 @@ import {
   signedRegistration,
   tlsJson,
   verifyRegistration,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 import {
   gateway,
   publishDiscovery,
   nativeDiscoveryArguments,
   discoveryServiceName,
-} from '../skills/codex-host-connect/scripts/task-hub-runtime.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-runtime.mjs';
 import {
   argumentsFor,
   execute,
   launchJobState,
   prepareBusinessConfiguration,
   writeBusinessConfiguration,
-} from '../skills/codex-host-connect/scripts/task-hub-service.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-service.mjs';
 import { execFileSync } from 'node:child_process';
 
 async function certificateFixture(root, domain) {

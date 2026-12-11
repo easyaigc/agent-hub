@@ -65,7 +65,7 @@ P9 scoped bootstrap只建立正常Storage的独占scope/key/write准入，不能
 
 ## Host、桥接工具与 SKILL 的统一分发
 
-主开发电脑的本仓库是唯一标准。SKILL 的规范源码为 `skills/codex-host-connect`；Host、平台桥接与协议适配的规范源码为 `apps/host-agent`、`packages/codex-adapter` 及对应的 `scripts`。安装到 Codex skills 目录的副本和目标电脑中的随包源码都属于部署副本，不能成为另一套标准。
+主开发电脑的本仓库是唯一标准。SKILL 的规范源码为 `skills/cross-host-agent-coordination`；Host、平台桥接与协议适配的规范源码为 `apps/host-agent`、`packages/codex-adapter` 及对应的 `scripts`。安装到 Codex skills 目录的副本和目标电脑中的随包源码都属于部署副本，不能成为另一套标准。
 
 所有电脑端修复先在本仓库实现。Windows 或另一台 Mac 已经产生的改动，先以不含凭据和运行数据的差异文件回收，逐项审查并合并有效修复，保留已有未提交工作；不能直接覆盖本地目录，也不能在不同电脑继续维护不同实现。平台差异留在统一 Adapter 中，各电脑仅保存自身配置。
 
@@ -73,7 +73,7 @@ P9 scoped bootstrap只建立正常Storage的独占scope/key/write准入，不能
 
 1. 在本仓库合并源码与 SKILL，更新对应设计、协议和运行文档，执行 `pnpm check`；涉及原生工程时另执行 `pnpm build:ios`。
 2. 将通过检查的 Git commit 归档到独立冻结源码目录，确认 Host、Relay、Protocol、Service Runtime、Notification Runtime、Adapter、Dev Preview 七个组件的 `dist` 均为空或尚不存在；使用锁定依赖，按 Protocol → Service Runtime → Notification Runtime → Adapter → Dev Preview → Host → Relay 顺序，逐组件执行 `pnpm exec tsc --project <组件>/tsconfig.json`。在同一冻结目录以 `TASK_HUB_BUNDLE=<冻结的 Task Hub 目录> node scripts/package-host-connect.mjs` 生成完整接入包与 SHA-256。不得复制开发工作区中被忽略的 `dist` 或复用构建缓存；普通增量构建或干净 Git status 不能证明没有旧编译文件。保存 commit、源码与配置输入摘要及七组件发射文件清单。同一次分发的 macOS 和 Windows 必须使用这一个包，记录包摘要、Adapter 指纹和各目标实际桌面版本。
-3. 目标电脑先保存程序、差异与私有配置，核对包摘要后更新稳定程序和 SKILL。保留 Host ID、密钥、项目根目录、Node、服务路径、端口及既有配置。完整接入按 [Trace 流程](../skills/codex-host-connect/references/desktop-suggestions.md) 简要解释手机建议同步与本机保存范围，macOS 默认配置不录全量 rollout 的原生结果采集与 Host 观察器；原生 x64 Windows 保留其已支持的持久 Trace 路径，不逐项追加记录授权；已有匹配配置复用，用户明确关闭或仅本次诊断时保留。持久环境就绪后由用户择机正常退出并从原图标重开，只有本次诊断才用独立等待器。必要时只重启本产品 Host，不强退原 Codex；当前进程、新 Trace、手机效果与注销恢复分别记证。Windows 实现及本机验收范围见 [Windows Trace](windows-native-trace.md)，不把源码或其他电脑通过写成当前目标全通过。默认核对当前用户登录自启，用户明确关闭时除外。
+3. 目标电脑先保存程序、差异与私有配置，核对包摘要后更新稳定程序和 SKILL。保留 Host ID、密钥、项目根目录、Node、服务路径、端口及既有配置。完整接入按 [Trace 流程](../skills/cross-host-agent-coordination/references/desktop-suggestions.md) 简要解释手机建议同步与本机保存范围，macOS 默认配置不录全量 rollout 的原生结果采集与 Host 观察器；原生 x64 Windows 保留其已支持的持久 Trace 路径，不逐项追加记录授权；已有匹配配置复用，用户明确关闭或仅本次诊断时保留。持久环境就绪后由用户择机正常退出并从原图标重开，只有本次诊断才用独立等待器。必要时只重启本产品 Host，不强退原 Codex；当前进程、新 Trace、手机效果与注销恢复分别记证。Windows 实现及本机验收范围见 [Windows Trace](windows-native-trace.md)，不把源码或其他电脑通过写成当前目标全通过。默认核对当前用户登录自启，用户明确关闭时除外。
 4. 逐机核对回环与 HTTPS 身份、实际 owner、创建与主动打开，并记录真实原生客户端和模型任务的结果。使用原 Node 运行 `scripts/verify-host-runtime.mjs --entry <正式 Host dist/runtime-entry.js> --bundle <统一包 bundle.json>`，核对实际 ESM 解析到的直接及传递依赖指纹；检查嵌套 `dist/node_modules`，包括 Host 已声明的 Dev Preview 依赖；旧 Host/包均未提供该组件时继续兼容。不能把工作区目录摘要当作正式进程已加载证明；工具核对解析到的磁盘文件，变更后仍核对必要重启后的 PID、入口与原环境。客户端可由有 Xcode 的开发电脑配合验收，桌面 owner 和执行证据仍须在各目标独立核对。
 
 Windows 已有受保护 Host 可使用[同源增量升级入口](windows-host-regular-upgrade.md)：在本机独立、干净的冻结检出中安装自身依赖并从空 `dist` 编译，再冻结 `windows-host-regular-runtime-v1` 闭包，按 manifest SHA-256 发布。它用于 Windows 本机程序升级，保留原身份、私有配置、端口与 Task 定义；不声称生成完整 Skill ZIP，不取代同一次 macOS／Windows 联合分发的统一包要求，也不把 Windows 验收升级为 macOS 通过。
@@ -88,7 +88,7 @@ Windows 已有受保护 Host 可使用[同源增量升级入口](windows-host-re
 
 Task Hub 冻结构建按其独立锁定 pnpm 版本安装开发依赖，再以 `NODE_ENV=production` 编译分发用网页；不能把开发模式的 JSX 源文件路径带入公开包。构建完成后独立检查实际 Web 产物中的机器路径，保留原源码及锁摘要，重新计算完整 payload 指纹；不直接修改旧压缩包或 manifest 来掩盖差异。该构建检查不代表 Task Hub 服务或业务验收通过。
 
-首次接入、增加电脑、修复和升级默认完成 [SKILL 完整功能清单](../skills/codex-host-connect/references/full-functions.md)，包括桥接生命周期独立性、项目内/空项目/无项目新建、未加载主动打开和正式手机入口；只有用户明确缩小范围时才交付子集。已实现但未开放的能力先定位修复，不能通过缩小清单排除。普通安装不要求目标电脑具备 Xcode、iPhone 在场或测试报告，正式独立桥接默认省略 `validationOnly`，保留用户明确选择的验证专用配置。安装配置、能力启用与真实 DEV 验收分别记录；各项仍须实际执行并记为本次通过、匹配复用、失败、未验收和未实现，只有所有适用必验项通过且正式能力可用时才报告完整实测通过。仅更新 SKILL/文档不改变运行 Adapter 指纹，应保持程序、私有配置和证明，核对文档摘要并复用匹配证据，不触发无关服务重启或模型任务。
+首次接入、增加电脑、修复和升级默认完成 [SKILL 完整功能清单](../skills/cross-host-agent-coordination/references/full-functions.md)，包括桥接生命周期独立性、项目内/空项目/无项目新建、未加载主动打开和正式手机入口；只有用户明确缩小范围时才交付子集。已实现但未开放的能力先定位修复，不能通过缩小清单排除。普通安装不要求目标电脑具备 Xcode、iPhone 在场或测试报告，正式独立桥接默认省略 `validationOnly`，保留用户明确选择的验证专用配置。安装配置、能力启用与真实 DEV 验收分别记录；各项仍须实际执行并记为本次通过、匹配复用、失败、未验收和未实现，只有所有适用必验项通过且正式能力可用时才报告完整实测通过。仅更新 SKILL/文档不改变运行 Adapter 指纹，应保持程序、私有配置和证明，核对文档摘要并复用匹配证据，不触发无关服务重启或模型任务。
 
 桥接的恢复、路由和创建策略属于本仓库的 Host／Adapter 实现，不由各电脑中的模型聊天执行维护。普通聊天归档不能中断服务；当前控制聊天实现未满足该约束，不能以反归档或发送修复消息完成验收。发布前必须在两个目标及正式 iPhone 重测聊天归档、Host 重启和未知操作恢复。
 
@@ -298,11 +298,11 @@ Windows 本机验收应先保存本机配置与日志并核对统一包 SHA-256�
 
 ## 原建议日常 Host 升级
 
-macOS 程序升级使用新包的 `scripts/desktop-service.mjs upgrade`，并显式传入原 `HOST_AGENT_STATE_DIR` 和原 Node；该入口同时更新 Host、共享 launcher 与原生建议采集器。普通 `restart` 保留原程序路径，仅用于重启。返回的 `runtimeBundle` 区分三个配置引用一致、当前 producer 就绪和待正常重开；Host HTTP 成功不是建议恢复证据。完整步骤见[统一升级入口](../skills/codex-host-connect/references/distribution.md#macos-统一升级入口)。升级不迁移连接或草稿、不改原机器身份、不触发预测或重放输入。
+macOS 程序升级使用新包的 `scripts/desktop-service.mjs upgrade`，并显式传入原 `HOST_AGENT_STATE_DIR` 和原 Node；该入口同时更新 Host、共享 launcher 与原生建议采集器。普通 `restart` 保留原程序路径，仅用于重启。返回的 `runtimeBundle` 区分三个配置引用一致、当前 producer 就绪和待正常重开；Host HTTP 成功不是建议恢复证据。完整步骤见[统一升级入口](../skills/cross-host-agent-coordination/references/distribution.md#macos-统一升级入口)。升级不迁移连接或草稿、不改原机器身份、不触发预测或重放输入。
 
 2026-10-18 增加漏通知补读。`desktop-prediction-trace.test.mjs` 覆盖没有通知的原生来源恢复、完整完成消息一致性、来源多候选、伪造标记／越界 cwd／不完整尾部，以及无关大日志追加、目录正常新增内容与前缀被改写；`desktop-suggestion-observer.test.mjs` 覆盖去重、原有效期、冲突隔离及扫描失败不降级。目录身份核对路径、设备、inode、所有者和权限，不以随正常写入变化的目录链接数判定身份；普通文件仍拒绝硬链接。两个文件可用 `node --test --test-concurrency=1` 顺序运行以隔离权限与文件竞态回归。真实恢复须保留漏采时的原生证据和旧通知目录，核对最新完成来源及手机全文，不靠改时间、补造通知或重新发送原输入制造通过。
 
-建议启用与正常客户端退出流程见 [SKILL 建议参考](../skills/codex-host-connect/references/desktop-suggestions.md)。macOS 与 Windows 服务将 `CODEX_DESKTOP_SUGGESTION_OBSERVER` 与 `CODEX_DESKTOP_SUGGESTION_TRACE_ROOT` 持久保存，并保留已有 Node、程序和工作目录；显式 `HOST_AGENT_STATE_DIR` 保留外置私有状态。原 Codex 的 `CODEX_ROLLOUT_TRACE_ROOT` 必须在原客户端启动时继承，不能由 Host 重启动态开启。默认使用各平台持久环境工具，让后续正常图标启动继承设置；一次性诊断环境不等于持久配置。Windows 另核对注册表、启动器及准确原主进程／直属执行器，见 [Windows 安装](../skills/codex-host-connect/references/windows.md#trace-与下一轮建议)。
+建议启用与正常客户端退出流程见 [SKILL 建议参考](../skills/cross-host-agent-coordination/references/desktop-suggestions.md)。macOS 与 Windows 服务将 `CODEX_DESKTOP_SUGGESTION_OBSERVER` 与 `CODEX_DESKTOP_SUGGESTION_TRACE_ROOT` 持久保存，并保留已有 Node、程序和工作目录；显式 `HOST_AGENT_STATE_DIR` 保留外置私有状态。原 Codex 的 `CODEX_ROLLOUT_TRACE_ROOT` 必须在原客户端启动时继承，不能由 Host 重启动态开启。默认使用各平台持久环境工具，让后续正常图标启动继承设置；一次性诊断环境不等于持久配置。Windows 另核对注册表、启动器及准确原主进程／直属执行器，见 [Windows 安装](../skills/cross-host-agent-coordination/references/windows.md#trace-与下一轮建议)。
 
 原有连接专项沿用 `scripts/desktop-suggestions-ios-acceptance.mjs`，设置 `SUGGESTION_EXISTING_CONNECTION=1`、`SUGGESTION_VERIFY_ADOPTION=1`、准确 `SUGGESTION_ORIGINAL_CLIENT_ID`、本机既有 `SUGGESTION_HOST_STATE_DIRECTORY` 和实际 `SUGGESTION_DEPLOYED_PROGRAM_ROOT`。来源证明须在该日常 Host 实际采集的新建议上产生，不能移植另一 Host 观察记录。该模式不启动第二个 Host，不配置 Serve，不向 App 新增、修改或删除连接，runner 不把令牌写入连接表单。它核对实际部署程序摘要，通过私有登记中的既有 HTTPS 访问正常服务，在普通原生 App 的原有连接实测四组交互，并检查完整连接集合与选择未变。此模式没有命令阻断代理，零新增输入以准确原 owner 前后核对和实际 UI 操作记录确认，不写成代理阻断证明。
 

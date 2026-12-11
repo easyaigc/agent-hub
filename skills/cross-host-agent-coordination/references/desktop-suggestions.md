@@ -2,13 +2,13 @@
 
 2026-11-23 正常 macOS 路径优先：使用下方原生结果采集入口，CLI 子进程移除全量诊断环境，并仅撤回本产品可核对归属的旧登录 Trace 环境。`traceRoot` 继续作为精简建议/producer/有界诊断的私有目录，目录存在不代表完整 Trace 已开启。以下原生 rollout Trace 准备/启用段仅用于既有兼容路径与历史诊断，不作为 macOS 正常建议安装前置，也不在升级后重新开启。既有 Trace 只读及已确认安全回收保持；配置准备不代表当前原进程生效。
 
-Windows 原桌面 Responses 转发已退役，安装及升级不写模型 URL，也不启用该监听。仅用旧工具的 `status`／`disable` 处理有归属回执的遗留配置。Windows 暂停此原生建议来源，详见[运行说明](../../../docs/runtime.md#windows-原生建议-responses-转发退役)。
+Windows 原桌面 Responses 转发已退役，安装及升级不写模型 URL，也不启用该监听。仅用旧工具的 `status`／`disable` 处理有归属回执的遗留配置。Windows 暂停此原生建议来源，详见规范仓库 `docs/runtime.md`（完整分发包位于 `assets/codex-manage/docs/runtime.md`）的“Windows 原生建议 Responses 转发退役”一节。
 
 当前 macOS 实现读取原 Codex 已经生成的建议，不调用预测生成接口，不采用或发送桌面建议。请求中的来源 Thread／Turn 与预测 Thread／Turn 精确连接，响应正文须与原完成通知一致；手机按完整机器目标、来源轮次、摘要和响应声明的有效性读取。Windows 原生 x64 适配复用公共解析器，以当前原实例与句柄／DACL 校验直接读取准确来源的 Trace，不模拟 macOS 通知；源码实现、正式部署、正常重开、新记录与手机验收分别记录。见 [Windows 安装步骤](windows.md#trace-与下一轮建议)。
 
 ## 正常 macOS 建议采集
 
-正常安装使用 `scripts/desktop-native-suggestions-environment.mjs install|status`，同时准备原桌面共享 v2。实际官方 CLI 的两个启动入口共用移除 `CODEX_ROLLOUT_TRACE_ROOT` 的规则；采集器从原桌面已发起的 `thread/sample` 请求／响应被动取得正文，并校验原 producer 安全日志。完整 Trace 不再是普通建议的依赖，也不额外调用模型。`source=native-trace` 是兼容来源标签，不能据此认定全量记录正在运行。
+正常安装使用 `scripts/desktop-native-suggestions-environment.mjs install --program <稳定程序根目录> --executable <原 Codex CLI 绝对路径> --trace-root <私有 0700 目录> --target-file <原建议目标 JSON 路径>`（查询状态用 `status`，升级隔离可用 `--state`），同时准备原桌面共享 v2。实际官方 CLI 的两个启动入口共用移除 `CODEX_ROLLOUT_TRACE_ROOT` 的规则；采集器从原桌面已发起的 `thread/sample` 请求／响应被动取得正文，并校验原 producer 安全日志。完整 Trace 不再是普通建议的依赖，也不额外调用模型。`source=native-trace` 是兼容来源标签，不能据此认定全量记录正在运行。
 
 | 信息或行为                           | 当前实现与用户收益                                                                |
 | ------------------------------------ | --------------------------------------------------------------------------------- |

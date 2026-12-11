@@ -10,24 +10,24 @@
 
 采用 **桌面 Web 前后端随接入 Skill 部署、iOS SwiftUI 原生界面复用局域网唯一后端、主服务负责多机协调** 的整体架构。本次 Agent Hub 局域网部署只指定一台常驻电脑托管电脑 Web 前端、任务 API、Worker、PostgreSQL 和附件库。电脑浏览器和手机 App 使用同一后端及业务记录；其他电脑通过各自 Host 执行任务。
 
-已确认的部署要求：**电脑 Web 前端及电脑后端的完整部署程序和固定产物一起纳入 `codex-host-connect` Skill 接入包**；安装前核验已有主服务及主机登记；App 自动探测局域网主服务，展示后由用户点选连接。主机统一托管 Web 静态资源与 API，iOS 只增加原生客户端。主服务安装角色与每台电脑的 Host 接入角色分开，主机离线不会自动在其他电脑新建后端。
+已确认的部署要求：**电脑 Web 前端及电脑后端的完整部署程序和固定产物一起纳入 `cross-host-agent-coordination` Skill 接入包**；安装前核验已有主服务及主机登记；App 自动探测局域网主服务，展示后由用户点选连接。主机统一托管 Web 静态资源与 API，iOS 只增加原生客户端。主服务安装角色与每台电脑的 Host 接入角色分开，主机离线不会自动在其他电脑新建后端。
 
 最终交付覆盖项目配置、任务创建与派发、认领、反馈响应、开发过程、证据、候选交付、人工或 Agent 验收、失败返修、最终交付核对、通知和恢复。下面的分期是工程实施顺序，完整交付以全流程验收为准。
 
 ## 1 已确认的整体决策
 
-| 审核项       | 建议决定                                              | 对使用方式的影响                                       |
-| ------------ | ----------------------------------------------------- | ------------------------------------------------------ |
-| App 实现     | 在现有 SwiftUI App 增加原生任务工作区                 | 手机使用原生列表、看板、详情和表单                     |
-| 数据归属     | 复用 Agent Task Hub API 和 PostgreSQL                 | Web、手机和后台协调共用业务记录                        |
-| 执行责任     | 常驻任务服务派发及回收，Host 管理本机执行             | 手机锁屏或退出后，已授权流程继续推进                   |
-| 后端部署     | 局域网中指定一台常驻主机运行唯一任务后端              | 全部手机、Web 和执行电脑共用同一任务库                 |
-| 程序分发     | 电脑 Web 前端和后端随 `codex-host-connect` 完整包交付 | 主机托管完整任务台，其他电脑浏览器及手机复用同一后端   |
-| 安装校验     | 探测服务、核对主机登记，再决定复用、升级或首次安装    | 主机离线或校验不明时不创建第二套后端                   |
-| App 连接     | Bonjour 自动发现，真实探测后展示，由用户点选连接      | 默认不用填写 IP；发现、可连接和已登录分别展示          |
-| 完成规则     | 服务端按项目策略核验，验收通过后继续检查交付门槛      | 显示“验收已通过，待最终提交”等真实阶段                 |
-| 首期执行范围 | 完整接通源项目当前的 Codex Host 流程                  | EasyWork 既有对话功能继续使用；任务 Connector 单独扩展 |
-| 业务迁移     | 先接通同源任务管理，再按项目决定飞书权威来源切换      | 不因安装 App 自动迁移或双写旧看板                      |
+| 审核项       | 建议决定                                                         | 对使用方式的影响                                       |
+| ------------ | ---------------------------------------------------------------- | ------------------------------------------------------ |
+| App 实现     | 在现有 SwiftUI App 增加原生任务工作区                            | 手机使用原生列表、看板、详情和表单                     |
+| 数据归属     | 复用 Agent Task Hub API 和 PostgreSQL                            | Web、手机和后台协调共用业务记录                        |
+| 执行责任     | 常驻任务服务派发及回收，Host 管理本机执行                        | 手机锁屏或退出后，已授权流程继续推进                   |
+| 后端部署     | 局域网中指定一台常驻主机运行唯一任务后端                         | 全部手机、Web 和执行电脑共用同一任务库                 |
+| 程序分发     | 电脑 Web 前端和后端随 `cross-host-agent-coordination` 完整包交付 | 主机托管完整任务台，其他电脑浏览器及手机复用同一后端   |
+| 安装校验     | 探测服务、核对主机登记，再决定复用、升级或首次安装               | 主机离线或校验不明时不创建第二套后端                   |
+| App 连接     | Bonjour 自动发现，真实探测后展示，由用户点选连接                 | 默认不用填写 IP；发现、可连接和已登录分别展示          |
+| 完成规则     | 服务端按项目策略核验，验收通过后继续检查交付门槛                 | 显示“验收已通过，待最终提交”等真实阶段                 |
+| 首期执行范围 | 完整接通源项目当前的 Codex Host 流程                             | EasyWork 既有对话功能继续使用；任务 Connector 单独扩展 |
+| 业务迁移     | 先接通同源任务管理，再按项目决定飞书权威来源切换                 | 不因安装 App 自动迁移或双写旧看板                      |
 
 ## 2 当前基础与需要补齐的差距
 
@@ -64,7 +64,7 @@
 
 ```mermaid
 flowchart LR
-    Skill[codex-host-connect 完整包] --> Check[安装前核对主机与已有服务]
+    Skill[cross-host-agent-coordination 完整包] --> Check[安装前核对主机与已有服务]
     Check --> Primary[局域网指定主机]
     Primary --> Web[随包部署的电脑 React Web 前端]
     Primary --> API[唯一 Task Hub API]
@@ -374,7 +374,7 @@ SQLite 缓存和私有附件按 `serverInstanceId + actorId + projectId + taskId
 
 ### 10.2 部署程序随 Skill 交付
 
-扩展本仓库 `skills/codex-host-connect` 和 `scripts/package-host-connect.mjs` 的完整包，拟增加下列内容：
+扩展本仓库 `skills/cross-host-agent-coordination` 和 `scripts/package-host-connect.mjs` 的完整包，拟增加下列内容：
 
 | 包内容               | 用途                                                                           |
 | -------------------- | ------------------------------------------------------------------------------ |
@@ -446,7 +446,7 @@ flowchart LR
 
 即使只有一个候选，首次仍由用户点选；后续自动重连仅恢复已经选择和信任的同一实例。多地址合并为一行，不因地址变化重建登录或重复任务。若同一部署域发现不同主实例，展示冲突并停止新的派发，不静默切库。
 
-未发现时提供重新探测、局域网权限说明及“在主机使用 codex-host-connect 部署／恢复任务服务”的入口说明。App 不因未发现而自行部署后端。主机离线时保留已选服务、缓存和草稿，显示等待主服务恢复。
+未发现时提供重新探测、局域网权限说明及“在主机使用 cross-host-agent-coordination 部署／恢复任务服务”的入口说明。App 不因未发现而自行部署后端。主机离线时保留已选服务、缓存和草稿，显示等待主服务恢复。
 
 ### 10.7 自启 备份与运行边界
 
@@ -550,5 +550,5 @@ flowchart LR
 - [现有 App 架构](../architecture.md)、[可行性记录](../feasibility.md) 与 [开发指南](../development.md)：Host、Adapter、原桌面和真实 DEV 边界。
 - [RootView](../../apps/ios/Sources/RootView.swift)、[AgentClient](../../apps/ios/Sources/AgentClient.swift) 与 [SessionStore](../../apps/ios/Sources/SessionStore.swift)：原生任务模块和现有对话的装配位置。
 - [现有通知领域](../../apps/ios/Sources/NotificationModels.swift)：Thread／Turn 通知与拟新增业务任务通知的区别。
-- [规范接入 Skill](../../skills/codex-host-connect/SKILL.md)、[分发规范](../../skills/codex-host-connect/references/distribution.md) 与 [接入包构建脚本](../../scripts/package-host-connect.mjs)：随包程序、唯一源码和部署角色的扩展位置。
+- [规范接入 Skill](../../skills/cross-host-agent-coordination/SKILL.md)、[分发规范](../../skills/cross-host-agent-coordination/references/distribution.md) 与 [接入包构建脚本](../../scripts/package-host-connect.mjs)：随包程序、唯一源码和部署角色的扩展位置。
 - [现有 Codex 发现](../../apps/ios/Sources/CodexDiscovery.swift) 与 [App 局域网声明](../../apps/ios/Info.plist)：新增任务主服务发现和点选连接的基础。

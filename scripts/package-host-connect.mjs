@@ -4,7 +4,7 @@ import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'nod
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
-import { verifyBundle } from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+import { verifyBundle } from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 const rootFiles = [
   'AGENTS.md',
@@ -223,7 +223,7 @@ async function sourceFiles(directory, prefix = '') {
       relative === 'docs/acceptance' ||
       // README demos can contain real conversations; they are not reusable source.
       relative === 'docs/assets/readme' ||
-      relative === 'skills/codex-host-connect/assets'
+      relative === 'skills/cross-host-agent-coordination/assets'
     )
       continue;
     const stat = await lstat(join(directory, name));
@@ -498,12 +498,12 @@ export async function packageHostConnect({
   await mkdir(stagingRoot, { recursive: true });
   const staging = await mkdtemp(join(stagingRoot, 'connect-package-'));
   try {
-    const skill = join(staging, 'codex-host-connect');
+    const skill = join(staging, 'cross-host-agent-coordination');
     const program = join(skill, 'assets/codex-manage');
     await copyFiles(
-      join(repository, 'skills/codex-host-connect'),
+      join(repository, 'skills/cross-host-agent-coordination'),
       skill,
-      await sourceFiles(join(repository, 'skills/codex-host-connect')),
+      await sourceFiles(join(repository, 'skills/cross-host-agent-coordination')),
     );
     await copyFiles(repository, program, rootFiles);
     for (const directory of sourceRoots)

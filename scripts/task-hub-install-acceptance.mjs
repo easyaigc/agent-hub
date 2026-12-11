@@ -5,7 +5,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { request } from 'node:https';
 import { fileURLToPath } from 'node:url';
-import { execute } from '../skills/codex-host-connect/scripts/task-hub-service.mjs';
+import { execute } from '../skills/cross-host-agent-coordination/scripts/task-hub-service.mjs';
 import {
   acquireLock,
   discover,
@@ -17,7 +17,7 @@ import {
   save,
   verifyBundle,
   verifyRegistration,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 // Actual packaged API/PostgreSQL installation regression. No shared state,
 // production service or existing Worker is used as this acceptance process.

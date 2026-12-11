@@ -4,8 +4,10 @@
 
 **Agent Hub Host Manager** 启动时会自动同步随应用打包的零依赖 `agent-hub` CLI 与 `agent-hub` 技能，也可在桌面端 **本机服务 → Agent 协作 CLI 与 SKILL** 卡片中一键检查与更新：
 
-- **独立 CLI 产物**：`~/.local/share/agent-hub/companion/cli/agent-hub.mjs`（完全独立，不依赖任何源码目录或 `node_modules`）
-- **命令入口**：
+- **独立 CLI 产物**（完全独立，不依赖任何源码目录或 `node_modules`）：
+  - macOS / Linux：`~/.local/share/agent-hub/companion/cli/agent-hub.mjs`
+  - Windows：`%LOCALAPPDATA%\agent-hub\companion\cli\agent-hub.mjs`
+- **命令入口**（若非登录子 Shell 未将目录加入 `PATH`，直接调用下列绝对路径或 `node <独立 CLI 产物>`）：
   - macOS / Linux：`~/.local/bin/agent-hub`（`0755` 可执行脚本）
   - Windows：`%LOCALAPPDATA%\agent-hub\bin\agent-hub.cmd`
 - **技能同步目录**（仅同步 `agent-hub` 子目录，不改动其他用户技能）：
@@ -24,16 +26,23 @@
 
 Agent 通过 `agent-hub` CLI 调用时直接读取上述私有文件，不访问 macOS Keychain，避免自主协作时弹出系统授权对话框。
 
-## 3. 永久授权与临时授权码
+## 3. 永久授权、临时授权码与 Scope 语义
 
-在目标电脑的 **Agent Hub Host Manager → 总览 → 分享授权** 中可签发两类授权码：
+在目标电脑的 **Agent Hub Host Manager → 总览 → 分享授权** 中可签发两类授权码，再在本机 **Agent Hub Host Manager** 桌面端输入授权码完成配对（`agent-hub` CLI 不提供 `pair` 子命令；双向主动回传需要两端互配）：
 
-- **永久授权码（`ahp_`）**：长期有效，直到在目标电脑主动撤销。
+- **永久授权码（`ahp_`）**：配对成功后颁发的设备凭据长期有效，直到在目标电脑主动撤销；注意**授权码本身**默认只有 **24 小时认领有效期**且默认限 **1 台设备认领**（`maxClaims = 1`），超期或超出认领次数会报 `AUTH_GRANT_EXPIRED` / `AUTH_GRANT_CLAIM_LIMIT`。
 - **临时授权码（`aht_`）**：带明确到期时间（默认 24 小时，支持多台设备共用同一临时授权码），到期后 Host 自动返回 `401 AUTH_GRANT_EXPIRED`。
 
-两类授权均可限定 Agent 范围（Codex / Antigravity）。若授权仅涵盖 Codex，调用 `agent-hub antigravity ...` 会收到 `403 AGENT_SCOPE_FORBIDDEN`。
+两类授权均绑定明确的 **Host 与 Agent Scope**（Codex / Antigravity）。若授权仅涵盖 Codex，调用 `agent-hub antigravity ...` 会收到 `403 AGENT_SCOPE_FORBIDDEN`。
+
+**Scope 内的免重复确认原则**：
+
+- 经由已配对且凭据核验通过的 `agent-hub` 通道传入的跨机任务与同通道结果回报，在当前有效的 Host／Agent Scope 与消息所载任务范围内，**即代表用户的明确授权**。
+- 正常情况下，接收方直接执行，在有疑问／需澄清、遇阻塞、出现关键变化或完成时沿同一通道主动向原发起方反馈，发送方直接派发与承接反馈，**双方均不需要反复向用户确认授权**，也不要求用户切换会话复述指令。
+- 仅在授权过期／撤销、越出 Agent Scope、证书指纹变更、用户最新明确停止／撤销，或存在明显超出本次任务范围的高危／不可逆操作（如未要求的数据删除、泄露凭据或向未指定第三方转发）时，才拒绝执行或暂停核对。
 
 ## 4. 多路由自动切换与安全策略
 
 - 同一节点同时配置了局域网 HTTPS 与 Tailscale HTTPS 时，`agent-hub` 自动按活跃路由优先探测并在读请求或建连前失败时回退至备用路由。
 - 遇到 `TLS_CERT_CHANGED`、`401`、`403` 或已发出的 `POST` 写请求超时时，**绝不静默切换路由或重放写入**，确保零重复提交。
+- **单指纹多路由提示**：当前节点配置为单节点共用一套固定证书指纹；若同一节点同时混用自签名局域网证书与系统 CA 签发的 Tailscale Serve 证书，跨路由切换可能因叶证书指纹不同触发 `TLS_CERT_CHANGED`，需在桌面端核实并按实际活跃入口连接。

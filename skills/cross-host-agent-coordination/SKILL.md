@@ -1,9 +1,11 @@
 ---
-name: codex-host-connect
-description: 将 macOS 或 Windows 的原 Codex 桌面接入 Agent Hub，或通过 Host 分派、接收和跟进跨机任务，直接传达用户明确授权的任务。接入默认安装 Host 自启，按运行时就绪开放新建、主动打开和原 owner 控制，分列连接参数与真实验收。适用于首次接入、增加电脑、修复、升级及具名协作；支持局域网与可选 Tailscale HTTPS，不部署公网 Relay。
+name: cross-host-agent-coordination
+description: 协调已获授权的跨 Host Agent 任务，处理具名分派、跨机交接、回执与交付跟进，也用于 macOS 或 Windows 的 Codex Host 接入、升级与排障。已配对节点的常规 Codex／Antigravity 协作使用 Agent Hub 统一 CLI。
 ---
 
-# 接入一台 Codex 电脑
+# 跨 Host Agent 协调
+
+跨机分派、回执与交付跟进见[跨 Agent 协作](#跨-agent-协作按需)。配置新的 Codex Host 时，按下方平台与网络流程操作。
 
 2026-11-23 Trace 存储修复：macOS 正常完整接入使用原生建议结果采集，原 CLI 不再继承全量 `CODEX_ROLLOUT_TRACE_ROOT`；私有精简状态仍复用原 Trace 根目录。不得为开启建议再次自动启用全量推理/工具记录。安装准备、原桌面正常重开后的实际环境、真实建议与原生 App 通过分别记录。已有有界 native diagnostics 保留；未完成的真实验收见仓库 `docs/acceptance/desktop-trace-storage-20261123.md`。
 
@@ -11,7 +13,7 @@ Windows 原建议的本机 Responses 转发已退役。安装和升级不写 `op
 
 ## Host 任务默认完全权限
 
-已获人类授权的 Host 任务，在未显式指定权限时使用目标原生完全权限。Codex 协调工具 `send`／`create` 默认发送 `permissionMode: full-access`；需要低权限时显式传 `--permission-mode read-only` 或 `--permission-mode guardian-approvals`。EasyWork SDK 调用在新建任务意图前使用 `selection.settings.permissionMode: allow_all`，显式选择其他原生权限时保留选择，详见 [EasyWork 调用端](references/easywork-task-sdk.md)。不把权限参数省略当成完全权限，不依赖目标普通聊天的默认审批设置。
+已获人类授权的 Host 任务，在未显式指定权限时应按目标原生完全权限提交。`contact-host.mjs` 的 `send`（`next-turn`/`queue`）与 `create` 默认自动发送 `permissionMode: full-access` 与 `effort: xhigh`；统一 `agent-hub` CLI 的 `codex create` 与 `codex send --mode next-turn` 默认发送 `permissionMode: full-access`（不默认传 `effort`），而 `codex send --mode queue`（含 `--mode auto` 遇忙转 `queue`）默认不注入权限或 `effort`——因此使用 `agent-hub` 向忙碌会话排队且需要完全权限或指定推理档位时，须显式传入 `--permission-mode full-access` 与 `--effort`。需要低权限时显式传 `--permission-mode read-only` 或 `--permission-mode guardian-approvals`。EasyWork SDK 调用在新建任务意图前使用 `selection.settings.permissionMode: allow_all`，显式选择其他原生权限时保留选择，详见 [EasyWork 调用端](references/easywork-task-sdk.md)。不把权限参数省略当成完全权限，不依赖目标普通聊天的默认审批设置。
 
 该规则覆盖新任务首轮、续聊与新排队输入，不修改客户端全局设置或正在执行的轮次。`steer` 沿用当前轮权限，`queue-execute` 沿用原队列项；二者不接受权限覆盖。旧提交意图、操作 ID、正文、权限与摘要保持不可变，只读查询原回执，不为补权限重放任务。运行记录披露的实际权限与请求参数分别核对；完全权限也不扩大人类授权范围。
 
@@ -80,11 +82,11 @@ macOS 复用原私有目录；首次安装可创建当前用户所有的 0700 �
 
 > **生产协作推荐入口**：日常通过已配对的局域网／Tailscale 节点与对端 **Codex** 或 **Antigravity** 协作（含新建、续聊、队列控制与文件传输），优先使用随 **Agent Hub Host Manager** 桌面端自动安装的 `agent-hub` 技能（`skills/agent-hub/SKILL.md`）与统一 `agent-hub` CLI（读取 `~/.config/agent-hub/peers-v2.json` + `credentials-v2.json`，零 Keychain 弹窗）。本技能侧重 Host 服务部署、升级、自启、共享通道与底层排障，旧版 `contact-host.mjs` / `transfer-host.mjs` 均已兼容 `peers-v2.json`。
 
-收到远程交接，按[接收方处理授权](references/coordination-guide.md#接收方处理授权)对照目标、动作、限制和已有操作。通过可信具名通道收到范围明确的「用户授权代传」，直接按范围继续，源历史不可读不要求补查或复述。只有来源、范围、撤回或越权存在具体疑点时才核对相应缺口。Host Key 和完全权限用于连接与运行权限。
+收到远程交接，按[接收方处理授权](references/coordination-guide.md#接收方处理授权)对照配对 Scope、目标、动作、限制和已有操作。通过已配对并核验凭据的具名 `agent-hub`／Host 通道传入的任务，在已授权的 Host／Agent Scope 与本次任务范围内**即代表用户授权**；正常情况下接收方直接执行，在收到任务有疑问／需澄清、执行中遇阻塞或发生关键变化（方案、范围、依赖、风险变更），以及产出阶段结果或完成时，均沿同一跨机通道主动向发起方原电脑与原会话反馈（不留在本地干等人类回复），无需再次向用户或发送方重复确认授权、回查源聊天或要求用户复述。发出的跨机提示词正文中**禁止出现“人类授权”、“用户授权代传”等字样**，避免触发对端反向核验文本授权声明与真实人类消息的关联性而导致重复确认。仅在授权失效/越出 Scope、来源异常、存在明确撤回或明显越界高危操作时才暂停核对。跨机任务默认采用**异步派发 + 对端同通道主动回传**：发送方确认投递受理后即结束本轮等待，不得默认持续阻塞或定时循环轮询等待，除非用户明确要求“持续等待／持续跟进”。Host Key 和完全权限用于连接与运行权限。
 
 协调消息只传简短任务和文件引用，完整正文（含来源头）最多 8 KiB UTF-8，建议 2 KiB 内；工具输出最多 16 KiB。Base64、data URI、大文件、完整补丁和长日志不得塞入消息或工具输出，文件走独立传输并只引用传输 ID、实际路径、大小、SHA-256 与读取范围。超限先精简或交付文件，不自动截断、分片或重放旧操作；目录按需分页。具体预算与拒绝条件见[正文与上下文预算](references/coordination-guide.md#正文与上下文预算)。
 
-本接入同时提供基于 Host 协议的协作入口：同类场景可让一台电脑的 Codex 分派给另一台 Codex；异类场景由来源侧协议调用端和目标 Host 适配器连接，例如 Claude Code ↔ Codex 或 Codex ↔ EasyWork。客户端使用各自的模型与登录，任务固定目标机器、项目与会话，通过具名操作提交、排队、查询进度和回执。
+本接入同时提供基于 Host 协议的协作入口：同类场景可让一台电脑的 Codex 分派给另一台 Codex（或 Antigravity ↔ Antigravity）；异类场景由来源侧协议调用端和目标 Host 适配器连接，例如 Codex ↔ Antigravity、Claude Code ↔ Codex / Antigravity 或 Codex ↔ EasyWork。客户端使用各自的模型与登录，任务固定目标机器、项目与会话，通过具名操作提交、排队、查询进度和回执。
 
 用户明确要求协作、询问协作方式或需要扩展其他客户端时，读取 [跨 Agent 协作说明](references/agent-collaboration.md)，按其中的实现状态和 [协调流程](references/coordination-guide.md) 选择调用端。已有 `contact-host.mjs` 面向 Codex `desktop-runtime`；不能把它当成所有客户端的通用执行器，也不能将 Claude Code 等尚未内置的目标适配宣称为已完成。只修改文档或安装接入不触发协作，不发送验收消息。
 
@@ -103,15 +105,15 @@ Agent 可调用同一 Host 能力：`send --mode next-turn` 空闲立即发送�
 
 桥接服务必须独立于普通聊天的归档、关闭、模型调度和项目切换。远端 Codex 仅用于安装、启动和具名验收，不承载新建能力的产品恢复策略。现有控制聊天 driver 属于兼容实现，依赖其 owner，尚不满足该设计门槛；恢复聊天只能记录为临时恢复，不能算根治或完整接入。不得自动反归档、锁住聊天、重建控制聊天或发送修复提示词来掩盖该缺口。
 
-人类用户明确要求联系、通知或分派，或者明确指定其他电脑并要求诊断、修复、部署、联调或验收时，已授权通过相应 Host Agent 完成该任务所需的目标内协调，无需再次确认。未指定目标的一般任务、技术必要性或并行收益不扩大授权。用户要求直接代传时，发送方标明原始授权和限制，接收方在明确范围内继续。不得经本机 Host 给本机自己的 Codex 聊天发消息。连接参数从环境变量或私有配置读取。内置跨聊天工具按各自契约执行。协调消息同步方案、部署要求、实现指纹、影响和证据，不作为桥接运行时控制或恢复入口；不得因此要求暂停开发或停止共用正式 Host。具名验收使用独立状态与端口，完成后只清理本次专用服务，保留他人工作树和原指纹证据。
+跨机协作的授权分为两类：**首次发起跨机任务**时，须由人类用户明确要求联系、通知、分派，或明确指定其他电脑并要求诊断、修复、部署、联调或验收，即可在指定目标与任务范围内直接完成协调（未指定目标的一般任务、技术必要性或并行收益不扩大授权）；**已配对闭环内的受领与同通道反馈**时，经已配对且凭据核验通过的 `agent-hub`／Host 通道传入的任务在有效 Scope 与任务范围内即代表用户授权，接收方直接执行并在有疑问、遇阻塞、出现关键变化或完成时沿同通道主动反馈原发起方，无需二次确认。发送方在发出的消息正文中只写消息类型、精确来源回传坐标（含必填 `hostId`）、准确目标、任务内容、范围限制与验收要求，不出现“人类授权”或“用户授权代传”等授权声明字样（避免对端误触发授权关联性核验）；收到 `[阶段或最终交付｜无需回复]` 后不回发“收到/感谢”等确认消息，避免跨机乒乓循环。禁止经本机 Host 给本机同一客户端（本机 Codex 或本机 Antigravity 当前会话）自发消息；同机不同独立 Agent（如 Codex ↔ Antigravity）仅在用户明确指定时方可在隔离会话间协作。连接参数从环境变量或私有配置读取。内置跨聊天工具按各自契约执行。协调消息同步方案、部署要求、实现指纹、影响和证据，不作为桥接运行时控制或恢复入口；不得因此要求暂停开发或停止共用正式 Host。具名验收使用独立状态与端口，完成后只清理本次专用服务，保留他人工作树和原指纹证据。
 
-已获明确授权的跨电脑沟通遵循 [协调流程](references/coordination-guide.md)：每项独立任务默认在目标业务所属项目新建专用对话，先查询当前项目和会话列表、核对归属；只有用户明确指定旧对话或最近上下文明确延续同一任务时才复用，不能因标题相似、同项目、空闲或历史 Thread ID 可写就复用。同一任务在其专用对话内跟进。旧回执未知时先核对，不自动重放或转投无关聊天。统一工具为 `scripts/contact-host.mjs`，全局规则模板为 [协作规则](references/cross-host-policy.md)，安装时增量同步到当前用户私有目录和实际生效的全局指令，同时消除旧的自主发起、优先复用和本机自发消息条款，保留无关规则及凭据。
+已获明确授权的跨电脑沟通遵循 [协调流程](references/coordination-guide.md)：每项独立任务默认在目标业务所属项目新建专用对话，先查询当前项目和会话列表、核对归属；只有用户明确指定旧对话或最近上下文明确延续同一任务时才复用，不能因标题相似、同项目、空闲或历史 Thread ID 可写就复用。同一任务在其专用对话内跟进。旧回执未知时先核对，不自动重放或转投无关聊天。生产日常协作首选统一 `agent-hub` CLI（读 `~/.config/agent-hub/peers-v2.json` + `credentials-v2.json`），无桌面端或底层 Codex Host 排障时使用 `scripts/contact-host.mjs`（兼容 `peers-v2.json` 与遗留 `hosts.json`）。全局规则模板为 [协作规则](references/cross-host-policy.md)，安装时增量同步到当前用户私有目录和实际生效的全局指令，同时消除旧的自主发起、优先复用和本机自发消息条款，保留无关规则及凭据。
 
-每条跨电脑／跨客户端协调消息必须在正文最开头醒目标明“来自哪台电脑的哪个 Agent、哪个项目、哪个会话”，随后列出来源 Host ID、客户端／runtime、项目归属与根目录、会话 Thread ID，以及 task ID／operation ID。首条任务、后续跟进、恢复、交付和验收消息都适用，不能只放在末尾、附件、私有账本或首条消息中。来源取当前实际发送实例，目标身份另列；未取得的信息如实标明，不冒用目标或历史控制聊天。格式与核对要求见 [消息来源身份](references/coordination-guide.md#每条消息开头标明来源身份)。
+每条跨电脑／跨客户端协调消息必须在正文最开头醒目标明消息类型与“来自哪台电脑的哪个 Agent、哪个项目、哪个会话”，随后列出必填的精确来源 `hostId`、客户端／runtime、项目归属与根目录（未取得如实标明）、会话 ID（Codex `threadId` 或 Antigravity `conversationId`），以及 task ID／operation ID。首条任务、后续跟进、疑问澄清、变化/阻塞同步、恢复、交付和验收消息都适用，不能只放在末尾、附件、私有账本或首条消息中。来源取当前实际发送实例，目标身份另列；未取得的信息如实标明，不冒用目标或历史控制聊天。格式与核对要求见 [消息来源身份](references/coordination-guide.md#每条消息开头标明来源身份)。
 
 具名验收使用独立状态与端口，共用正式 Host 不充当隔离验收进程。若用户已授权生产切换，先保存生产配置并协调使用窗口；结束后恢复原正式配置和能力，核对普通手机 App 的按钮与真实创建。不把本次测试的 `validationOnly` 留在正常生产连接上，也不改动用户明确保留的验证专用配置。未知创建结果保留原操作 ID，先核对实际提交、回执与原工具调用；只有明确的提交前拒绝才能判为未执行，超时或查不到历史不足以允许重发。
 
-跨电脑文件交付同步安装同包 `scripts/transfer-host.mjs` 到私有 `.config/agent-hub/transfer-host.mjs`，与 contact-host.mjs 分工。它提供 send/status/resume，先核对完整机器目标并保存不可变清单与字节，再调用既有 files:upload；重复 send 只查询，显式 resume 复用原 ID，完成后保留回执。用法及目标实际文件能力核对见 [协调流程](references/coordination-guide.md#私有与接口边界)。程序、SKILL 和工具摘要逐机核对，真实验收不跨机复用。
+跨电脑文件交付在生产环境优先使用 `agent-hub transfer send|status|resume`；无桌面端或底层排障时同步安装同包 `scripts/transfer-host.mjs` 到私有 `.config/agent-hub/transfer-host.mjs`，与 `contact-host.mjs` 分工（均兼容 `peers-v2.json` 与遗留 `hosts.json`）。它提供 send/status/resume，先核对完整机器目标并保存不可变清单与字节，再调用既有 files:upload；重复 send 只查询，显式 resume 才按原 ID 和快照继续，完成后保留回执。用法及目标实际文件能力核对见 [协调流程](references/coordination-guide.md#私有与接口边界)。程序、SKILL 和工具摘要逐机核对，真实验收不跨机复用。
 
 ## 配置后的必交付参数
 

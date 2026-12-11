@@ -874,14 +874,18 @@ private var userRequestedWorkspaceGeneration: UUID?
       dismissAISharing()
       return
     }
+    recordAISharingGrant(request)
+    // Grant permission only. The user explicitly submits again; no captured input is replayed.
+    dismissAISharing()
+  }
+
+  func recordAISharingGrant(_ request: AISharingRequest) {
     if saved.aiSharingGrants == nil { saved.aiSharingGrants = [] }
     saved.aiSharingGrants?.removeAll { $0.scope == request.scope }
     saved.aiSharingGrants?.append(AISharingGrant(id: UUID().uuidString, scope: request.scope,
       computerName: request.computerName, agentName: request.agentName,
       modelName: request.modelName, grantedAt: Date()))
     persist()
-    // Grant permission only. The user explicitly submits again; no captured input is replayed.
-    dismissAISharing()
   }
 
   func dismissAISharing() {
@@ -2591,6 +2595,12 @@ private var userRequestedWorkspaceGeneration: UUID?
       if let next = saved.clients.first { selectClient(next.id) }
     }
     persist()
+  }
+
+  func supportsAntigravity(_ client: Client) -> Bool {
+    !client.isDemo && saved.workspaces[client.id]?.capabilities?.contains(where: {
+      $0 == "antigravity:desktop:v1" || $0 == "antigravity:desktop:v2"
+    }) == true
   }
 
   func selectClient(_ id: String, refreshAutomatically: Bool = true, dismissSheet: Bool = true) {

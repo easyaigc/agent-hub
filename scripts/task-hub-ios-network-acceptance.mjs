@@ -21,7 +21,7 @@ import {
   save,
   verifyBundle,
   verifyRegistration,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 // Only a transport fault harness. Every business response comes from the registered
 // primary HTTPS gateway. No API fixture, database, worker, service restart or second backend.

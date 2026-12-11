@@ -1906,7 +1906,10 @@
     <string name="product_ffcd0668e97cc20fb1092d24" formatted="false">"查询创建结果"</string>
     <string name="product_a410452649b38b31e9df0e8b" formatted="false">"输入消息"</string>
     <string name="product_96e1e26776403667715f71de" formatted="false">"发送系统消息"</string>
-    <string name="product_88cf2dc00c34d3d48c286f06" formatted="false">"已中断"</string>
+    <string name="product_657b42c4d20db7fbb2b6913e" formatted="false">"选择 Antigravity 会话"</string>
+    <string name="product_6dc105e4fb2e04a4b6d9d41c" formatted="false">"没有可用的 Antigravity 会话"</string>
+    <string name="product_6dbbece49438f0dad1f0aa39" formatted="false">"Antigravity 会话暂不可发送，请刷新后重试。"</string>
+    <string name="product_3df5c6e81a8c1bfd76948a1b" formatted="false">"发送的文字将由这台电脑上的 Antigravity 和当前配置的模型处理，用于生成回复。"</string>
     <string name="product_feb4ca9e2185774435bfaa64" formatted="false">"连接已授权的电脑，切换客户端，查看项目、会话和任务进度。"</string>
     <string name="product_e71229f9e5ce30e60d367187" formatted="false">"迁移的连接需要重新配对，请先核对电脑身份。"</string>
     <string name="product_e3f9db24092c5ac7d2b59c1c" formatted="false">"按电脑端策略确认高风险操作"</string>

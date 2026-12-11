@@ -528,6 +528,7 @@ struct EasyWorkDiscoveredClients: View {
             Image(systemName: "desktopcomputer")
             VStack(alignment: .leading, spacing: 4) {
               Text(host.name)
+              Text("EasyWork").font(.caption).foregroundStyle(.secondary)
               if repeatedNames.contains(host.name) {
                 Text(L10n.tr("连接标识 \(String(host.id.suffix(8)))"))
                   .font(.caption).foregroundStyle(.secondary)

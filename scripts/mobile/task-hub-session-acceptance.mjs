@@ -10,7 +10,7 @@ import {
   sameIdentity,
   verifyBundle,
   verifyRegistration,
-} from '../../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 const args = process.argv.slice(2);
 assert(args.length === 4 && args[0] === '--state' && args[2] === '--serial');

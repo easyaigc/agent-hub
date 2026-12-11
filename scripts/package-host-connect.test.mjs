@@ -270,7 +270,10 @@ test(
         soundBytes.set(name, bytes);
         await write(name, bytes);
       }
-      await write('skills/codex-host-connect/SKILL.md', 'Synthetic packaging fixture.\n');
+      await write(
+        'skills/cross-host-agent-coordination/SKILL.md',
+        'Synthetic packaging fixture.\n',
+      );
       for (const name of ['bonjour-service', 'qrcode', 'ws']) {
         await write(
           'node_modules/' + name + '/package.json',
@@ -307,7 +310,8 @@ test(
         output: join(tmp, 'valid.zip'),
       });
       assert.match(valid.sha256, /^[a-f0-9]{64}$/);
-      const deployedToml = 'codex-host-connect/assets/codex-manage/node_modules/smol-toml/';
+      const deployedToml =
+        'cross-host-agent-coordination/assets/codex-manage/node_modules/smol-toml/';
       for (const [path, contents] of [
         ['package.json', tomlManifest],
         ['dist/index.cjs', tomlEntry],
@@ -321,7 +325,11 @@ test(
       assert.equal(
         execFileSync(
           '/usr/bin/unzip',
-          ['-p', valid.archive, 'codex-host-connect/assets/codex-manage/node_modules/ws/index.js'],
+          [
+            '-p',
+            valid.archive,
+            'cross-host-agent-coordination/assets/codex-manage/node_modules/ws/index.js',
+          ],
           { encoding: 'utf8' },
         ),
         'module.exports = {};\n',
@@ -331,7 +339,7 @@ test(
           execFileSync('/usr/bin/unzip', [
             '-p',
             valid.archive,
-            'codex-host-connect/assets/codex-manage/' + name,
+            'cross-host-agent-coordination/assets/codex-manage/' + name,
           ]),
           bytes,
         );
@@ -339,7 +347,7 @@ test(
         assert.equal(
           execFileSync(
             '/usr/bin/unzip',
-            ['-p', valid.archive, 'codex-host-connect/assets/codex-manage/' + name],
+            ['-p', valid.archive, 'cross-host-agent-coordination/assets/codex-manage/' + name],
             { encoding: 'utf8' },
           ),
           body,
@@ -354,7 +362,7 @@ test(
             [
               '-p',
               valid.archive,
-              'codex-host-connect/assets/codex-manage/' + location + '/dist/index.js',
+              'cross-host-agent-coordination/assets/codex-manage/' + location + '/dist/index.js',
             ],
             { encoding: 'utf8' },
           ),
@@ -366,7 +374,7 @@ test(
             [
               '-p',
               valid.archive,
-              'codex-host-connect/assets/codex-manage/' +
+              'cross-host-agent-coordination/assets/codex-manage/' +
                 location +
                 '/resources/desktop-trace-retire.py',
             ],

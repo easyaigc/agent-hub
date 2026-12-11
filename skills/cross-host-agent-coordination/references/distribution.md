@@ -1,16 +1,18 @@
 # 带程序的完整接入包
 
-完整包的顶层目录是 `codex-host-connect`，包含 `SKILL.md`、参考文档、探测脚本、`bundle.json`，以及 `assets/codex-manage` 内的程序与源码。
+完整包的顶层目录是 `cross-host-agent-coordination`，包含 `SKILL.md`、`agents/openai.yaml`、参考文档、`scripts/`（探测、协调、文件传输、诊断及 Task Hub 工具）、`bundle.json`，以及 `assets/codex-manage` 内的程序与源码（`agent-hub` 技能源码位于 `assets/codex-manage/skills/agent-hub/`，与桌面端自动安装的 companion 技能同源）。
 
 另有 `assets/task-hub`：冻结构建的电脑 Web、API、生产运行依赖及迁移，保留独立源 pnpm workspace/锁版本。按 [Task Hub 部署](task-hub.md) 预检后分 primary/executor；macOS primary 受包内 architecture 约束，Windows primary 不支持。安装 Skill 不会自动创建 Task Hub 数据库，也不改变 Host 身份、令牌、端口或 Serve 配置。
 
 ## 在另一台电脑使用
 
-收到完整包后，先解压并读取 `SKILL.md`。把整个 `codex-host-connect` 文件夹安装到目标电脑的 Codex skills 目录，保留 `assets`；也可让 Codex 直接按已解压的 Skill 执行。
+收到完整包后，先解压并读取 `SKILL.md`。把整个 `cross-host-agent-coordination` 文件夹安装到目标电脑的 Codex skills 目录，保留 `assets`；也可让 Codex 直接按已解压的 Skill 执行。
+
+从旧名 `codex-host-connect` 迁移时，请先核对现有 Host 与启动项引用的程序路径。安装新名技能后，若原路径仍供运行时使用，保留旧目录下的程序，将旧 `SKILL.md` 移出技能扫描目录以避免重复入口。
 
 优先定位当前 Skill 的 `assets/codex-manage`，它就是随包交付的仓库。不要再次要求用户提供仓库地址。若用户已有运行中的安装，先保存并复用其状态、Host ID 和配置，不用随包的新目录创建重复 Host。
 
-程序包含已编译的 Host Agent、Adapter、协议和运行依赖，无需另行安装项目依赖即可运行。目标 Mac 仍需 Node.js 24.x、pnpm 11.19.0、原 Codex 桌面；Tailscale 为跨网络双通道的可选依赖，纯局域网无需安装。`bundle.json` 的 `verifiedBuilds` 只记录历史证据，`versionPolicy=metadata-only` 表示 Codex 应用版本仅作报告元数据，不做版本预检、构建清单比较或兼容性提示；实际协议检查决定可用能力。旧包仍有版本门槛时部署规范仓库的新统一包，不能仅修改包的策略字段。包不携带 Node、Codex、Tailscale、用户身份或手机 App 安装签名。
+程序包含已编译的 Host Agent、Adapter、协议和运行依赖，无需另行安装项目依赖即可运行。目标 Mac 与 Windows 仍需 Node.js 24.x、pnpm 11.19.0、原 Codex 桌面；Tailscale 为跨网络双通道的可选依赖，纯局域网无需安装。`bundle.json` 的 `verifiedBuilds` 只记录历史证据，`versionPolicy=metadata-only` 表示 Codex 应用版本仅作报告元数据，不做版本预检、构建清单比较或兼容性提示；实际协议检查决定可用能力。旧包仍有版本门槛时部署规范仓库的新统一包，不能仅修改包的策略字段。包不携带 Node、Codex、Tailscale、用户身份或手机 App 安装签名。
 
 在 `assets/codex-manage` 中检查：
 
@@ -52,7 +54,7 @@ Windows 的真实 Host 子入口是原 `windows-desktop-worker.mjs <配置> --ho
 
 接入默认按 [完整功能清单](full-functions.md) 配置新建、主动打开及全部适用能力，核对实际服务、身份和真实运行时就绪，不以 Xcode、手机在场或报告为安装门禁。真实 DEV 清单仍实际执行，配置、能力启用和实测结果分别记录，不能用健康检查代替场景通过。只同步 SKILL/文档时保留已验证程序、配置和证明，记录文档文件摘要；运行 Adapter 与客户端未变时复用匹配证据，无需重启 Host 或重跑模型。
 
-macOS 默认完整接入还必须执行 [单实例共享通道配置](host.md#默认配置原桌面单实例共享通道macos)：随包 v2 环境工具、私有 launcher、Host 持久 `CODEX_SHARED_SERVER_URL` 与用户正常重开后的服务核对；已完成仍加载聊天的归档／删除不能留作用户报错后的可选修复。共享环境和 Trace 一次准备，保留原图标、云端与远程连接，不自动重开或中断原任务。同步顶层 SKILL、随包 `assets/codex-manage/skills/codex-host-connect` 及实际安装副本，核对文件摘要；文档修订包保留原程序字节／运行指纹及历史验收范围，记录新 ZIP SHA-256，不能把新文档当作目标配置已生效。Windows 共享安装路径尚未实现时准确报告限制，不能宣称两平台全功能。
+macOS 默认完整接入还必须执行 [单实例共享通道配置](host.md#默认配置原桌面单实例共享通道macos)：随包 v2 环境工具、私有 launcher、Host 持久 `CODEX_SHARED_SERVER_URL` 与用户正常重开后的服务核对；已完成仍加载聊天的归档／删除不能留作用户报错后的可选修复。共享环境和 Trace 一次准备，保留原图标、云端与远程连接，不自动重开或中断原任务。同步顶层 SKILL、随包 `assets/codex-manage/skills/cross-host-agent-coordination` 及实际安装副本，核对文件摘要；文档修订包保留原程序字节／运行指纹及历史验收范围，记录新 ZIP SHA-256，不能把新文档当作目标配置已生效。Windows 共享安装路径尚未实现时准确报告限制，不能宣称两平台全功能。
 
 ## Windows 的准确范围
 
@@ -68,7 +70,7 @@ macOS 默认完整接入还必须执行 [单实例共享通道配置](host.md#�
 TASK_HUB_BUNDLE="/path/to/frozen-task-hub-artifact" pnpm package:connect
 ```
 
-输出到忽略的 `.local/skill-distribution/codex-host-connect-complete.zip`，并生成 SHA-256 文件。构建脚本采用明确的源码目录和运行依赖清单，排除 `.local`、真实环境配置、日志、历史、密钥和本机验收证明；不直接压缩整个工作目录。程序只包含本产品实现，不包含 Codex/Tailscale 官方安装程序。
+输出到忽略的 `.local/skill-distribution/codex-host-connect-complete.zip`（因兼容既有发布与同步路径，压缩包文件名暂保留旧名，解压后顶层目录为 `cross-host-agent-coordination/`），并生成 SHA-256 文件。构建脚本采用明确的源码目录和运行依赖清单，排除 `.local`、真实环境配置、日志、历史、密钥和本机验收证明；不直接压缩整个工作目录。程序只包含本产品实现，不包含 Codex/Tailscale 官方安装程序。
 
 ## 建议采集代码与平台范围
 

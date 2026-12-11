@@ -1,4 +1,4 @@
 interface:
   display_name: 'Agent Hub 跨机协作'
-  short_description: '通过统一 CLI（agent-hub）与已配对电脑上的 Codex、Antigravity 协作并传输文件'
-  default_prompt: '使用 agent-hub 查看已配对的局域网或 Tailscale 电脑，核验目标节点能力，并按用户指定范围与对端 Codex 或 Antigravity 协作。'
+  short_description: '通过统一 CLI（agent-hub）与已配对电脑上的 Codex、Antigravity 异步协作并传输文件'
+  default_prompt: '使用 agent-hub 查看已配对的局域网或 Tailscale 电脑，核验目标节点能力，并在已授权 Scope 内以异步派发与同通道主动回传方式与对端 Codex 或 Antigravity 协作。'

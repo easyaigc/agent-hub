@@ -17,6 +17,14 @@ Host 持久化不可变请求，原桌面 Sidecar 取得独占本地提交标记
 
 Google agentapi 将消息显示为系统消息。首版提供指定会话的发送记录和回复。新建、主动打开、附件输入、停止和审批未开放。
 
+## iOS 接入机器模式（v2）
+
+iOS 从电脑能力进入同一个 Antigravity 页面。没有 `mode` 的旧 Host 继续使用固定会话路径。机器模式的 `GET /v1/antigravity` 可以返回空的 `conversationId`，iOS 通过同一已认证电脑的 `GET /v1/antigravity/conversations` 显示会话列表，并要求用户明确选择未归档的会话。发送前重新核对 Host、运行目标、会话和就绪状态。
+
+固定模式的请求仍使用版本 1 及原绑定目标。机器模式通过版本 2 的 `send` 动作提交选中的会话 UUID。手机继续使用同一个操作查询接口，结果未知时仅查询原操作 ID，两种模式均按会话显示回执。首次发送文字前提示该电脑上 Antigravity 的模型处理范围，允许后由用户再次主动发送。
+
+机器模式的 iOS 页面支持现有会话选择及文字往返。Android 继续使用固定会话模式。当前实现和适用验收按 [F78](../plans/android-ios-alignment-20261107/progress.md) 登记。
+
 ## 验收
 
 辅助测试覆盖丢弃 POST 回包、重建 HTTP 服务、原操作恢复、重复请求和冲突拒绝、不同会话 Hook 拒绝，以及回复和通知事件去重。运行 node --test scripts/antigravity-desktop.test.mjs；Windows 真实 DACL 测试使用受保护候选编译目录。

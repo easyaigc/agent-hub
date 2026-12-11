@@ -2,12 +2,12 @@
 
 按目标的真实协议选择调用端。连接记录、SDK 源码、工具分发和真实执行是分别核对的交付状态。
 
-| 目标与用途                               | 已有入口                                                                            | 使用边界                                                                                         |
-| ---------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| 管理原 Codex 桌面                        | 本 Skill 的 `scripts/contact-host.mjs`                                              | 固定 Codex Host HTTPS 契约，核对 `host-agent` 和 `desktop-runtime`；保留原 owner、操作 ID 与回执 |
-| EasyWork 桌面向 Codex／EasyWork 派发任务 | EasyWork 设置中的 Host 连接，以及任务管理／定时任务的执行目标                       | 需要对应连接已配对、目标能力就绪；由当前 EasyWork 计时，不是将定时定义托管到目标电脑             |
-| 在 EasyWork 内复用任务传输               | `createEasyWorkHostTaskClient` 内部 SDK                                             | 由 Electron composition root 提供连接服务、安全凭据引用和加密会话；不是随本 Skill 分发的独立 CLI |
-| 外部 Codex 管理项目工作台                | 从目标 EasyWork 下载的工作台开发 Skill 中 `easyai-managed-cli.mjs workbench_manage` | 仅用于已授权项目的工作台生命周期，不提供通用聊天或任务派发授权                                   |
+| 目标与用途                               | 已有入口                                                                                                                     | 使用边界                                                                                                                                                             |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 管理原 Codex 桌面                        | 生产首选统一 `agent-hub` CLI（见 `skills/agent-hub/SKILL.md`），无桌面端或底层排障使用本 Skill 的 `scripts/contact-host.mjs` | 固定 Codex Host HTTPS 契约，核对 `host-agent` 和 `desktop-runtime`；保留原 owner、操作 ID 与回执（`agent-hub` CLI 当前仅支持 Codex 与 Antigravity，不支持 EasyWork） |
+| EasyWork 桌面向 Codex／EasyWork 派发任务 | EasyWork 设置中的 Host 连接，以及任务管理／定时任务的执行目标                                                                | 需要对应连接已配对、目标能力就绪；由当前 EasyWork 计时，不是将定时定义托管到目标电脑                                                                                 |
+| 在 EasyWork 内复用任务传输               | `createEasyWorkHostTaskClient` 内部 SDK                                                                                      | 由 Electron composition root 提供连接服务、安全凭据引用和加密会话；不是随本 Skill 分发的独立 CLI                                                                     |
+| 外部 Codex 管理项目工作台                | 从目标 EasyWork 下载的工作台开发 Skill 中 `easyai-managed-cli.mjs workbench_manage`                                          | 仅用于已授权项目的工作台生命周期，不提供通用聊天或任务派发授权                                                                                                       |
 
 ## 复用内部 SDK
 
@@ -27,7 +27,7 @@
 
 正常业务复用 `createDesktopHostTaskRuntime` → Host runner / `createEasyWorkHostDispatch` → `createEasyWorkHostTaskClient`。SDK 工厂和 transport 的源码接口不要求已有自动化或 WorkTask 对象，但必须有真实连接服务、自己的持久凭据引用和当前授权会话。已有验证来自真实 EasyWork composition root；源码可导入不等于独立无上下文工具已分发或已完成新的 headless 验收。
 
-历史入口 `scripts/host-task-workflows-real-dev-acceptance.ts` 导出 `runHostTaskWorkflowLauncher`。它读取 `EASYAI_HOST_TASK_WORKFLOWS_CONFIG` 和 `EASYAI_HOST_TASK_WORKFLOWS_EVIDENCE_DIRECTORY`，要求已有授权的持久 DEV profile，经正常租约启动真实 Source Electron，运行固定目标的 UI、任务、定时器和模型场景。它用于追溯原调用，不是任意目标的通用任务 CLI，也不是查询旧操作的只读工具。不得重跑旧验收配置来恢复权限等待或未知写入。
+历史入口（位于 EasyWork 源码的 `scripts/host-task-workflows-real-dev-acceptance.ts`）导出 `runHostTaskWorkflowLauncher`。它读取 `EASYAI_HOST_TASK_WORKFLOWS_CONFIG` 和 `EASYAI_HOST_TASK_WORKFLOWS_EVIDENCE_DIRECTORY`，要求已有授权的持久 DEV profile，经正常租约启动真实 Source Electron，运行固定目标的 UI、任务、定时器和模型场景。它用于追溯原调用，不是任意目标的通用任务 CLI，也不是查询旧操作的只读工具。不得重跑旧验收配置来恢复权限等待或未知写入。
 
 ## 地址、复制链接和授权引用
 
@@ -72,7 +72,7 @@ const bound = await sdk.bind(selection, stored.credentialRef);
 
 `connectionId` 必须来自按完整 `target` 唯一筛选后的连接记录；目标身份比较使用 `hostRuntimeTargetKey`，不使用显示名。`target` 固定 `agentId: 'easywork'`、`hostId`、`workspaceId`、`runtimeId`、`account: { authority, subject }`。`authorizationRef` 是受保护连接对象的 `credentialRef`，不是配对码、链接、Host Key 或 OAuth token；公开连接列表不返回此授权引用。参数省略和实际生效的模型、推理、权限分别核对；此 selection 没有速度字段。
 
-Host 任务未显式指定权限时采用 `allow_all`，不要通过省略权限来表达完全权限：旧 SDK 会原样省略，目标可能回落到需要审批的普通聊天默认值。调用方按上例在准备新意图前补齐默认；显式 `confirm_high_risk` 或 `confirm_every_operation` 必须保留。首轮、后续回复及排队的 `prepareStart` 使用同一 selection；模型和速度仍沿用其既有规则。Codex Host 任务使用其原生 `full-access`，不能把 EasyWork 的权限字符串透传给 Codex。
+Host 任务未显式指定权限时采用 `allow_all`，不要通过省略权限来表达完全权限：旧 SDK 会原样省略，目标可能回落到需要审批的普通聊天默认值。调用方按上例在准备新意图前补齐默认；显式 `confirm_high_risk` 或 `confirm_every_operation` 必须保留。首轮、后续回复及排队的 `prepareStart` 使用同一 selection；模型和速度仍沿用其既有规则。Codex Host 任务使用其原生 `full-access`（注：`agent-hub codex send --mode queue|auto` 在排队时需显式传入 `--permission-mode full-access`），不能把 EasyWork 的权限字符串透传给 Codex。
 
 旧意图恢复使用原请求与摘要执行 `commandStatus`／`queueStatus`，不修改已提交意图的 settings、不补写权限或再次派发。新权限规则只影响新准备的任务输入；正在执行的轮次、既有队列项和单次审批不因此改变会话权限。SDK 请求值不是实际生效证据，仍须读取目标 Run 的 generationSettings 或同等权威字段。
 

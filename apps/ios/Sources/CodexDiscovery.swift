@@ -166,6 +166,11 @@ struct CodexDirectConnection: Codable, Equatable, Sendable {
   var systemRoutes: [String] { (systemEndpoints ?? []).prefix(4).compactMap { CodexRouteRules.shared.systemEndpoint(value: $0) } }
 }
 struct CodexHostDescriptor: Codable, Sendable {
+  private enum CodingKeys: String, CodingKey {
+    case version, agentId, name, target, fingerprint, endpoints, endpointHints, connectionMode, token,
+      systemEndpoints, discoveryNetworks
+  }
+
   var version: Int
   var agentId: String
   var name: String
@@ -179,6 +184,8 @@ struct CodexHostDescriptor: Codable, Sendable {
   var systemEndpoints: [String]? = nil
   // Local observation only; the public /host v1 payload remains unchanged.
   var discoveryNetworks: [HostDiscoveryNetwork]? = nil
+  // Display hint supplied outside the strict v1 JSON contract.
+  var advertisesAntigravity = false
   static func validatePayload(_ data: Data, allowToken: Bool = false) throws {
     guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw HostServiceError.invalidResponse }
     if allowToken { object.removeValue(forKey: "token") }
@@ -427,11 +434,12 @@ enum CodexDiscoveryAPI {
         NativeReadAcceptanceTiming.discovery(endpoint, event: "failed", startedAt: startedAt, error: error)
         throw error
       }
-      guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 65536 else { throw HostServiceError.unavailable }
+      guard let http = response as? HTTPURLResponse, http.statusCode == 200, data.count <= 65536 else { throw HostServiceError.unavailable }
       try CodexHostDescriptor.validatePayload(data)
       var value = try JSONDecoder().decode(CodexHostDescriptor.self, from: data); try value.validate()
       guard target == nil || value.target == target, fingerprint == nil || value.fingerprint.lowercased() == fingerprint?.lowercased() else { throw HostServiceError.wrongHost }
       if discover { guard value.fingerprint.lowercased() == discovered.fingerprint else { throw HostServiceError.wrongHost } }
+      value.advertisesAntigravity = http.value(forHTTPHeaderField: "X-Agent-Hub-Antigravity") == "1"
       value.systemEndpoints = await systemEndpoints(session, base: url, token: token, target: value.target)
       // Never expand scan scope from an unauthenticated public descriptor.
       if target != nil { value.discoveryNetworks = await networks(session, base: url, token: token, host: value) }
@@ -638,6 +646,7 @@ struct VPNPeerSnapshot: Decodable, Sendable {
   private var sources: [Source] = []
   private var seenCodex: [String: (host: CodexHostDiscovery.Host, at: TimeInterval)] = [:]
   private var bonjour: [String: String] = [:]
+  private var checkedBonjour: [String: TimeInterval] = [:]
   private weak var store: SessionStore?
   private init() {
     if let data = UserDefaults.standard.data(forKey: Self.cacheKey), data.count <= 65536,
@@ -667,7 +676,7 @@ struct VPNPeerSnapshot: Decodable, Sendable {
     active = false; generation = UUID(); revision = UUID(); searching = false
     scanning = nil; rerun = false
     monitor?.cancel(); monitor = nil
-    codexHosts = []; seenCodex = [:]; easyworkHosts = []; bonjour = [:]; store = nil
+    codexHosts = []; seenCodex = [:]; easyworkHosts = []; bonjour = [:]; checkedBonjour = [:]; store = nil
   }
   func run(_ store: SessionStore) async {
     #if DEBUG && targetEnvironment(simulator)
@@ -727,9 +736,13 @@ struct VPNPeerSnapshot: Decodable, Sendable {
     // descriptor/certificate before retaining any source across network changes.
     for (endpoint, hostId) in Array(bonjour.prefix(8)) {
       guard active, generation == current, revision == path, !Task.isCancelled else { return }
-      if sources.contains(where: { $0.target.hostId == hostId && $0.endpoints.contains(endpoint) }) { continue }
+      let now = ProcessInfo.processInfo.systemUptime
+      if let checked = checkedBonjour[endpoint], now - checked < 60 { continue }
       if let host = try? await CodexDiscoveryAPI.read(endpoint, fingerprint: nil, target: nil, discover: true), host.target.hostId == hostId {
+        guard active, generation == current, revision == path, !Task.isCancelled else { return }
+        checkedBonjour[endpoint] = now
         remember(host, endpoint: endpoint)
+        CodexHostDiscovery.shared.updateBonjourMetadata(host, endpoint: endpoint)
       }
     }
     var peers: [VPNPeerSnapshot.Peer] = []
@@ -812,7 +825,8 @@ struct VPNPeerSnapshot: Decodable, Sendable {
             let observed = CodexDirectConnection(target: host.target, candidates: (try? host.candidates()) ?? [],
               fingerprint: host.fingerprint.lowercased(), observedEndpoint: probe.endpoint)
             let row = CodexHostDiscovery.Host(id: host.target.hostId, name: host.name, endpoint: probe.endpoint,
-              known: known != nil, reachable: true, networkKind: .vpn, observedConnection: observed)
+              known: known != nil, reachable: true, networkKind: .vpn, observedConnection: observed,
+              advertisesAntigravity: host.advertisesAntigravity)
             seenCodex[row.id] = (row, ProcessInfo.processInfo.systemUptime)
             // Publish a validated target immediately, before unrelated peers
             // exhaust their scan budgets. A missed scan does not erase it.
@@ -852,7 +866,16 @@ struct VPNPeerSnapshot: Decodable, Sendable {
 
 @MainActor final class CodexHostDiscovery: NSObject, ObservableObject, @preconcurrency NetServiceBrowserDelegate, @preconcurrency NetServiceDelegate {
   static let shared = CodexHostDiscovery()
-  struct Host: Identifiable { var id: String; var name: String; var endpoint: String; var known: Bool; var reachable: Bool; var networkKind: AgentConnectionCandidate.NetworkKind? = nil; var observedConnection: CodexDirectConnection? = nil }
+  struct Host: Identifiable {
+    var id: String
+    var name: String
+    var endpoint: String
+    var known: Bool
+    var reachable: Bool
+    var networkKind: AgentConnectionCandidate.NetworkKind? = nil
+    var observedConnection: CodexDirectConnection? = nil
+    var advertisesAntigravity = false
+  }
   @Published private(set) var hosts: [Host] = []
   private var browser: NetServiceBrowser?
   private var services: [NetService] = []
@@ -896,9 +919,19 @@ struct VPNPeerSnapshot: Decodable, Sendable {
       let id = sender.txtRecordData().flatMap({ NetService.dictionary(fromTXTRecord: $0)["hostId"] }).flatMap({ String(data: $0, encoding: .utf8) }), !id.isEmpty, id.count <= 256 else { return }
     // Bonjour returns an absolute DNS name. Use the .local spelling for iOS local-network ATS rules.
     let host = resolvedHost.hasSuffix(".") ? String(resolvedHost.dropLast()) : resolvedHost
-    bonjour[sender.name] = Host(id: id, name: sender.name, endpoint: "https://\(host):\(sender.port)", known: false, reachable: true)
-    VPNHostDiscovery.shared.offerBonjour(endpoint: "https://\(host):\(sender.port)", hostId: id)
+    let endpoint = "https://\(host):\(sender.port)"
+    if bonjour[sender.name]?.id != id || bonjour[sender.name]?.endpoint != endpoint {
+      bonjour[sender.name] = Host(id: id, name: sender.name, endpoint: endpoint, known: false, reachable: true)
+    }
+    VPNHostDiscovery.shared.offerBonjour(endpoint: endpoint, hostId: id)
     rebuild(); if let store { Task { await scan(store) } }
+  }
+  func updateBonjourMetadata(_ descriptor: CodexHostDescriptor, endpoint: String) {
+    for key in Array(bonjour.keys) where bonjour[key]?.id == descriptor.target.hostId && bonjour[key]?.endpoint == endpoint {
+      bonjour[key]?.name = descriptor.name
+      bonjour[key]?.advertisesAntigravity = descriptor.advertisesAntigravity
+    }
+    rebuild()
   }
   func netService(_ sender: NetService, didUpdateTXTRecord data: Data) { if active { sender.resolve(withTimeout: 2) } }
   private func rebuild() {
@@ -1196,7 +1229,9 @@ enum LocalDiscoveryNetworks {
           if let saved, saved.codexDirect?.target != host.target || saved.codexDirect?.fingerprint.lowercased() != host.fingerprint.lowercased() { break }
           if let saved, !saved.online { _ = store.updateCodexDiscovery(saved, host: host, reachableEndpoint: endpoint, verifiedObservedEndpoint: endpoint) }
           if !codexHosts.contains(where: { $0.id == host.target.hostId }) {
-            codexHosts.append(.init(id: host.target.hostId, name: host.name, endpoint: endpoint, known: saved != nil, reachable: true, networkKind: .lan, observedConnection: CodexDirectConnection(target: host.target, candidates: (try? host.candidates()) ?? [], fingerprint: host.fingerprint.lowercased(), observedEndpoint: endpoint)))
+            codexHosts.append(.init(id: host.target.hostId, name: host.name, endpoint: endpoint, known: saved != nil, reachable: true,
+              networkKind: .lan, observedConnection: CodexDirectConnection(target: host.target, candidates: (try? host.candidates()) ?? [],
+                fingerprint: host.fingerprint.lowercased(), observedEndpoint: endpoint), advertisesAntigravity: host.advertisesAntigravity))
           }
         case .easywork(let endpoint, let host):
           let saved = store.saved.clients.first { client in

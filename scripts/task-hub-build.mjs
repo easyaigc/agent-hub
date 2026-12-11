@@ -9,7 +9,7 @@ import {
   hash,
   json,
   verifyBundle,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 const sourceRoots = [
   'apps/api/src',
@@ -307,7 +307,7 @@ export async function buildTaskHub({ source, output, repository, pnpmExecutable 
     await mkdir(join(artifact, 'tools'));
     for (const name of ['task-hub-core.mjs', 'task-hub-runtime.mjs', 'task-hub-service.mjs'])
       await cp(
-        join(repository, 'skills/codex-host-connect/scripts', name),
+        join(repository, 'skills/cross-host-agent-coordination/scripts', name),
         join(artifact, 'tools', name),
       );
     const network = await networkDependencies(repository, join(artifact, 'network'));

@@ -1030,6 +1030,7 @@ enum ComposerAction: String {
 
 enum AppSheet: String, Identifiable {
   case clients, addClient, projects, settings, usage, projectGit, addProject, generation, fileTransfers, aiSharing, taskHub, archivedChats, chatSearch
+  case antigravity
   var id: String { rawValue }
 }
 

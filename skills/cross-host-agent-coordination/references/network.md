@@ -27,7 +27,7 @@ HOST_AGENT_HTTPS_ENDPOINTS='["https://computer.example.ts.net:8443"]' pnpm servi
 安装目录的只读探测器可校验回环、系统信任 Serve 和固定证书直连。直连示例使用目标机器原来的状态目录及证书；使用自定义证书时显式指定其实际公钥证书文件。输出区分工作区通过和响应编码，不输出密钥。
 
 ```sh
-node skills/codex-host-connect/scripts/probe-host.mjs --state-dir '<原私有状态目录>' \
+node skills/cross-host-agent-coordination/scripts/probe-host.mjs --state-dir '<原私有状态目录>' \
   --direct --endpoint 'https://<实际 LAN 或 Tailscale 地址>:<私网端口>'
 ```
 

@@ -15,7 +15,7 @@ import {
   sameIdentity,
   verifyBundle,
   verifyRegistration,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 // Drives actual native UI against an installed, isolated Task Hub deployment.
 // It neither creates a backend nor replaces an existing Host or phone installation.

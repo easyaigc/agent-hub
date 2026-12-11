@@ -1,3 +1,3 @@
-import { cli } from '../skills/codex-host-connect/scripts/task-hub-service.mjs';
+import { cli } from '../skills/cross-host-agent-coordination/scripts/task-hub-service.mjs';
 
 await cli();

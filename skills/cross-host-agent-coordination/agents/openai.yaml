@@ -1,0 +1,4 @@
+interface:
+  display_name: '跨 Host Agent 协调'
+  short_description: '负责 Codex Host 部署、升级、自启、共享通道与底层排障，以及跨 Host 协作规范（日常协作优先用 agent-hub）'
+  default_prompt: '使用 $cross-host-agent-coordination 处理 Codex Host 部署、升级、网络与排障，或按跨机协作规范协调指定目标（已配对节点的日常 Codex/Antigravity 协作优先用 agent-hub）。'

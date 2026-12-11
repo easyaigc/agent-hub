@@ -68,7 +68,7 @@ Windows 后台启动器、任务迁移／回退和真实验收边界见 [后台�
 
 ## 独立空会话桥接（默认）
 
-2026-10-09 默认实现为 `CODEX_DESKTOP_PREPARED_BRIDGE_CONFIG`。Host 仅通过官方 API 准备零 Turn 元数据；准备进程退出后，以已有会话 URI 打开准确 ID，原桌面独占执行首条及后续消息。配置不含控制聊天 ID，普通安装或控制聊天的归档不参与运行时就绪判断。完整配置和验收见 [独立空会话桥接](../skills/codex-host-connect/references/prepared-bridge.md)。旧桥接仍用于兼容，其证明不能用于新实现。
+2026-10-09 默认实现为 `CODEX_DESKTOP_PREPARED_BRIDGE_CONFIG`。Host 仅通过官方 API 准备零 Turn 元数据；准备进程退出后，以已有会话 URI 打开准确 ID，原桌面独占执行首条及后续消息。配置不含控制聊天 ID，普通安装或控制聊天的归档不参与运行时就绪判断。完整配置和验收见 [独立空会话桥接](../skills/cross-host-agent-coordination/references/prepared-bridge.md)。旧桥接仍用于兼容，其证明不能用于新实现。
 
 回复提交前主动发现准确目标的原 owner 并重新订阅完整快照；同一 owner 的发现响应不代表旧运行缓存仍然新鲜。该桌面协议在重复 `following=true` 时返回完整快照；同一 owner 的修订计数可能随历史流重置，只有新输入标识及准确末轮连续性证实向前推进，才接纳较小修订的完整快照。已退出流及其已知增量链不再覆盖新流，未知缺口仍撤销可控资格并重新读取。重复消息 ID 先核对原不可变回执，不重复执行；只读恢复也不重放模型输入。
 
@@ -119,7 +119,7 @@ CODEX_DESKTOP_CONTROLLER_CONFIG=/path/to/private/controller.json pnpm service:de
 
 ## 原桌面单实例共享服务（macOS，默认完整接入）
 
-`scripts/desktop-shared-environment.mjs` 提供 `install/status/apply/disable`。macOS 首次接入、增加电脑、完整修复及升级由 [codex-host-connect Skill](../skills/codex-host-connect/SKILL.md) 默认配置此路径，不要求用户再次选择；明确缩小范围或 CLI 配置冲突时保留原选择并报告限制，只同步文档不改变现有配置。版本 2 安装器只设置当前用户的 `CODEX_CLI_PATH`，并注册恢复该本机路径的登录任务；不启用全局 `CODEX_APP_SERVER_FORCE_CLI`，以保留原 durable／云端与远程连接。迁移时仅移除私有清单及摘要证明属于旧版配置器的全局强制开关，后续用户设置保持；它不启动、退出或复制 ChatGPT。用户从原 Dock、Spotlight 或原应用正常重开后，原 Electron 通过本机窄启动适配器启动唯一官方执行服务，保留真实原生工具环境，Host 以第二条连接管理相同会话。正式使用保持一个原应用实例、一个 Dock 图标。
+`scripts/desktop-shared-environment.mjs` 提供 `install/status/apply/disable`。macOS 首次接入、增加电脑、完整修复及升级由 [cross-host-agent-coordination Skill](../skills/cross-host-agent-coordination/SKILL.md) 默认配置此路径，不要求用户再次选择；明确缩小范围或 CLI 配置冲突时保留原选择并报告限制，只同步文档不改变现有配置。版本 2 安装器只设置当前用户的 `CODEX_CLI_PATH`，并注册恢复该本机路径的登录任务；不启用全局 `CODEX_APP_SERVER_FORCE_CLI`，以保留原 durable／云端与远程连接。迁移时仅移除私有清单及摘要证明属于旧版配置器的全局强制开关，后续用户设置保持；它不启动、退出或复制 ChatGPT。用户从原 Dock、Spotlight 或原应用正常重开后，原 Electron 通过本机窄启动适配器启动唯一官方执行服务，保留真实原生工具环境，Host 以第二条连接管理相同会话。正式使用保持一个原应用实例、一个 Dock 图标。
 
 ```bash
 node scripts/desktop-shared-environment.mjs install \
@@ -230,7 +230,7 @@ pnpm dev:runtime
 
 ## 远程连接
 
-逐台电脑的部署/接入使用仓库 [codex-host-connect Skill](../skills/codex-host-connect/SKILL.md)：保持回环原桌面 Host，通过 Tailscale Serve 提供私有 HTTPS，再在手机添加目标客户端。`pnpm package:connect` 生成带已编译 Host Agent、运行依赖和完整源码的 Skill 包，目标电脑可从 `assets/codex-manage` 部署，无需另外提供仓库。macOS 有已有真实验收；Windows 新增实验性原桌面命名管道、DACL、计划任务和验收脚本，已有聊天按实际 owner 开放回复、停止和审批，真实回复/停止/审批验收单独记录，不作为回复的前置开关，见 [Windows 接入](../skills/codex-host-connect/references/windows.md)。Linux 尚未实现。Skill 及只读检查工具已实现；Tailscale 真实部署、iPhone 跨网络与两台实体电脑仍需逐机验收。Tailscale 的网络层中继不等于本项目 Relay，后者仍仅有健康检查。
+逐台电脑的部署/接入使用仓库 [cross-host-agent-coordination Skill](../skills/cross-host-agent-coordination/SKILL.md)：保持回环原桌面 Host，通过 Tailscale Serve 提供私有 HTTPS，再在手机添加目标客户端。`pnpm package:connect` 生成带已编译 Host Agent、运行依赖和完整源码的 Skill 包，目标电脑可从 `assets/codex-manage` 部署，无需另外提供仓库。macOS 有已有真实验收；Windows 新增实验性原桌面命名管道、DACL、计划任务和验收脚本，已有聊天按实际 owner 开放回复、停止和审批，真实回复/停止/审批验收单独记录，不作为回复的前置开关，见 [Windows 接入](../skills/cross-host-agent-coordination/references/windows.md)。Linux 尚未实现。Skill 及只读检查工具已实现；Tailscale 真实部署、iPhone 跨网络与两台实体电脑仍需逐机验收。Tailscale 的网络层中继不等于本项目 Relay，后者仍仅有健康检查。
 
 直接 HTTPS：
 
@@ -341,7 +341,7 @@ pnpm test:desktop:controller:ios
 
 ## Codex 局域网与原 HTTPS 双通道
 
-默认双通道，Tailscale 是在外远控的可选依赖；纯局域网无需 VPN。两条路使用同一 Host、授权、草稿和回执。安装流程把实测 Serve 根地址 JSON 数组保存到 `HOST_AGENT_HTTPS_ENDPOINTS`；服务通过鉴权 `GET /v1/connection-routes?hostId=<准确 ID>` 交付严格 v1 路径快照，旧 `/host` 不变。手机保留旧 Serve 地址，局域网固定证书与 Serve 系统信任分开；前台健康路径保留，失败后自动换到同目标可达入口，未知写请求只核对原回执。详见 [网络接入](../skills/codex-host-connect/references/network.md)，逐平台及跨机真实结果另记。
+默认双通道，Tailscale 是在外远控的可选依赖；纯局域网无需 VPN。两条路使用同一 Host、授权、草稿和回执。安装流程把实测 Serve 根地址 JSON 数组保存到 `HOST_AGENT_HTTPS_ENDPOINTS`；服务通过鉴权 `GET /v1/connection-routes?hostId=<准确 ID>` 交付严格 v1 路径快照，旧 `/host` 不变。手机保留旧 Serve 地址，局域网固定证书与 Serve 系统信任分开；前台健康路径保留，失败后自动换到同目标可达入口，未知写请求只核对原回执。详见 [网络接入](../skills/cross-host-agent-coordination/references/network.md)，逐平台及跨机真实结果另记。
 
 Windows 双通道配置沿 service → 私有配置 → worker 的严格环境边界传递；三处必须同时接受 `HOST_AGENT_HTTPS_ENDPOINTS`。未知字段和非字符串仍拒绝，Host 再验证根地址与数量，不能通过放开整个环境来修复。Windows 原生首次验收发现白名单缺项，原包未切入该机正式服务；修复后统一新包逐机复验，原失败记录保留。
 

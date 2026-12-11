@@ -186,7 +186,7 @@ Main 对每条连接或操作保留目标、稳定 ID、阶段、请求 ID 与�
    - 存在任意 `P0` 或阻塞交互／展示正确性的 `P1` 视觉或交互缺陷时不得标记通过；修复后必须重新启动真实应用、重新采集截图并由 Codex 复验闭环。
    - macOS 与 Windows 各自原生界面（标题栏、托盘／菜单栏、DPI 缩放、字体渲染）分别在对应真实系统上由 Codex 留证，不以单端截图代替双端可视化通过。
 
-开发检查采用仓库 `pnpm check` 和适用原生检查；协议、状态机、签名验证、实机服务、原桌面和手机交互分别留证。若阶段验收未过，保留精确失败环境、回执和可复测条件，正常结束多余测试资源。完整已实现能力沿用 [Skill 的验收范围](../../skills/codex-host-connect/references/full-functions.md) 与 [兼容规范](compatibility.md)，新增验收仅覆盖此方案影响范围。
+开发检查采用仓库 `pnpm check` 和适用原生检查；协议、状态机、签名验证、实机服务、原桌面和手机交互分别留证。若阶段验收未过，保留精确失败环境、回执和可复测条件，正常结束多余测试资源。完整已实现能力沿用 [Skill 的验收范围](../../skills/cross-host-agent-coordination/references/full-functions.md) 与 [兼容规范](compatibility.md)，新增验收仅覆盖此方案影响范围。
 
 ## 8. 评审记录
 

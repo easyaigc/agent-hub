@@ -567,3 +567,101 @@ struct HostService {
     return destination
   }
 }
+
+enum AntigravityDesktopMode: String, Codable {
+  case bound = "bound-v1"
+  case machine = "machine-v2"
+}
+
+struct AntigravityDesktopReceipt: Decodable, Identifiable {
+  struct Completion: Decodable { let reply: String }
+  let operationId: String
+  let conversationId: String?
+  let state: String
+  let completion: Completion?
+  var id: String { operationId }
+}
+
+struct AntigravityDesktopSnapshot: Decodable {
+  let version: Int
+  let mode: AntigravityDesktopMode?
+  let target: AgentRuntimeTarget
+  let conversationId: String?
+  let ready: Bool
+  let phase: String
+  let pending: Bool
+  let operations: [AntigravityDesktopReceipt]
+
+  var connectionMode: AntigravityDesktopMode { mode ?? .bound }
+
+  func validate(hostId: String) throws {
+    guard version == 1, target.agentId == "antigravity", target.hostId == hostId,
+      !target.workspaceId.isEmpty, !target.runtimeId.isEmpty else { throw HostServiceError.wrongHost }
+    if connectionMode == .bound {
+      guard let conversationId, UUID(uuidString: conversationId) != nil,
+        operations.allSatisfy({ $0.conversationId == conversationId }) else {
+        throw HostServiceError.invalidResponse
+      }
+    }
+  }
+}
+
+struct AntigravityDesktopConversation: Decodable, Identifiable {
+  let id: String
+  let title: String?
+  let runState: String
+  let archived: Bool?
+}
+
+struct AntigravityDesktopDirectory: Decodable {
+  let version: Int
+  let hostId: String
+  let mode: AntigravityDesktopMode
+  let ready: Bool
+  let conversations: [AntigravityDesktopConversation]
+}
+
+struct AntigravityDesktopSend: Codable {
+  let operationId: String
+  let target: AgentRuntimeTarget
+  let mode: AntigravityDesktopMode
+  let conversationId: String
+  let text: String
+
+  func payload() throws -> [String: Any] {
+    var values: [String: Any] = [
+      "operationId": operationId, "conversationId": conversationId, "text": text,
+    ]
+    switch mode {
+    case .bound:
+      values["version"] = 1
+      values["target"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(target))
+    case .machine:
+      values["version"] = 2
+      values["action"] = "send"
+    }
+    return values
+  }
+}
+
+extension HostService {
+  static func antigravitySnapshot(_ host: Client, operationId: String? = nil) async throws
+    -> AntigravityDesktopSnapshot
+  {
+    let query = operationId.map { ["operationId": $0] } ?? [:]
+    let snapshot: AntigravityDesktopSnapshot = try await load(request(
+      try url(host, "v1/antigravity", query), token: CredentialVault.token(host.id)))
+    try snapshot.validate(hostId: host.id)
+    return snapshot
+  }
+
+  static func antigravityDirectory(_ host: Client) async throws -> AntigravityDesktopDirectory {
+    let value: AntigravityDesktopDirectory = try await load(request(
+      try url(host, "v1/antigravity/conversations", ["limit": "100"]),
+      token: CredentialVault.token(host.id)))
+    guard value.version == 2, value.hostId == host.id, value.mode == .machine else {
+      throw HostServiceError.wrongHost
+    }
+    return value
+  }
+}

@@ -17,7 +17,7 @@ import {
   fileInventory,
   hash,
   verifyBundle,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'task-hub-bundle-')));

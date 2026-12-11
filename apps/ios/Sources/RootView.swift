@@ -2998,6 +2998,18 @@ struct RootView: View {
     case .taskHub: TaskHubView(store: taskHub, openExecution: { navigation in try await store.openTaskExecution(navigation) }).presentationDetents([.large])
     case .clients: ClientPickerView(store: store)
     case .addClient: AddClientView(store: store)
+    case .antigravity:
+      if let client = store.client {
+        NavigationStack {
+          AntigravityDesktopView(host: client, store: store)
+            .toolbar {
+              ToolbarItem(placement: .cancellationAction) {
+                Button(L10n.tr("客户端")) { store.sheet = .clients }
+                  .accessibilityIdentifier("antigravity-switch-client")
+              }
+            }
+        }
+      }
     case .projects: ProjectPickerView(store: store)
     case .settings: SettingsView(store: store)
     case .addProject: AddProjectView(store: store)

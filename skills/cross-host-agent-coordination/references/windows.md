@@ -2,9 +2,9 @@
 
 ## 原建议 Responses 转发退役
 
-安装和升级不再启用 `CODEX_DESKTOP_RESPONSES_CONFIG`，也不写 `openai_base_url`。已有安装按[运行说明](../../../docs/runtime.md#windows-原生建议-responses-转发退役)查询或移除有归属回执的 URL，再恢复正常 Host 服务。Windows 暂停此原生建议来源。
+安装和升级不再启用 `CODEX_DESKTOP_RESPONSES_CONFIG`，也不写 `openai_base_url`。已有安装按规范仓库 `docs/runtime.md`（完整分发包位于 `assets/codex-manage/docs/runtime.md`）的“Windows 原生建议 Responses 转发退役”一节查询或移除有归属回执的 URL，再恢复正常 Host 服务。Windows 暂停此原生建议来源。
 
-原请求和结果按来源聊天、来源轮、response ID 绑定，前台画面确认只用于验收。此入口是本机采集，不开放 F74 模型代理。标准 ChatGPT 路由已知边界、原已加载聊天生效时机及 Host 离线仍影响转发的限制须如实说明，不能称为自动直连。真实 Host／原桌面及手机结果分别按[专项验收](../../../docs/acceptance/windows-response-suggestions-20261104.md)记录。
+原请求和结果按来源聊天、来源轮、response ID 绑定，前台画面确认只用于验收。此入口是本机采集，不开放 F74 模型代理。标准 ChatGPT 路由已知边界、原已加载聊天生效时机及 Host 离线仍影响转发的限制须如实说明，不能称为自动直连。真实 Host／原桌面及手机结果分别按规范仓库 `docs/acceptance/windows-response-suggestions-20261104.md`（默认分发包不含验收档案）记录。
 
 包内包含 Windows 原桌面 Adapter、命名管道桥接、私有文件 DACL 和计划任务服务。2026-10-09 在构建 26.1002.52244 的目标 Windows 联合验收通过原生核心场景、普通 App 新建和用户真实 iPhone 新建/回复，并独立核对原 owner、创建工具、首条输入、审批和恢复。通过范围绑定该次环境，不自动覆盖其他安装或完整功能清单中的未验项目；程序交付不等于 Windows 全功能通过。
 
@@ -61,16 +61,16 @@ pnpm test:desktop:windows
 全部通过才生成受权限保护的 `windows-verification-<nonce>.json`，绑定 Host、构建、可执行文件、归档和当前 Adapter 摘要，记录真实结果。不手填通过、不复制另一电脑的证明。回复已在此前按实际 owner 开放，不需要等待审批测试后才解除只读。核对网络与身份：
 
 ```powershell
-node skills/codex-host-connect/scripts/probe-host.mjs --state-dir .local/desktop-runtime --endpoint http://127.0.0.1:8794
+node skills/cross-host-agent-coordination/scripts/probe-host.mjs --state-dir .local/desktop-runtime --endpoint http://127.0.0.1:8794
 ```
 
 每次连接把验收记录标为未验收、匹配通过、过期或不可读取；缺失/过期不阻止已有聊天控制。旧验收结论保持原环境范围，不因应用版本变化修改桥接配置或补写通过；服务按实际身份和协议启动。只有真实连接可用时才声明回复等能力，原 owner 丢失或协议失败撤销受影响聊天的控制。
 
 正式创建／主动打开使用独立桥接：未配置其他 driver 的 Windows desktop-runtime 启动时，以本机已持久化的 Host ID 创建或加载同一私有状态目录的 `prepared-bridge.json`。显式配置时沿用 `CODEX_DESKTOP_PREPARED_BRIDGE_CONFIG` 的绝对路径。正常配置省略 validationOnly，用户明确的验证专用配置保留；不要求 verification，DACL、真实 owner 与协议检查保持有效。开发验收的六项创建和未加载打开证据仍绑定该电脑。可由主开发 Mac 的原生 App 直接连接这台 Windows Host 做联合验收，Windows 独立核对实际 owner、工具调用、输入及恢复日志；连接 macOS Host 的结果不能复用给 Windows。旧控制聊天兼容 driver 可按 [独立验证主动打开](acceptance.md#独立验证主动打开) 分阶段诊断；默认独立桥接配置两者。按 [完整功能清单](full-functions.md) 补验其他适用能力，再从普通正式手机 App 验证新建。没有完整真实证据时准确报告验收未完成和未验证项，不以报告缺失关闭已就绪的独立桥接，也不将未配置新建/主动打开扩散为所有聊天只读。
 
-## Trace 与下一轮建议
+## Trace 与下一轮建议（既有兼容／按需显式启用）
 
-完整安装默认持久配置，先向用户说明用途和本机保存范围，继续完成常规设置，不追加逐项授权。手机读取原 Codex 已生成的下一步建议，可查看、采用到草稿和撤销；普通进度、完成和错误继续走原运行时。保留明确关闭或缩小范围的选择，Trace 暂不可用时继续完成其余接入。
+Windows 的原生 producer 与 Responses 转发当前已暂停／退役，Host 仅保留既有 Trace reader 兼容。新装 Windows 默认不强制开启全局全量 `CODEX_ROLLOUT_TRACE_ROOT` 录制；仅在用户明确需要通过历史 Trace 路径获取 Windows 下一轮建议或进行完整诊断时，先说明全量录制与本机保存范围，再按下方步骤显式配置。保留明确关闭或缩小范围的选择，Trace 暂不可用时照常完成其余 Host 接入。
 
 在随包稳定程序目录用原 Node 24 执行：
 
@@ -100,12 +100,12 @@ node skills/codex-host-connect/scripts/probe-host.mjs --state-dir .local/desktop
 复用官方 Windows Tailscale，用户完成登录。先查看 `tailscale status` 和 `tailscale serve status`；443 空闲时执行 `tailscale serve --bg 8794`，取实际 HTTPS 域名。保留现有入口，必要时选择空闲 HTTPS 端口，不启用 Funnel。手机加入同一 tailnet 并开启 VPN。
 
 ```powershell
-node skills/codex-host-connect/scripts/probe-host.mjs --state-dir .local/desktop-runtime --endpoint 'https://<actual-serve-name>.ts.net'
+node skills/cross-host-agent-coordination/scripts/probe-host.mjs --state-dir .local/desktop-runtime --endpoint 'https://<actual-serve-name>.ts.net'
 ```
 
 按 [必交付参数](../SKILL.md#配置后的必交付参数) 输出实际名称、HTTPS、私有密钥文件位置、Host ID 和各层结果。iPhone 跨网络、附件、原桌面渲染和双实体电脑隔离逐项验收。
 
-外层 supervisor 消失与 child 崩溃是不同验收项。每分钟同任务触发沿用 IgnoreNew，不替换活进程，也不修复活进程 HTTP 挂起；stop 禁用整个任务，start／restart 必须保留双触发。升级后核对 `periodicRecovery`、实际任务 XML 和下一次真实触发，按[外层恢复验收条件](../../../docs/development.md#windows-外层-supervisor-周期恢复2026-10-18)在隔离合成任务记录 0xC000013A 后新 PID、Running 跨周期不重复和 stop 后不复活，再独立核对正式连接。注册成功、Mac fixture 或历史 child 恢复不等于此项 Windows 已通过。
+外层 supervisor 消失与 child 崩溃是不同验收项。每分钟同任务触发沿用 IgnoreNew，不替换活进程，也不修复活进程 HTTP 挂起；stop 禁用整个任务，start／restart 必须保留双触发。升级后核对 `periodicRecovery`、实际任务 XML 和下一次真实触发，按规范仓库 `docs/development.md`（完整分发包位于 `assets/codex-manage/docs/development.md`）的“Windows 外层 supervisor 周期恢复（2026-10-18）”在隔离合成任务记录 0xC000013A 后新 PID、Running 跨周期不重复和 stop 后不复活，再独立核对正式连接。注册成功、Mac fixture 或历史 child 恢复不等于此项 Windows 已通过。
 
 计划任务的 LastTaskResult 必须与 State、实际进程身份及 HTTP 一起核对；Running、原实例未变且 HTTP 正常时，不能仅凭某次周期触发后的非零结果判定现有 Host 故障。不要因此重启健康实例。
 
@@ -113,11 +113,11 @@ node skills/codex-host-connect/scripts/probe-host.mjs --state-dir .local/desktop
 
 ## MSIX helper 物理路径
 
-打包 Codex 中的 `LOCALAPPDATA` 文件可能被重定向；同进程 native fixture 成功不能代替外部计划任务启动。新版 helper 对实际 exe 使用原生 realpath 并核对物理 DACL，注册、调用和缓存使用物理路径。当前用户的正常产品目录和明确 Codex MSIX 缓存目录通过摘要文件／私有 DACL 验证后，才成为严格任务别名；其他根／owner／原参数不匹配仍拒绝，不改变系统虚拟化或私有配置。已有临时物理 action 时，先在原稳定目录合并新版管理脚本和两类 Adapter 副本，再用新版 status 识别同一任务，随后由来源安排本产品重启。详见随包 [MSIX 迁移顺序](../assets/codex-manage/docs/windows-background-launch.md#msix-物理路径与当前任务迁移)。45 秒 CIM 停止期限及失败不继续 restart 保留；路径通过不能冒充该性能问题或 Windows 真实 Scheduler 全部通过。
+打包 Codex 中的 `LOCALAPPDATA` 文件可能被重定向；同进程 native fixture 成功不能代替外部计划任务启动。新版 helper 对实际 exe 使用原生 realpath 并核对物理 DACL，注册、调用和缓存使用物理路径。当前用户的正常产品目录和明确 Codex MSIX 缓存目录通过摘要文件／私有 DACL 验证后，才成为严格任务别名；其他根／owner／原参数不匹配仍拒绝，不改变系统虚拟化或私有配置。已有临时物理 action 时，先在原稳定目录合并新版管理脚本和两类 Adapter 副本，再用新版 status 识别同一任务，随后由来源安排本产品重启。详见规范仓库 `docs/windows-background-launch.md`（完整分发包位于 `assets/codex-manage/docs/windows-background-launch.md`）的“MSIX 物理路径与当前任务迁移”。45 秒 CIM 停止期限及失败不继续 restart 保留；路径通过不能冒充该性能问题或 Windows 真实 Scheduler 全部通过。
 
 ## 后台启动与旧任务迁移
 
-统一程序已为后台 metadata／worker／原生 helper 设置隐藏窗口，并将计划任务 action 迁到等待 worker 退出的 GUI launcher。它保留原登录、每分钟 IgnoreNew 恢复、退出码和准确 stop/status 身份边界，不修改用户终端。`status.consoleLaunch=native-hidden-wait` 只说明 action 已登记；已有活进程须 stop/start 或 restart 才切换，不能仅设置任务 Hidden 属性。按随包 [迁移与回退](../assets/codex-manage/docs/windows-background-launch.md) 保存本机 XML／文件／私有配置、合并统一产物并核对实际依赖闭包。回退先用新版 stop，再还原旧文件及本机原任务 XML；旧版不识别 launcher action。原生 launcher 边界用 `node scripts/windows-host-launcher-smoke.mjs` 独立验证，窗口、调度周期和正式手机功能仍由本机逐项实测。
+统一程序已为后台 metadata／worker／原生 helper 设置隐藏窗口，并将计划任务 action 迁到等待 worker 退出的 GUI launcher。它保留原登录、每分钟 IgnoreNew 恢复、退出码和准确 stop/status 身份边界，不修改用户终端。`status.consoleLaunch=native-hidden-wait` 只说明 action 已登记；已有活进程须 stop/start 或 restart 才切换，不能仅设置任务 Hidden 属性。按规范仓库 `docs/windows-background-launch.md`（完整分发包位于 `assets/codex-manage/docs/windows-background-launch.md`）保存本机 XML／文件／私有配置、合并统一产物并核对实际依赖闭包。回退先用新版 stop，再还原旧文件及本机原任务 XML；旧版不识别 launcher action。原生 launcher 边界用 `node scripts/windows-host-launcher-smoke.mjs` 独立验证，窗口、调度周期和正式手机功能仍由本机逐项实测。
 
 ### 自动更新与目录恢复
 

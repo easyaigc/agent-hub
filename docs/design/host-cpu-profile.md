@@ -20,7 +20,7 @@ Worker 使用单调截止时间，并在 Main 忙碌时独立请求 stop。CDP �
 
 ```sh
 PROFILE_NODE='/absolute/path/to/original/node'
-PROFILE_CLI='/absolute/path/to/new/codex-host-connect/scripts/profile-host.mjs'
+PROFILE_CLI='/absolute/path/to/new/cross-host-agent-coordination/scripts/profile-host.mjs'
 PROFILE_STATE='/absolute/path/to/original/private/host-state'
 PROFILE_ENTRY='/absolute/path/to/new/assets/codex-manage/apps/host-agent/dist/runtime-entry.js'
 "$PROFILE_NODE" "$PROFILE_CLI" arm --state-dir "$PROFILE_STATE" --host-id '<original-host-uuid>' --entry "$PROFILE_ENTRY"

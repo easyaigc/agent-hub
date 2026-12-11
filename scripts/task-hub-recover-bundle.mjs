@@ -6,7 +6,7 @@ import {
   fileInventory,
   hash,
   verifyBundle,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 function within(root, path) {
   const name = relative(root, path);

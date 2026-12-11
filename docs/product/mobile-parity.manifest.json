@@ -26950,6 +26950,26 @@
       "files": {
         "packages/codex-adapter/src/desktop-prepared-bridge.ts": "259345eaf9fce7fd12f3a0262d0d450ff4b3c06e3008e512146227b46f99285b"
       }
+    },
+    {
+      "id": "ios-antigravity-v2-discovery-20261211",
+      "baseCommit": "9ad1b329e1e26bb2a57062b725fcf904e7c26947",
+      "features": ["F06", "F10", "F57"],
+      "summary": "Add iOS Antigravity machine-v2 conversation directory, selection, and text send/receipt support, show client types on discovery and paired client rows, and return to client list after Host Key authorization.",
+      "files": {
+        "apps/android/src/androidTest/assets/localization-catalog.json": "d99f7891273fae5e9de1565d9caedd71cdbe421f26ad90544408b1706d65fc92",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "6c001462454cc2555aca32f3cf161a13a952808b26154a85e8f90bb5f1d2c9da",
+        "apps/android/src/main/res/values/product_strings.xml": "a30fb40fa59ebe615be8eeaebedf13fb56a223209946b159bbf2e5205ae3fe79",
+        "apps/ios/Resources/en.lproj/Localizable.strings": "8515c10b2416e9546212ea726a2faa2563875627892e8e9a918fcdf4cd59dd02",
+        "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "a48a6c8bd9b9aed1a06390cc735bce1fc7339458e9e09a24b1a61f0470b49d42",
+        "apps/ios/Sources/CodexDiscovery.swift": "c1fb09c4285b34b71ae44064ab25f7fb84712d88bbd53f76b0fca95f224f3799",
+        "apps/ios/Sources/EasyWorkPairing.swift": "0d9add579f091cb9b2b97ac83dbd0055ead4e884054897c465b35ddf43a74b71",
+        "apps/ios/Sources/HostService.swift": "6d43ce1d1c4de48a81846ff97742814d71c313597ba0054b6e7a8767e9f99ded",
+        "apps/ios/Sources/Models.swift": "49d9376d15c3b2d8e0ade36ccdbffeb5055e9e824b21d17c3d733ecad3f4819d",
+        "apps/ios/Sources/RootView.swift": "b60c7ca5f9c5abb60215b613c876406f07b3c1e0102fcc4a0e41d821c20ec38b",
+        "apps/ios/Sources/SessionStore.swift": "1e7bfbfe5008a93a2363c1085b1c41c68189d97d2a3a12921d67aaf9a67f1d47",
+        "apps/ios/Sources/Sheets.swift": "192b064f15d4ef8013fc7ccf227cf1a7a6a47d9ca5e00ef1ad4994545130d262"
+      }
     }
   ]
 }

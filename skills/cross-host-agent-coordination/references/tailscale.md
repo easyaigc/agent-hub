@@ -41,7 +41,7 @@ TAILSCALE_BE_CLI=1 /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --
 用脚本检查 HTTPS，保持证书校验：
 
 ```bash
-node skills/codex-host-connect/scripts/probe-host.mjs \
+node skills/cross-host-agent-coordination/scripts/probe-host.mjs \
   --state-dir "$CONNECT_REPO/.local/desktop-runtime" \
   --endpoint 'https://device-name.tailnet-name.ts.net'
 ```

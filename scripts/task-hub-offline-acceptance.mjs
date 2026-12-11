@@ -23,14 +23,14 @@ import {
   tool,
   verifyBundle,
   readCommittedActivation,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 import {
   activateRestoredPrimary,
   execute,
   prepareBusinessConfiguration,
   writeBusinessConfiguration,
-} from '../skills/codex-host-connect/scripts/task-hub-service.mjs';
-import { runtimeMain } from '../skills/codex-host-connect/scripts/task-hub-runtime.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-service.mjs';
+import { runtimeMain } from '../skills/cross-host-agent-coordination/scripts/task-hub-runtime.mjs';
 
 // Explicit original SQL, real initdb/pg_controldata/postgres --single, synthetic
 // service/Host metadata. No postmaster, socket, API, TLS, Worker or Bonjour.
@@ -125,7 +125,7 @@ try {
     for (const name of ['task-hub-core.mjs', 'task-hub-runtime.mjs', 'task-hub-service.mjs'])
       assert.equal(
         await shaFile(join(realBundle, 'tools', name)),
-        await shaFile(join(repo, 'skills/codex-host-connect/scripts', name)),
+        await shaFile(join(repo, 'skills/cross-host-agent-coordination/scripts', name)),
         'Frozen canonical tool differs: ' + name,
       );
     pass(
@@ -145,8 +145,13 @@ try {
     assert.equal(await shaFile(join(bundle, 'runtime/migrations', name)), sources[name]);
   }
   for (const name of ['task-hub-core.mjs', 'task-hub-runtime.mjs', 'task-hub-service.mjs']) {
-    canonicalTools[name] = await shaFile(join(repo, 'skills/codex-host-connect/scripts', name));
-    await cp(join(repo, 'skills/codex-host-connect/scripts', name), join(bundle, 'tools', name));
+    canonicalTools[name] = await shaFile(
+      join(repo, 'skills/cross-host-agent-coordination/scripts', name),
+    );
+    await cp(
+      join(repo, 'skills/cross-host-agent-coordination/scripts', name),
+      join(bundle, 'tools', name),
+    );
     assert.equal(await shaFile(join(bundle, 'tools', name)), canonicalTools[name]);
   }
   if (factoryBundle) {

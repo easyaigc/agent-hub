@@ -2,7 +2,7 @@
 
 ## 主线整合范围
 
-本次在最新主线上整合原正式基线提交 `c0d5fe18` 的诊断增量，保留主线已有 Windows 恢复、协调工具、文件传输和原生 owner 文件创建规则。下文正式部署及测试为原指纹的历史记录；本次候选的检查独立记录，不升级旧证据为当前真机通过，也不更新正式共享 Host。EasyWork 内部任务 SDK 与外部 Codex 调用入口的区别见[调用端边界](../../skills/codex-host-connect/references/easywork-task-sdk.md)。
+本次在最新主线上整合原正式基线提交 `c0d5fe18` 的诊断增量，保留主线已有 Windows 恢复、协调工具、文件传输和原生 owner 文件创建规则。下文正式部署及测试为原指纹的历史记录；本次候选的检查独立记录，不升级旧证据为当前真机通过，也不更新正式共享 Host。EasyWork 内部任务 SDK 与外部 Codex 调用入口的区别见[调用端边界](../../skills/cross-host-agent-coordination/references/easywork-task-sdk.md)。
 
 ## 现场与结论
 

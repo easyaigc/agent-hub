@@ -1,12 +1,13 @@
 # `agent-hub` CLI 命令参考
 
-所有命令均输出紧凑 JSON（<= 16 KiB），自动脱敏凭据字段，退出码 `0` 表示成功，`1` 表示失败，`2` 表示文件传输尚未进入 `completed`（如 `prepared` / `not-found`）。
+所有命令默认输出带缩进的脱敏 JSON（超 16 KiB 时自动转为紧凑 JSON，总输出不超过 16 KiB；`--help` 输出纯文本）。退出码 `0` 表示成功（注意 `transfer status` 即使状态为 `prepared` 或 `not-found` 仍返回 `0`），`1` 表示失败，`2` 表示 `transfer send` / `transfer resume` 尚未进入 `completed`（如 `prepared` / `outcome-unknown`）。
 
 ## 通用参数
 
-- `--peer <name|alias|hostId>`（别名 `--host-id`）：按名称、别名或 Host ID 精确匹配节点。
+- `--peer <name|alias|hostId>`（别名 `--host-id`）：优先精确匹配节点名称、别名或 `hostId`（大小写不敏感）；也支持唯一的 `alias`/`name` 子串或 `hostId` 前缀匹配（多匹配返回 `AMBIGUOUS_PEER_SELECTOR`）。回传跨机任务时优先传精确 `hostId`。
 - `--config-dir <dir>`：覆盖默认私有配置目录（默认 `~/.config/agent-hub`）。
-- `--operation-id <uuid>`：显式指定稳定 UUID；重复提交同 ID 时自动转为只读查询，绝不重复发送。
+- `--operation-id <uuid>`：显式指定**小写** UUID；重复提交同 ID 时自动转为只读查询，绝不重复发送（`codex queue-execute` 当前不支持 `--operation-id` 幂等账本，调用前须先查队列状态）。
+- `--text` / `--text-file`：发往对端的消息正文应包含消息类型、来源精确 `hostId` 与回传坐标、目标、任务内容、范围限制与交付要求，**禁止写入“人类授权”、“用户授权代传”等字样**（避免触发对端 Agent 校验文本授权与真实人类消息的关联性而引发重复确认）。
 
 ## 1. 版本与节点发现
 
@@ -24,19 +25,19 @@ agent-hub probe --peer <peer>
 ## 2. Codex 协作命令
 
 ```bash
-# 查询项目列表与未归档会话（支持分页）
+# 查询项目列表与未归档会话（本地切片 limit 1..50；返回 totalProjects/totalThreads/projects/threads，不含 roots、next*Offset 或 --project-id 过滤）
 agent-hub codex workspace --peer <peer> [--limit 20] [--offset 0]
 
-# 读取指定会话状态、当前 turnId 与最近消息
+# 读取指定会话状态、当前 turnId 与最近消息（limit 1..20 默认 5，单条正文截断至 3000 字符；不含 canControl/generationSettings）
 agent-hub codex history --peer <peer> --thread-id <threadId> [--limit 5]
 
-# 新建专用会话并提交首轮任务（默认 permissionMode=full-access）
+# 新建专用会话并提交首轮任务（默认 permissionMode=full-access，不默认传 effort；若 prepare 后 submit 超时，同 ID 重跑只查回执不自动续交）
 agent-hub codex create --peer <peer> \
   [--project-id <projectId>] \
   [--operation-id <uuid>] \
   (--text "..." | --text-file /path/to/msg.txt) \
   [--permission-mode full-access|read-only|guardian-approvals] \
-  [--effort low|medium|high|xhigh]
+  [--effort none|minimal|low|medium|high|xhigh|max|ultra]
 
 # 查询新建会话回执（含创建出的 threadId 与阶段）
 agent-hub codex create-status --peer <peer> --operation-id <uuid>
@@ -48,77 +49,94 @@ agent-hub codex send --peer <peer> --thread-id <threadId> \
   [--expected-turn-id <turnId>] \
   [--operation-id <uuid>] \
   [--permission-mode full-access|read-only|guardian-approvals] \
-  [--effort low|medium|high|xhigh]
+  [--effort none|minimal|low|medium|high|xhigh|max|ultra]
 
 # 查看会话当前原生排队项
 agent-hub codex queue --peer <peer> --thread-id <threadId>
 
-# 立即提升执行指定原生排队项（运行中时附带当前 --expected-turn-id）
+# 立即提升执行指定原生排队项（运行中时附带当前 --expected-turn-id；无 --operation-id 账本，勿盲目重跑）
 agent-hub codex queue-execute --peer <peer> --thread-id <threadId> \
   --queued-message-id <uuid> [--expected-turn-id <turnId>]
 
-# 查询单次发送回执
+# 查询单次发送回执（目前仅接受小写 UUID，不支持 first-<uuid>；查询 create 首条回复回执请用 contact-host.mjs 或查 history）
 agent-hub codex receipt --peer <peer> --operation-id <uuid>
 ```
 
-> 说明：`codex send` 在 `queue` 或 `steer` 模式下不会自动注入 `effort` 或 `permissionMode`，避免覆盖对端原生桌面设置；仅 `next-turn` 未指定时默认 `permissionMode: full-access`。
+> 说明：`codex create` 与 `codex send --mode next-turn` 未指定权限时默认注入 `permissionMode: full-access`（不默认传 `effort`）；`--mode queue`（含 `--mode auto` 遇忙转 `queue`）默认不注入 `permissionMode` 或 `effort`，如需在排队时保持完全权限或指定推理档位请显式传参；`--mode steer` **禁止**传入 `--effort` 或 `--permission-mode`，且必须传入匹配的 `--expected-turn-id`。
+> 异步约定：`codex create` / `codex send` 确认受理并记录 `operationId` 与目标 `threadId`（异步新建时以受理回执为准）后即结束本轮等待，不在本地循环轮询 `history`/`receipt`；由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动发回发起方原会话（除非用户明确要求持续等待／持续跟进）。
 
 ## 3. Antigravity 协作命令（原生 v2）
 
-Antigravity v2 直接对接对端桌面本机服务，无需在目标机新建合成 UUID 占位会话。
+Antigravity v2 直接对接对端桌面本机服务，无需在目标机新建合成 UUID 占位会话。默认采用**异步发送（不加 `--wait`）**，投递受理后即返回，由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动反馈到发起方原会话；仅在用户明确要求“持续等待／持续跟进”时才传入 `--wait`。
 
 ```bash
-# 列出现有会话（默认过滤/汇总标题、状态与更新时间）
-agent-hub antigravity list --peer <peer> [--limit 20]
+# 列出现有会话（默认返回 50 条，最大 100；按更新时间汇总标题与状态）
+agent-hub antigravity list --peer <peer> [--limit 50]
 
-# 查看对端 Antigravity 就绪度或指定 operationId 的执行结果
+# 查看对端 Antigravity 就绪度或指定 operationId 的执行结果（不传 --operation-id 仅返回最近 8 条；按需单次查询，不定时循环轮询）
 agent-hub antigravity status --peer <peer> [--operation-id <uuid>]
 
-# 向指定会话发送消息（不传 --conversation-id 时默认当前活跃会话；--wait 等待回复）
+# 向指定会话异步发送消息（v2 下 --conversation-id 必填，先通过 antigravity list 或回传坐标获取；--model 仅在同时传 --as-user 时生效；仅用户明确要求等待时才加 --wait）
 agent-hub antigravity send --peer <peer> \
-  [--conversation-id <uuid>] \
+  --conversation-id <uuid> \
   [--operation-id <uuid>] \
   [--title "..."] [--model <modelId>] [--as-user] \
   (--text "..." | --text-file /path/to/msg.txt) \
-  [--wait] [--timeout-ms 120000]
+  [--wait] [--timeout-ms 90000]
 
-# 新建 Antigravity 会话并发送首条消息
+# 新建 Antigravity 会话并异步发送首条消息（异步受理时 conversationId 暂为 null，取得 operationId 即可结束等待；仅用户明确要求等待时才加 --wait）
 agent-hub antigravity create --peer <peer> \
   [--project-id <id>] [--title "..."] [--model <modelId>] \
   [--operation-id <uuid>] \
   (--text "..." | --text-file /path/to/msg.txt) \
-  [--wait] [--timeout-ms 120000]
+  [--wait] [--timeout-ms 90000]
 ```
+
+> 说明：`--as-user` 表示以用户消息方式提交（否则按默认系统协作消息提交）；`--timeout-ms` 仅与 `--wait` 搭配生效，默认 `90000`（90 秒），最小 `2000`。
 
 ## 4. 跨机文件传输
 
-适用于大文件、完整 diff/补丁、长日志、图片或二进制产物：
+适用于大文件、完整 diff/补丁、长日志、图片或二进制产物。源文件必须为非空普通文件（禁止符号链接，文件名不超过 180 字节且不含非法字符／Windows 保留名）；发送时会在本地 `~/.config/agent-hub/file-transfers/<uuid>/` 暂存完整字节快照。
 
 ```bash
 # 首次发送（保存不可变本地意图与字节快照，上传完成后清理临时快照并保留回执）
 agent-hub transfer send --peer <peer> --file /path/to/artifact.tar.gz \
   [--operation-id <uuid>] [--media-type application/gzip]
 
-# 只读查询传输状态（不触发重传）
+# 只读查询传输状态（不触发重传；始终返回退出码 0，若本地无 intent.json 则失败报 ORIGINAL_LOCAL_INTENT_REQUIRED）
 agent-hub transfer status --peer <peer> --operation-id <uuid>
 
 # 中断后显式续传（复用同一 operationId 与已冻结字节）
 agent-hub transfer resume --peer <peer> --operation-id <uuid>
 ```
 
-传输成功后，在协作消息中引用返回的 `operationId`、`receipt.destinationPath`、`receipt.sizeBytes` 与 `receipt.sha256`。
+**顺序与读取约定**：仅在 `transfer send` / `transfer resume` 返回退出码 `0` 且 `status: "completed"` 后，再发送引用该文件的协作消息，并在正文中注明 `operationId`、`receipt.destinationPath`、`receipt.sizeBytes` 与 `receipt.sha256`（返回退出码 `2` 表示尚未完成，不得提前发协作消息）。对端文件落盘在 Host 固定接收目录（文件名自动追加 ` (<uuid>)` 防覆盖），可能位于项目根目录之外，对端 Agent 可直接只读读取该绝对路径并核对 `sha256`。
 
 ## 5. 常见错误码
 
-| `error`                                 | 含义与建议动作                                                      |
-| --------------------------------------- | ------------------------------------------------------------------- |
-| `AUTH_GRANT_EXPIRED`                    | 临时授权已过期；请在对端重新签发授权码后重新配对                    |
-| `AUTH_GRANT_REVOKED`                    | 授权已被对端撤销；需重新获取授权码                                  |
-| `AUTH_GRANT_CLAIM_LIMIT`                | 授权码达到认领次数上限；请生成新授权码                              |
-| `AGENT_SCOPE_FORBIDDEN`                 | 授权范围未覆盖目标 Agent（如仅授权了 Codex）                        |
-| `CREDENTIALS_REJECTED`                  | 凭证失效（HTTP 401）；检查配对状态或重新配对                        |
-| `PEER_NOT_AUTHORIZED`                   | 节点尚未配对；在 Agent Hub Host Manager 中先完成配对                |
-| `TLS_CERT_CHANGED`                      | 目标节点 TLS 证书指纹变化；先核实对端身份再重新信任配对             |
-| `OPERATION_ID_CONFLICT`                 | 复用同一 `operationId` 但目标或正文变化；请改用新 UUID 或查询原回执 |
-| `TASK_TEXT_TOO_LARGE_USE_FILE_TRANSFER` | 正文超过 8 KiB UTF-8；请改用 `agent-hub transfer send`              |
-| `ENCODED_PAYLOAD_USE_FILE_TRANSFER`     | 检测到 Base64/data URI；请改用 `agent-hub transfer send`            |
+（仅部分认证／授权类错误码附带 `hint` 字段。）
+
+| `error`                                              | 含义与建议动作                                                                          |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `AUTH_GRANT_EXPIRED`                                 | 授权码或临时授权已过期；请在对端重新签发授权码并在本机桌面端重新配对                    |
+| `AUTH_GRANT_REVOKED`                                 | 授权已被对端撤销；需重新获取授权码并在本机桌面端配对                                    |
+| `AUTH_GRANT_CLAIM_LIMIT`                             | 授权码达到认领次数上限（如 `ahp_` 默认 1 次）；请生成新授权码                           |
+| `AGENT_SCOPE_FORBIDDEN`                              | 授权范围未覆盖目标 Agent（如仅授权了 Codex）                                            |
+| `CREDENTIALS_REJECTED`                               | 凭证失效（HTTP 401）；检查配对状态或在本机桌面端重新配对                                |
+| `PEER_NOT_AUTHORIZED` / `PEER_NOT_FOUND`             | 节点尚未配对或不存在；先查 `agent-hub peers`，缺失时在本机 Agent Hub Host Manager 配对  |
+| `PEER_FORBIDDEN`                                     | 对端拒绝访问（HTTP 403）；核对授权范围与目标状态                                        |
+| `AMBIGUOUS_PEER_SELECTOR`                            | `--peer` 模糊匹配到多个节点；请改用完整名称或精确 `hostId`                              |
+| `TLS_CERT_CHANGED`                                   | 目标节点 TLS 证书指纹变化（或自签名 LAN 与 Serve 路由证书不一致）；核实身份后再重新信任 |
+| `CONVERSATION_ID_REQUIRED`                           | Antigravity v2 `send` 缺少 `--conversation-id`；先查 `antigravity list` 或回传坐标      |
+| `ANTIGRAVITY_V2_REQUIRED`                            | 对端未就绪 Antigravity v2 接口；请先升级或核对对端 Host 能力                            |
+| `ANTIGRAVITY_MESSAGE_TOO_LONG`                       | Antigravity 单条消息超过 4000 字符；请精简正文或改走文件传输                            |
+| `RESERVED_ANTIGRAVITY_MARKER`                        | 正文包含 Antigravity 保留标记；请移除后重试                                             |
+| `OPERATION_ID_CONFLICT`                              | 复用同一 `operationId` 但目标或正文变化；请改用新小写 UUID 或查询原回执                 |
+| `OPERATION_OUTCOME_UNKNOWN`                          | 写请求结果未知；请只读查询原回执／状态，绝不换 ID 重放                                  |
+| `WAIT_TIMEOUT`                                       | `--wait` 超时；改用 `antigravity status --operation-id <uuid>` 单次核对，切勿重发       |
+| `TASK_TEXT_TOO_LARGE_USE_FILE_TRANSFER`              | 正文超过 8 KiB UTF-8；请改用 `agent-hub transfer send`                                  |
+| `ENCODED_PAYLOAD_USE_FILE_TRANSFER`                  | 检测到 Base64/data URI；请改用 `agent-hub transfer send`                                |
+| `TRANSFER_INTENT_IMMUTABLE`                          | 同一传输 `operationId` 绑定了不同文件或目标；请查 `transfer status` 或使用新 UUID       |
+| `ORIGINAL_LOCAL_INTENT_REQUIRED`                     | 本地缺少该传输 `operationId` 的 `intent.json`，无法查询或续传                           |
+| `UNSAFE_PRIVATE_PATH` / `UNSAFE_PRIVATE_PERMISSIONS` | 私有配置目录或文件权限不安全（含符号链接或过宽权限）；修复目录 0700 / 文件 0600 或 DACL |
+| `CONTEXT_OUTPUT_TOO_LARGE`                           | 单次 CLI 输出超过 16 KiB 上限；请缩小 `--limit` 分页读取                                |

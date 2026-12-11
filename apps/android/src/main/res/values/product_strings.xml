@@ -1906,7 +1906,10 @@
     <string name="product_ffcd0668e97cc20fb1092d24" formatted="false">"Check creation result"</string>
     <string name="product_a410452649b38b31e9df0e8b" formatted="false">"Enter a message"</string>
     <string name="product_96e1e26776403667715f71de" formatted="false">"Send system message"</string>
-    <string name="product_88cf2dc00c34d3d48c286f06" formatted="false">"Interrupted"</string>
+    <string name="product_657b42c4d20db7fbb2b6913e" formatted="false">"Choose an Antigravity conversation"</string>
+    <string name="product_6dc105e4fb2e04a4b6d9d41c" formatted="false">"No Antigravity conversations available"</string>
+    <string name="product_6dbbece49438f0dad1f0aa39" formatted="false">"This Antigravity conversation is unavailable. Refresh and try again."</string>
+    <string name="product_3df5c6e81a8c1bfd76948a1b" formatted="false">"Antigravity on this computer will use its configured model to process the text you send and generate a reply."</string>
     <string name="product_feb4ca9e2185774435bfaa64" formatted="false">"Connect to authorized computers, switch between clients, and view projects, conversations, and task progress."</string>
     <string name="product_e71229f9e5ce30e60d367187" formatted="false">"Re-pair this migrated connection after verifying the computer identity."</string>
     <string name="product_e3f9db24092c5ac7d2b59c1c" formatted="false">"Confirm high-risk actions according to the computer’s policy."</string>

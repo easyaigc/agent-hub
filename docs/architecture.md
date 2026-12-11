@@ -364,7 +364,7 @@ iOS 点击逻辑附件后显示读取状态并进入 Quick Look；网页使用�
 
 Host DOM 建议读取的实验边界见 [DOM Bridge PoC](research/desktop-dom-bridge-poc.md)。CDP 连接、固定选择器和版本差异留在 Adapter；Host 仅提供按完整机器目标、聊天及来源 Turn 校验的具名 GET，前后核对原 owner。DOM Bridge 是需显式配置的候选路径，配置后声明 `desktop:suggestions:displayed:v1`；未配置时生产使用上方原生 trace 路径，App 不接触 CDP、选择器或脚本。独立 Chromium 的机制验证不能作为原 Codex DOM 接入证据，原 DOM 实读及基于该 DOM 路线的原生建议交互仍未验收。
 
-2026-10-18 后续正式部署：日常 Host 已按统一包升级，保留原 Host ID、密钥、桥接配置、服务入口、Node、工作目录及原 HTTPS 路由，并复用已获准开启的本机 trace。日常观察器实时捕获的新建议已与原生返回及来源 Thread／Turn 精确核对；实体 iPhone 15 Pro Max 通过原有连接完成 A → B → A → B 四次全文匹配、采用与撤销、已有草稿追加与撤销、编辑后旧撤销失效、取消替换与跨聊天草稿保留。两条原 owner 前后各一个相同完成轮次，手机未提交模型输入，五个原连接及当前选择保持。另三台电脑已完成相同程序／SKILL 升级；该阶段两台 Mac 尚待原 Codex 正常重启后验证 trace，Windows 建议采集尚未实现；后续已实现 Windows 适配并进入逐机真实验收，当前范围见 [Windows Trace](windows-native-trace.md)。首次开启须在原 Codex 启动前配置 trace 环境；仅重启 Host 不能代替原客户端重开。默认持久环境核对就绪后，从原图标正常重开即可继承，无需一次性启动器。安装依赖内含固定 Python helper，真实部署曾发现的相对路径错误已修复并以安装布局回归和正式采集验证。流程见 [建议启用与重启](../skills/codex-host-connect/references/desktop-suggestions.md)，本次证据范围见 [正式连接验收](research/desktop-suggestion-read-channel.md#2026-10-18-日常-host-与手机原连接验收)。下方 2026-10-17 记录保留为独立 DEV 阶段结果。
+2026-10-18 后续正式部署：日常 Host 已按统一包升级，保留原 Host ID、密钥、桥接配置、服务入口、Node、工作目录及原 HTTPS 路由，并复用已获准开启的本机 trace。日常观察器实时捕获的新建议已与原生返回及来源 Thread／Turn 精确核对；实体 iPhone 15 Pro Max 通过原有连接完成 A → B → A → B 四次全文匹配、采用与撤销、已有草稿追加与撤销、编辑后旧撤销失效、取消替换与跨聊天草稿保留。两条原 owner 前后各一个相同完成轮次，手机未提交模型输入，五个原连接及当前选择保持。另三台电脑已完成相同程序／SKILL 升级；该阶段两台 Mac 尚待原 Codex 正常重启后验证 trace，Windows 建议采集尚未实现；后续已实现 Windows 适配并进入逐机真实验收，当前范围见 [Windows Trace](windows-native-trace.md)。首次开启须在原 Codex 启动前配置 trace 环境；仅重启 Host 不能代替原客户端重开。默认持久环境核对就绪后，从原图标正常重开即可继承，无需一次性启动器。安装依赖内含固定 Python helper，真实部署曾发现的相对路径错误已修复并以安装布局回归和正式采集验证。流程见 [建议启用与重启](../skills/cross-host-agent-coordination/references/desktop-suggestions.md)，本次证据范围见 [正式连接验收](research/desktop-suggestion-read-channel.md#2026-10-18-日常-host-与手机原连接验收)。下方 2026-10-17 记录保留为独立 DEV 阶段结果。
 
 2026-10-17 原建议只读链路已在仓库实现，本次运行验收使用临时独立 DEV Host，日常正式 Host 尚未部署本功能。实现边界为：Adapter 管理 macOS 既有完成通知的固定观察进程，保留预测执行 Thread／Turn，并以原生 rollout trace 同一请求中的来源 Thread／Turn 与预测 Thread／Turn 精确连接。读取还要求原生响应中的 `suggestion` 与通知正文完全一致；冲突、不完整、过期或非唯一结果不投影。独立观察接口继续返回未绑定记录，派生的来源绑定每次读取重新核对，不写回观察记录或官方历史。
 
@@ -500,13 +500,13 @@ flowchart LR
 
 ## 3. 仓库与依赖关系
 
-主开发电脑的本仓库同时是 Host Agent、Codex Adapter、桥接工具与 `skills/codex-host-connect` 的唯一标准。目标 Mac 和 Windows 运行同一本机生成的接入包，平台差异由统一 Adapter 处理；各目标的安装目录和 SKILL 副本不独立演进。远端已有源码修复先回收到本仓库审查、合并、检查，再统一构建分发，具体流程见 [开发指南](development.md#host桥接工具与-skill-的统一分发)。
+主开发电脑的本仓库同时是 Host Agent、Codex Adapter、桥接工具与 `skills/cross-host-agent-coordination` 的唯一标准。目标 Mac 和 Windows 运行同一本机生成的接入包，平台差异由统一 Adapter 处理；各目标的安装目录和 SKILL 副本不独立演进。远端已有源码修复先回收到本仓库审查、合并、检查，再统一构建分发，具体流程见 [开发指南](development.md#host桥接工具与-skill-的统一分发)。
 
 分发产物与机器状态分离。升级保留目标身份、凭据、授权范围及网络路由，验收证据绑定该目标的真实桌面与运行代码指纹；不能随包复制另一台电脑的身份或通过证明。独立桥接能力由私有配置、本机身份、私有权限和真实运行时就绪决定，每次执行仍核对准确原 owner；报告仅作证据，统一版本不意味着所有目标已经通过验收。
 
 创建与主动打开保持独立能力，默认独立桥接就绪后开放两者，不以专项报告为安装门禁；旧控制聊天兼容 driver 保留其历史专项证明规则。Windows 状态写入显式保护文件 DACL，原子替换前 fsync 日志文件；不对 Windows 不支持的目录句柄调用 Node fsync。相关实现统一在本机维护，平台真实通过范围另行记录。
 
-接入策略默认覆盖本产品当前已实现且适用于原桌面模式的完整功能，配置与验收在接入过程中完成；用户明确缩小范围时才交付子集。创建和主动打开不再作为用户后续另行要求的可选步骤，按本机私有配置、实际身份、私有权限和真实运行时就绪启用正式能力，普通安装不要求 Xcode、手机在场或测试报告；真实 DEV 仍须实际执行，并用普通正式手机 App 核对。能力声明决定可执行权限，完整功能清单决定验收范围；已实现但因配置、身份／协议或 owner 失败而未声明的能力仍是待修复项。安装配置、逐项真实结果与能力启用分别记录，缺设备或证据时标明验收未完成，不能将能力启用当成实测通过，详见 [完整功能清单](../skills/codex-host-connect/references/full-functions.md)。
+接入策略默认覆盖本产品当前已实现且适用于原桌面模式的完整功能，配置与验收在接入过程中完成；用户明确缩小范围时才交付子集。创建和主动打开不再作为用户后续另行要求的可选步骤，按本机私有配置、实际身份、私有权限和真实运行时就绪启用正式能力，普通安装不要求 Xcode、手机在场或测试报告；真实 DEV 仍须实际执行，并用普通正式手机 App 核对。能力声明决定可执行权限，完整功能清单决定验收范围；已实现但因配置、身份／协议或 owner 失败而未声明的能力仍是待修复项。安装配置、逐项真实结果与能力启用分别记录，缺设备或证据时标明验收未完成，不能将能力启用当成实测通过，详见 [完整功能清单](../skills/cross-host-agent-coordination/references/full-functions.md)。
 
 目录的后台 owner 探测使用较短等待时间；用户打开聊天时，短探测结束后允许重新进行只读发现，保留完整等待时间。发现超时只表示没有已核对的 owner，仍可读取已索引历史，不授予回复、停止或审批权限。执行命令超时仍为结果未知，不因该读取降级而自动重发。
 
@@ -611,7 +611,7 @@ EasyWork 原生读取使用桌面既有 `thread/sync` 差量契约：同一已�
 
 电脑间文件发送由独立 `transfer-host.mjs` CLI 实现，复用 Host 的 files:upload 接收接口。发送电脑核对 HTTPS、设备密钥和完整机器目标，在本机持久保存不可变文件快照与清单，再直接向接收 Host 上传二进制。重复发送只查询原回执，显式恢复使用同一 ID 和快照；接收 Host 负责固定目录发布与回执恢复。文件字节不经过模型、Relay 或跨聊天消息。实现检查、逐机真实场景和部署指纹分别记录，详见 [文件互传](file-transfers.md)。
 
-2026-10-29 协调 CLI 增加上下文预算：新建／续发的完整正文限 8 KiB UTF-8，拒绝长编码载荷、data URI、二进制控制字符及无效 UTF-8，文件只在正文引用独立传输回执。输出限 16 KiB，目录分页并按 JSON 字节数收缩，回执和模型设置采用字段白名单；HTTPS 压缩及解压响应均限 8 MiB。历史意图可查询且不重放，尚未执行的 prepared 创建先检查新规则。范围仅为 Host Connect 协调工具，不改变 Host HTTP 契约或 iOS／Android 的正常消息、附件与 UI。源码与本地边界检查、已安装工具版本、跨电脑真实交互分别记录；详见[协调预算](../skills/codex-host-connect/references/coordination-guide.md#正文与上下文预算)。
+2026-10-29 协调 CLI 增加上下文预算：新建／续发的完整正文限 8 KiB UTF-8，拒绝长编码载荷、data URI、二进制控制字符及无效 UTF-8，文件只在正文引用独立传输回执。输出限 16 KiB，目录分页并按 JSON 字节数收缩，回执和模型设置采用字段白名单；HTTPS 压缩及解压响应均限 8 MiB。历史意图可查询且不重放，尚未执行的 prepared 创建先检查新规则。范围仅为 Host Connect 协调工具，不改变 Host HTTP 契约或 iOS／Android 的正常消息、附件与 UI。源码与本地边界检查、已安装工具版本、跨电脑真实交互分别记录；详见[协调预算](../skills/cross-host-agent-coordination/references/coordination-guide.md#正文与上下文预算)。
 
 Android 将增量结构合并放在 `mobile-core`，原生层验证 UTF-8 SHA-256 后才发布候选状态；iOS 保留上游 Swift 合并器。两端消费同一份实际桌面生产器生成的 15 项协议向量，不重算或跨语言序列化服务端的消息版本。原生会话负责缓存、连接代际和取消隔离；Android 在四线程限制之外使用保守估算的 4 MiB 缓存权重预算，大完整读取仍返回给调用方但不保留该缓存。当前本机双端实际 DEV 验证复杂消息的已知正文省略及完整变化正文；单文本 append 分支另由共享向量和加密原生通道边界验证。具体包／来源指纹、证据复用及未完成的公网认证／部署见迁移台账。
 
@@ -764,9 +764,11 @@ HTTPS/WSS 提供传输保护；内容端到端加密另行设计与验证。选�
 
 2026-10-09 生成设置以模型标识、推理强度和权限预设组成领域输入，版本相关 permissions／approvalPolicy／approvalsReviewer 留在 Codex Adapter。原桌面的模型目录由已有只读 reader 获取，执行依然仅通过该 Thread 的有效 owner。手机按 Host／Thread 保存覆盖项，回复和创建首条持久固定设置；当前设置从 owner 快照投影，不凭缓存认定已应用。
 
-## Antigravity 原桌面（v1 源码候选）
+## Antigravity 原桌面
 
-Host 通过私有配置绑定一个原 Antigravity App 会话和工作区。Host 保存不可变操作，原桌面 Sidecar 唯一提交，Hooks 按准确会话读取日志和终态。iOS 与 Android 沿用已认证电脑连接和任务通知订阅，通过独立 Antigravity 目标收发。见 [接入和验收](integrations/antigravity-desktop-v1.md)。
+Host 的固定模式（v1）使用私有配置绑定原 Antigravity App 会话和工作区。机器模式（v2）向已授权的客户端提供原桌面会话目录。iOS 按 Host 模式读取固定绑定或要求用户选定已有会话，Android 使用固定模式。两端沿用已认证电脑连接和通知订阅。Host 保存不可变操作，原桌面 Sidecar 唯一提交，Hooks 按准确会话读取日志和终态。见 [接入和验收](integrations/antigravity-desktop-v1.md)。
+
+iOS 自动发现从现有 `/host` 探测响应的 `X-Agent-Hub-Antigravity` 标头读取展示提示，保持 v1 描述、证书和目标验证契约。任何发现标记只用于展示。已配对设备按鉴权后的工作区能力决定是否在客户端列表开放 Antigravity。
 
 ## 通用 Agent 管理与双通道接入
 

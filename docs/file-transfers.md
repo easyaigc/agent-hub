@@ -20,7 +20,7 @@ iOS 保存受保护的不可变源副本及加密日志，发送计数与电脑�
 
 ## 电脑之间的统一发送 CLI
 
-`skills/codex-host-connect/scripts/transfer-host.mjs` 提供 `send`、`status`、`resume`，复用 Codex Host 的 `files:upload` 接收协议，不提交模型任务，也不要求聊天。目标连接来自当前用户私有 `~/.config/agent-hub/hosts.json`；Windows 使用原生 `%USERPROFILE%`，不使用 WSL HOME。脚本可独立安装到同目录，无运行依赖。跨电脑传输及通知仍须有人类用户对相应目标和任务的明确授权。
+`skills/cross-host-agent-coordination/scripts/transfer-host.mjs` 提供 `send`、`status`、`resume`，复用 Codex Host 的 `files:upload` 接收协议，不提交模型任务，也不要求聊天。目标连接来自当前用户私有 `~/.config/agent-hub/hosts.json`；Windows 使用原生 `%USERPROFILE%`，不使用 WSL HOME。脚本可独立安装到同目录，无运行依赖。跨电脑传输及通知仍须有人类用户对相应目标和任务的明确授权。
 
 ```bash
 node /path/to/transfer-host.mjs send --host-id HOST_ID --operation-id LOWERCASE_UUID --file /path/to/archive.zip

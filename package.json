@@ -43,7 +43,7 @@
     "check:notifications:native": "pnpm build && node scripts/notifications-native-smoke.mjs",
     "test:notifications:desktop": "pnpm build && node scripts/notifications-desktop-acceptance.mjs",
     "package:notifications": "pnpm build && node scripts/package-notification-relay.mjs",
-    "check:skill": "pnpm build && node --test skills/codex-host-connect/scripts/probe-host.test.mjs skills/codex-host-connect/scripts/contact-host.test.mjs skills/codex-host-connect/scripts/transfer-host.test.mjs scripts/package-host-connect.test.mjs",
+    "check:skill": "pnpm build && node --test skills/cross-host-agent-coordination/scripts/probe-host.test.mjs skills/cross-host-agent-coordination/scripts/contact-host.test.mjs skills/cross-host-agent-coordination/scripts/transfer-host.test.mjs scripts/package-host-connect.test.mjs",
     "build:desktop-bridge": "node scripts/build-desktop-bridge.mjs",
     "test:desktop-creation:ios": "node scripts/desktop-creation-ios-fixture.mjs",
     "test:ios:creation-recovery": "node scripts/desktop-creation-recovery-ios-fixture.mjs",

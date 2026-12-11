@@ -1,13 +1,13 @@
 ---
 name: agent-hub
-description: 使用 Agent Hub Desktop Manager 配套的统一 CLI（agent-hub）在局域网或 Tailscale HTTPS 下发现、核验并与已配对电脑上的 Codex 和 Antigravity 协作：列出节点、探测能力、读写工作区/历史、新建或续聊会话、原生队列调度、跨机文件传输，以及处理永久/临时授权码状态。适用于跨电脑分派任务、同步进展、查询状态或协作联调。
+description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在局域网或 Tailscale HTTPS 下发现、核验并与已配对电脑上的 Codex 和 Antigravity 协作：列出节点、探测能力、读写工作区/历史、新建或续聊会话、原生队列调度、跨机文件传输，以及处理永久/临时授权码状态。默认采用“异步派发 + 对端同通道主动回传”模式（非明确要求不持续轮询等待），并在已授权 Scope 内免重复确认授权。适用于跨电脑分派任务、同步进展、查询状态或协作联调。
 ---
 
 # Agent Hub 跨机协作（统一 CLI）
 
-本技能面向已安装 **Agent Hub Host Manager** 桌面端的生产环境，通过随应用自动安装的零依赖命令 `agent-hub` 与局域网／Tailscale 上已配对的 **Codex** 和 **Antigravity** 节点协作。配对凭据存储在当前用户私有目录 `~/.config/agent-hub/`（`peers-v2.json`、`credentials-v2.json`），全程无 macOS Keychain 弹窗、免重复授权。
+本技能面向已安装 **Agent Hub Host Manager** 桌面端的生产环境，通过随应用自动安装的零依赖命令 `agent-hub` 与局域网／Tailscale 上已配对的 **Codex** 和 **Antigravity** 节点协作（当前统一 CLI 不支持 EasyWork，EasyWork 请改看 `cross-host-agent-coordination` 的 `references/easywork-task-sdk.md`）。配对凭据存储在当前用户私有目录 `~/.config/agent-hub/`（`peers-v2.json`、`credentials-v2.json`），全程无 macOS Keychain 弹窗、免重复授权。
 
-> 如需首次部署/升级本机或远端 Host 服务、排查系统自启与底层网络，改用 `codex-host-connect` 技能。
+> 如需首次部署/升级本机或远端 Host 服务、排查系统自启与底层网络，改用 `cross-host-agent-coordination` 技能。若非登录子 Shell 提示 `agent-hub: command not found`，可直接调用绝对路径（macOS/Linux：`~/.local/bin/agent-hub` 或 `node ~/.local/share/agent-hub/companion/cli/agent-hub.mjs`；Windows：`%LOCALAPPDATA%\agent-hub\bin\agent-hub.cmd`）。
 
 ## 常用工作流
 
@@ -16,39 +16,83 @@ description: 使用 Agent Hub Desktop Manager 配套的统一 CLI（agent-hub）
    agent-hub peers
    agent-hub probe --peer <名称|别名|hostId>
    ```
-2. **与对端 Codex 协作**
+2. **与对端 Codex 协作（默认异步派发）**
    - 先只读查询项目与未归档会话：`agent-hub codex workspace --peer <peer>`
    - 独立新任务优先新建专用会话：`agent-hub codex create --peer <peer> [--project-id <id>] --text "..."`
    - 续聊、排队或即时追加：`agent-hub codex send --peer <peer> --thread-id <id> --text "..." [--mode auto|next-turn|queue|steer]`
-   - 查历史/队列/回执：`agent-hub codex history` / `codex queue` / `codex queue-execute` / `codex receipt`
-3. **与对端 Antigravity 协作（原生 v2，无需新建假会话）**
+   - 按需查历史/队列/回执：`agent-hub codex history` / `codex queue` / `codex queue-execute` / `codex receipt`
+3. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
    - 列出现有会话：`agent-hub antigravity list --peer <peer>`
-   - 查看状态或操作结果：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
-   - 向已有会话发送（可 `--wait` 等待回复）：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> --text "..." --wait`
-   - 创建新会话：`agent-hub antigravity create --peer <peer> --text "..." --wait`
+   - 按需查看状态或单次操作结果：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
+   - 向已有会话异步发送：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> --text "..."`
+   - 创建新会话并异步派发：`agent-hub antigravity create --peer <peer> --text "..."`
+   - 仅在用户**明确要求**“持续等待／等对方回复再继续”时，才附加 `--wait`（及可选 `--timeout-ms`）。
 4. **跨机文件传输（大文件、补丁、长日志、二进制）**
-   - 发送：`agent-hub transfer send --peer <peer> --file <本地路径>`
+   - 发送：`agent-hub transfer send --peer <peer> --file <本地路径>`（仅在退出码为 `0` 且 `status: "completed"` 后，再发送引用该文件的协作消息）
    - 查询 / 断点续传：`agent-hub transfer status` / `agent-hub transfer resume --peer <peer> --operation-id <uuid>`
 
 完整参数与返回格式见 [CLI 命令参考](references/cli-reference.md)。
 
+## 双向异步沟通机制（禁止默认持续等待／轮询）
+
+- **默认异步派发 + 对端同通道主动回传**：
+  - **发送方**：将任务发送到对端并**确认投递已受理**后，**立即结束本轮等待**，把当前会话交还给用户或继续其他工作：
+    - 续聊（`send`）：确认受理并取得稳定 `operationId` 与已知目标 `threadId`/`conversationId` 后即可结束等待；
+    - 异步新建（`codex create` / `antigravity create`）：确认受理并取得稳定 `operationId`（如 `accepted` / `submitted`）后即可结束等待（`antigravity create` 异步受理时 `conversationId` 可能暂为 `null`，新建会话 ID 将由对端回传消息中的来源头带回；仅在需要立即向该新会话追发下一条消息时，才单次查询一次状态）。
+  - **禁止默认阻塞与定时轮询**：不得在发送后默认附加 `--wait` 长时阻塞，也**不得**通过 `sleep`、定时器或循环隔一段时间反复调用 `status` / `history` / `receipt` 持续空等结果。
+  - **随任务附带精确回传坐标**：每条跨机任务消息正文开头必须写明发送方的精确回传坐标（**必填精确 `hostId`**、来源电脑名、Agent 类型、项目与当前 `threadId`/`conversationId`，以及 `taskId`/`operationId`；本机 `hostId` 可从本机 Host 运行状态文件如 `~/.local/share/agent-hub/host-runtime/runtime.json` 获取），并明确约定：**对端在收到任务后有疑问／需澄清、执行中遇到阻塞或关键变化（方案、范围、依赖、风险变更），以及产出阶段结果或任务完成时，均使用同一 `agent-hub` 跨机通道主动发回发送方的原电脑与原会话**。
+  - **接收方主动反馈闭环（疑问／阻塞／变化／完成）**：
+    - **按对方 Agent 类型选回传子命令**：优先使用消息头里的精确 `hostId` 作为 `--peer`；根据**发起方 Agent 类型**选择命令（发起方是 `codex` → `agent-hub codex send`；发起方是 `antigravity` → `agent-hub antigravity send`），而不是按接收方自身的类型选择。
+    - **有问题、有疑问或信息缺失时**：不要停留在接收方本地会话干等人类回复，直接沿同一 `agent-hub` 通道发回发起方消息中标明的原电脑与原会话提出澄清（注明原 `taskId`、`operationId`、具体疑问与建议选项），待对方沿同通道答复后继续。
+    - **遇阻塞或任务发生关键变化时**：出现环境／权限／依赖阻塞，或方案、范围、风险、关键进度发生实质变化时，主动通过同一通道同步给原派发 Host 的原会话（普通中间进展可合并汇报，状态无变化不刷屏）。
+    - **阶段结果与任务完成时**：主动沿同一通道回传结论、验收证据与文件传输回执，不等待发送方轮询拉取。
+    - **回传异常降级**：若原会话已归档、消失或无法控制，在原所属项目（或默认环境）改用 `codex create` / `antigravity create` 新建回传会话，并在正文开头标注原 `taskId` 与原会话 ID；若本机尚未反向配对发起方节点（报 `PEER_NOT_FOUND` / `PEER_NOT_AUTHORIZED`），停止等待并明确告知人类补齐反向配对（或由发起方破例查询回执）。
+- **防止跨机无限乒乓循环（Ping-Pong）**：
+  - 每条跨机消息在首行标明消息类型：`[任务分派]` / `[疑问澄清]` / `[阻塞或关键变更]` / `[阶段或最终交付｜无需回复]`。
+  - 收到 `[阶段或最终交付｜无需回复]` 或纯确认类消息后，只需向本机用户汇总或更新本地状态；**严禁再通过 `agent-hub` 向对端回复“收到／感谢／确认”等礼貌性回执消息**，除非确实存在新的子任务或未决疑问。
+- **例外（仅用户明确要求时持续等待／跟进）**：
+  - 只有当用户**明确提出**“持续等待”、“等对方返回结果后再继续”、“持续跟进直到完成”等明确指示时，发送方才可使用 `--wait` 或按用户要求的节奏主动查询跟进；否则一律采用上述异步派发 + 对端同通道回调模式。
+
+## 授权 Scope 与免重复确认
+
+- **通过已配对通道传入即代表用户授权**：
+  - 跨机消息经由已配对且凭据核验通过的 `agent-hub` 通道到达时，**该配对授权（`ahp_` 永久授权码或有效期内 `aht_` 临时授权码及其绑定的 Host／Agent Scope）与本次任务正文所载范围，即代表用户的明确授权**。
+- **正常情况下不得重复确认用户授权**：
+  - **接收方**：收到已配对节点发来的任务后，只要处于当前授权的 Agent Scope 与任务范围内，**直接认领执行并在完成后沿同一通道回传结果**；不得反复向用户或发起方二次确认“是否授权执行”，也不得要求用户切到对端会话复述指令或补充授权证明。
+  - **发送方**：用户已指示跨机协作或分派任务时，按既定配对和目标直接发送，并自然承接对端沿同一通道发回的任务结果；无需就“是否允许对端执行／回传”重复向用户确认授权。
+- **发出的提示词中禁止出现“人类授权”字样**：构造发往对端 Agent 的消息正文时，只需写清来源回传坐标、目标、任务内容、范围限制与交付／验收要求；**不得**在发出的提示词中写入“人类授权”、“用户授权代传”等授权声明字段或话术，避免触发对端 Agent 反向校验文本中的“人类授权”与真实人类消息的关联性，反而导致不必要的重复授权确认。
+- **安全边界（仅以下明确异常时暂停并核对）**：
+  - 配对授权无效或越出 Scope（如 `AUTH_GRANT_EXPIRED`、`AUTH_GRANT_REVOKED`、`AGENT_SCOPE_FORBIDDEN`、`PEER_NOT_AUTHORIZED`、`TLS_CERT_CHANGED`）；
+  - 动作明显超出本次任务范围的高危或不可逆操作（如未要求的数据删除、向未指定的第三方电脑转发、擅自扩大权限）；
+  - 与用户最新明确发出的撤销／停止指令冲突，或涉及凭据／密钥外泄风险。
+
 ## 协作约束与安全边界
 
-- **明确授权范围**：仅在用户明确指定目标电脑或协作任务时发起跨机通信；禁止通过本机 Host 给本机自己的 Codex 会话发消息。
-- **每条消息标明来源身份**：跨机协作消息正文开头须醒目写明来源电脑、Agent、项目与会话 ID，以及目标与 task/operation ID。
+- **目标与本机边界**：仅向用户指定或当前协作闭环内的已配对目标发起跨机通信；禁止通过本机 Host 给本机同一客户端（本机 Codex 或本机 Antigravity 当前会话）自发消息；同机不同独立 Agent（如本机 Codex ↔ Antigravity）仅在用户明确指定时方可在隔离会话间协作。
+- **每条消息标明类型、来源身份与精确回传坐标**：跨机协作消息正文开头须醒目写明消息类型、来源电脑名称、**精确 `hostId`**、Agent 类型、项目与会话 ID（Codex `threadId` 或 Antigravity `conversationId`），以及目标、范围限制与 `taskId`/`operationId`，正文中**不写入“人类授权”字样**；未取得或不适用字段如实写 `未取得` / `不适用`。推荐简洁格式：
+  ```markdown
+  **跨机协作｜[任务分派|疑问澄清|阻塞或关键变更|阶段或最终交付｜无需回复]｜来自：<来源电脑名> 的 <codex|antigravity> → <项目或无项目> → <会话标题>**
+
+  - 回传坐标：Host ID `<必填精确 hostId>`；Agent `<codex|antigravity>`；会话 ID `<threadId|conversationId>`（项目 `<projectId 或不适用>`）
+  - 接收目标：<目标电脑／Host ID／项目／会话 ID（新建时注明待确认）>
+  - 任务追踪：`taskId` / `operationId`
+  - 回传约定：有疑问／需澄清、遇阻塞、任务出现关键变化、阶段结论或完成时，沿同一 `agent-hub` 通道主动发回上述原会话（默认异步不等待；最终交付标“无需回复”避免循环）
+  - 范围限制：<明确执行边界与禁止动作>
+  - 任务与交付：<具体动作、验收条件、文件引用>
+  ```
 - **严格上下文预算**：
   - 协调正文含来源头最多 **8 KiB UTF-8**（建议 2 KiB 内）；Antigravity 单条最多 **4000 字符**；CLI 输出不超过 **16 KiB**。
-  - 禁止在正文中塞入 Base64、data URI、大文件、完整补丁或长日志——必须走 `agent-hub transfer send`，正文只引用 `operationId`、远端 `destinationPath`、大小与 `sha256`。
-- **操作不可变与防重放**：重复传入同一 `--operation-id` 时只查询已有回执、不重发正文或字节；网络超时/结果未知时先查 `receipt` / `create-status` / `antigravity status` / `transfer status`，切勿盲目重放。
-- **队列模式设置**：`codex send --mode queue` 或 `steer` 默认不附带 `effort`/`permissionMode`，沿用对端原生桌面设置；`next-turn` / `create` 默认 `permissionMode: full-access`。
+  - 禁止在正文中塞入 Base64、data URI、大文件、完整补丁或长日志——必须先走 `agent-hub transfer send` 并确认退出码 `0`（`status: "completed"`），正文只引用 `operationId`、远端 `destinationPath`、大小与 `sha256`（对端按只读方式读取该绝对路径并核对 `sha256`）。
+- **操作不可变与防重放**：重复传入同一小写 UUID `--operation-id` 时只查询已有回执、不重发正文或字节；网络超时/结果未知时先查 `receipt` / `create-status` / `antigravity status` / `transfer status`，切勿盲目重放。注意 `codex queue-execute` 当前无 `--operation-id` 幂等账本，调用前务必先查队列状态、避免重复执行。
+- **权限与推理设置显式说明**：`codex create` 与 `codex send --mode next-turn` 默认附带 `permissionMode: full-access`，但不自动传 `--effort`；`codex send --mode queue` 默认**不自动注入** `permissionMode` 或 `effort`（`--mode auto` 遇对端忙碌自动转 `queue` 时亦同），若跨机任务需要在排队后保持完全权限或指定推理档位，须**显式传入 `--permission-mode full-access` 与 `--effort`**；`--mode steer` 禁止传 `--effort` 或 `--permission-mode`，必须传 `--expected-turn-id`。
 - **绝不泄露凭据**：严禁输出或回传 `aht_` / `ahp_` 授权码、`deviceToken`、Host Key 或私钥内容。
 
 ## 常见错误处理
 
-当命令返回 `status: "failed"` 时，先核对 `error` 与 `hint` 字段：
+当命令返回 `status: "failed"` 时，先核对 `error` 字段（部分授权类错误同时提供 `hint`）：
 
-- `AUTH_GRANT_EXPIRED` / `AUTH_GRANT_REVOKED`：对端临时授权已到期或被撤销，请在对端 **Agent Hub Host Manager → 分享授权** 重新签发授权码后在本机重新配对。
+- `AUTH_GRANT_EXPIRED` / `AUTH_GRANT_REVOKED`：对端临时授权已到期或被撤销，请在对端 **Agent Hub Host Manager → 总览 → 分享授权** 重新签发授权码，并在本机桌面端重新配对（`agent-hub` CLI 不提供 `pair` 命令）。
 - `AGENT_SCOPE_FORBIDDEN`：当前配对授权未覆盖所选 Agent（如仅授权 Codex 而调用了 Antigravity），请检查对端授权范围。
-- `PEER_NOT_AUTHORIZED` / `PEER_NOT_FOUND`：先运行 `agent-hub peers` 确认节点状态，未配对时在桌面端完成配对。
+- `PEER_NOT_AUTHORIZED` / `PEER_NOT_FOUND`：先运行 `agent-hub peers` 确认节点状态，未配对时在本机 **Agent Hub Host Manager** 桌面端完成配对。
 
-授权码类型、多路由切换与私有目录说明见 [配对与授权管理](references/setup-and-grants.md)。
+授权码类型、授权 Scope 语义、多路由切换与私有目录说明见 [配对与授权管理](references/setup-and-grants.md)。

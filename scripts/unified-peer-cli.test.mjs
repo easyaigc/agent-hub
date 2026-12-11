@@ -19,8 +19,8 @@ import { PrivateConnections } from '../apps/host-agent/dist/private-connections.
 import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
 import { PeerConnectionManager } from '../apps/host-desktop/dist/main/peer-client.js';
 import { runAgentHubCli, UnifiedPeerRegistry } from '../packages/service-runtime/dist/index.js';
-import { main as runContactHost } from '../skills/codex-host-connect/scripts/contact-host.mjs';
-import { main as runTransferHost } from '../skills/codex-host-connect/scripts/transfer-host.mjs';
+import { main as runContactHost } from '../skills/cross-host-agent-coordination/scripts/contact-host.mjs';
+import { main as runTransferHost } from '../skills/cross-host-agent-coordination/scripts/transfer-host.mjs';
 
 function makeTempPrivateDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));

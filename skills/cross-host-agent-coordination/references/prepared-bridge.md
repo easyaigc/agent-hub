@@ -4,7 +4,7 @@
 
 默认采用独立桥接：Host 通过官方 API 准备零 Turn 空会话，准备进程正常退出后，原桌面按准确 ID 接管并独占执行。不依赖安装聊天或控制聊天的 owner，不发送初始化模型轮。`CodexHistoryReader` 继续只读，准备器不接受任意 RPC、shell 或工具调用。
 
-当前实现为 `DesktopThreadPreparer` 和 `DesktopPreparedBridge`。当前统一构建在三台目标通过六项原桌面门槛、归档与重启恢复，普通正式 iPhone 的三个连接通过新建、回复和草稿恢复；范围见随包 `docs/acceptance/desktop-prepared-current.md`。新接入或升级仍须按实际目标和指纹逐项验收。旧 controller 场景证明不能换字段充当新证明。
+当前实现为 `DesktopThreadPreparer` 和 `DesktopPreparedBridge`。当前统一构建在三台目标通过六项原桌面门槛、归档与重启恢复，普通正式 iPhone 的三个连接通过新建、回复和草稿恢复；范围见规范仓库 `docs/acceptance/desktop-prepared-current.md`（默认分发包不含 `docs/acceptance` 验收档案）。新接入或升级仍须按实际目标和指纹逐项验收。旧 controller 场景证明不能换字段充当新证明。
 
 ## 正式安装配置
 

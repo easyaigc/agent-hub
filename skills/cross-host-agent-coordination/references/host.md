@@ -91,7 +91,7 @@ node scripts/desktop-shared-environment.mjs status
 用本 Skill 的脚本检查，路径相对于仓库：
 
 ```bash
-node skills/codex-host-connect/scripts/probe-host.mjs \
+node skills/cross-host-agent-coordination/scripts/probe-host.mjs \
   --state-dir "$CONNECT_REPO/.local/desktop-runtime" \
   --endpoint http://127.0.0.1:8794
 ```

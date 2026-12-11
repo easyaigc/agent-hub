@@ -20,7 +20,7 @@ import {
   verifyBundle,
   verifyRegistration,
   sameIdentity,
-} from '../skills/codex-host-connect/scripts/task-hub-core.mjs';
+} from '../skills/cross-host-agent-coordination/scripts/task-hub-core.mjs';
 
 // Real packaged HTTPS/API/Worker -> named Host -> original desktop owner.
 // This runner never writes Host configuration, database rows or Agent reports.

@@ -1928,7 +1928,12 @@
 "查询创建结果" = "Check creation result";
 "输入消息" = "Enter a message";
 "发送系统消息" = "Send system message";
+"会话" = "Conversation";
+"打开" = "Open";
 "选择 Antigravity 会话" = "Choose an Antigravity conversation";
+"此设备已撤销或未获得连接权限" = "This device has been revoked or is not authorized to connect.";
+"此连接未提供 Antigravity，请核对电脑端的服务和授权范围。" = "Antigravity is unavailable for this connection. Check the desktop service and grant permissions.";
+"示例" = "Demo";
 "没有可用的 Antigravity 会话" = "No Antigravity conversations available";
 "Antigravity 会话暂不可发送，请刷新后重试。" = "This Antigravity conversation is unavailable. Refresh and try again.";
 "发送的文字将由这台电脑上的 Antigravity 和当前配置的模型处理，用于生成回复。" = "Antigravity on this computer will use its configured model to process the text you send and generate a reply.";

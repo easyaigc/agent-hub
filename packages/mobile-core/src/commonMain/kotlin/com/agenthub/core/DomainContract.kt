@@ -19,6 +19,15 @@ object CodexDiscoveryContract {
 }
 internal class SchemaValidator(encoded: String) {
     private val schema = Json.parseToJsonElement(Base64.decode(encoded).decodeToString()).jsonObject
+    private val uriRegex = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
+    private fun numericDoubleOrNull(primitive: JsonPrimitive): Double? {
+        if (primitive.isString || primitive is JsonNull) return null
+        val text = primitive.content
+        if (text.isEmpty()) return null
+        val first = text[0]
+        if (first !in '0'..'9' && first != '-') return null
+        return text.toDoubleOrNull()
+    }
     fun validateDocument(json: String): String? = try { validateValue(Json.parseToJsonElement(json), schema, "$") } catch (_: Exception) { "invalid-json" }
     fun validate(json: String, definition: String): String? { return try {
         val rule = schema["definitions"]!!.jsonObject[definition]?.jsonObject
@@ -34,8 +43,11 @@ internal class SchemaValidator(encoded: String) {
             return if (alternatives.count { validateValue(value, it.jsonObject, path) == null } == 1) null else "$path:oneOf"
         }
         if (rule["const"]?.let { constant ->
-            if (constant is JsonPrimitive && value is JsonPrimitive && !constant.isString && !value.isString &&
-                constant.doubleOrNull != null && value.doubleOrNull != null) constant.double != value.double else constant != value
+            if (constant is JsonPrimitive && value is JsonPrimitive) {
+                val cNum = numericDoubleOrNull(constant)
+                val vNum = numericDoubleOrNull(value)
+                if (cNum != null && vNum != null) cNum != vNum else constant != value
+            } else constant != value
         } == true) return "$path:const"
         if (rule["enum"]?.jsonArray?.let { value !in it } == true) return "$path:enum"
         when (rule["type"]?.jsonPrimitive?.content) {
@@ -64,19 +76,18 @@ internal class SchemaValidator(encoded: String) {
                 if (length < (rule["minLength"]?.jsonPrimitive?.int ?: 0)) return "$path:string-size"
                 if (length > (rule["maxLength"]?.jsonPrimitive?.int ?: Int.MAX_VALUE)) return "$path:string-size"
                 rule["pattern"]?.jsonPrimitive?.content?.let { if (!Regex(it).containsMatchIn(value.content)) return "$path:pattern" }
-                if (rule["format"]?.jsonPrimitive?.content == "uri" && (!Regex("^[A-Za-z][A-Za-z0-9+.-]*:").containsMatchIn(value.content) || value.content.any { it.code in 0x09..0x0D || it.code in 0x2000..0x200A || it.code in listOf(0x20, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF) })) return "$path:uri"
+                if (rule["format"]?.jsonPrimitive?.content == "uri" && (!uriRegex.containsMatchIn(value.content) || value.content.any { it.code in 0x09..0x0D || it.code in 0x2000..0x200A || it.code in listOf(0x20, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF) })) return "$path:uri"
             }
             "number" -> {
                 val primitive = value as? JsonPrimitive ?: return "$path:number"
-                val number = primitive.takeUnless { it.isString }?.doubleOrNull ?: return "$path:number"
+                val number = numericDoubleOrNull(primitive) ?: return "$path:number"
                 if (!number.isFinite()) return "$path:number"
                 if (number < (rule["minimum"]?.jsonPrimitive?.double ?: -Double.MAX_VALUE)) return "$path:minimum"
                 if (number > (rule["maximum"]?.jsonPrimitive?.double ?: Double.MAX_VALUE)) return "$path:maximum"
             }
             "integer" -> {
                 val primitive = value as? JsonPrimitive ?: return "$path:integer"
-                if (primitive.isString) return "$path:integer"
-                val number = primitive.doubleOrNull ?: return "$path:integer"
+                val number = numericDoubleOrNull(primitive) ?: return "$path:integer"
                 if (!number.isFinite() || number % 1.0 != 0.0 || kotlin.math.abs(number) > 9007199254740991.0) return "$path:integer"
                 if (number < (rule["minimum"]?.jsonPrimitive?.double ?: -9007199254740991.0)) return "$path:minimum"
                 if (number > (rule["maximum"]?.jsonPrimitive?.double ?: 9007199254740991.0)) return "$path:maximum"

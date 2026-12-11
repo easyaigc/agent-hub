@@ -1,102 +1,96 @@
 import SwiftUI
 
+enum ClientCardKind: String {
+    case codex, easywork, antigravity, demo
+
+    init(client: Client) {
+        if client.isDemo { self = .demo }
+        else { self = client.agentConnection?.target.agentId == "easywork" ? .easywork : .codex }
+    }
+
+    var title: String {
+        switch self {
+        case .codex: "Codex"
+        case .easywork: "EasyWork"
+        case .antigravity: "Antigravity"
+        case .demo: L10n.tr("示例")
+        }
+    }
+
+    var brandImage: String? {
+        switch self {
+        case .codex: "ClientBrandCodex"
+        case .easywork: "ClientBrandEasyWork"
+        case .antigravity: "ClientBrandAntigravity"
+        case .demo: nil
+        }
+    }
+}
+
+struct ClientCardLabel<Details: View>: View {
+    let kind: ClientCardKind
+    let name: String
+    @ViewBuilder let details: () -> Details
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Group {
+                if let brandImage = kind.brandImage {
+                    Image(brandImage)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                } else {
+                    Image(systemName: "play.rectangle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Palette.secondary)
+                }
+            }.frame(width: 30, height: 30).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(name).font(.subheadline.weight(.semibold))
+                    Text(kind.title).font(.caption2).foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                details()
+                    .font(.caption2)
+                    .foregroundStyle(Palette.secondary)
+            }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(minHeight: 44).padding(.vertical, 1).contentShape(Rectangle())
+    }
+}
+
 struct ClientPickerView: View {
-  @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
+    @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
     @ObservedObject var store: SessionStore
     @ObservedObject private var notifications = TaskNotificationController.shared
     @State private var editingClient: Client?
+    @State private var usageClient: Client?
+
+    private struct Entry: Identifiable {
+        let client: Client
+        let kind: ClientCardKind
+        var ownsConnection = true
+        var id: String { kind.rawValue + ":" + client.id }
+    }
+
+    private var entries: [Entry] {
+        let clients = store.saved.clients
+        return clients.filter { !$0.isAntigravityOnly }.map { Entry(client: $0, kind: ClientCardKind(client: $0)) }
+            + clients.filter { $0.isAntigravityOnly || store.supportsAntigravity($0) }.map {
+                Entry(client: $0, kind: .antigravity, ownsConnection: $0.isAntigravityOnly)
+            }
+    }
+
     var body: some View {
         NavigationStack {
             TimelineView(.periodic(from: .now, by: 15)) { context in
                 List {
-                    ForEach(store.saved.clients) { client in
-                        let target = store.mobileReadingTarget(client)
-                        let expired = client.isAuthorizationExpired(at: context.date)
-                        HStack(spacing: 12) {
-                            Button {
-                                store.selectClient(client.id)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "laptopcomputer").font(.title3)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(client.displayName)
-                                        if !client.isDemo {
-                                            Text(client.agentConnection?.target.agentId == "easywork" ? "EasyWork" : "Codex")
-                                                .font(.caption).foregroundStyle(Palette.secondary)
-                                        }
-                                        ClientUsageSummary(client: client, target: target, active: store.allowsPassiveClientRead(client))
-                                        if let expirySummary = client.authorizationExpirySummary(now: context.date) {
-                                            clientAuthorizationBadge(client, summary: expirySummary, now: context.date)
-                                        }
-                                        let running = store.runningConversationCount(for: client).map { $0.formatted() } ?? "—"
-                                        let unread = store.unreadCount(for: client, snapshot: notifications.unreadSnapshot)
-                                        ViewThatFits(in: .horizontal) {
-                                            HStack(spacing: 6) {
-                                                Text(store.connectionLabel(for: client))
-                                                    .foregroundStyle(expired ? Color.red : Palette.secondary)
-                                                clientCounts(client, running: running, unread: unread)
-                                            }
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(store.connectionLabel(for: client))
-                                                    .foregroundStyle(expired ? Color.red : Palette.secondary)
-                                                clientCounts(client, running: running, unread: unread)
-                                            }
-                                        }.font(.caption2)
-                                    }
-                                    Spacer()
-                                    if client.id == store.client?.id { Image(systemName: "checkmark") }
-                                }.frame(minHeight: 48).contentShape(Rectangle())
-                            }.buttonStyle(.plain).foregroundStyle(Color.primary)
-                                .accessibilityIdentifier("client-\(client.id)")
-                                .accessibilityAddTraits(client.id == store.client?.id ? .isSelected : [])
-                                .accessibilityValue(L10n.tr("\(store.unreadCount(for: client, snapshot: notifications.unreadSnapshot))个未读对话，\(store.connectionLabel(for: client))，\(store.runningConversationCount(for: client).map { L10n.tr("\($0)个会话进行中") } ?? L10n.tr("进行中数量未知"))"))
-                            if !client.isDemo {
-                                if expired {
-                                    VStack(alignment: .trailing, spacing: 2) {
-                                        Button(L10n.tr("重新授权")) { editingClient = client }
-                                            .buttonStyle(.borderedProminent).tint(.orange).controlSize(.small)
-                                            .accessibilityLabel(L10n.tr("重新授权\(client.displayName)"))
-                                            .accessibilityIdentifier("reauthorize-client-\(client.id)")
-                                        Button(L10n.tr("编辑")) { editingClient = client }
-                                            .buttonStyle(.borderless).font(.caption)
-                                            .accessibilityLabel(L10n.tr("编辑\(client.displayName)"))
-                                            .accessibilityIdentifier("edit-client-\(client.id)")
-                                    }
-                                } else {
-                                    Button(L10n.tr("编辑")) { editingClient = client }
-                                        .buttonStyle(.borderless).frame(minHeight: 44)
-                                        .accessibilityLabel(L10n.tr("编辑\(client.displayName)"))
-                                        .accessibilityIdentifier("edit-client-\(client.id)")
-                                }
-                            }
-                        }.swipeActions(edge: .leading, allowsFullSwipe: false) {
-                            if !client.isDemo {
-                                Button {
-                                    store.clearMobileUnread(for: client, target: target)
-                                } label: {
-                                    Label(L10n.tr("清理未读"), systemImage: "checkmark.message")
-                                }.tint(.blue)
-                                    .accessibilityIdentifier("clear-client-unread-\(client.id)")
-                            }
-                        }.swipeActions {
-                            Button(L10n.tr("移除连接"), role: .destructive) { store.removeClient(client.id) }
-                        }
-                        if store.supportsAntigravity(client) {
-                            Button {
-                                if client.id != store.client?.id { store.selectClient(client.id, dismissSheet: false) }
-                                store.sheet = .antigravity
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "sparkles").font(.title3)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(client.displayName)
-                                        Text("Antigravity").font(.caption).foregroundStyle(Palette.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Palette.secondary)
-                                }.frame(minHeight: 48).contentShape(Rectangle())
-                            }.buttonStyle(.plain).foregroundStyle(Color.primary)
-                                .accessibilityIdentifier("client-antigravity-\(client.id)")
+                    ForEach(entries) { entry in
+                        if entry.kind == .antigravity {
+                            antigravityRow(entry, now: context.date)
+                        } else {
+                            clientRow(entry, now: context.date)
                         }
                     }
                     Button {
@@ -115,31 +109,136 @@ struct ClientPickerView: View {
             .sheet(item: $editingClient) { client in
                 AddClientView(store: store, clientToEdit: client)
             }
+            .sheet(item: $usageClient) { client in
+                UsageDetailsView(client: client, target: store.mobileReadingTarget(client),
+                                 active: store.allowsPassiveClientRead(client))
+            }
     }
-    @ViewBuilder private func clientAuthorizationBadge(_ client: Client, summary: String, now: Date) -> some View {
+
+    private func clientRow(_ entry: Entry, now: Date) -> some View {
+        let client = entry.client
+        let target = store.mobileReadingTarget(client)
+        let expired = client.isAuthorizationExpired(at: now)
+        let selected = client.id == store.client?.id
+        let status = store.connectionLabel(for: client)
+        let running = store.runningConversationCount(for: client)
+        let unread = store.unreadCount(for: client, snapshot: notifications.unreadSnapshot)
+        return HStack(spacing: 8) {
+            Button {
+                store.selectClient(client.id)
+            } label: {
+                ClientCardLabel(kind: entry.kind, name: client.displayName) {
+                    HStack(spacing: 5) {
+                        Text(status).foregroundStyle(expired ? Color.red : Palette.secondary)
+                        clientCounts(client, running: running?.formatted() ?? "—", unread: unread)
+                    }.minimumScaleFactor(0.8)
+                    HStack(spacing: 6) {
+                        if let expirySummary = client.authorizationExpirySummary(now: now) {
+                            clientAuthorizationBadge(client, summary: expirySummary, now: now)
+                                .layoutPriority(1)
+                        }
+                        ClientUsageSummary(client: client, target: target, active: store.allowsPassiveClientRead(client))
+                    }
+                }
+            }.buttonStyle(.plain).foregroundStyle(Color.primary)
+                .accessibilityIdentifier("client-\(client.id)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityValue(L10n.tr("\(unread)个未读对话，\(status)，\(running.map { L10n.tr("\($0)个会话进行中") } ?? L10n.tr("进行中数量未知"))"))
+                .contextMenu {
+                    Button(L10n.tr("当前客户端额度"), systemImage: "gauge.with.dots.needle.33percent") {
+                        usageClient = client
+                    }
+                }
+            if selected {
+                Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor).accessibilityHidden(true)
+            }
+            connectionActions(client, expired: expired)
+        }.swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if !client.isDemo {
+                Button {
+                    store.clearMobileUnread(for: client, target: target)
+                } label: {
+                    Label(L10n.tr("清理未读"), systemImage: "checkmark.message")
+                }.tint(.blue).accessibilityIdentifier("clear-client-unread-\(client.id)")
+            }
+        }.swipeActions {
+            Button(L10n.tr("移除连接"), role: .destructive) { store.removeClient(client.id) }
+        }
+    }
+
+    private func antigravityRow(_ entry: Entry, now: Date) -> some View {
+        let client = entry.client
+        return HStack(spacing: 8) {
+            Button {
+                store.openAntigravityClient(client.id)
+            } label: {
+                ClientCardLabel(kind: .antigravity, name: client.displayName) {
+                    Text(store.connectionLabel(for: client)).minimumScaleFactor(0.8)
+                    if let summary = client.authorizationExpirySummary(now: now) {
+                        clientAuthorizationBadge(client, summary: summary, now: now)
+                    }
+                }
+            }.buttonStyle(.plain).foregroundStyle(Color.primary)
+                .accessibilityIdentifier("client-antigravity-\(client.id)")
+                .disabled(!store.supportsAntigravity(client) || client.isAuthorizationExpired(at: now))
+            if entry.ownsConnection {
+                connectionActions(client, expired: client.isAuthorizationExpired(at: now))
+            } else {
+                Image(systemName: "chevron.right").font(.caption)
+                    .foregroundStyle(Palette.secondary).accessibilityHidden(true)
+            }
+        }.swipeActions {
+            if entry.ownsConnection {
+                Button(L10n.tr("移除连接"), role: .destructive) { store.removeClient(client.id) }
+            }
+        }
+    }
+
+    @ViewBuilder private func connectionActions(_ client: Client, expired: Bool) -> some View {
+        if !client.isDemo {
+            if expired {
+                Button {
+                    editingClient = client
+                } label: {
+                    Image(systemName: "key").foregroundStyle(.orange).frame(minHeight: 44)
+                }.buttonStyle(.borderless)
+                    .accessibilityLabel(L10n.tr("重新授权\(client.displayName)"))
+                    .accessibilityIdentifier("reauthorize-client-\(client.id)")
+            }
+            Button {
+                editingClient = client
+            } label: {
+                Image(systemName: "pencil").frame(minHeight: 44)
+            }.buttonStyle(.borderless)
+                .accessibilityLabel(L10n.tr("编辑\(client.displayName)"))
+                .accessibilityIdentifier("edit-client-\(client.id)")
+        }
+    }
+
+    private func clientAuthorizationBadge(_ client: Client, summary: String, now: Date) -> some View {
         let expired = client.isAuthorizationExpired(at: now)
         let expiringSoon = !expired && client.authorization?.isExpiringSoon(at: now) == true
         let temporary = client.authorization?.isTemporary == true || expired
         let color: Color = expired ? .red : (expiringSoon ? .orange : (temporary ? .blue : Palette.secondary))
         let symbol = expired ? "exclamationmark.triangle.fill" : (expiringSoon ? "clock.badge.exclamationmark" : (temporary ? "clock" : "checkmark.shield"))
-        HStack(spacing: 4) {
-            Image(systemName: symbol).font(.caption2)
-            Text(summary).font(.caption2).fontWeight(expired || expiringSoon ? .semibold : .regular)
-        }
-        .foregroundStyle(color)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("client-auth-expiry-\(client.id)")
+        return Label(summary, systemImage: symbol)
+            .fontWeight(expired || expiringSoon ? .semibold : .regular)
+            .foregroundStyle(color)
+            .accessibilityIdentifier("client-auth-expiry-\(client.id)")
     }
+
     private func clientCounts(_ client: Client, running: String, unread: Int) -> some View {
-        HStack(spacing: 6) {
-            Text("·").foregroundStyle(Palette.secondary)
+        HStack(spacing: 5) {
+            Text("·")
             Text(L10n.tr("进行中 \(running)"))
-                .foregroundStyle(Palette.secondary).monospacedDigit()
+                .monospacedDigit()
                 .accessibilityIdentifier("client-running-\(client.id)")
-            Text("·").foregroundStyle(Palette.secondary)
+            Text("·")
             Text(L10n.tr("未读 \(unread.formatted())"))
                 .fontWeight(unread > 0 ? .semibold : .regular)
-                .foregroundStyle(unread > 0 ? Color.blue : Palette.secondary).monospacedDigit()
+                .foregroundStyle(unread > 0 ? Color.blue : Palette.secondary)
+                .monospacedDigit()
                 .accessibilityIdentifier("client-unread-\(client.id)")
         }.fixedSize(horizontal: true, vertical: false)
     }
@@ -403,6 +502,12 @@ struct AddClientView: View {
 
 struct CodexConnectionForm: View {
   @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
+    private struct DiscoveryEntry: Identifiable {
+        var host: CodexHostDiscovery.Host
+        let kind: ClientCardKind
+        var id: String { kind.rawValue + "-discovered-" + host.id }
+    }
+
     private enum ManualTarget {
         case desktop(EasyWorkHostDescriptor, String)
         case host(CodexHostDiscovery.Host)
@@ -430,9 +535,9 @@ struct CodexConnectionForm: View {
     @ObservedObject private var discovery = CodexHostDiscovery.shared
     @ObservedObject private var vpnDiscovery = VPNHostDiscovery.shared
     @ObservedObject private var officeDiscovery = OfficeHostDiscovery.shared
-    @State private var authorizationHost: CodexHostDiscovery.Host?
+    @State private var authorizationEntry: DiscoveryEntry?
     @State private var hostKey = ""
-    @State private var failedKnownHost: CodexHostDiscovery.Host?
+    @State private var failedKnownEntry: DiscoveryEntry?
     @State private var backupEndpoints: [String] = []
     @State private var expectedFingerprintPrefix: String?
     @State private var smartPasteNotice: String?
@@ -483,50 +588,43 @@ struct CodexConnectionForm: View {
     }
 
     @ViewBuilder private var discoveredHosts: some View {
-        if let host = authorizationHost {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(host.name)
-                Text(discoveryType(host)).font(.caption).foregroundStyle(Palette.secondary)
-            }
+        if let entry = authorizationEntry {
+            ClientCardLabel(kind: entry.kind, name: entry.host.name) { EmptyView() }
             SecureField(L10n.tr("授权码或 Host Key"), text: $hostKey)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .accessibilityIdentifier("codex-host-key")
             if let formError {
                 Text(formError).foregroundStyle(.red).accessibilityIdentifier("client-form-error")
             }
-            Button(L10n.tr("授权并连接")) { connectDiscovered(host) }
+            Button(L10n.tr("授权并连接")) { connectDiscovered(entry) }
                 .disabled(hostKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityIdentifier("codex-authorize-connect")
-            Button(L10n.tr("取消")) { authorizationHost = nil; hostKey = ""; formError = nil }
+            Button(L10n.tr("取消")) { authorizationEntry = nil; hostKey = ""; formError = nil }
                 .accessibilityIdentifier("codex-authorize-cancel")
         }
-            ForEach(discoveryRows) { host in
-                Button {
-                    authorizationHost = nil; hostKey = ""
-                    connectDiscovered(host)
-                } label: {
-                    HStack {
-                        Image(systemName: "desktopcomputer")
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(host.name)
-                            Text(discoveryType(host)).font(.caption).foregroundStyle(Palette.secondary)
-                            Text(discoveryDetail(host))
-                                .font(.caption).foregroundStyle(Palette.secondary)
-                        }
-                        Spacer()
-                        if store.saved.clients.contains(where: { $0.id == host.id && $0.online }) {
-                            Image(systemName: "checkmark").foregroundStyle(.green)
-                        }
+        ForEach(discoveryEntries) { entry in
+            Button {
+                authorizationEntry = nil; hostKey = ""
+                connectDiscovered(entry)
+            } label: {
+                HStack(spacing: 8) {
+                    ClientCardLabel(kind: entry.kind, name: entry.host.name) {
+                        Text(discoveryDetail(entry.host))
                     }
-                }.buttonStyle(.plain).foregroundStyle(Color.primary).disabled(connecting)
-                    .accessibilityIdentifier("codex-discovered-\(host.id)")
-                    .accessibilityValue(host.endpoint)
-            }
-        if authorizationHost == nil, let formError {
+                    if store.saved.clients.contains(where: { $0.id == entry.host.id && $0.online }) {
+                        Image(systemName: "checkmark").foregroundStyle(.green).accessibilityHidden(true)
+                    }
+                }
+            }.buttonStyle(.plain).foregroundStyle(Color.primary).disabled(connecting)
+                .accessibilityIdentifier(entry.id)
+                .accessibilityValue(entry.host.endpoint)
+        }
+        if authorizationEntry == nil, let formError {
             Text(formError).foregroundStyle(.red).accessibilityIdentifier("client-form-error")
-            if var host = failedKnownHost {
+            if var entry = failedKnownEntry {
                 Button(L10n.tr("使用密钥重新授权")) {
-                    host.known = false; authorizationHost = host; hostKey = ""; self.failedKnownHost = nil; self.formError = nil
+                    entry.host.known = false
+                    authorizationEntry = entry; hostKey = ""; failedKnownEntry = nil; self.formError = nil
                 }.accessibilityIdentifier("codex-reauthorize")
             }
         }
@@ -553,8 +651,13 @@ struct CodexConnectionForm: View {
         }
         return alreadySaved + observations.filter { seen.insert($0.id).inserted }
     }
-    private func discoveryType(_ host: CodexHostDiscovery.Host) -> String {
-        host.advertisesAntigravity ? "Codex · Antigravity" : "Codex"
+    private var discoveryEntries: [DiscoveryEntry] {
+        let hosts = discoveryRows
+        let antigravityOnly = Set(store.saved.clients.filter(\.isAntigravityOnly).map(\.id))
+        return hosts.filter { !antigravityOnly.contains($0.id) }.map { DiscoveryEntry(host: $0, kind: .codex) }
+            + hosts.filter { $0.advertisesAntigravity || antigravityOnly.contains($0.id) }.map {
+                DiscoveryEntry(host: $0, kind: .antigravity)
+            }
     }
     private func discoveryDetail(_ host: CodexHostDiscovery.Host) -> String {
         if officeDiscovery.codexHosts.contains(where: { $0.id == host.id && $0.reachable && $0.endpoint == host.endpoint }) {
@@ -569,45 +672,50 @@ struct CodexConnectionForm: View {
         return (host.networkKind == .vpn ? "VPN · " : "") + L10n.tr("未连接 · 点选连接")
     }
 
-    private func connectDiscovered(_ host: CodexHostDiscovery.Host) {
+    private func connectDiscovered(_ entry: DiscoveryEntry) {
         guard !connecting else { return }
+        let host = entry.host
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         NativeReadAcceptanceTiming.record("connection-start", hostId: host.id)
-        connecting = true; formError = nil; failedKnownHost = nil
+        connecting = true; formError = nil; failedKnownEntry = nil
         Task {
+            defer { connecting = false }
             do {
                 if !host.known {
-                    try await store.addCodexDiscovered(host, hostKey: hostKey)
-                    hostKey = ""; authorizationHost = nil
-                    NativeReadAcceptanceTiming.record("connection-success", hostId: host.id)
-                    store.sheet = .clients; connecting = false; return
+                    try await store.addCodexDiscovered(host, hostKey: hostKey, requiresAntigravity: entry.kind == .antigravity)
+                    hostKey = ""; authorizationEntry = nil
+                } else {
+                    if let previous = store.saved.clients.first(where: { $0.id == host.id }), let direct = previous.codexDirect, host.reachable {
+                        let systemTrusted = direct.systemRoutes.contains(host.endpoint)
+                        let descriptor = try await CodexDiscoveryAPI.read(host.endpoint, fingerprint: systemTrusted ? nil : direct.fingerprint, target: direct.target, token: CredentialVault.token(previous.id), timeout: 8)
+                        guard store.updateCodexDiscovery(previous, host: descriptor, reachableEndpoint: host.endpoint, verifiedObservedEndpoint: systemTrusted ? nil : host.endpoint) else { throw HostServiceError.wrongHost }
+                    }
+                    store.selectClient(host.id, refreshAutomatically: false, dismissSheet: false)
+                    // Keep the form available to show an authorization or network error.
+                    await store.refresh(includeHistory: false, userInitiated: true)
+                    guard store.client?.id == host.id else { return }
+                    guard store.client?.online == true else { throw store.connectionFailure(for: host.id) ?? HostServiceError.unavailable }
                 }
-                if let previous = store.saved.clients.first(where: { $0.id == host.id }), let direct = previous.codexDirect, host.reachable {
-                    let systemTrusted = direct.systemRoutes.contains(host.endpoint)
-                    let descriptor = try await CodexDiscoveryAPI.read(host.endpoint, fingerprint: systemTrusted ? nil : direct.fingerprint, target: direct.target, token: CredentialVault.token(previous.id), timeout: 8)
-                    guard store.updateCodexDiscovery(previous, host: descriptor, reachableEndpoint: host.endpoint, verifiedObservedEndpoint: systemTrusted ? nil : host.endpoint) else { throw HostServiceError.wrongHost }
+                if entry.kind == .antigravity {
+                    guard store.openAntigravityClient(host.id) else {
+                        throw HostServiceError.message(L10n.tr("此连接未提供 Antigravity，请核对电脑端的服务和授权范围。"))
+                    }
+                } else {
+                    store.sheet = .clients
                 }
-                store.selectClient(host.id, refreshAutomatically: false)
-                // Wait for an already running workspace read as well. A generic
-                // offline flag must not erase its network/authentication error.
-                await store.refresh(includeHistory: false, userInitiated: true)
-                guard store.client?.id == host.id else { connecting = false; return }
-                guard store.client?.online == true else { throw store.connectionFailure(for: host.id) ?? HostServiceError.unavailable }
                 NativeReadAcceptanceTiming.record("connection-success", hostId: host.id)
-                store.sheet = .clients
             } catch {
                 NativeReadAcceptanceTiming.record("connection-failed", hostId: host.id)
                 if case HostServiceError.hostKeyRequired = error {
-                    authorizationHost = host; hostKey = ""; formError = nil
+                    authorizationEntry = entry; hostKey = ""; formError = nil
                 } else {
                     formError = error.userFacingDescription
                     if host.known {
-                        if case HostServiceError.authorizationExpired = error { failedKnownHost = host }
-                        else if case HostServiceError.rejected(401, _) = error { failedKnownHost = host }
+                        if case HostServiceError.authorizationExpired = error { failedKnownEntry = entry }
+                        else if case HostServiceError.rejected(401, _) = error { failedKnownEntry = entry }
                     }
                 }
             }
-            connecting = false
         }
     }
 
@@ -1714,13 +1822,6 @@ struct AntigravityDesktopView: View {
     defaults.removeObject(forKey: key)
   }
 
-  private func conversations(_ value: AntigravityDesktopDirectory?) -> [AntigravityDesktopConversation] {
-    var seen = Set<String>()
-    return (value?.conversations ?? []).filter {
-      UUID(uuidString: $0.id) != nil && $0.archived != true && seen.insert($0.id).inserted
-    }
-  }
-
   private func canSend(
     _ value: AntigravityDesktopSnapshot, _ conversation: String, directory: AntigravityDesktopDirectory?
   ) -> Bool {
@@ -1729,7 +1830,7 @@ struct AntigravityDesktopView: View {
       return value.phase == "idle" && !value.pending
     }
     return directory?.ready == true
-      && conversations(directory).contains { $0.id == conversation && $0.runState == "RUN_STATE_IDLE" }
+      && directory?.activeConversations.contains { $0.id == conversation && $0.runState == "RUN_STATE_IDLE" } == true
       && !value.operations.contains {
         $0.conversationId == conversation && $0.completion == nil
       }
@@ -1753,12 +1854,18 @@ struct AntigravityDesktopView: View {
       if let value = snapshot {
         Section {
           if value.connectionMode == .machine {
-            let available = conversations(directory)
-            if available.isEmpty {
+            let available = directory?.activeConversations ?? []
+            if directory?.ready != true || available.isEmpty {
               Text(L10n.tr(directory?.ready == true ? "没有可用的 Antigravity 会话" : "连接中"))
             } else {
-              Picker(L10n.tr("会话"), selection: $selection) {
-                Text(L10n.tr("选择 Antigravity 会话")).tag(nil as String?)
+              Picker(L10n.tr("会话"), selection: Binding(
+                get: { selection },
+                set: { selected in
+                  guard let selected, available.contains(where: { $0.id == selected }),
+                    snapshot?.target == value.target else { return }
+                  selection = selected
+                  store.rememberAntigravityConversation(selected, for: value.target)
+                })) {
                 ForEach(available) { conversation in
                   Text(conversation.title?.isEmpty == false ? conversation.title ?? conversation.id : conversation.id)
                     .tag(Optional(conversation.id))
@@ -1851,8 +1958,10 @@ struct AntigravityDesktopView: View {
         selection = nil
         recovered = [:]
       }
-      if let selection, !conversations(catalog).contains(where: { $0.id == selection }) {
-        self.selection = nil
+      if let catalog, catalog.ready {
+        selection = catalog.preferredConversation(
+          current: selection, remembered: store.lastAntigravityConversation(for: value.target))
+        if let selection { store.rememberAntigravityConversation(selection, for: value.target) }
       }
       directory = catalog
       snapshot = value

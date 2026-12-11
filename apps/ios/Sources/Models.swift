@@ -121,6 +121,11 @@ struct Client: Identifiable, Codable, Equatable, Sendable {
     }
   }
 
+  var isAntigravityOnly: Bool {
+    guard !isDemo, agentConnection == nil, let agents = authorization?.allowedAgents else { return false }
+    return Set(agents.map { $0.lowercased() }) == ["antigravity"]
+  }
+
   func isAuthorizationExpired(at now: Date = Date()) -> Bool {
     guard !isDemo, agentConnection == nil else { return false }
     return authorizationExpired == true || authorization?.isExpired(at: now) == true
@@ -528,7 +533,7 @@ struct LocalAttachment: Identifiable, Codable, Equatable, Sendable {
   var photoAssetId: String? = nil
 }
 
-struct ClientType: Codable {
+struct ClientType: Codable, Equatable {
   let id: String
   let name: String
 }
@@ -560,8 +565,8 @@ struct WorkspaceManagementOperation: Codable, Identifiable {
   var needsCheck: Bool { items.contains { SharedMobileRules.workspaceArchivePending($0.state) } }
 }
 
-struct WorkspaceSidebar: Codable {
-  struct Item: Codable {
+struct WorkspaceSidebar: Codable, Equatable {
+  struct Item: Codable, Equatable {
     let kind: String
     let id: String
     var key: String { kind + ":" + id }
@@ -593,7 +598,7 @@ struct WorkspaceSidebar: Codable {
   }
 }
 
-struct WorkspaceSnapshot: Codable {
+struct WorkspaceSnapshot: Codable, Equatable {
   let hostId: String
   let name: String
   let connectionMode: String
@@ -1090,6 +1095,11 @@ struct ProjectCreationIntent: Codable {
   var rejected: Bool? = nil
 }
 
+struct AntigravityConversationSelection: Codable {
+  let target: AgentRuntimeTarget
+  let conversationId: String
+}
+
 struct SavedSession: Codable {
   var projectCreationIntents: [String: ProjectCreationIntent]? = nil
   var historyPaging: [String: HistoryPagingCheckpoint]? = nil
@@ -1114,6 +1124,7 @@ struct SavedSession: Codable {
   var history: [String: [ChatMessage]] = [:]
   var demoThreads: [Conversation] = []
   var lastThreads: [String: String] = [:]
+  var antigravityConversationSelections: [AntigravityConversationSelection]? = nil
   var lastThreadProjects: [String: String]?
   var newProjects: [String: String] = [:]
   var expanded: [String: Set<String>] = [:]

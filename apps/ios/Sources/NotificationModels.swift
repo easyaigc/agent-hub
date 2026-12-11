@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 import UserNotifications
@@ -241,8 +242,8 @@ struct TaskNotificationRegistration: Codable, Sendable {
   var environment: String?
   var preferences: TaskNotificationPreferences
 }
-struct TaskNotificationStatus: Codable, Sendable {
-  struct Delivery: Codable, Sendable {
+struct TaskNotificationStatus: Codable, Equatable, Sendable {
+  struct Delivery: Codable, Equatable, Sendable {
     var state: String; var occurredAt: String; var reason: String?
     var label: String {
       switch state {
@@ -346,12 +347,12 @@ enum TaskNotificationShared {
     return FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Sounds", isDirectory: true)
   }
   static func read<T: Decodable>(_ type: T.Type, name: String) -> T? {
-    guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)) else { return nil }
+    guard let data = try? Data(contentsOf: directory.appendingPathComponent(name, isDirectory: false)) else { return nil }
     return try? JSONDecoder().decode(type, from: data)
   }
   static func write<T: Encodable>(_ value: T, name: String) throws {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let url = directory.appendingPathComponent(name)
+    let url = directory.appendingPathComponent(name, isDirectory: false)
     try JSONEncoder().encode(value).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
   }
   static var preferences: TaskNotificationPreferences {
@@ -423,8 +424,145 @@ enum TaskNotificationShared {
     try write(event, name: "notice-" + event.id + ".json")
   }
   static var notices: [TaskNotificationEvent] {
-    ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
-      .filter { $0.lastPathComponent.hasPrefix("notice-") }.compactMap { read(TaskNotificationEvent.self, name: $0.lastPathComponent) }
+    ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+      .filter { $0.hasPrefix("notice-") }.compactMap { read(TaskNotificationEvent.self, name: $0) }
+  }
+}
+
+actor TaskActionableNoticeArchive {
+  private struct FileIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+
+    init?(dirfd: Int32, name: String) {
+      var info = stat()
+      let result = name.withCString { fstatat(dirfd, $0, &info, AT_SYMLINK_NOFOLLOW) }
+      guard result == 0 else { return nil }
+      device = info.st_dev
+      inode = info.st_ino
+      size = info.st_size
+      modifiedSeconds = info.st_mtimespec.tv_sec
+      modifiedNanoseconds = info.st_mtimespec.tv_nsec
+      changedSeconds = info.st_ctimespec.tv_sec
+      changedNanoseconds = info.st_ctimespec.tv_nsec
+    }
+  }
+
+  private struct DirectoryVersion: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+
+    init?(_ directory: URL) {
+      var info = stat()
+      let result = directory.withUnsafeFileSystemRepresentation { path in
+        guard let path else { return Int32(-1) }
+        return fstatat(AT_FDCWD, path, &info, 0)
+      }
+      guard result == 0 else { return nil }
+      device = info.st_dev
+      inode = info.st_ino
+      modifiedSeconds = info.st_mtimespec.tv_sec
+      modifiedNanoseconds = info.st_mtimespec.tv_nsec
+      changedSeconds = info.st_ctimespec.tv_sec
+      changedNanoseconds = info.st_ctimespec.tv_nsec
+    }
+  }
+
+  private struct Notice {
+    let id: String
+    let target: AgentRuntimeTarget
+  }
+
+  private struct CachedFile {
+    let identity: FileIdentity
+    let notice: Notice?
+  }
+
+  private var cachedDirectory: URL?
+  private var cachedVersion: DirectoryVersion?
+  private var cachedFiles: [String: CachedFile] = [:]
+  private var actionableNotices: [Notice] = []
+
+  func resolvedIDs(in directory: URL, for target: AgentRuntimeTarget, activeIDs: Set<String>) -> Set<String> {
+    let version = DirectoryVersion(directory)
+    if cachedDirectory == directory, let version, cachedVersion == version {
+      return resolvedIDs(actionableNotices, for: target, activeIDs: activeIDs)
+    }
+
+    if cachedDirectory != directory {
+      cachedDirectory = directory
+      cachedFiles.removeAll(keepingCapacity: true)
+      actionableNotices.removeAll(keepingCapacity: true)
+    }
+    cachedVersion = nil
+
+    let dirfd = directory.withUnsafeFileSystemRepresentation { path -> Int32 in
+      guard let path else { return -1 }
+      return open(path, O_RDONLY | O_DIRECTORY)
+    }
+    guard dirfd >= 0 else {
+      cachedFiles.removeAll(keepingCapacity: true)
+      actionableNotices.removeAll(keepingCapacity: true)
+      return []
+    }
+    defer { close(dirfd) }
+
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return [] }
+    let decoder = JSONDecoder()
+    var nextFiles: [String: CachedFile] = [:]
+    nextFiles.reserveCapacity(cachedFiles.count)
+    var notices: [Notice] = []
+    var complete = true
+
+    for name in names where name.hasPrefix("notice-") && name.hasSuffix(".json") {
+      guard let identity = FileIdentity(dirfd: dirfd, name: name) else {
+        complete = false
+        continue
+      }
+      if let existing = cachedFiles[name], existing.identity == identity {
+        nextFiles[name] = existing
+        if let notice = existing.notice { notices.append(notice) }
+        continue
+      }
+      let file = directory.appendingPathComponent(name, isDirectory: false)
+      guard let data = try? Data(contentsOf: file) else {
+        complete = false
+        continue
+      }
+      let parsed: Notice?
+      if let event = try? decoder.decode(TaskNotificationEvent.self, from: data),
+        event.kind.actionable, TaskNotificationValidation.eventId(event.id),
+        name == "notice-\(event.id).json" {
+        parsed = Notice(id: event.id, target: event.target)
+      } else {
+        parsed = nil
+      }
+      nextFiles[name] = CachedFile(identity: identity, notice: parsed)
+      if let parsed { notices.append(parsed) }
+    }
+
+    // Both the app and its notification extension install records with atomic
+    // writes. Unchanged notice files stay cached across unrelated directory
+    // updates (such as unread ledger writes), while new/replaced files are read.
+    cachedFiles = nextFiles
+    actionableNotices = notices
+    if complete, let version, DirectoryVersion(directory) == version {
+      cachedVersion = version
+    }
+    return resolvedIDs(notices, for: target, activeIDs: activeIDs)
+  }
+
+  private func resolvedIDs(_ notices: [Notice], for target: AgentRuntimeTarget, activeIDs: Set<String>) -> Set<String> {
+    Set(notices.lazy.filter { $0.target == target && !activeIDs.contains($0.id) }.map(\.id))
   }
 }
 

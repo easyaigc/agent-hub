@@ -248,26 +248,38 @@ struct ClientUsageSummary: View {
   @ObservedObject private var usage = UsageStore.shared
   var body: some View {
     let data = usage.value(client, target: target)
-    VStack(alignment: .leading, spacing: 2) {
-      if let balance = data.balance { Text(balance + " " + (data.balanceUnit ?? "") + ((data.extraBalances ?? 0) > 0 ? " +\(data.extraBalances!)" : "") + (data.balanceDebt == true ? " · " + L10n.tr("欠额") : "")) }
-      let limits = (data.metrics ?? []).filter { $0.kind == "window-limit" && $0.state != "unlimited" }
-      if !limits.isEmpty {
+    let cached = usage.cached(client, target: target)
+    let limits = (data.metrics ?? []).filter { $0.kind == "window-limit" && $0.state != "unlimited" }
+    Group {
+      if limits.isEmpty {
+        Text(summary(data, limits: limits, cached: cached, now: .now))
+      } else {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-          VStack(alignment: .leading, spacing: 2) {
-            ForEach(limits) { metric in
-              Text((limits.count > 1 ? metric.label + " · " : "") + UsagePresentation.windowSummary(metric, now: context.date))
-            }
-          }.accessibilityIdentifier("client-usage-windows-" + client.id)
-        }
+          Text(summary(data, limits: limits, cached: cached, now: context.date))
+        }.accessibilityIdentifier("client-usage-windows-" + client.id)
       }
-      let capacities = (data.metrics ?? []).filter { $0.kind == "capacity-limit" }
-      if !capacities.isEmpty { Text(capacities.map { $0.label + " " + usageValue($0) }.joined(separator: " · ")) }
-      if data.status != "ok" { Text(L10n.tr("暂未提供额度")) }
-      if usage.cached(client, target: target) { Text(L10n.tr("缓存额度")) }
-      else if data.partial == true { Text(L10n.tr("部分额度暂不可用")) }
-    }.font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+    }.lineLimit(1).minimumScaleFactor(0.8)
       .onAppear { visible = true }.onDisappear { visible = false }
       .task(id: "\(usage.identity(client, target: target)):\(scenePhase):\(visible):\(active)") { if active && visible && scenePhase == .active { await usage.poll(client, target: target) } }
+  }
+
+  private func summary(_ data: UsageViewData, limits: [UsageMetricViewData], cached: Bool, now: Date) -> String {
+    var parts: [String] = []
+    if let balance = data.balance {
+      let extra = data.extraBalances ?? 0
+      parts.append(balance + " " + (data.balanceUnit ?? "") + (extra > 0 ? " +\(extra)" : "") +
+        (data.balanceDebt == true ? " · " + L10n.tr("欠额") : ""))
+    }
+    parts += limits.map { metric in
+      (limits.count > 1 ? metric.label + " " : "") + UsagePresentation.windowSummary(metric, now: now)
+    }
+    parts += (data.metrics ?? []).filter { $0.kind == "capacity-limit" }.map {
+      $0.label + " " + usageValue($0)
+    }
+    if data.status != "ok" { parts.append(L10n.tr("暂未提供额度")) }
+    if cached { parts.append(L10n.tr("缓存额度")) }
+    else if data.partial == true { parts.append(L10n.tr("部分额度暂不可用")) }
+    return parts.joined(separator: " · ")
   }
 }
 struct UsageFooterButton: View {

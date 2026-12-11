@@ -112,8 +112,12 @@ final class SessionStore: ObservableObject {
   // allowing ordinary stored-property reads and immutable persistence snapshots.
   // BEGIN: saved-state-publication
   private var updatingCursorMetadata = false
+  private var savedMutationGeneration: UInt64 = 0
   var saved = SavedSession() {
-    willSet { if !updatingCursorMetadata { objectWillChange.send() } }
+    willSet {
+      savedMutationGeneration &+= 1
+      if !updatingCursorMetadata { objectWillChange.send() }
+    }
   }
   // END: saved-state-publication
   @Published private(set) var managementBusy = false
@@ -1275,14 +1279,24 @@ private var userRequestedWorkspaceGeneration: UUID?
     // its anchor. State success precedes all reader-family writes.
     if pendingReadingCheckpoints[key] != nil { persist(reconcileUnread: false) }
   }
+  // BEGIN: reading-carrier-publication
   private func stampReadingCarriers() {
     guard readingRecoveryAllowed else { return }
-    for index in saved.clients.indices {
-      let host = saved.clients[index]
+    var clients = saved.clients
+    var changed = false
+    for index in clients.indices {
+      let host = clients[index]
       guard !host.isDemo, host.migrationNeedsVerification != true else { continue }
-      saved.clients[index].readingScopeId = readingClient(host).readingScopeId
+      let scope = readingClient(host).readingScopeId
+      guard host.readingScopeId != scope else { continue }
+      clients[index].readingScopeId = scope
+      changed = true
     }
+    // The saved-state observer invalidates the whole chat. Checkpointing an
+    // unchanged carrier must not invalidate anything.
+    if changed { saved.clients = clients }
   }
+  // END: reading-carrier-publication
   private func queueReadingCheckpoint(_ key: String, stableBody: Bool = false) {
     guard readingRecoveryAllowed, !unverifiedRecoveryKeys.contains(key),
       let messages = saved.history[key], !messages.isEmpty,
@@ -1372,8 +1386,8 @@ private var userRequestedWorkspaceGeneration: UUID?
     connectionFailures[host.id] = failure
     if host.id == client?.id { suggestionNeedsFreshHistory = transient }
     if let index = saved.clients.firstIndex(where: { $0.id == host.id }) {
-      saved.clients[index].online = false
-      if expiredGrant {
+      if saved.clients[index].online { saved.clients[index].online = false }
+      if expiredGrant, saved.clients[index].authorizationExpired != true {
         saved.clients[index].authorizationExpired = true
         persist()
       }
@@ -2458,7 +2472,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     if snapshot.historyCacheEncrypted != encrypted { dirtyHistoryKeys.formUnion(saved.history.keys) }
     snapshot.historyCacheEncrypted = encrypted
     if saved.historyCacheEncrypted != encrypted { saved.historyCacheEncrypted = encrypted }
-    snapshot.historyCacheKeys = Array(Set(saved.historyCacheKeys ?? []).union(saved.history.keys))
+    snapshot.historyCacheKeys = Array(Set(saved.historyCacheKeys ?? []).union(saved.history.keys)).sorted()
     snapshot.history = [:]
     var pages: [String: SessionHistoryPage] = [:]
     if includeHistory {
@@ -2598,9 +2612,29 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
 
   func supportsAntigravity(_ client: Client) -> Bool {
-    !client.isDemo && saved.workspaces[client.id]?.capabilities?.contains(where: {
-      $0 == "antigravity:desktop:v1" || $0 == "antigravity:desktop:v2"
-    }) == true
+    !client.isDemo && AntigravityDesktopMode.supported(by: saved.workspaces[client.id]?.capabilities)
+  }
+
+  @discardableResult
+  func openAntigravityClient(_ id: String) -> Bool {
+    guard let host = saved.clients.first(where: { $0.id == id }), supportsAntigravity(host) else { return false }
+    if id != client?.id { selectClient(id, dismissSheet: false) }
+    sheet = .antigravity
+    return true
+  }
+
+  func lastAntigravityConversation(for target: AgentRuntimeTarget) -> String? {
+    saved.antigravityConversationSelections?.first { $0.target == target }?.conversationId
+  }
+
+  func rememberAntigravityConversation(_ id: String, for target: AgentRuntimeTarget) {
+    guard !localRecoveryRequired, target.agentId == "antigravity", target.hostId == client?.id,
+      UUID(uuidString: id) != nil, lastAntigravityConversation(for: target) != id else { return }
+    var selections = saved.antigravityConversationSelections ?? []
+    selections.removeAll { $0.target == target }
+    selections.append(AntigravityConversationSelection(target: target, conversationId: id))
+    saved.antigravityConversationSelections = selections
+    persist(reconcileUnread: false)
   }
 
   func selectClient(_ id: String, refreshAutomatically: Bool = true, dismissSheet: Bool = true) {
@@ -3016,6 +3050,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       }
     }
     saved.clients.removeAll { $0.id == id }
+    saved.antigravityConversationSelections?.removeAll { $0.target.hostId == id }
     if saved.selectedClientId == id {
       eventTask?.cancel()
       saved.selectedClientId = nil
@@ -3455,10 +3490,13 @@ private var userRequestedWorkspaceGeneration: UUID?
     let (verifiedOffer, incoming, rawSnapshot) = result
     try saveCodexConnection(verifiedOffer, incoming: incoming, rawSnapshot: rawSnapshot, name: name, observed: directoryObservation)
   }
-  func addCodexDiscovered(_ host: CodexHostDiscovery.Host, hostKey: String = "") async throws {
+  func addCodexDiscovered(_ host: CodexHostDiscovery.Host, hostKey: String = "", requiresAntigravity: Bool = false) async throws {
     let directoryObservation = captureWorkspacePublications()
     let expected = saved.clients.first(where: { $0.id == host.id })?.codexDirect ?? host.observedConnection
     let (offer, incoming, rawSnapshot) = try await CodexDiscoveryAPI.connectDiscovered(host.endpoint, hostId: host.id, name: "", hostKey: hostKey, expected: expected)
+    if requiresAntigravity && !AntigravityDesktopMode.supported(by: rawSnapshot.capabilities) {
+      throw HostServiceError.message(L10n.tr("此连接未提供 Antigravity，请核对电脑端的服务和授权范围。"))
+    }
     try saveCodexConnection(offer, incoming: incoming, rawSnapshot: rawSnapshot, name: "", observed: directoryObservation)
   }
 
@@ -3866,34 +3904,42 @@ private var userRequestedWorkspaceGeneration: UUID?
         let ids = Set(result.threads.map(\.id))
         result.threads += previous.threads.filter { !ids.contains($0.id) }
       }
+      let savedBefore = savedMutationGeneration
       if loadMore, let previous, previous.readTarget == result.readTarget {
         let threads = result.threads.reduce(into: previous.threads) { items, new in
           if !items.contains(where: { $0.id == new.id }) { items.append(new) }
         }
-        saved.workspaces[host.id] = WorkspaceSnapshot(
+        let mergedWorkspace = WorkspaceSnapshot(
           hostId: host.id, name: result.name, connectionMode: result.connectionMode,
           projects: result.projects, threads: threads,
           nextProjectCursor: result.nextProjectCursor,
           nextThreadCursor: previous.nextThreadCursor == nil
             ? nil : result.nextThreadCursor, capabilities: result.capabilities, clientType: result.clientType, agentConnectionState: result.agentConnectionState, readTarget: result.readTarget,
           pinnedThreadIds: result.pinnedThreadIds ?? previous.pinnedThreadIds, sidebar: result.sidebar ?? previous.sidebar)
-      } else {
+        if saved.workspaces[host.id] != mergedWorkspace {
+          saved.workspaces[host.id] = mergedWorkspace
+          workspaceApplied[host.id, default: 0] &+= 1
+        }
+      } else if saved.workspaces[host.id] != result {
         saved.workspaces[host.id] = result
+        workspaceApplied[host.id, default: 0] &+= 1
       }
-      workspaceApplied[host.id, default: 0] &+= 1
       recordConnectionSuccess(host)
       if !connectionInBackground,
         foregroundReadiness.confirmWorkspace(scope: proofScope(host), observedRevision: foregroundRevision) {
         objectWillChange.send()
       }
       if let index = saved.clients.firstIndex(where: { $0.id == host.id }) {
-        if ["本机 Codex · 原桌面", "Local Codex · Original desktop"].contains(saved.clients[index].name) {
+        if ["本机 Codex · 原桌面", "Local Codex · Original desktop"].contains(saved.clients[index].name),
+          saved.clients[index].name != result.name {
           saved.clients[index].name = result.name
         }
-        if let authorization = result.authorization {
+        if let authorization = result.authorization, saved.clients[index].authorization != authorization {
           saved.clients[index].authorization = authorization
         }
-        saved.clients[index].authorizationExpired = false
+        if saved.clients[index].authorizationExpired != false {
+          saved.clients[index].authorizationExpired = false
+        }
       }
       if client?.id == host.id { scheduleAuthorizationExpiryWatch() }
       reconcileReading(host)
@@ -3912,7 +3958,7 @@ private var userRequestedWorkspaceGeneration: UUID?
         guard clientGeneration == generation, client?.id == host.id, workspaceRefreshOwner == owner else { return .obsolete }
         startEvents()
       }
-      persist()
+      if savedMutationGeneration != savedBefore { persist() }
       return .published
     } catch {
       guard !isReadCancellation(error), clientGeneration == generation, client?.id == host.id, workspaceRefreshOwner == owner, workspaceRequests[host.id, default: 0] == publication.request else { return .obsolete }
@@ -3982,6 +4028,7 @@ private var userRequestedWorkspaceGeneration: UUID?
   func refreshMobileUnread() async {
     guard !sidebarInteracting else { return }
     guard pendingConnection == nil else { return }
+    var anyChanged = false
     for host in saved.clients.filter({ allowsPassiveClientRead($0) }) {
       if Task.isCancelled { return }
       guard allowsPassiveClientRead(host) else { continue }
@@ -4008,13 +4055,19 @@ private var userRequestedWorkspaceGeneration: UUID?
           (expectedTarget == nil || result.readTarget == nil || expectedTarget == result.readTarget),
           result.readTarget.map({ $0.hostId == host.id && $0.agentId == (result.clientType?.id ?? "codex") }) ?? true else { throw HostServiceError.wrongHost }
         if result.readTarget == previous?.readTarget {
-          result.threads = result.threads.map { incoming in mergeReadingSummary(incoming, prior: previous?.threads.first { $0.id == incoming.id }) }
+          let priorById = Dictionary((previous?.threads ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+          result.threads = result.threads.map { incoming in mergeReadingSummary(incoming, prior: priorById[incoming.id]) }
         }
-        saved.workspaces[host.id] = result
-        workspaceApplied[host.id, default: 0] &+= 1
-        if let index = saved.clients.firstIndex(where: { $0.id == host.id }) { saved.clients[index].online = true }
+        let savedBefore = savedMutationGeneration
+        if saved.workspaces[host.id] != result {
+          saved.workspaces[host.id] = result
+          workspaceApplied[host.id, default: 0] &+= 1
+        }
+        if let index = saved.clients.firstIndex(where: { $0.id == host.id }), !saved.clients[index].online {
+          saved.clients[index].online = true
+        }
         reconcileReading(host)
-        persist()
+        if savedMutationGeneration != savedBefore { anyChanged = true }
       } catch {
         // Offline hosts retain this phone's last known count. No desktop flag or failed read clears it.
         if isReadCancellation(error) { return }
@@ -4022,7 +4075,7 @@ private var userRequestedWorkspaceGeneration: UUID?
           host.id != client?.id { recordConnectionFailure(error, host: host, displayError: false) }
       }
     }
-    synchronizeMobileUnread()
+    if anyChanged { persist() }
   }
 
   private func requireReplyTarget(_ host: Client, threadId: String, generation: UUID) throws {
@@ -4451,11 +4504,13 @@ private var userRequestedWorkspaceGeneration: UUID?
             continue
           }
           if connectionRoutes[host.id] != route { connectionRoutes[host.id] = route }
+          var capabilitiesChanged = false
           if let rawCapabilities = batch.capabilities {
             let capabilities = try AgentClients.resolve(host).normalizedCapabilities(
               rawCapabilities, connectionMode: saved.workspaces[host.id]?.connectionMode)
-            if saved.workspaces[host.id]?.capabilities != capabilities {
+            if let workspace = saved.workspaces[host.id], workspace.capabilities != capabilities {
               saved.workspaces[host.id]?.capabilities = capabilities
+              capabilitiesChanged = true
             }
           }
           let decision = OperationPolicies.shared.event(previousEpoch: epoch, previousCursor: Int64(cursor),
@@ -4478,12 +4533,14 @@ private var userRequestedWorkspaceGeneration: UUID?
           cursor = Int(decision.cursor)
           if decision.apply {
             let target = mobileReadingTarget(host)
-            storeEventCursor(AgentEventCursor(target: target, threadId: threadId, epoch: epoch, sequence: cursor), key: targetKey)
+            let cursorChanged = storeEventCursor(AgentEventCursor(target: target, threadId: threadId, epoch: epoch, sequence: cursor), key: targetKey)
             // apply already checkpoints the latest state/history and unread
             // projection on the bounded snapshot checkpoint. A second immediate save for
             // every streaming batch doubled metadata encode/decode and I/O.
-            // Cursor-only batches have no apply task and still need a checkpoint.
-            if batch.events.isEmpty { scheduleSnapshotPersistence() }
+            // Empty batches still checkpoint progress or capability changes.
+            if batch.events.isEmpty && (cursorChanged || capabilitiesChanged) {
+              scheduleSnapshotPersistence()
+            }
           }
           observedSnapshotRevision = acceptedConversationSnapshot.flatMap {
             $0.key == key && $0.generation == readingGeneration ? $0.revision : nil
@@ -4525,14 +4582,16 @@ private var userRequestedWorkspaceGeneration: UUID?
   // BEGIN: history-state-publication
   // Cursor progress is durable transport metadata. Updating an existing full
   // target/thread cannot change its storage aliases or any presentation value.
-  private func storeEventCursor(_ cursor: AgentEventCursor, key: String) {
+  @discardableResult
+  private func storeEventCursor(_ cursor: AgentEventCursor, key: String) -> Bool {
     let previous = saved.agentEventCursors?[key]
-    guard previous != cursor else { return }
+    guard previous != cursor else { return false }
     let wasUpdating = updatingCursorMetadata
     updatingCursorMetadata = wasUpdating || (previous?.target == cursor.target && previous?.threadId == cursor.threadId)
     defer { updatingCursorMetadata = wasUpdating }
     if saved.agentEventCursors == nil { saved.agentEventCursors = [:] }
     saved.agentEventCursors?[key] = cursor
+    return true
   }
 
   private func storeRuntime(_ runtime: ThreadRuntime, key: String) {
@@ -4564,6 +4623,10 @@ private var userRequestedWorkspaceGeneration: UUID?
     #endif
     if let target = snapshot.readTarget,
       let current = saved.workspaces[snapshot.hostId]?.readTarget, target != current { return }
+    let savedBefore = savedMutationGeneration
+    let invalidationsBefore = pendingRecoveryInvalidations.count
+    let checkpointsBefore = pendingReadingCheckpoints.count
+    var promotedRecovery = false
     if !snapshot.messages.isEmpty {
       NativeReadAcceptanceTiming.record("history-applying", hostId: snapshot.hostId, threadId: snapshot.threadId)
     }
@@ -4677,6 +4740,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       // messages, while the ordinary disk page still contains the old tail.
       // Promote it once after proof; equality in memory is not disk equality.
       dirtyHistoryKeys.insert(key)
+      promotedRecovery = true
     }
     if let host = saved.clients.first(where: { $0.id == snapshot.hostId }) { reconcileReading(host, updatedThreadId: snapshot.threadId) }
     if let runtime = snapshot.runtime {
@@ -4718,7 +4782,12 @@ private var userRequestedWorkspaceGeneration: UUID?
       acceptedConversationSnapshot = AcceptedConversationSnapshot(key: key, generation: historyGeneration,
         epoch: snapshot.epoch, cursor: snapshot.cursor)
     }
-    scheduleSnapshotPersistence()
+    if savedMutationGeneration != savedBefore
+      || promotedRecovery
+      || pendingRecoveryInvalidations.count != invalidationsBefore
+      || pendingReadingCheckpoints.count != checkpointsBefore {
+      scheduleSnapshotPersistence()
+    }
   }
 
   private func scheduleSnapshotPersistence() {
@@ -5532,6 +5601,8 @@ private var userRequestedWorkspaceGeneration: UUID?
   private func updateDetachedReceipt(_ receipt: DeliveryReceipt, key: String, index: Int) {
     if let previous = saved.detachedReplies?[key]?[index].receipt,
       ReplyRecoveryRules.shared.preservesReceiptEvidence(previous: previous.state, source: previous.queueSource, present: previous.queuePresent.map { KotlinBoolean(bool: $0) }, disposition: previous.queueDisposition, incoming: receipt.state) { return }
+    guard saved.detachedReplies?[key]?[index].receipt != receipt
+      || saved.detachedReplies?[key]?[index].error != receipt.error else { return }
     saved.detachedReplies?[key]?[index].receipt = receipt
     saved.detachedReplies?[key]?[index].error = receipt.error
   }

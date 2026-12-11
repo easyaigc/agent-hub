@@ -126,10 +126,18 @@ ${names.map(model).join('\n')}
 // These stubs isolate publication, not transport/schema/identity validation.
 struct AgentRuntimeTarget: Codable, Equatable { var value: String }
 struct AgentEventCursor: Codable, Equatable { var target: AgentRuntimeTarget; var threadId: String; var epoch: String; var sequence: Int }
-struct SavedSession: Codable { var counter = 0; var contents = ["items": ["old"]]; var agentEventCursors: [String: AgentEventCursor]?; var runtimes: [String: ThreadRuntime]? = [:] }
+struct Client: Codable { var id: String; var isDemo = false; var migrationNeedsVerification: Bool?; var readingScopeId: String? }
+struct SavedSession: Codable { var counter = 0; var contents = ["items": ["old"]]; var clients: [Client] = []; var agentEventCursors: [String: AgentEventCursor]?; var runtimes: [String: ThreadRuntime]? = [:] }
 @MainActor final class PublicationHarness: ObservableObject {
 ${region('saved-state-publication')}
 ${issue}
+private var readingRecoveryAllowed = true
+private func readingClient(_ host: Client) -> Client {
+  var scoped = host
+  scoped.readingScopeId = "scope-" + host.id
+  return scoped
+}
+${region('reading-carrier-publication')}
 @Published private var conversationSyncFailures: [String: ConversationSyncIssue] = [:]
 private var historyGeneration = UUID()
 private var loadedHistoryGeneration: UUID?
@@ -149,15 +157,37 @@ ${region('history-state-publication')}
     precondition(events.last == 1 && saved.counter == 2, "ObservedObject member binding remains live")
     saved.contents["items"]?.append("new")
     precondition(snapshot.contents["items"] == ["old"] && snapshot.counter == 0, "Immutable queued snapshot")
+    saved.clients = [
+      Client(id: "existing", readingScopeId: "scope-existing"),
+      Client(id: "demo", isDemo: true),
+      Client(id: "unverified", migrationNeedsVerification: true),
+    ]
+    let unchangedCarriers = events.count
+    stampReadingCarriers()
+    precondition(events.count == unchangedCarriers, "Saving existing carriers does not invalidate the interface")
+    precondition(saved.clients.dropFirst().allSatisfy { $0.readingScopeId == nil }, "Demo and unverified carriers are untouched")
+    saved.clients.append(contentsOf: [Client(id: "new-a"), Client(id: "new-b")])
+    let changedCarriers = events.count
+    stampReadingCarriers()
+    precondition(events.count == changedCarriers + 1, "Changed carriers publish once per checkpoint")
+    let durableClients = try JSONDecoder().decode(SavedSession.self, from: JSONEncoder().encode(saved)).clients
+    precondition(durableClients.suffix(2).map(\\.readingScopeId) == ["scope-new-a", "scope-new-b"], "Real carrier changes remain durable")
+    stampReadingCarriers()
+    precondition(events.count == changedCarriers + 1, "Repeating a checkpoint after assigning carriers is silent")
+    readingRecoveryAllowed = false
+    saved.clients.append(Client(id: "recovery-disabled"))
+    let blockedCarrier = events.count
+    stampReadingCarriers()
+    precondition(events.count == blockedCarrier && saved.clients.last?.readingScopeId == nil, "Recovery failure does not stamp a carrier")
     let cursor = AgentEventCursor(target: .init(value: "host/workspace/runtime"), threadId: "thread", epoch: "e1", sequence: 1)
     let first = events.count
-    storeEventCursor(cursor, key: "key")
+    precondition(storeEventCursor(cursor, key: "key"), "New cursors need a checkpoint")
     precondition(events.count > first, "New cursor key publishes aliases/index changes")
     let before = events.count
-    storeEventCursor(cursor, key: "key")
+    precondition(!storeEventCursor(cursor, key: "key"), "Unchanged cursors do not request a checkpoint")
     precondition(events.count == before, "Identical cursor is a no-op")
     var next = cursor; next.epoch = "e2"; next.sequence = 3
-    storeEventCursor(next, key: "key")
+    precondition(storeEventCursor(next, key: "key"), "Real cursor progress still needs a checkpoint")
     precondition(events.count == before && saved.agentEventCursors?["key"] == next, "Cursor advances without UI invalidation")
     let durable = try JSONDecoder().decode(SavedSession.self, from: JSONEncoder().encode(saved))
     precondition(durable.agentEventCursors?["key"] == next, "Latest cursor remains in durable snapshot")

@@ -40,9 +40,11 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
   private var snapshotTask: Task<Void, Never>?
   private var snapshotRequested = false
   private var desiredBadge = 0
+  private var lastAppliedBadge: Int?
   private weak var store: SessionStore?
   private var monitorTask: Task<Void, Never>?
   private let hostMonitor = NotificationHostMonitor()
+  private let actionableNotices = TaskActionableNoticeArchive()
   private var token: String?
   private var player: AVAudioPlayer?
   private var cursors: [String: String] = [:]
@@ -62,13 +64,35 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
   private var revoking = false
   private var revocationRetry: Task<Void, Never>?
   private let revocationSession = URLSession(configuration: .ephemeral, delegate: NotificationRedirectPolicy(), delegateQueue: nil)
+  private var cachedPendingRevocations: Set<String>?
+  private var cachedPendingHostRevocations: [String: TaskHostNotificationRevocation]?
   private var pendingRevocations: Set<String> {
-    get { Set(TaskNotificationShared.read([String].self, name: "pending-revocations.json") ?? []) }
-    set { do { try TaskNotificationShared.write(newValue.sorted(), name: "pending-revocations.json") } catch { self.error = L10n.tr("无法保存订阅撤销状态。") } }
+    get {
+      if let cachedPendingRevocations { return cachedPendingRevocations }
+      let loaded = Set(TaskNotificationShared.read([String].self, name: "pending-revocations.json") ?? [])
+      cachedPendingRevocations = loaded
+      return loaded
+    }
+    set {
+      do {
+        try TaskNotificationShared.write(newValue.sorted(), name: "pending-revocations.json")
+        cachedPendingRevocations = newValue
+      } catch { self.error = L10n.tr("无法保存订阅撤销状态。") }
+    }
   }
   private var pendingHostRevocations: [String: TaskHostNotificationRevocation] {
-    get { TaskNotificationShared.read([String: TaskHostNotificationRevocation].self, name: "pending-host-revocations.json") ?? [:] }
-    set { do { try TaskNotificationShared.write(newValue, name: "pending-host-revocations.json") } catch { self.error = L10n.tr("无法保存电脑订阅撤销状态。") } }
+    get {
+      if let cachedPendingHostRevocations { return cachedPendingHostRevocations }
+      let loaded = TaskNotificationShared.read([String: TaskHostNotificationRevocation].self, name: "pending-host-revocations.json") ?? [:]
+      cachedPendingHostRevocations = loaded
+      return loaded
+    }
+    set {
+      do {
+        try TaskNotificationShared.write(newValue, name: "pending-host-revocations.json")
+        cachedPendingHostRevocations = newValue
+      } catch { self.error = L10n.tr("无法保存电脑订阅撤销状态。") }
+    }
   }
   override private init() {
     #if DEBUG
@@ -99,18 +123,23 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
     monitorTask?.cancel(); monitorTask = nil; hostMonitor.cancel()
     preferences = TaskNotificationShared.preferences; sounds = TaskNotificationSoundLibrary.sounds
     deviceId = TaskNotificationShared.read(String.self, name: "device-id.json") ?? UUID().uuidString
+    cachedPendingRevocations = nil; cachedPendingHostRevocations = nil; lastAppliedBadge = nil
     statuses = [:]; synced = [:]; registered = [:]; cursors = [:]; generation = UUID()
     Task { await revokeAll() }
   }
   func setActive(_ active: Bool) {
     self.active = active
+    if active { lastAppliedBadge = nil }
     TaskHubBusinessNotifications.shared.setActive(active)
     updateBadge()
   }
   func setForeground(_ value: Bool) {
     guard foreground != value else { return }
     foreground = value
-    if value { Task { await refreshPermission(); if preferences.enabled { registerAPNs() }; startMonitoring(); await drainRevocations() } }
+    if value {
+      lastAppliedBadge = nil
+      Task { await refreshPermission(); if preferences.enabled { registerAPNs() }; startMonitoring(); await drainRevocations() }
+    }
     else { monitorTask?.cancel(); monitorTask = nil; hostMonitor.cancel(); revocationRetry?.cancel(); revocationRetry = nil }
   }
   func update(_ change: (inout TaskNotificationPreferences) -> Void) {
@@ -194,6 +223,12 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
     client.agentConnection?.target ?? client.codexDirect?.target ?? store?.mobileReadingTarget(client) ?? AgentRuntimeTarget(agentId: "codex", hostId: client.id, workspaceId: client.id, runtimeId: store?.saved.workspaces[client.id]?.connectionMode ?? "managed-runtime")
   }
   func hostIdentifier(_ client: Client) -> String { target(client).hostId }
+  private func publishStatus(_ status: TaskNotificationStatus, for clientID: String) {
+    if let previous = statuses[clientID], previous == status,
+      previous.target.matchesCapturedPayload(status.target) { return }
+    statuses[clientID] = status
+  }
+
   private func startMonitoring() {
     guard foreground, preferences.enabled, store != nil, monitorTask == nil else { return }
     let owner = UUID(); monitorOwner = owner
@@ -208,9 +243,8 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
           catch {
             if Task.isCancelled { return }
             let old = self.statuses[host.id]
-            self.statuses[host.id] = TaskNotificationStatus(version: 1, target: self.target(host), delivery: old?.delivery ?? "foreground-only", state: "unavailable", reason: error.localizedDescription, revision: old?.revision, lastDelivery: old?.lastDelivery)
+            self.publishStatus(TaskNotificationStatus(version: 1, target: self.target(host), delivery: old?.delivery ?? "foreground-only", state: "unavailable", reason: error.localizedDescription, revision: old?.revision, lastDelivery: old?.lastDelivery), for: host.id)
           }
-          self.updateBadge()
         }
         try? await Task.sleep(for: .seconds(3))
       }
@@ -220,7 +254,7 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
     try await store?.waitForSidebarInteraction()
     let expected = target(host), revision = preferences.revision, currentGeneration = generation
     if pendingRevocations.contains(where: { TaskNotificationShared.bindings[$0]?.target == expected }) || pendingHostRevocations.values.contains(where: { $0.target == expected }) {
-      statuses[host.id] = TaskNotificationStatus(version: 1, target: expected, delivery: "apns", state: "unavailable", reason: L10n.tr("旧订阅撤销待联网同步"))
+      publishStatus(TaskNotificationStatus(version: 1, target: expected, delivery: "apns", state: "unavailable", reason: L10n.tr("旧订阅撤销待联网同步")), for: host.id)
       return
     }
     let registrationSignature = (token ?? "") + (host.endpoint ?? "") + String(describing: host.agentConnection) + String(describing: expected)
@@ -239,7 +273,7 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
       try await store?.waitForSidebarInteraction()
       try Task.checkCancellation()
       guard generation == currentGeneration, store?.saved.clients.contains(where: { $0.id == host.id && target($0) == expected }) == true, status.target == expected else { return }
-      statuses[host.id] = status
+      publishStatus(status, for: host.id)
       registered[host.id] = registrationSignature
       if let bindingId = status.bindingId, let peer = status.publicKey, let relayURL = status.relayURL, let management = status.managementToken {
         var bindings = TaskNotificationShared.bindings
@@ -258,7 +292,7 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
       if expected.agentId == "easywork", let remoteRevision = status.revision, remoteRevision != revision {
         throw NSError(domain: "EasyWork.NoticePreferences", code: 1, userInfo: [NSLocalizedDescriptionKey: L10n.tr("电脑通知设置仍待同步。")])
       }
-      statuses[host.id] = status
+      publishStatus(status, for: host.id)
     }
     for event in feed.events {
       try await store?.waitForSidebarInteraction()
@@ -300,28 +334,32 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
     cursors[host.id] = feed.cursor
     if let activeIds = feed.activeIds {
       if expected.agentId == "easywork", feed.status?.revision == revision { try EasyWorkNoticePresentationLedger.resolve(expected, activeIds: activeIds) }
-      // Reading/decrypting the notice archive can take several frames on a real phone.
-      // Only immutable identifiers return to the UI actor.
-      let (resolvedIds, removedIds) = await Task.detached(priority: .utility) {
-        let resolved = TaskNotificationShared.notices.filter {
-          $0.target == expected && $0.kind.actionable && !activeIds.contains($0.id)
-        }
-        let ids = Set(resolved.map(\.id))
+      let archive = actionableNotices
+      let idsStillActive = Set(activeIds)
+      let (resolvedIds, removedIds) = await Task.detached(priority: .utility) { () -> (Set<String>, [String]) in
+        let ids = await archive.resolvedIDs(in: TaskNotificationShared.directory, for: expected, activeIDs: idsStillActive)
+        guard !ids.isEmpty else { return ([], []) }
         let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
         let removed = delivered.compactMap { notification -> String? in
           let identifier = notification.request.identifier
           if identifier.hasPrefix("local."), ids.contains(String(identifier.dropFirst("local.".count))) { return identifier }
-          if let event = try? TaskNotificationShared.decodeEnvelope(notification.request.content.userInfo), ids.contains(event.id) { return identifier }
+          let userInfo = notification.request.content.userInfo
+          if let envelope = userInfo["notification"] as? [String: Any],
+            let eventId = envelope["eventId"] as? String, ids.contains(eventId),
+            let event = try? TaskNotificationShared.decodeEnvelope(userInfo),
+            ids.contains(event.id) { return identifier }
           return nil
         }
-        return (Array(ids), removed)
+        return (ids, removed)
       }.value
+      guard !resolvedIds.isEmpty else { return }
       try await store?.waitForSidebarInteraction()
       try Task.checkCancellation()
       guard generation == currentGeneration, store?.saved.clients.contains(where: { $0.id == host.id && target($0) == expected }) == true else { return }
-      UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: removedIds)
+      if !removedIds.isEmpty { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: removedIds) }
       await Task.detached(priority: .utility) {
-        for id in resolvedIds { try? FileManager.default.removeItem(at: TaskNotificationShared.directory.appendingPathComponent("notice-" + id + ".json")) }
+        let directory = TaskNotificationShared.directory
+        for id in resolvedIds { try? FileManager.default.removeItem(at: directory.appendingPathComponent("notice-" + id + ".json", isDirectory: false)) }
       }.value
     }
   }
@@ -627,12 +665,19 @@ final class TaskNotificationController: NSObject, ObservableObject, UNUserNotifi
     if unreadCount != count { unreadCount = count }
     if unreadRevision != revision { unreadRevision = revision }
     desiredBadge = preferences.badgeEnabled ? count : 0
+    guard lastAppliedBadge != desiredBadge else { return }
     guard badgeTask == nil else { return }
     badgeTask = Task {
       defer { badgeTask = nil }
       while true {
         let value = desiredBadge
-        try? await UNUserNotificationCenter.current().setBadgeCount(value)
+        if lastAppliedBadge == value { return }
+        do {
+          try await UNUserNotificationCenter.current().setBadgeCount(value)
+          lastAppliedBadge = value
+        } catch {
+          return
+        }
         if desiredBadge == value { return }
       }
     }

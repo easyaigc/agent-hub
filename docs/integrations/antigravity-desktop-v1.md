@@ -19,7 +19,7 @@ Google agentapi 将消息显示为系统消息。首版提供指定会话的发�
 
 ## iOS 接入机器模式（v2）
 
-iOS 从电脑能力进入同一个 Antigravity 页面。没有 `mode` 的旧 Host 继续使用固定会话路径。机器模式的 `GET /v1/antigravity` 可以返回空的 `conversationId`，iOS 通过同一已认证电脑的 `GET /v1/antigravity/conversations` 显示会话列表，并要求用户明确选择未归档的会话。发送前重新核对 Host、运行目标、会话和就绪状态。
+iOS 从电脑能力进入同一个 Antigravity 页面。没有 `mode` 的旧 Host 继续使用固定会话路径。机器模式的 `GET /v1/antigravity` 可以返回空的 `conversationId`，iOS 通过同一已认证电脑的 `GET /v1/antigravity/conversations` 读取会话列表。直接恢复完整运行目标上次打开的未归档会话。首次进入或上次会话已不可用时，按最近活动时间打开会话，也可以手动切换。发送前重新核对 Host、运行目标、会话和就绪状态。
 
 固定模式的请求仍使用版本 1 及原绑定目标。机器模式通过版本 2 的 `send` 动作提交选中的会话 UUID。手机继续使用同一个操作查询接口，结果未知时仅查询原操作 ID，两种模式均按会话显示回执。首次发送文字前提示该电脑上 Antigravity 的模型处理范围，允许后由用户再次主动发送。
 

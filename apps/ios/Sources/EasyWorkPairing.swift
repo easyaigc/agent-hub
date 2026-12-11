@@ -524,21 +524,18 @@ struct EasyWorkDiscoveredClients: View {
     Group {
       ForEach(rows) { host in
         Button { connect(host) } label: {
-          HStack {
-            Image(systemName: "desktopcomputer")
-            VStack(alignment: .leading, spacing: 4) {
-              Text(host.name)
-              Text("EasyWork").font(.caption).foregroundStyle(.secondary)
-              if repeatedNames.contains(host.name) {
-                Text(L10n.tr("连接标识 \(String(host.id.suffix(8)))"))
-                  .font(.caption).foregroundStyle(.secondary)
+          HStack(spacing: 8) {
+            ClientCardLabel(kind: .easywork, name: host.name) {
+              HStack(spacing: 6) {
+                Text(host.detail ?? L10n.tr("未连接 · 点选连接"))
+                if repeatedNames.contains(host.name) {
+                  Text(L10n.tr("连接标识 \(String(host.id.suffix(8)))"))
+                }
               }
-              Text(host.detail ?? L10n.tr("未连接 · 点选连接")).font(.caption).foregroundStyle(.secondary)
-              if !host.address.isEmpty { Text(host.address).font(.caption).foregroundStyle(.secondary) }
+              if !host.address.isEmpty { Text(host.address) }
             }
-            Spacer()
             if store.saved.clients.first(where: { $0.id == host.knownClientId })?.online == true {
-              Image(systemName: "checkmark").foregroundStyle(.green)
+              Image(systemName: "checkmark").foregroundStyle(.green).accessibilityHidden(true)
             }
           }
         }.buttonStyle(.plain).foregroundStyle(Color.primary)

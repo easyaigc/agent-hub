@@ -117,7 +117,7 @@ enum MobileUnreadPersistenceDiagnostics {
       let value: [String: Any] = ["at": Date().timeIntervalSince1970, "operation": operation,
         "status": status, "successes": storage.successes, "failures": storage.failures, "errors": storage.errors]
       if let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) {
-        try? data.write(to: directory.appendingPathComponent("unread-persistence-report.json"), options: .atomic)
+        try? data.write(to: directory.appendingPathComponent("unread-persistence-report.json", isDirectory: false), options: .atomic)
       }
     }
   }
@@ -337,7 +337,7 @@ enum MobileUnreadBadge {
   private static let ledgerCache = LedgerCache()
   private static func loadLedger() throws -> LoadedLedger {
     do {
-      let url = TaskNotificationShared.directory.appendingPathComponent(filename)
+      let url = TaskNotificationShared.directory.appendingPathComponent(filename, isDirectory: false)
       // Read the actual atomic file on every access. File timestamps and ledger
       // generation alone cannot detect another process replacing its contents.
       let bytes = try Data(contentsOf: url)
@@ -368,7 +368,7 @@ enum MobileUnreadBadge {
     try stage("lifetime") { try lifetime.check() }
     let directory = TaskNotificationShared.directory
     try stage("directory") { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
-    let descriptor = open(directory.appendingPathComponent("mobile-unread.lock").path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+    let descriptor = open(directory.appendingPathComponent("mobile-unread.lock", isDirectory: false).path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
     guard descriptor >= 0 else { throw MobileUnreadPersistenceError(phase: "open-lock", underlying: NSError(domain: NSPOSIXErrorDomain, code: Int(errno))) }
     defer { close(descriptor) }
     let deadline = ProcessInfo.processInfo.systemUptime + 2

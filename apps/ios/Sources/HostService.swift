@@ -571,6 +571,10 @@ struct HostService {
 enum AntigravityDesktopMode: String, Codable {
   case bound = "bound-v1"
   case machine = "machine-v2"
+
+  static func supported(by capabilities: [String]?) -> Bool {
+    capabilities?.contains(where: { $0 == "antigravity:desktop:v1" || $0 == "antigravity:desktop:v2" }) == true
+  }
 }
 
 struct AntigravityDesktopReceipt: Decodable, Identifiable {
@@ -611,6 +615,8 @@ struct AntigravityDesktopConversation: Decodable, Identifiable {
   let title: String?
   let runState: String
   let archived: Bool?
+  let updateTime: String?
+  let createTime: String?
 }
 
 struct AntigravityDesktopDirectory: Decodable {
@@ -619,6 +625,31 @@ struct AntigravityDesktopDirectory: Decodable {
   let mode: AntigravityDesktopMode
   let ready: Bool
   let conversations: [AntigravityDesktopConversation]
+
+  var activeConversations: [AntigravityDesktopConversation] {
+    var seen = Set<String>()
+    return conversations.filter {
+      UUID(uuidString: $0.id) != nil && $0.archived != true && seen.insert($0.id).inserted
+    }
+  }
+
+  func preferredConversation(current: String?, remembered: String?) -> String? {
+    guard ready else { return current }
+    let available = activeConversations
+    if let current, available.contains(where: { $0.id == current }) { return current }
+    if let remembered, available.contains(where: { $0.id == remembered }) { return remembered }
+
+    let standard = Date.ISO8601FormatStyle()
+    let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    func timestamp(_ raw: String?) -> Date? {
+      guard let raw else { return nil }
+      return (try? fractional.parse(raw)) ?? (try? standard.parse(raw))
+    }
+    return available.map { conversation in
+      (id: conversation.id, date: timestamp(conversation.updateTime) ??
+        timestamp(conversation.createTime) ?? .distantPast)
+    }.max { $0.date < $1.date }?.id
+  }
 }
 
 struct AntigravityDesktopSend: Codable {

@@ -18,7 +18,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.2.0';
+export const AGENT_HUB_CLI_VERSION = '0.2.1';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {

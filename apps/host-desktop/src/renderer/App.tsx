@@ -550,7 +550,7 @@ export function App() {
     try {
       const res = await window.hostDesktop.installCompanion();
       setCompanion(res.status);
-      showToast('CLI 与配套 SKILL 已完成同步');
+      showToast(res.status.summary, res.status.needsSync ? 'danger' : undefined);
       await refreshAll();
     } catch (err) {
       showToast(formatUserVisibleError(err, '同步 CLI 与 SKILL 失败'), 'danger');

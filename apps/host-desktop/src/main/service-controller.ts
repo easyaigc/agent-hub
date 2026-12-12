@@ -1835,10 +1835,12 @@ export class HostDesktopServiceController {
   async installCompanion(): Promise<CompanionInstallResultDto> {
     const result = installCompanionAssets(this.resolveCompanionInstallOptions());
     this.store.addDiagnostic({
-      level: 'info',
+      level: result.status.needsSync ? 'warn' : 'info',
       scope: 'companion',
       stage: 'install',
-      message: `已同步 Agent 协作 CLI 与 SKILL（v${result.status.bundledVersion ?? 'unknown'}，CLI=${result.changedCli ? '已更新' : '已最新'}，SKILL=${result.updatedSkills.length > 0 ? result.updatedSkills.join(',') : '已最新'}）`,
+      message: result.status.needsSync
+        ? result.status.summary
+        : `已同步 Agent 协作 CLI 与 SKILL（v${result.status.bundledVersion ?? 'unknown'}，CLI=${result.changedCli ? '已更新' : '已最新'}，SKILL=${result.updatedSkills.length > 0 ? result.updatedSkills.join(',') : '已最新'}）`,
     });
     this.options.onStateChanged?.();
     return result;
@@ -1853,7 +1855,7 @@ export class HostDesktopServiceController {
       const hostRunning = Boolean(snap.installed && snap.running);
       const codexSkill = companion.skills.find((s) => s.id === 'codex');
       const companionReady = Boolean(
-        companion.cli.upToDate && (codexSkill ? codexSkill.upToDate : true),
+        !companion.needsSync && companion.cli.upToDate && (codexSkill ? codexSkill.upToDate : true),
       );
       const configured = hostRunning && companionReady;
       const ready = installed && configured;
@@ -1934,7 +1936,9 @@ export class HostDesktopServiceController {
               existsSync(join(homedir(), '.gemini/antigravity/bin/agentapi.bat')),
             ));
       const agySkill = companion.skills.find((s) => s.id === 'antigravity');
-      const skillReady = Boolean(companion.cli.upToDate && (agySkill ? agySkill.upToDate : true));
+      const skillReady = Boolean(
+        !companion.needsSync && companion.cli.upToDate && (agySkill ? agySkill.upToDate : true),
+      );
       const configured = Boolean(snap.readiness.antigravity.configured);
       const sidecarReady = Boolean(snap.readiness.antigravity.sidecarReady);
       const ready = installed && sidecarReady;

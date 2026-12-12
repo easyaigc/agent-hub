@@ -62,7 +62,7 @@ test('companion installer replaces dev-worktree symlink with standalone CLI, ato
       pathEnv: `${join(fakeHome, '.local', 'bin')}:/usr/bin:/bin`,
     });
     assert.equal(first.changedCli, true);
-    assert.deepEqual(first.updatedSkills.sort(), ['antigravity', 'claude', 'codex']);
+    assert.deepEqual(first.updatedSkills.sort(), ['agents', 'antigravity', 'claude', 'codex']);
     assert.equal(first.status.needsSync, false);
     assert.equal(first.status.cli.upToDate, true);
     assert.equal(first.status.cli.pointsToDevWorktree, false);
@@ -125,9 +125,130 @@ test('companion installer supports Windows .cmd shim layout cleanly', () => {
     assert.equal(res.status.cli.upToDate, true);
     assert.equal(res.status.cli.onPath, true);
     // Claude was NOT created because .claude did not exist
-    assert.deepEqual(res.updatedSkills.sort(), ['antigravity', 'codex']);
+    assert.deepEqual(res.updatedSkills.sort(), ['agents', 'antigravity', 'codex']);
     assert.equal(existsSync(join(fakeHome, '.claude')), false);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }
+});
+
+for (const platform of ['darwin', 'win32']) {
+  test(
+    'migrate existing collaboration rules, versioned skill alias and nested entries on ' + platform,
+    (t) => {
+      const homeDir = mkdtempSync(join(tmpdir(), 'hub-upgrade-'));
+      t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+      const config = {
+        sourceDir: bundledCompanionDir,
+        homeDir,
+        platform,
+        localAppData: join(homeDir, 'AppData', 'Local'),
+      };
+      const put = (rel, text) => {
+        const path = join(homeDir, rel);
+        mkdirSync(join(path, '..'), { recursive: true });
+        writeFileSync(path, text);
+        return path;
+      };
+      const previous = '---\nname: codex-host-connect\n---\nAgent Hub contact-host.mjs\n';
+      const source = put(
+        '.local/share/codex-host-connect-versions/v1/codex-host-connect/SKILL.md',
+        previous,
+      );
+      const alias = join(homeDir, '.agents/skills/codex-host-connect');
+      mkdirSync(join(alias, '..'), { recursive: true });
+      symlinkSync(join(source, '..'), alias, process.platform === 'win32' ? 'junction' : 'dir');
+      const regular = put('.codex/skills/codex-host-connect/SKILL.md', previous);
+      const nested = put(
+        '.codex/skills/codex-host-connect/assets/codex-manage/skills/codex-host-connect/SKILL.md',
+        previous,
+      );
+      const runtime = put(
+        '.codex/skills/codex-host-connect/assets/codex-manage/program.txt',
+        'keep',
+      );
+      const heading =
+        '<!-- agent-hub-cross-host:v1:start -->\r\n- 人类授权：旧\r\n<!-- agent-hub-cross-host:v1:end -->';
+      const global = put(
+        '.codex/AGENTS.md',
+        '\ufeffpersonal\r\n' + heading + '\r\nkeep my rules\r\n',
+      );
+      const other = put('.gemini/GEMINI.md', 'unrelated rules');
+      const guide = put(
+        '.config/agent-hub/coordination-guide.txt',
+        '# Agent Hub 跨电脑 Codex 协调\n- 人类授权：old',
+      );
+      const helper = put('.config/agent-hub/contact-host.mjs', '// EXPLICIT_HOST_ID_REQUIRED');
+      const operations = put('.config/agent-hub/operations/test.json', '{"state":"unknown"}');
+      const initial = installCompanionAssets(config);
+      assert.equal(initial.status.needsSync, false, initial.status.summary);
+      assert.equal(existsSync(alias), false);
+      assert.equal(existsSync(regular), false);
+      assert.equal(existsSync(nested), false);
+      assert.equal(readFileSync(runtime, 'utf8'), 'keep');
+      assert.equal(readFileSync(source, 'utf8'), previous);
+      assert.equal(readFileSync(other, 'utf8'), 'unrelated rules');
+      assert.equal(readFileSync(operations, 'utf8'), '{"state":"unknown"}');
+      const payload = (file) =>
+        readFileSync(join(bundledCompanionDir, 'coordination', file), 'utf8');
+      const policy = payload('references/cross-host-policy.md').trim().replaceAll('\n', '\r\n');
+      assert.equal(
+        readFileSync(global, 'utf8'),
+        '\ufeffpersonal\r\n' + policy + '\r\nkeep my rules\r\n',
+      );
+      assert.equal(readFileSync(guide, 'utf8'), payload('references/coordination-guide.md'));
+      assert.equal(readFileSync(helper, 'utf8'), payload('scripts/contact-host.mjs'));
+      const scan = join(homeDir, '.agents/skills');
+      assert.match(
+        readFileSync(join(scan, 'agent-hub/agents/openai.yaml'), 'utf8'),
+        /Agent Hub 跨机协作/,
+      );
+      assert.equal(
+        readFileSync(join(scan, 'cross-host-agent-coordination/SKILL.md'), 'utf8'),
+        payload('SKILL.md'),
+      );
+      assert.equal(
+        readFileSync(
+          join(homeDir, '.config/agent-hub/backups/skill-migration/.codex/AGENTS.md.previous'),
+          'utf8',
+        ),
+        heading,
+      );
+      const stamp = lstatSync(global).ino;
+      assert.deepEqual(installCompanionAssets(config).updatedSkills, []);
+      assert.equal(lstatSync(global).ino, stamp);
+      writeFileSync(guide, '# Agent Hub 旧协调指南');
+      assert.equal(inspectCompanionStatus(config).needsSync, true);
+      assert.equal(installCompanionAssets(config).status.needsSync, false);
+      writeFileSync(global, heading + heading);
+      const conflicted = installCompanionAssets(config);
+      assert.equal(conflicted.status.needsSync, true);
+      assert.equal(readFileSync(global, 'utf8'), heading + heading);
+      assert.match(conflicted.status.summary, /AGENTS.md/);
+    },
+  );
+}
+
+test('unknown links and personal files are not overwritten or reported as synchronized', (t) => {
+  const homeDir = mkdtempSync(join(tmpdir(), 'hub-conflict-'));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+  const dir = join(homeDir, '.agents', 'skills');
+  const personal = join(homeDir, 'personal');
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(personal);
+  writeFileSync(join(personal, 'SKILL.md'), '---\nname: codex-host-connect\n---\nAgent Hub');
+  symlinkSync(
+    personal,
+    join(dir, 'codex-host-connect'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  const config = { homeDir, sourceDir: bundledCompanionDir };
+  const result = installCompanionAssets(config);
+  assert.equal(result.status.needsSync, true);
+  assert.equal(lstatSync(join(dir, 'codex-host-connect')).isSymbolicLink(), true);
+  assert.equal(existsSync(join(homeDir, '.codex/AGENTS.md')), false);
+  const custom = join(dir, 'agent-hub/custom.md');
+  writeFileSync(custom, 'personal');
+  assert.equal(installCompanionAssets(config).status.needsSync, true);
+  assert.equal(readFileSync(custom, 'utf8'), 'personal');
 });

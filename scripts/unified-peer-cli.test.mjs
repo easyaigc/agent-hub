@@ -757,6 +757,38 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
     assert.equal(ver.code, 0);
     assert.equal(ver.json.peerCount, 1);
 
+    for (const command of [
+      ['codex', 'create'],
+      ['codex', 'send', '--thread-id', 'thread-busy'],
+      ['antigravity', 'create'],
+    ]) {
+      const id = randomUUID();
+      const rejected = await runCli([
+        ...command,
+        '--peer',
+        'p0host',
+        '--operation-id',
+        id,
+        '--text',
+        '**跨电脑协作｜来自：测试**\n- 人类授权：旧字段',
+      ]);
+      assert.equal(rejected.json.error, 'LEGACY_AUTHORIZATION_FIELD');
+      assert.equal(
+        existsSync(
+          join(
+            unifiedDir,
+            'operations',
+            command[0] === 'codex'
+              ? 'codex-' + command[1] + '-' + id + '.json'
+              : 'antigravity-' + id + '.json',
+          ),
+        ),
+        false,
+      );
+    }
+    assert.equal(createCalls, 0);
+    assert.equal(submitCalls, 0);
+
     // 2. codex send in auto mode on running thread resolves to queue & omits effort/permissionMode!
     const sendOpId = randomUUID();
     const queueSend = await runCli([
@@ -862,6 +894,36 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
     ]);
     assert.equal(createStatus.code, 0);
     assert.equal(createStatus.json.result.threadId, 'thread-created-99');
+
+    // Seed the result of a previous CLI version. Re-entry is still read-only.
+    const oldHeader = '来自：测试\n- 人类授权：旧版提交';
+    const oldId = randomUUID();
+    const ledger = join(unifiedDir, 'operations', 'codex-send-' + oldId + '.json');
+    writeFileSync(
+      ledger,
+      JSON.stringify({
+        hostId,
+        threadId: 'thread-busy',
+        textSha256: createHash('sha256').update(oldHeader).digest('hex'),
+      }),
+      { mode: 0o600 },
+    );
+    const previousReply = lastReplyBody;
+    const existing = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--operation-id',
+      oldId,
+      '--text',
+      oldHeader,
+    ]);
+    assert.equal(existing.json.reusedExisting, true);
+    assert.equal(existing.json.result.clientMessageId, oldId);
+    assert.equal(lastReplyBody, previousReply);
 
     // 5. agent-hub transfer send + status + legacy transfer-host.mjs v2 compatibility
     const sampleFile = join(srcDir, 'sample-artifact.txt');

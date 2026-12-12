@@ -155,6 +155,12 @@ Main 对每条连接或操作保留目标、稳定 ID、阶段、请求 ID 与�
 
 分发沿用 [仓库统一分发规范](../development.md#host桥接工具与-skill-的统一分发)。签名配置来源见 [Electron 代码签名](https://www.electronjs.org/docs/latest/tutorial/code-signing) 和 [Forge 打包参数](https://js.electronforge.io/interfaces/_electron-forge_shared-types.ForgePackagerOptions.html)。本方案中的下载清单与桌面安装包属于拟交付物。
 
+### 6.5 技能及协调规则升级
+
+管理器正常启动和手动同步共用同一检查。macOS 和 Windows 按用户目录将 CLI、`SKILL.md`、`agents/openai.yaml` 和参考资料同步到 Codex、通用 `.agents`、Antigravity 和已安装的 Claude Code。同步范围见[安装位置](../../skills/agent-hub/references/setup-and-grants.md)。
+
+已有部署技能按文件升级，识别的旧版软链接移出扫描目录，普通目录只停用技能入口，保留服务程序与资产。只更新已存在的协调指南、兼容工具、全局文件中带专用标记的协作区块。无法安全迁移的文件仍提示待处理。已加载的会话可能保留旧目录缓存。新消息中的旧声明字段由发送入口拒绝，原操作仍按原回执查询。
+
 ## 7. 实施顺序和发布门槛
 
 1. **后台基础**。抽出共同生命周期接口和操作回执，保留既有 CLI；完成独占写入、可信安装识别、本机管理 IPC 与授权列表。产出 macOS、Windows 两端能启动的签名候选。先证明原 Host 不重建、原手机可重连。

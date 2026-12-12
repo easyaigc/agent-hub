@@ -29,6 +29,17 @@ function hasEncodedPayload(text: string): boolean {
   );
 }
 
+// Only reject obsolete header fields on *new* inputs. Old operation IDs must
+// still reach their original receipts, and user prose must never be rewritten.
+function checkCoordinationHeader(text: string): void {
+  if (/^[ \t]*(?:[-*•][ \t]+)?(?:\*\*)?(?:人类授权|用户授权代传)(?:\*\*)?[ \t]*[：:]/m.test(text)) {
+    throw Object.assign(
+      new Error('LEGACY_AUTHORIZATION_FIELD: 请使用新版 agent-hub 协作模板，移除旧授权声明字段'),
+      { code: 'LEGACY_AUTHORIZATION_FIELD' },
+    );
+  }
+}
+
 function validateMessageText(text: string, kind: 'codex' | 'antigravity'): string {
   if (typeof text !== 'string' || !text.trim()) {
     throw Object.assign(new Error('INVALID_MESSAGE_TEXT'), { code: 'INVALID_MESSAGE_TEXT' });
@@ -746,6 +757,7 @@ export async function sendPeerAntigravityMessage(
     }
   }
 
+  if (!ledger) checkCoordinationHeader(normalizedText);
   // Fetch fresh Antigravity binding to verify mode, target & conversationId before POST
   const fresh = await fetchPeerAntigravityStatus(registry, selector);
   if (!fresh.status.target) {
@@ -1077,6 +1089,7 @@ export async function sendPeerCodexMessage(
     };
   }
 
+  checkCoordinationHeader(normalizedText);
   let resolvedMode: 'next-turn' | 'queue' | 'steer';
   if (mode === 'auto') {
     const hist = await fetchPeerCodexHistory(registry, selector, {
@@ -1198,6 +1211,7 @@ export async function createPeerCodexThread(
     };
   }
 
+  checkCoordinationHeader(normalizedText);
   writeAtomicPrivateFile(
     ledgerPath,
     JSON.stringify(

@@ -8,7 +8,7 @@
 
 收到完整包后，先解压并读取 `SKILL.md`。把整个 `cross-host-agent-coordination` 文件夹安装到目标电脑的 Codex skills 目录，保留 `assets`；也可让 Codex 直接按已解压的 Skill 执行。
 
-从旧名 `codex-host-connect` 迁移时，请先核对现有 Host 与启动项引用的程序路径。安装新名技能后，若原路径仍供运行时使用，保留旧目录下的程序，将旧 `SKILL.md` 移出技能扫描目录以避免重复入口。
+桌面管理器自动同步通用 `agent-hub` 技能和已有协调规则。部署技能由 `cross-host-agent-coordination` 提供，独立 Host 程序及其运行数据不随技能迁移。手工从旧名 `codex-host-connect` 迁移时，请先核对现有 Host 与启动项引用的程序路径。安装新名技能后，若原路径仍供运行时使用，保留旧目录下的程序，将旧 `SKILL.md` 移出技能扫描目录以避免重复入口。
 
 优先定位当前 Skill 的 `assets/codex-manage`，它就是随包交付的仓库。不要再次要求用户提供仓库地址。若用户已有运行中的安装，先保存并复用其状态、Host ID 和配置，不用随包的新目录创建重复 Host。
 

@@ -120,7 +120,9 @@ export function LocalServicePage({
       if (res.changedCli) parts.push('agent-hub CLI 已更新');
       if (res.updatedSkills.length > 0)
         parts.push(`SKILL 已同步（${res.updatedSkills.join(' / ')}）`);
-      setCompanionNotice(parts.length > 0 ? parts.join('，') : 'CLI 与配套 SKILL 均已是最新版本');
+      setCompanionNotice(
+        res.status.needsSync || !parts.length ? res.status.summary : parts.join('，'),
+      );
     } catch (err) {
       setCompanionNotice(
         err instanceof Error ? `同步失败：${err.message}` : '同步失败，请稍后重试',

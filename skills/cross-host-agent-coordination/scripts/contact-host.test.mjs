@@ -943,6 +943,8 @@ test('lost response keeps old intent queryable while allowing a new scoped commu
 test('send and create reject file payloads before network or immutable intent creation', async (t) => {
   const encoded = Buffer.from('private synthetic patch content\n'.repeat(40)).toString('base64');
   const cases = [
+    ['legacy', '来自：测试\n- 人类授权：旧模板', 'LEGACY_AUTHORIZATION_FIELD'],
+    ['delegation', '来自：测试\n**用户授权代传**: 旧模板', 'LEGACY_AUTHORIZATION_FIELD'],
     ['oversize', '测 '.repeat(2048) + 'x', 'TASK_TEXT_TOO_LARGE_USE_FILE_TRANSFER'],
     ['base64', '补丁如下：' + encoded, 'ENCODED_PAYLOAD_USE_FILE_TRANSFER'],
     ['wrapped', encoded.match(/.{1,64}/g).join('\n'), 'ENCODED_PAYLOAD_USE_FILE_TRANSFER'],

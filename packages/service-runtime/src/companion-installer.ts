@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
+import { ordinaryPath, reconcileCoordination } from './companion-migration.js';
 import { AGENT_HUB_CLI_VERSION } from './agent-hub-cli.js';
 
 export const COMPANION_SKILL_NAME = 'agent-hub';
@@ -25,11 +26,12 @@ export interface CompanionManifest {
   cliSha256: string;
   skillName: string;
   skillDigest: string;
+  coordinationDigest?: string;
   builtAt: string;
 }
 
 export interface CompanionSkillTargetStatus {
-  id: 'codex' | 'antigravity' | 'claude';
+  id: 'codex' | 'antigravity' | 'claude' | 'agents';
   label: string;
   rootDir: string;
   targetDir: string;
@@ -73,7 +75,7 @@ export interface CompanionInstallOptions {
 export interface CompanionInstallResult {
   status: CompanionStatus;
   changedCli: boolean;
-  updatedSkills: Array<'codex' | 'antigravity' | 'claude'>;
+  updatedSkills: Array<'codex' | 'antigravity' | 'claude' | 'agents'>;
 }
 
 function sha256Buffer(data: Buffer | string): string {
@@ -211,16 +213,21 @@ function readBundledInfo(sourceDir: string): {
   cliSha256: string;
   skillSrcDir: string;
   skillDigest: string;
+  coordinationReady: boolean;
 } {
   const cliPath = join(sourceDir, 'cli', 'agent-hub.mjs');
   const skillSrcDir = join(sourceDir, 'skills', COMPANION_SKILL_NAME);
   const cliSha256 = sha256Buffer(readFileSync(cliPath));
   const skillDigest = computeDirectoryDigest(skillSrcDir);
   let version = AGENT_HUB_CLI_VERSION;
+  let coordinationReady = false;
   const manifestPath = join(sourceDir, 'manifest.json');
   if (existsSync(manifestPath)) {
     try {
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<CompanionManifest>;
+      coordinationReady =
+        typeof manifest.coordinationDigest === 'string' &&
+        manifest.coordinationDigest === computeDirectoryDigest(join(sourceDir, 'coordination'));
       if (typeof manifest.cliVersion === 'string' && manifest.cliVersion.trim()) {
         version = manifest.cliVersion.trim();
       }
@@ -228,7 +235,7 @@ function readBundledInfo(sourceDir: string): {
       /* Ignore malformed manifest and fall back to runtime constant. */
     }
   }
-  return { version, cliPath, cliSha256, skillSrcDir, skillDigest };
+  return { version, cliPath, cliSha256, skillSrcDir, skillDigest, coordinationReady };
 }
 
 function isDirOnPath(binDir: string, pathEnv: string, platform: NodeJS.Platform): boolean {
@@ -258,6 +265,36 @@ function writeAtomicExecutableFile(filePath: string, content: string | Buffer, m
     }
   }
   renameSync(tmp, filePath);
+}
+
+// A newly managed root may already contain an unrelated skill of the same
+// name. Never replace custom files or follow a link into another installation.
+function safeSkill(home: string, target: string, source: string) {
+  if (!ordinaryPath(home, target)) return false;
+  if (!existsSync(target)) return true;
+  try {
+    const check = (dir: string, template: string): boolean =>
+      readdirSync(dir, { withFileTypes: true }).every((entry) => {
+        const path = join(dir, entry.name);
+        const upstream = join(template, entry.name);
+        if (entry.isDirectory()) return existsSync(upstream) && check(path, upstream);
+        return (
+          entry.isFile() &&
+          (entry.name === '.DS_Store' ||
+            entry.name === COMPANION_SKILL_META_FILE ||
+            existsSync(upstream))
+        );
+      });
+    if (!check(target, source)) return false;
+    const md = join(target, 'SKILL.md');
+    return (
+      !existsSync(md) ||
+      existsSync(join(target, COMPANION_SKILL_META_FILE)) ||
+      /^name:\s*agent-hub\s*$/m.test(readFileSync(md, 'utf8'))
+    );
+  } catch {
+    return false;
+  }
 }
 
 function readSkillMeta(targetDir: string): { digest: string | null; version: string | null } {
@@ -323,11 +360,17 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
   );
 
   const skillTargets: Array<{
-    id: 'codex' | 'antigravity' | 'claude';
+    id: 'codex' | 'antigravity' | 'claude' | 'agents';
     label: string;
     rootDir: string;
     alwaysManage: boolean;
   }> = [
+    {
+      id: 'agents',
+      label: '通用技能',
+      rootDir: join(paths.homeDir, '.agents'),
+      alwaysManage: true,
+    },
     { id: 'codex', label: 'Codex', rootDir: join(paths.homeDir, '.codex'), alwaysManage: true },
     {
       id: 'antigravity',
@@ -343,11 +386,16 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
     },
   ];
 
+  const conflicts: string[] = [];
   const skills: CompanionSkillTargetStatus[] = skillTargets.map((target) => {
     const rootExists = existsSync(target.rootDir);
     const shouldManage = target.alwaysManage || rootExists;
     const targetDir = join(target.rootDir, 'skills', COMPANION_SKILL_NAME);
-    const skillMdExists = existsSync(join(targetDir, 'SKILL.md'));
+    const safe = bundled
+      ? safeSkill(paths.homeDir, targetDir, bundled.skillSrcDir)
+      : ordinaryPath(paths.homeDir, targetDir);
+    if (!safe && shouldManage) conflicts.push(relative(paths.homeDir, targetDir));
+    const skillMdExists = safe && existsSync(join(targetDir, 'SKILL.md'));
     const meta = skillMdExists ? readSkillMeta(targetDir) : { digest: null, version: null };
     const actualDigest = skillMdExists ? computeDirectoryDigest(targetDir) : null;
     const upToDate = Boolean(
@@ -371,13 +419,37 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
   });
 
   const managedSkills = skills.filter((s) => s.shouldManage);
-  const needsSync = Boolean(bundled && (!cliUpToDate || managedSkills.some((s) => !s.upToDate)));
+  const migration =
+    sourceDir && bundled?.coordinationReady
+      ? reconcileCoordination(
+          paths.homeDir,
+          sourceDir,
+          managedSkills.map((s) => s.rootDir),
+          false,
+        )
+      : null;
+  const needsSync = Boolean(
+    bundled &&
+    (!bundled.coordinationReady ||
+      !cliUpToDate ||
+      managedSkills.some((s) => !s.upToDate) ||
+      migration?.pending ||
+      migration?.blocked.length),
+  );
 
   let summary: string;
   if (!bundled) {
     summary = '当前运行包未包含内置 CLI 与 SKILL 资源，请重新构建或安装完整版桌面应用。';
+  } else if (!bundled.coordinationReady) {
+    summary = '当前运行包的协作规则缺失或不完整，请重新安装完整版本。';
+  } else if (migration?.blocked.length || conflicts.length) {
+    summary =
+      '有无法安全迁移的技能或规则，请检查链接、权限和文件内容：' +
+      [...conflicts, ...(migration?.blocked ?? [])].join('、');
   } else if (!needsSync) {
-    summary = `统一 CLI（v${bundled.version}）与配套 SKILL 已同步就绪，可直接跨机协作。`;
+    summary = `统一 CLI（v${bundled.version}）、技能及已有协作规则已同步。已打开的会话可能需要重新加载技能。`;
+  } else if (migration?.pending) {
+    summary = '历史技能入口或协作规则待迁移，更新时保留原 Host 程序和个人配置。';
   } else if (pointsToDevWorktree) {
     summary = '检测到旧版开发目录软链，点击更新将替换为随应用打包的独立 CLI 与最新 SKILL。';
   } else {
@@ -483,9 +555,10 @@ export function installCompanionAssets(
     changedCli = true;
   }
 
-  const updatedSkills: Array<'codex' | 'antigravity' | 'claude'> = [];
+  const updatedSkills: Array<'codex' | 'antigravity' | 'claude' | 'agents'> = [];
   for (const skill of before.skills) {
     if (!skill.shouldManage || skill.upToDate) continue;
+    if (!safeSkill(paths.homeDir, skill.targetDir, bundled.skillSrcDir)) continue;
     syncSkillDirectoryAtomically(bundled.skillSrcDir, skill.targetDir, {
       cliVersion: bundled.version,
       skillDigest: bundled.skillDigest,
@@ -493,6 +566,15 @@ export function installCompanionAssets(
     updatedSkills.push(skill.id);
   }
 
+  const installed = inspectCompanionStatus(options);
+  if (bundled.coordinationReady && installed.cli.upToDate) {
+    reconcileCoordination(
+      paths.homeDir,
+      before.sourceDir,
+      installed.skills.filter((s) => s.shouldManage && s.upToDate).map((s) => s.rootDir),
+      true,
+    );
+  }
   const after = inspectCompanionStatus(options);
   return {
     status: after,

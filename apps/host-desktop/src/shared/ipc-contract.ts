@@ -476,7 +476,7 @@ export interface InstallPlanDto {
 }
 
 export interface CompanionSkillTargetStatusDto {
-  id: 'codex' | 'antigravity' | 'claude';
+  id: 'codex' | 'antigravity' | 'claude' | 'agents';
   label: string;
   rootDir: string;
   targetDir: string;
@@ -511,7 +511,7 @@ export interface CompanionStatusDto {
 export interface CompanionInstallResultDto {
   status: CompanionStatusDto;
   changedCli: boolean;
-  updatedSkills: readonly ('codex' | 'antigravity' | 'claude')[];
+  updatedSkills: readonly ('codex' | 'antigravity' | 'claude' | 'agents')[];
 }
 
 export interface HostDesktopApi {

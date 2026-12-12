@@ -555,7 +555,15 @@ export async function main(args = process.argv.slice(2), options = {}) {
     if (command === 'send' || command === 'create') {
       // Old immutable intents remain queryable under the previous 100k-character limit.
       text = await readTaskText(values['text-file'], saved ? 400000 : CONTEXT_LIMITS.messageBytes);
-      if (!saved) validateTaskText(text);
+      if (!saved) {
+        validateTaskText(text);
+        requireValue(
+          !/^[ \t]*(?:[-*•][ \t]+)?(?:\*\*)?(?:人类授权|用户授权代传)(?:\*\*)?[ \t]*[：:]/m.test(
+            text,
+          ),
+          'LEGACY_AUTHORIZATION_FIELD',
+        );
+      }
       requireValue(!secrets.some((secret) => text.includes(secret)), 'CREDENTIAL_IN_TASK_TEXT');
     }
     if (command === 'create-submit')

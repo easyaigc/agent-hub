@@ -64,6 +64,20 @@ writeFileSync(bundledCliPath, bundledCliWithShebang, { mode: 0o755 });
 mkdirSync(join(companionRoot, 'skills'), { recursive: true });
 cpSync(skillSrcDir, skillOutDir, { recursive: true });
 
+// The standalone coordination skill has a separate lifecycle. Never bundle its
+// assets (installed Host programs, state, or embedded checkouts) into the GUI.
+const coordination = join(repoRoot, 'skills', 'cross-host-agent-coordination');
+const migration = join(companionRoot, 'coordination');
+for (const entry of [
+  'SKILL.md',
+  'agents/openai.yaml',
+  'references',
+  'scripts/contact-host.mjs',
+  'scripts/transfer-host.mjs',
+]) {
+  cpSync(join(coordination, entry), join(migration, entry), { recursive: true });
+}
+
 function computeDirDigest(dir) {
   const hash = createHash('sha256');
   const files = [];
@@ -101,6 +115,7 @@ writeFileSync(
       cliSha256,
       skillName: 'agent-hub',
       skillDigest,
+      coordinationDigest: computeDirDigest(migration),
       builtAt: new Date().toISOString(),
     },
     null,

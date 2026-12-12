@@ -24,7 +24,7 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
 3. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
    - 列出现有会话：`agent-hub antigravity list --peer <peer>`
    - 按需查看状态或单次操作结果：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
-   - 向已有会话异步发送：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> --text "..."`
+   - 向已有会话异步发送（默认作为用户消息提交，需系统消息时显式加 `--as-system`）：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> --text "..."`
    - 创建新会话并异步派发：`agent-hub antigravity create --peer <peer> --text "..."`
    - 仅在用户**明确要求**“持续等待／等对方回复再继续”时，才附加 `--wait`（及可选 `--timeout-ms`）。
 4. **跨机文件传输（大文件、补丁、长日志、二进制）**

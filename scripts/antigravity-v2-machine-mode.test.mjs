@@ -429,7 +429,7 @@ process.exit(1);
     assert.equal(conflictRes.json.error, 'OPERATION_ID_CONFLICT');
     assert.equal(createCallCount, 1);
 
-    // G. Send follow-up message directly to the newly created conversation with --as-user
+    // G. Send follow-up message directly to the newly created conversation (defaults to asUser=true)
     const sendRes = await runCli([
       'antigravity',
       'send',
@@ -437,7 +437,6 @@ process.exit(1);
       'v2-host',
       '--conversation-id',
       createdConvId,
-      '--as-user',
       '--text',
       'Continue the task',
       '--wait',
@@ -450,13 +449,71 @@ process.exit(1);
     assert.equal(sendRes.json.receipt.completion?.outcome, 'completed');
     assert.equal(sendRes.json.receipt.completion?.reply, 'Follow-up reply (asUser=true)');
 
+    // G2. Explicit --as-system opts into system message (asUser=false)
+    const systemSendRes = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'v2-host',
+      '--conversation-id',
+      createdConvId,
+      '--as-system',
+      '--text',
+      'System notice',
+      '--wait',
+      '--timeout-ms',
+      '10000',
+    ]);
+    assert.equal(systemSendRes.exitCode, 0, JSON.stringify(systemSendRes.json));
+    assert.equal(systemSendRes.json.receipt.completion?.outcome, 'completed');
+    assert.equal(systemSendRes.json.receipt.completion?.reply, 'Follow-up reply (asUser=false)');
+
+    // G3. Explicit --as-user remains accepted for backward compatibility
+    const explicitUserRes = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'v2-host',
+      '--conversation-id',
+      createdConvId,
+      '--as-user',
+      '--text',
+      'Explicit user follow-up',
+      '--wait',
+      '--timeout-ms',
+      '10000',
+    ]);
+    assert.equal(explicitUserRes.exitCode, 0, JSON.stringify(explicitUserRes.json));
+    assert.equal(explicitUserRes.json.receipt.completion?.outcome, 'completed');
+    assert.equal(explicitUserRes.json.receipt.completion?.reply, 'Follow-up reply (asUser=true)');
+
+    // G4. Reject conflicting --as-user and --as-system
+    const conflictingModeRes = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'v2-host',
+      '--conversation-id',
+      createdConvId,
+      '--as-user',
+      '--as-system',
+      '--text',
+      'Ambiguous mode',
+    ]);
+    assert.equal(conflictingModeRes.exitCode, 1);
+    assert.equal(conflictingModeRes.json.error, 'INVALID_ARGUMENT');
+
     const loggedSends = readFileSync(sendLogFile, 'utf8')
       .trim()
       .split('\n')
       .map((l) => JSON.parse(l));
-    assert.equal(loggedSends.length, 1);
+    assert.equal(loggedSends.length, 3);
     assert.equal(loggedSends[0].asUser, true);
     assert.equal(loggedSends[0].convId, createdConvId);
+    assert.equal(loggedSends[1].asUser, false);
+    assert.equal(loggedSends[1].convId, createdConvId);
+    assert.equal(loggedSends[2].asUser, true);
+    assert.equal(loggedSends[2].convId, createdConvId);
 
     // H. List conversations now reflects both conversations!
     await waitFor(async () => {

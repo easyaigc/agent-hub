@@ -774,6 +774,7 @@ export async function sendPeerAntigravityMessage(
     } else {
       targetConversationId = null;
     }
+    const resolvedAsUser = resolvedAction === 'send' ? (options.asUser ?? true) : options.asUser;
     payload = JSON.stringify({
       version: 2,
       hostId: peer.target.hostId,
@@ -782,7 +783,7 @@ export async function sendPeerAntigravityMessage(
       ...(options.title ? { title: options.title } : {}),
       ...(options.model ? { model: options.model } : {}),
       ...(options.projectId ? { projectId: options.projectId } : {}),
-      ...(options.asUser !== undefined ? { asUser: options.asUser } : {}),
+      ...(resolvedAsUser !== undefined ? { asUser: resolvedAsUser } : {}),
       operationId,
       text: normalizedText,
     });

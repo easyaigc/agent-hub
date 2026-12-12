@@ -91,7 +91,7 @@ const USAGE = [
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
   '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
   '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id>] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
-  '  agent-hub antigravity send --peer <name|alias|hostId> [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
+  '  agent-hub antigravity send --peer <name|alias|hostId> [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
   '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]',
@@ -134,6 +134,7 @@ export async function runAgentHubCli(
         model: { type: 'string' },
         'project-id': { type: 'string' },
         'as-user': { type: 'boolean', default: false },
+        'as-system': { type: 'boolean', default: false },
         text: { type: 'string' },
         'text-file': { type: 'string' },
         mode: { type: 'string' },
@@ -287,15 +288,21 @@ export async function runAgentHubCli(
         return 0;
       }
       if (sub === 'send') {
+        if (values['as-user'] && values['as-system']) {
+          throw Object.assign(new Error('Specify either --as-user or --as-system, not both'), {
+            code: 'INVALID_ARGUMENT',
+          });
+        }
         const text = readMessageInput(values.text, values['text-file']);
         const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
+        const asUser = !values['as-system'];
         const res = await sendPeerAntigravityMessage(activeRegistry, peerSelector, {
           action: 'send',
           ...(values['conversation-id'] ? { conversationId: values['conversation-id'] } : {}),
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           ...(values.title ? { title: values.title } : {}),
           ...(values.model ? { model: values.model } : {}),
-          ...(values['as-user'] ? { asUser: true } : {}),
+          asUser,
           text,
           waitForCompletion: values.wait === true,
           ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),

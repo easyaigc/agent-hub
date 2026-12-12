@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { DesktopSharedControl } from '../packages/codex-adapter/dist/desktop-shared-control.js';
 import { CodexRejection, CodexRuntime } from '../packages/codex-adapter/dist/runtime.js';
-import { verifyWindowsDesktopSharedService } from '../packages/codex-adapter/dist/windows-shared-service.js';
+import {
+  discoverInstalledWindowsCodex,
+  verifyWindowsDesktopSharedService,
+} from '../packages/codex-adapter/dist/windows-shared-service.js';
 import { validateWindowsHostEnvironment } from './windows-host-environment.mjs';
 
 const requireFromHost = createRequire(new URL('../apps/host-agent/package.json', import.meta.url));
@@ -231,5 +234,173 @@ test(
       await service.stop();
       await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
     }
+  },
+);
+
+test(
+  'Windows shared desktop service rolls over executor when MSIX package updates on peer upgrade or idle binary removal',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const { startWindowsSharedDesktopService } =
+      await import('./windows-shared-desktop-service.mjs');
+    const realInstalled = discoverInstalledWindowsCodex();
+    const nodeSha256 = createHash('sha256').update(readFileSync(process.execPath)).digest('hex');
+    const root = mkdtempSync(join(tmpdir(), 'agent-hub-win-shared-rollover-'));
+
+    // 1. Peer upgrade rollover: cached desktop binary is missing after MSIX upgrade,
+    //    updated peer connects, service rolls over executor and upgrades WS transparently.
+    {
+      const stateDir = join(root, 'state-peer');
+      const codexHome = join(root, 'codex-home-peer');
+      mkdirSync(codexHome, { recursive: true });
+      const initialPkg = {
+        ...realInstalled,
+        desktopExecutable: join(root, 'removed-old-msix', 'ChatGPT.exe'),
+        desktopSha256: '0'.repeat(64),
+        desktopVersion: '26.1201.00001',
+        asarSha256: '1'.repeat(64),
+      };
+      const updatedPkg = {
+        ...realInstalled,
+        desktopExecutable: process.execPath,
+        desktopSha256: nodeSha256,
+        desktopVersion: '26.1209.99999',
+        asarSha256: '2'.repeat(64),
+      };
+      let currentPkg = initialPkg;
+
+      const service = await startWindowsSharedDesktopService({
+        stateDir,
+        proxyPort: 28796,
+        upstreamPort: 28797,
+        codexHome,
+        restartExecutor: false,
+        packageCheckIntervalMs: 0,
+        discoverPackage: () => currentPkg,
+      });
+
+      try {
+        const initialExecutorPid = service.executorPid;
+        assert.ok(initialExecutorPid && initialExecutorPid > 1);
+
+        // Simulate MSIX package update before the new desktop connects.
+        currentPkg = updatedPkg;
+
+        await new Promise((resolveConn, rejectConn) => {
+          const ws = new WebSocket(service.proxyUrl + '/');
+          const timer = setTimeout(() => {
+            ws.terminate();
+            rejectConn(new Error('peer rollover websocket timeout'));
+          }, 15_000);
+          ws.once('open', () => {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'initialize',
+                params: {
+                  clientInfo: { name: 'codex_rollover_test', version: '0.1.0' },
+                  capabilities: { experimentalApi: true },
+                },
+              }),
+            );
+          });
+          ws.on('message', (data) => {
+            const msg = JSON.parse(data.toString('utf8'));
+            if (msg.id === 1 && msg.result) {
+              clearTimeout(timer);
+              ws.close();
+              resolveConn();
+            }
+          });
+          ws.once('error', (error) => {
+            clearTimeout(timer);
+            rejectConn(error);
+          });
+          ws.once('unexpected-response', (_req, res) => {
+            clearTimeout(timer);
+            rejectConn(new Error(`Unexpected HTTP ${res.statusCode}`));
+          });
+        });
+
+        assert.notEqual(service.executorPid, initialExecutorPid);
+        const verified = await verifyWindowsDesktopSharedService(
+          service.upstreamUrl,
+          service.configFile,
+        );
+        assert.equal(verified.owner.executorPid, service.executorPid);
+        assert.equal(verified.version, '26.1209.99999');
+        assert.equal(verified.owner.desktopSha256, nodeSha256);
+      } finally {
+        await service.stop();
+      }
+    }
+
+    // 2. Idle background rollover: old desktop binary disappears on disk while no
+    //    desktop client is attached; service detects removal and rolls over automatically.
+    {
+      const stateDir = join(root, 'state-idle');
+      const codexHome = join(root, 'codex-home-idle');
+      mkdirSync(codexHome, { recursive: true });
+      const oldDesktopFile = join(root, 'stale-desktop.exe');
+      writeFileSync(oldDesktopFile, 'stale-placeholder');
+      const oldSha256 = createHash('sha256').update('stale-placeholder').digest('hex');
+
+      const initialPkg = {
+        ...realInstalled,
+        desktopExecutable: oldDesktopFile,
+        desktopSha256: oldSha256,
+        desktopVersion: '26.1201.00002',
+        asarSha256: '3'.repeat(64),
+      };
+      let currentPkg = initialPkg;
+
+      const service = await startWindowsSharedDesktopService({
+        stateDir,
+        proxyPort: 28798,
+        upstreamPort: 28799,
+        codexHome,
+        restartExecutor: false,
+        packageCheckIntervalMs: 100,
+        discoverPackage: () => currentPkg,
+      });
+
+      try {
+        const initialExecutorPid = service.executorPid;
+        assert.ok(initialExecutorPid && initialExecutorPid > 1);
+
+        // Simulate MSIX removing the old package and activating the real installed one.
+        currentPkg = realInstalled;
+        unlinkSync(oldDesktopFile);
+
+        const deadline = Date.now() + 20_000;
+        let rolled = false;
+        while (Date.now() < deadline) {
+          if (service.executorPid && service.executorPid !== initialExecutorPid) {
+            try {
+              const verified = await verifyWindowsDesktopSharedService(
+                service.upstreamUrl,
+                service.configFile,
+              );
+              if (
+                verified.owner.executorPid === service.executorPid &&
+                verified.owner.desktopSha256 === realInstalled.desktopSha256
+              ) {
+                rolled = true;
+                break;
+              }
+            } catch {
+              /* wait for rollover owner record publication */
+            }
+          }
+          await new Promise((done) => setTimeout(done, 150));
+        }
+        assert.equal(rolled, true, 'idle watcher should roll over when old package disappears');
+      } finally {
+        await service.stop();
+      }
+    }
+
+    await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
   },
 );

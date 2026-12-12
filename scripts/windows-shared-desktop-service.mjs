@@ -4,7 +4,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync, fsyncSync, closeSy
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import {
@@ -171,6 +171,9 @@ export async function startWindowsSharedDesktopService({
   allowPeerExecutable,
   restartExecutor = true,
   extraCodexArgs = [],
+  discoverPackage = () => discoverInstalledWindowsCodex(packageRoot),
+  packageCheckIntervalMs = 30_000,
+  discoveryCooldownMs = 2_000,
 } = {}) {
   if (process.platform !== 'win32') throw new Error('Native Windows required');
   if (
@@ -199,13 +202,17 @@ export async function startWindowsSharedDesktopService({
   writePrivateAtomic(tokenFile, upstreamToken + '\n');
   assertPrivateFile(tokenFile);
 
-  let installed = discoverInstalledWindowsCodex(packageRoot);
+  let installed = discoverPackage();
   let executor = null;
   let shuttingDown = false;
   let restartTimer = null;
   let restartDelayMs = 1000;
   let actualProxyPort = proxyPort;
   let actualUpstreamPort = upstreamPort;
+  let rolloverPromise = null;
+  let rollingOver = false;
+  let lastDiscoveryAttemptAt = 0;
+  let lastDiscoveredCandidate = null;
   const activeClients = new Set();
 
   const proxyUrl = () => `ws://127.0.0.1:${actualProxyPort}`;
@@ -217,14 +224,26 @@ export async function startWindowsSharedDesktopService({
     res.end('WebSocket upgrade required');
   });
 
-  function isAllowedPeer(peer) {
+  function sameInstalledPackage(a, b) {
+    if (!a || !b) return false;
+    return (
+      resolve(a.desktopExecutable).toLowerCase() === resolve(b.desktopExecutable).toLowerCase() &&
+      a.desktopSha256.toLowerCase() === b.desktopSha256.toLowerCase() &&
+      resolve(a.cliExecutable).toLowerCase() === resolve(b.cliExecutable).toLowerCase() &&
+      a.cliSha256.toLowerCase() === b.cliSha256.toLowerCase() &&
+      a.asarSha256.toLowerCase() === b.asarSha256.toLowerCase()
+    );
+  }
+
+  function isAllowedPeer(peer, candidate = installed) {
     if (!peer || peer.sameUser !== true || peer.sameSession !== true) return false;
     if (typeof peer.executable !== 'string' || typeof peer.executableSha256 !== 'string')
       return false;
     const normalized = resolve(peer.executable).toLowerCase();
     if (
-      normalized === resolve(installed.desktopExecutable).toLowerCase() &&
-      peer.executableSha256.toLowerCase() === installed.desktopSha256.toLowerCase()
+      candidate &&
+      normalized === resolve(candidate.desktopExecutable).toLowerCase() &&
+      peer.executableSha256.toLowerCase() === candidate.desktopSha256.toLowerCase()
     )
       return true;
     if (
@@ -234,6 +253,138 @@ export async function startWindowsSharedDesktopService({
     )
       return true;
     return false;
+  }
+
+  function tryDiscoverUpdatedPackage(peer) {
+    if (
+      !peer ||
+      peer.sameUser !== true ||
+      peer.sameSession !== true ||
+      typeof peer.executable !== 'string' ||
+      typeof peer.executableSha256 !== 'string'
+    )
+      return null;
+    const installedMissing =
+      !existsSync(installed.desktopExecutable) || !existsSync(installed.cliExecutable);
+    const isDesktopName = basename(peer.executable).toLowerCase() === 'chatgpt.exe';
+    if (!installedMissing && !isDesktopName) return null;
+    const now = Date.now();
+    if (!installedMissing && now - lastDiscoveryAttemptAt < discoveryCooldownMs) {
+      return lastDiscoveredCandidate;
+    }
+    lastDiscoveryAttemptAt = now;
+    try {
+      const latest = discoverPackage();
+      lastDiscoveredCandidate = latest;
+      return latest;
+    } catch (error) {
+      logEvent({
+        stage: 'package-rediscovery-failed',
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+
+  async function stopCurrentExecutor(reason = 'executor stopping') {
+    for (const pair of [...activeClients]) {
+      try {
+        pair.clientWs.close(1012, reason);
+        pair.upstreamWs?.terminate();
+      } catch {
+        pair.clientWs.terminate();
+        pair.upstreamWs?.terminate();
+      }
+    }
+    activeClients.clear();
+    const child = executor;
+    if (!child || child.exitCode !== null) return;
+    const closed = new Promise((done) => child.once('close', done));
+    try {
+      child.kill();
+    } catch {
+      /* already exited */
+    }
+    await Promise.race([closed, new Promise((done) => setTimeout(done, 4000))]);
+    if (child.exitCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+      await Promise.race([closed, new Promise((done) => setTimeout(done, 2000))]);
+    }
+    if (executor === child) executor = null;
+  }
+
+  function scheduleExecutorRestart() {
+    if (shuttingDown || !restartExecutor || restartTimer) return;
+    const delay = restartDelayMs;
+    restartDelayMs = Math.min(10_000, restartDelayMs * 2);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      void launchExecutor().catch((error) => {
+        logEvent({
+          stage: 'executor-restart-failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+        scheduleExecutorRestart();
+      });
+    }, delay);
+  }
+
+  async function rolloverExecutor(nextInstalled, trigger) {
+    if (shuttingDown) return;
+    if (rolloverPromise) {
+      await rolloverPromise;
+      if (
+        shuttingDown ||
+        (sameInstalledPackage(installed, nextInstalled) && executor && executor.exitCode === null)
+      )
+        return;
+    }
+    if (sameInstalledPackage(installed, nextInstalled) && executor && executor.exitCode === null)
+      return;
+    const work = (async () => {
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+      rollingOver = true;
+      const previousVersion = installed?.desktopVersion ?? null;
+      logEvent({
+        stage: 'package-rollover-start',
+        trigger,
+        previousVersion,
+        nextVersion: nextInstalled.desktopVersion,
+      });
+      try {
+        await stopCurrentExecutor('codex package updated');
+        await launchExecutor(nextInstalled);
+        logEvent({
+          stage: 'package-rollover-complete',
+          trigger,
+          previousVersion,
+          desktopVersion: installed.desktopVersion,
+          executorPid: executor?.pid ?? null,
+        });
+      } catch (error) {
+        logEvent({
+          stage: 'package-rollover-failed',
+          trigger,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        if (!shuttingDown && restartExecutor && (!executor || executor.exitCode !== null)) {
+          scheduleExecutorRestart();
+        }
+        throw error;
+      } finally {
+        rollingOver = false;
+        if (rolloverPromise === work) rolloverPromise = null;
+      }
+    })();
+    rolloverPromise = work;
+    return work;
   }
 
   server.on('upgrade', async (req, socket, head) => {
@@ -249,7 +400,15 @@ export async function startWindowsSharedDesktopService({
         socket.destroy();
         return;
       }
-      if (!executor || executor.exitCode !== null || shuttingDown) {
+      if (rolloverPromise && !shuttingDown) {
+        try {
+          await rolloverPromise;
+        } catch {
+          /* fall through to readiness check */
+        }
+      }
+      if (socket.destroyed || shuttingDown) return;
+      if (!executor || executor.exitCode !== null) {
         socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
@@ -273,6 +432,26 @@ export async function startWindowsSharedDesktopService({
           remotePort,
         });
         socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (!isAllowedPeer(peer)) {
+        const latest = tryDiscoverUpdatedPackage(peer);
+        if (latest && isAllowedPeer(peer, latest)) {
+          try {
+            await rolloverExecutor(latest, 'peer-upgrade');
+          } catch {
+            if (!socket.destroyed) {
+              socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+              socket.destroy();
+            }
+            return;
+          }
+        }
+      }
+      if (socket.destroyed || shuttingDown) return;
+      if (!executor || executor.exitCode !== null) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
@@ -388,9 +567,9 @@ export async function startWindowsSharedDesktopService({
     });
   });
 
-  async function launchExecutor() {
+  async function launchExecutor(preselectedInstalled) {
     if (shuttingDown) return;
-    installed = discoverInstalledWindowsCodex(packageRoot);
+    const target = preselectedInstalled ?? discoverPackage();
     // Rotate token on each executor boot for clean capability isolation.
     upstreamToken = randomBytes(32).toString('hex');
     writePrivateAtomic(tokenFile, upstreamToken + '\n');
@@ -417,7 +596,7 @@ export async function startWindowsSharedDesktopService({
       ...extraCodexArgs,
     ];
 
-    const child = spawn(installed.cliExecutable, args, {
+    const child = spawn(target.cliExecutable, args, {
       env: childEnv,
       stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: true,
@@ -462,15 +641,15 @@ export async function startWindowsSharedDesktopService({
       proxyUrl: proxyUrl(),
       executorPid: child.pid,
       executorStartedAtUnixMs: Number(verified.executorStartedAtUnixMs),
-      executorPath: installed.cliExecutable,
-      executorSha256: installed.cliSha256,
+      executorPath: target.cliExecutable,
+      executorSha256: target.cliSha256,
       upstreamUrl: upstreamUrl(),
       tokenFile,
-      desktopExecutable: installed.desktopExecutable,
-      desktopSha256: installed.desktopSha256,
-      archivePath: installed.archivePath,
-      desktopVersion: installed.desktopVersion,
-      asarSha256: installed.asarSha256,
+      desktopExecutable: target.desktopExecutable,
+      desktopSha256: target.desktopSha256,
+      archivePath: target.archivePath,
+      desktopVersion: target.desktopVersion,
+      asarSha256: target.asarSha256,
       codexHome: effectiveCodexHome,
     };
 
@@ -485,6 +664,7 @@ export async function startWindowsSharedDesktopService({
 
     writePrivateAtomic(ownerFile, JSON.stringify(ownerRecord, null, 2) + '\n');
     writePrivateAtomic(configFile, JSON.stringify(configRecord, null, 2) + '\n');
+    installed = target;
     restartDelayMs = 1000;
 
     logEvent({
@@ -493,7 +673,7 @@ export async function startWindowsSharedDesktopService({
       upstreamUrl: upstreamUrl(),
       proxyPid: process.pid,
       executorPid: child.pid,
-      desktopVersion: installed.desktopVersion,
+      desktopVersion: target.desktopVersion,
     });
 
     child.once('exit', (code, signal) => {
@@ -508,28 +688,40 @@ export async function startWindowsSharedDesktopService({
       }
       activeClients.clear();
       logEvent({ stage: 'executor-exited', code, signal });
-      if (!shuttingDown && restartExecutor) {
-        const delay = restartDelayMs;
-        restartDelayMs = Math.min(10_000, restartDelayMs * 2);
-        restartTimer = setTimeout(() => {
-          restartTimer = null;
-          void launchExecutor().catch((error) => {
-            logEvent({
-              stage: 'executor-restart-failed',
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        }, delay);
+      if (!shuttingDown && !rollingOver && restartExecutor) {
+        scheduleExecutorRestart();
       }
     });
   }
 
   try {
-    await launchExecutor();
+    await launchExecutor(installed);
   } catch (error) {
     server.close();
     if (executor && executor.exitCode === null) executor.kill();
     throw error;
+  }
+
+  let packageCheckTimer = null;
+  if (Number.isFinite(packageCheckIntervalMs) && packageCheckIntervalMs > 0) {
+    packageCheckTimer = setInterval(() => {
+      if (shuttingDown || rolloverPromise || activeClients.size > 0) return;
+      if (existsSync(installed.desktopExecutable) && existsSync(installed.cliExecutable)) return;
+      try {
+        const latest = discoverPackage();
+        if (!sameInstalledPackage(installed, latest)) {
+          void rolloverExecutor(latest, 'installed-binary-missing').catch(() => {
+            /* logged inside rolloverExecutor */
+          });
+        }
+      } catch (error) {
+        logEvent({
+          stage: 'package-watch-failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }, packageCheckIntervalMs);
+    packageCheckTimer.unref();
   }
 
   let stoppingPromise = null;
@@ -537,6 +729,10 @@ export async function startWindowsSharedDesktopService({
     if (stoppingPromise) return stoppingPromise;
     stoppingPromise = (async () => {
       shuttingDown = true;
+      if (packageCheckTimer) {
+        clearInterval(packageCheckTimer);
+        packageCheckTimer = null;
+      }
       if (restartTimer) {
         clearTimeout(restartTimer);
         restartTimer = null;
@@ -552,20 +748,7 @@ export async function startWindowsSharedDesktopService({
       }
       activeClients.clear();
       await new Promise((done) => server.close(() => done()));
-      if (executor && executor.exitCode === null) {
-        const child = executor;
-        const closed = new Promise((done) => child.once('close', done));
-        child.kill();
-        await Promise.race([closed, new Promise((done) => setTimeout(done, 4000))]);
-        if (child.exitCode === null) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            /* ignore */
-          }
-          await Promise.race([closed, new Promise((done) => setTimeout(done, 2000))]);
-        }
-      }
+      await stopCurrentExecutor('service stopping');
       if (existsSync(ownerFile)) {
         try {
           unlinkSync(ownerFile);

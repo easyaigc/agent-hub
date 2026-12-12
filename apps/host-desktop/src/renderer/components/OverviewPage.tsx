@@ -45,6 +45,7 @@ interface Props {
   onToggleListening: (enabled: boolean) => void;
   onStartScan: () => void;
   onStopScan: () => void;
+  onRefresh: () => void;
   onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
   onPeerAction: (
     peer: PeerComputerDto,
@@ -128,6 +129,7 @@ export function OverviewPage({
   onToggleListening,
   onStartScan,
   onStopScan,
+  onRefresh,
   onSelectPeer,
   onPeerAction,
   onOpenInstall,
@@ -178,7 +180,7 @@ export function OverviewPage({
 
   return (
     <div>
-      <div className="page-header">
+      <div className="page-header overview-header">
         <div>
           <h1 className="page-title">总览</h1>
           <p className="page-subtitle">管理本机 Host 与局域网电脑上的 Codex、Antigravity 连接。</p>
@@ -193,6 +195,9 @@ export function OverviewPage({
               扫描局域网
             </button>
           )}
+          <button type="button" className="btn" onClick={onRefresh}>
+            刷新状态
+          </button>
         </div>
       </div>
 

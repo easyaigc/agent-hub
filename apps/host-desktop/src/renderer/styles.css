@@ -335,6 +335,22 @@ body,
   background: rgba(245, 245, 247, 0.85);
 }
 
+.overview-toast {
+  position: fixed;
+  right: 24px;
+  bottom: 18px;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.overview-header {
+  -webkit-app-region: drag;
+}
+
+.overview-header .header-actions {
+  -webkit-app-region: no-drag;
+}
+
 .topbar-actions {
   -webkit-app-region: no-drag;
   display: flex;

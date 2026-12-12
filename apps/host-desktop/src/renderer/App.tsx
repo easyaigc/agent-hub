@@ -794,7 +794,7 @@ export function App() {
       </aside>
 
       <main className="main-area">
-        <div className="topbar">
+        <div className={tab === 'overview' ? 'overview-toast' : 'topbar'}>
           <div className="topbar-actions">
             {toast && (
               <span
@@ -809,9 +809,11 @@ export function App() {
                 {toast.text}
               </span>
             )}
-            <button type="button" className="btn btn-sm" onClick={() => void refreshAll()}>
-              刷新状态
-            </button>
+            {tab !== 'overview' && (
+              <button type="button" className="btn btn-sm" onClick={() => void refreshAll()}>
+                刷新状态
+              </button>
+            )}
           </div>
         </div>
 
@@ -861,6 +863,7 @@ export function App() {
               onToggleListening={(enabled) => void handleToggleListening(enabled)}
               onStartScan={() => void handleStartScan()}
               onStopScan={() => void handleStopScan()}
+              onRefresh={() => void refreshAll()}
               onSelectPeer={handleSelectPeer}
               onPeerAction={handlePeerAction}
               onOpenInstall={() => void handleOpenInstall()}

@@ -48,7 +48,18 @@ import { NotificationPublisher } from '../packages/notification-runtime/dist/ind
 
 function makeBindingFixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'agy-queue-test-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cleanups = [];
+  const onCleanup = (fn) => cleanups.push(fn);
+  t.after(async () => {
+    for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+      try {
+        await cleanups[i]();
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   const bridgeDir = join(root, 'bridge');
   const privateDir = join(root, 'private');
   const dataRoot = join(root, 'antigravity');
@@ -72,7 +83,7 @@ function makeBindingFixture(t) {
     startedAt: Date.now(),
     hasConversationService: true,
   });
-  return { root, bridgeDir, dataRoot, projectConfigRoot, bindingFile };
+  return { root, bridgeDir, dataRoot, projectConfigRoot, bindingFile, onCleanup };
 }
 
 async function callRoute(desktop, method, pathAndQuery, bodyObj) {
@@ -131,7 +142,7 @@ test('route scope classifies queue/stop routes as antigravity and never leaks an
 });
 
 test('non-destructive hook configuration preserves other hooks and toggles steer/stop capabilities dynamically', async (t) => {
-  const { bindingFile } = makeBindingFixture(t);
+  const { bindingFile, onCleanup } = makeBindingFixture(t);
   const binding = localBinding(bindingFile);
   const parentTarget = {
     agentId: 'codex',
@@ -145,7 +156,7 @@ test('non-destructive hook configuration preserves other hooks and toggles steer
     statePath: join(binding.directory, 'notif.json'),
   });
   const desktop = antigravityDesktop(bindingFile, parentTarget, notifications);
-  t.after(() => desktop.close());
+  onCleanup(() => desktop.close());
 
   // Without hooks.json: queue is advertised, steer & stop are NOT.
   assert.ok(desktop.capabilities.includes(ANTIGRAVITY_QUEUE_CAPABILITY));
@@ -200,7 +211,7 @@ test('non-destructive hook configuration preserves other hooks and toggles steer
 });
 
 test('durable queue submission, history receipts projection, atomic cancel, hook steer/promote injection, and soft-stop', async (t) => {
-  const { bridgeDir, dataRoot, bindingFile } = makeBindingFixture(t);
+  const { bridgeDir, dataRoot, bindingFile, onCleanup } = makeBindingFixture(t);
   const binding = localBinding(bindingFile);
   const hookEntry = resolve('apps/host-agent/dist/antigravity/hook-entry.js');
   assert.equal(ensureAntigravityHookConfigured(binding, hookEntry, bindingFile), true);
@@ -217,7 +228,7 @@ test('durable queue submission, history receipts projection, atomic cancel, hook
     statePath: join(binding.directory, 'notif.json'),
   });
   const desktop = antigravityDesktop(bindingFile, parentTarget, notifications);
-  t.after(() => desktop.close());
+  onCleanup(() => desktop.close());
 
   const convId = randomUUID();
   writeConversationSnapshot(bridgeDir, [
@@ -461,7 +472,7 @@ test('durable queue submission, history receipts projection, atomic cancel, hook
 });
 
 test('sidecar dispatches queued items in FIFO + promoted priority order on RUN_STATE_IDLE and skips cancelled items', async (t) => {
-  const { root, bridgeDir, dataRoot, bindingFile } = makeBindingFixture(t);
+  const { root, bridgeDir, dataRoot, bindingFile, onCleanup } = makeBindingFixture(t);
   const convId = randomUUID();
   let convState = 'RUN_STATE_RUNNING';
   const dispatchedCalls = [];
@@ -529,7 +540,9 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => server.close());
+  onCleanup(async () => {
+    await new Promise((r) => server.close(() => r()));
+  });
   const addr = server.address();
   const lsAddress = `127.0.0.1:${addr.port}`;
 
@@ -550,7 +563,19 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(
   sidecar.stderr?.on('data', (chunk) => {
     sidecarStderr += String(chunk);
   });
-  t.after(() => sidecar.kill('SIGTERM'));
+  onCleanup(async () => {
+    if (sidecar.exitCode === null && sidecar.signalCode === null) {
+      const closed = new Promise((resolveExit) => {
+        sidecar.once('close', () => resolveExit());
+      });
+      sidecar.kill('SIGTERM');
+      await Promise.race([closed, new Promise((r) => setTimeout(r, 3_000))]);
+      if (sidecar.exitCode === null && sidecar.signalCode === null) {
+        sidecar.kill('SIGKILL');
+        await Promise.race([closed, new Promise((r) => setTimeout(r, 2_000))]);
+      }
+    }
+  });
 
   // Wait for sidecar to auto-configure isolated hooks.json & sync conversations
   const binding = localBinding(bindingFile);
@@ -578,7 +603,7 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(
     statePath: join(binding.directory, 'notif.json'),
   });
   const desktop = antigravityDesktop(bindingFile, parentTarget, notifications);
-  t.after(() => desktop.close());
+  onCleanup(() => desktop.close());
 
   // Queue 3 items while RUNNING: cancel #2, promote #3 -> order on IDLE must be #3 then #1, NEVER #2
   const op1 = randomUUID();

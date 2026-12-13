@@ -1,22 +1,34 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
+  chatActionPath,
+  chatActionRecords,
   commands,
   localBinding,
   observation,
   operationPath,
   prompt,
   putObject,
+  readConversationsSnapshot,
   readObject,
   readTranscriptSteps,
   receipt,
   resolvedCommandConversationId,
+  threadCreationPath,
+  threadCreations,
   uuid,
   type AntigravityConversationSummary,
+  type AntigravityProjectSummary,
 } from './bridge.js';
+import {
+  dedupeRoots,
+  mergeProjectCatalogs,
+  readProjectConfigCatalog,
+  uriToLocalPath,
+} from './project-catalog.js';
 
 const config = process.argv[2];
 if (
@@ -105,7 +117,13 @@ async function callConversationService<T>(
 interface RawConversation {
   id?: string;
   metadata?: { createTime?: string; projectId?: string };
-  annotations?: { title?: string; archived?: boolean };
+  annotations?: {
+    title?: string;
+    archived?: boolean;
+    pinned?: boolean;
+    starred?: boolean;
+    conversationGroupId?: string;
+  };
   state?: { summary?: string; runState?: string; updateTime?: string };
 }
 
@@ -125,6 +143,11 @@ function toSummary(raw: RawConversation): AntigravityConversationSummary | null 
     ...(raw.state?.updateTime ? { updateTime: raw.state.updateTime } : {}),
     ...(raw.metadata?.createTime ? { createTime: raw.metadata.createTime } : {}),
     ...(raw.annotations?.archived === true ? { archived: true } : {}),
+    ...(raw.annotations?.pinned === true ? { pinned: true } : {}),
+    ...(raw.annotations?.starred === true ? { starred: true } : {}),
+    ...(raw.annotations?.conversationGroupId
+      ? { conversationGroupId: raw.annotations.conversationGroupId }
+      : {}),
   };
 }
 
@@ -136,56 +159,180 @@ const heartbeat = () =>
     hasConversationService,
   });
 
+const projectCacheFile = join(binding.directory, 'projects-cache.json');
+const projectCache = new Map<string, AntigravityProjectSummary>();
+const failedProjectLookups = new Map<string, number>();
+const PROJECT_FAILURE_TTL_MS = 60_000;
+
+for (const existing of [
+  ...(readObject<{ projects?: AntigravityProjectSummary[] }>(projectCacheFile)?.projects ?? []),
+  ...(readConversationsSnapshot(binding).projects ?? []),
+]) {
+  if (existing.id && existing.name) projectCache.set(existing.id, existing);
+}
+
+function saveProjectCache() {
+  try {
+    putObject(projectCacheFile, {
+      updatedAt: Date.now(),
+      projects: [...projectCache.values()],
+    });
+  } catch {
+    // Non-fatal cache persistence error.
+  }
+}
+
+async function resolveProjectMetadata(
+  projectId: string,
+  sampleConversationId: string,
+): Promise<AntigravityProjectSummary | undefined> {
+  if (!projectId || projectId === 'outside-of-project') return undefined;
+  const cached = projectCache.get(projectId);
+  if (cached) return cached;
+  const failedAt = failedProjectLookups.get(projectId);
+  if (failedAt && Date.now() - failedAt < PROJECT_FAILURE_TTL_MS) return undefined;
+  try {
+    const { stdout } = await run(
+      api.file,
+      [...api.args, 'get-conversation-metadata', sampleConversationId],
+      { timeout: 6_000, maxBuffer: 512 * 1024 },
+    );
+    const parsed = JSON.parse(stdout) as {
+      response?: {
+        conversationMetadata?: {
+          metadata?: {
+            workspaces?: Array<{ workspaceFolderAbsoluteUri?: string }>;
+            workspaceUris?: string[];
+          };
+        };
+      };
+    };
+    const meta = parsed.response?.conversationMetadata?.metadata;
+    const roots = dedupeRoots([
+      ...(meta?.workspaces ?? []).map((ws) => uriToLocalPath(ws?.workspaceFolderAbsoluteUri)),
+      ...(meta?.workspaceUris ?? []).map((uri) => uriToLocalPath(uri)),
+    ]);
+    if (roots.length === 0) {
+      failedProjectLookups.set(projectId, Date.now());
+      return undefined;
+    }
+    const primary = roots[0]!;
+    const name = basename(primary) || primary;
+    const summary: AntigravityProjectSummary = {
+      id: projectId,
+      name,
+      path: primary,
+      roots,
+      source: 'conversation-metadata',
+    };
+    projectCache.set(projectId, summary);
+    failedProjectLookups.delete(projectId);
+    saveProjectCache();
+    return summary;
+  } catch {
+    failedProjectLookups.set(projectId, Date.now());
+    return undefined;
+  }
+}
+
 let syncingConversations = false;
 async function syncConversations() {
   if (!hasConversationService || syncingConversations) return;
   syncingConversations = true;
   try {
-    const res = await callConversationService<{ conversations?: RawConversation[] }>(
-      'ListConversations',
-      { pageSize: 50, includeArchived: false },
-    );
-    if (!res || !Array.isArray(res.conversations)) return;
-    const conversations = res.conversations
-      .map(toSummary)
-      .filter((c): c is AntigravityConversationSummary => c !== null);
+    const collected = new Map<string, AntigravityConversationSummary>();
+    let pageToken: string | undefined;
+    const seenTokens = new Set<string>();
+    for (let page = 0; page < 5; page += 1) {
+      const res = await callConversationService<{
+        conversations?: RawConversation[];
+        nextPageToken?: string;
+      }>('ListConversations', {
+        pageSize: 100,
+        includeArchived: false,
+        parentConversationId: '',
+        ...(pageToken ? { pageToken } : {}),
+      });
+      if (!res || !Array.isArray(res.conversations)) {
+        if (page === 0) return;
+        break;
+      }
+      for (const raw of res.conversations) {
+        const summary = toSummary(raw);
+        if (summary) collected.set(summary.id, summary);
+      }
+      const next = typeof res.nextPageToken === 'string' ? res.nextPageToken.trim() : '';
+      if (!next || seenTokens.has(next)) break;
+      seenTokens.add(next);
+      pageToken = next;
+    }
+
+    const conversations = [...collected.values()].sort((a, b) => {
+      const ta = Date.parse(a.updateTime ?? a.createTime ?? '') || 0;
+      const tb = Date.parse(b.updateTime ?? b.createTime ?? '') || 0;
+      return tb - ta || a.id.localeCompare(b.id);
+    });
+
+    const configCatalog = readProjectConfigCatalog(binding.projectConfigRoot);
+    const configIds = new Set(configCatalog.projects.map((p) => p.id));
+    const convProjects: AntigravityProjectSummary[] = [];
+    const attemptedProjects = new Set<string>();
+
+    for (const conv of conversations) {
+      if (
+        !conv.projectId ||
+        conv.projectId === 'outside-of-project' ||
+        configIds.has(conv.projectId) ||
+        attemptedProjects.has(conv.projectId)
+      ) {
+        continue;
+      }
+      attemptedProjects.add(conv.projectId);
+      const resolved = await resolveProjectMetadata(conv.projectId, conv.id);
+      if (resolved) convProjects.push(resolved);
+    }
+
+    const projects = mergeProjectCatalogs(configCatalog.projects, convProjects);
     putObject(join(binding.directory, 'conversations.json'), {
       updatedAt: Date.now(),
       conversations,
+      ...(projects.length > 0 ? { projects } : {}),
+      projectCompleteness: configCatalog.completeness,
     });
   } finally {
     syncingConversations = false;
   }
 }
 
-let busy = false;
-async function dispatch() {
-  if (busy) return;
-  busy = true;
-  try {
-    const pending = commands(binding).find((command) => {
-      const rec = receipt(binding, command);
-      return !rec.completion && rec.state === 'accepted';
-    });
-    if (!pending) return;
+const inFlightConversations = new Set<string>();
+let scanningQueue = false;
 
-    const action = pending.action ?? (pending.conversationId ? 'send' : 'create');
-    if (binding.mode === 'bound-v1') {
-      let readyToSend = observation(binding)?.phase === 'idle';
-      if (!readyToSend && hasConversationService && pending.conversationId) {
-        const conv = await callConversationService<RawConversation>('GetConversation', {
-          conversationId: pending.conversationId,
-        });
-        readyToSend = conv?.state?.runState === 'RUN_STATE_IDLE';
-      }
-      if (!readyToSend) return;
-    } else if (action === 'send' && hasConversationService && pending.conversationId) {
+async function dispatchOne(pending: ReturnType<typeof commands>[number]) {
+  const action = pending.action ?? (pending.conversationId ? 'send' : 'create');
+  const lockKey =
+    action === 'send' ? `conv:${pending.conversationId}` : `create:${pending.operationId}`;
+  if (inFlightConversations.has(lockKey)) return;
+
+  if (binding.mode === 'bound-v1') {
+    let readyToSend = observation(binding)?.phase === 'idle';
+    if (!readyToSend && hasConversationService && pending.conversationId) {
       const conv = await callConversationService<RawConversation>('GetConversation', {
         conversationId: pending.conversationId,
       });
-      if (conv?.state?.runState === 'RUN_STATE_RUNNING') return;
+      readyToSend = conv?.state?.runState === 'RUN_STATE_IDLE';
     }
+    if (!readyToSend) return;
+  } else if (action === 'send' && hasConversationService && pending.conversationId) {
+    const conv = await callConversationService<RawConversation>('GetConversation', {
+      conversationId: pending.conversationId,
+    });
+    // Only dispatch on explicitly confirmed RUN_STATE_IDLE; never submit during
+    // RUNNING, CANCELLING, UNKNOWN, or failed status lookup.
+    if (conv?.state?.runState !== 'RUN_STATE_IDLE') return;
+  }
 
+  inFlightConversations.add(lockKey);
+  try {
     const directory = operationPath(binding, pending.operationId);
     // mkdir is the durable one-way fence. A process death after claim never enables replay.
     mkdirSync(join(directory, 'claim'), { mode: 0o700 });
@@ -194,6 +341,8 @@ async function dispatch() {
 
     try {
       if (action === 'create') {
+        // Choose ONE transport before invocation; never fall back to CLI new-conversation
+        // after calling CreateConversation, which could create a duplicate conversation.
         if (hasConversationService) {
           const created = await callConversationService<{ conversation?: RawConversation }>(
             'CreateConversation',
@@ -210,8 +359,7 @@ async function dispatch() {
             putObject(join(directory, 'created.json'), { conversationId: createdConversationId });
             ok = true;
           }
-        }
-        if (!ok) {
+        } else {
           const args = [...api.args, 'new-conversation'];
           if (pending.model) args.push(`--model=${pending.model}`);
           if (pending.title) args.push(`--title=${pending.title}`);
@@ -231,10 +379,11 @@ async function dispatch() {
       } else {
         const targetConv = pending.conversationId!;
         const args = [...api.args, 'send-message'];
-        if (pending.title) args.push(`--title=${pending.title}`);
         if (pending.asUser) {
           args.push('--as-user');
           if (pending.model) args.push(`--model=${pending.model}`);
+        } else if (pending.title) {
+          args.push(`--title=${pending.title}`);
         }
         args.push(targetConv, prompt(pending));
         await run(api.file, args, {
@@ -253,7 +402,35 @@ async function dispatch() {
     });
     if (ok) void syncConversations();
   } finally {
-    busy = false;
+    inFlightConversations.delete(lockKey);
+  }
+}
+
+async function dispatch() {
+  if (scanningQueue) return;
+  scanningQueue = true;
+  try {
+    const accepted = commands(binding).filter((command) => {
+      const rec = receipt(binding, command);
+      return !rec.completion && rec.state === 'accepted';
+    });
+    if (accepted.length === 0) return;
+
+    const seenConversations = new Set<string>();
+    const candidates: typeof accepted = [];
+    for (const command of accepted) {
+      const action = command.action ?? (command.conversationId ? 'send' : 'create');
+      if (action === 'send' && command.conversationId) {
+        if (seenConversations.has(command.conversationId)) continue;
+        seenConversations.add(command.conversationId);
+      }
+      candidates.push(command);
+      if (candidates.length >= 4) break;
+    }
+
+    await Promise.all(candidates.map((cmd) => dispatchOne(cmd)));
+  } finally {
+    scanningQueue = false;
   }
 }
 
@@ -288,8 +465,14 @@ async function reconcileActiveOperations() {
       });
       if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
 
-      const result = steps
+      // Bound reply attribution strictly before the next USER_INPUT / SYSTEM_MESSAGE turn
+      // so a later turn's response can never be misattributed to this operation.
+      const nextTurnOffset = steps
         .slice(boundary + 1)
+        .findIndex((step) => step.type === 'USER_INPUT' || step.type === 'SYSTEM_MESSAGE');
+      const turnEnd = nextTurnOffset >= 0 ? boundary + 1 + nextTurnOffset : steps.length;
+      const result = steps
+        .slice(boundary + 1, turnEnd)
         .findLast(
           (step) =>
             step.type === 'PLANNER_RESPONSE' &&
@@ -311,9 +494,130 @@ async function reconcileActiveOperations() {
   }
 }
 
+let processingThreadCreations = false;
+async function dispatchThreadCreations() {
+  if (!hasConversationService || processingThreadCreations) return;
+  processingThreadCreations = true;
+  try {
+    for (const req of threadCreations(binding)) {
+      const dir = threadCreationPath(binding, req.clientOperationId);
+      if (existsSync(join(dir, 'result.json')) || existsSync(join(dir, 'claim'))) continue;
+      mkdirSync(join(dir, 'claim'), { mode: 0o700 });
+      try {
+        const res = await callConversationService<{ conversation?: RawConversation }>(
+          'CreateConversation',
+          {
+            ...(req.projectId ? { projectId: req.projectId } : {}),
+          },
+          15_000,
+        );
+        const created = res?.conversation;
+        if (!created?.id || !uuid(created.id)) {
+          putObject(join(dir, 'result.json'), {
+            phase: 'outcome-unknown',
+            error: 'Antigravity 新建会话未返回有效 ID，请查询原操作或刷新会话列表',
+          });
+          continue;
+        }
+        const rawProj = created.metadata?.projectId;
+        const resolvedProjectId = rawProj && rawProj !== 'outside-of-project' ? rawProj : null;
+        if (
+          req.projectId !== null &&
+          resolvedProjectId !== null &&
+          resolvedProjectId !== req.projectId
+        ) {
+          putObject(join(dir, 'result.json'), {
+            phase: 'rejected',
+            error: '新建会话的项目归属与请求不一致',
+          });
+          continue;
+        }
+        const title =
+          created.annotations?.title?.trim() ||
+          created.state?.summary?.trim() ||
+          created.id.slice(0, 8);
+        putObject(join(dir, 'result.json'), {
+          phase: 'confirmed',
+          conversation: {
+            id: created.id,
+            hostId: req.hostId,
+            projectId: resolvedProjectId,
+            title,
+            state: 'idle',
+            archived: created.annotations?.archived === true,
+          },
+          error: null,
+        });
+        void syncConversations();
+      } catch {
+        putObject(join(dir, 'result.json'), {
+          phase: 'outcome-unknown',
+          error: 'Antigravity 新建会话结果未知，请查询原操作',
+        });
+      }
+    }
+  } finally {
+    processingThreadCreations = false;
+  }
+}
+
+let processingChatActions = false;
+async function dispatchChatActions() {
+  if (!hasConversationService || processingChatActions) return;
+  processingChatActions = true;
+  try {
+    for (const record of chatActionRecords(binding)) {
+      const dir = chatActionPath(binding, record.clientOperationId);
+      if (existsSync(join(dir, 'result.json')) || existsSync(join(dir, 'claim'))) continue;
+      mkdirSync(join(dir, 'claim'), { mode: 0o700 });
+      const annotations: Record<string, unknown> =
+        record.action === 'pin'
+          ? { pinned: true }
+          : record.action === 'unpin'
+            ? { pinned: false }
+            : record.action === 'archive'
+              ? { archived: true }
+              : record.action === 'unarchive'
+                ? { archived: false }
+                : { title: record.title ?? '' };
+      try {
+        const res = await callConversationService<
+          RawConversation & { conversation?: RawConversation }
+        >(
+          'UpdateConversation',
+          {
+            conversationId: record.threadId,
+            annotations,
+          },
+          12_000,
+        );
+        const updated = res?.conversation ?? res;
+        if (updated?.id === record.threadId) {
+          putObject(join(dir, 'result.json'), { phase: 'confirmed', error: null });
+          void syncConversations();
+        } else {
+          putObject(join(dir, 'result.json'), {
+            phase: 'outcome-unknown',
+            error: 'Antigravity 未确认会话更新结果，请查询原记录',
+          });
+        }
+      } catch {
+        putObject(join(dir, 'result.json'), {
+          phase: 'outcome-unknown',
+          error: 'Antigravity 会话管理操作结果未知，请查询原记录',
+        });
+      }
+    }
+  } finally {
+    processingChatActions = false;
+  }
+}
+
 heartbeat();
 void syncConversations();
 setInterval(heartbeat, 2000);
 setInterval(() => void syncConversations().catch(() => {}), 2500);
 setInterval(() => void dispatch().catch(() => {}), 350);
+setInterval(() => void dispatchThreadCreations().catch(() => {}), 350);
+setInterval(() => void dispatchChatActions().catch(() => {}), 350);
 setInterval(() => void reconcileActiveOperations().catch(() => {}), 1000);

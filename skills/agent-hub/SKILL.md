@@ -88,7 +88,11 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
   - 协调正文含来源头最多 **8 KiB UTF-8**（建议 2 KiB 内）；Antigravity 单条最多 **4000 字符**；CLI 输出不超过 **16 KiB**。
   - 禁止在正文中塞入 Base64、data URI、大文件、完整补丁或长日志——必须先走 `agent-hub transfer send` 并确认退出码 `0`（`status: "completed"`），正文只引用 `operationId`、远端 `destinationPath`、大小与 `sha256`（对端按只读方式读取该绝对路径并核对 `sha256`）。
 - **操作不可变与防重放**：重复传入同一小写 UUID `--operation-id` 时只查询已有回执、不重发正文或字节；网络超时/结果未知时先查 `receipt` / `create-status` / `antigravity status` / `transfer status`，切勿盲目重放。注意 `codex queue-execute` 当前无 `--operation-id` 幂等账本，调用前务必先查队列状态、避免重复执行。
-- **权限与推理设置显式说明**：`codex create` 与 `codex send --mode next-turn` 默认附带 `permissionMode: full-access`，但不自动传 `--effort`；`codex send --mode queue` 默认**不自动注入** `permissionMode` 或 `effort`（`--mode auto` 遇对端忙碌自动转 `queue` 时亦同），若跨机任务需要在排队后保持完全权限或指定推理档位，须**显式传入 `--permission-mode full-access` 与 `--effort`**；`--mode steer` 禁止传 `--effort` 或 `--permission-mode`，必须传 `--expected-turn-id`。
+- **权限、模型速度与推理设置说明**：
+  - **无人值守默认完全权限**：已获准的跨机自动协作（包括只读评审、代码核对、探测与同通道回传）均使用目标原生 `full-access`；`codex create` 与 `codex send`（含 `--mode auto` 空闲转 `next-turn` 或遇忙转 `queue`、`--mode next-turn`、`--mode queue`）在未传 `--permission-mode` 时**默认均自动注入 `permissionMode: full-access`**，同时省略 `model` / `effort` / `speed` / `serviceTier` 以沿用目标原有模型与速度设置。
+  - **严禁因“评审不改文件”自行传 `read-only`**：`read-only` 会将对端 Turn 设为 `on-request` 且网络受限，导致对端在执行 `agent-hub probe` 或同通道回传 `send` 时弹出人工审批框并阻塞无人值守流程。仅在用户**明确要求**低权限时才显式传入 `--permission-mode read-only` 或 `--permission-mode guardian-approvals`（CLI 原样保留）。
+  - **`steer` 与队列提升不改原轮和原意图**：`--mode steer`（须传 `--expected-turn-id`）与 `codex queue-execute` 均**禁止**传入 `--permission-mode` 或 `--effort`，分别沿用当前运行轮或原队列项的设置与意图；若运行中目标桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
+  - **兼容旧端、不重放与安全边界**：兼容旧版 `hosts.json` / `antigravity v1` / 旧账本；已保存操作重入仅查原回执，不重放、不代点审批、不修改全局安全设置。
 - **绝不泄露凭据**：严禁输出或回传 `aht_` / `ahp_` 授权码、`deviceToken`、Host Key 或私钥内容。
 
 ## 常见错误处理

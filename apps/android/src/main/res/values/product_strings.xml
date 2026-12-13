@@ -1906,7 +1906,12 @@
     <string name="product_ffcd0668e97cc20fb1092d24" formatted="false">"Check creation result"</string>
     <string name="product_a410452649b38b31e9df0e8b" formatted="false">"Enter a message"</string>
     <string name="product_96e1e26776403667715f71de" formatted="false">"Send system message"</string>
+    <string name="product_a63280253f17d4401f9d5b66" formatted="false">"Conversation"</string>
+    <string name="product_c771248e511fbf9328abdf31" formatted="false">"Open"</string>
     <string name="product_657b42c4d20db7fbb2b6913e" formatted="false">"Choose an Antigravity conversation"</string>
+    <string name="product_46d540a8271a3542ab5cde1b" formatted="false">"This device has been revoked or is not authorized to connect."</string>
+    <string name="product_88cc39904894396f96d7db60" formatted="false">"Antigravity is unavailable for this connection. Check the desktop service and grant permissions."</string>
+    <string name="product_0d53f08678d8101b0c7e5053" formatted="false">"Demo"</string>
     <string name="product_6dc105e4fb2e04a4b6d9d41c" formatted="false">"No Antigravity conversations available"</string>
     <string name="product_6dbbece49438f0dad1f0aa39" formatted="false">"This Antigravity conversation is unavailable. Refresh and try again."</string>
     <string name="product_3df5c6e81a8c1bfd76948a1b" formatted="false">"Antigravity on this computer will use its configured model to process the text you send and generate a reply."</string>
@@ -2376,4 +2381,27 @@
     <string name="product_9eaccfc694fc680fb4bd7610" formatted="false">"Computer → phone"</string>
     <string name="product_ed8560311d6661efcbbdaab1" formatted="false">"The computer has no files waiting to be received."</string>
     <string name="product_020a1ca9c17d81b1632d7338" formatted="false">"The computer did not provide a standalone incoming file list."</string>
+    <string name="product_86b09742c211a4928ae0fd4f" formatted="false">"Antigravity on this computer is not connected yet."</string>
+    <string name="product_7bd0c4aa71ba2ad49c3c6a76" formatted="false">"Antigravity Bound Session"</string>
+    <string name="product_e103e740ace954a36e119514" formatted="false">"This computer\'s connector does not yet support full Antigravity history sync. Update the Host or open the coordination view to inspect receipts."</string>
+    <string name="product_1c1419a4a2830243f7fb30d5" formatted="false">"Antigravity does not support uploading attachments with messages yet."</string>
+    <string name="product_afa54263f2e7f4ec3bba513e" formatted="false">"Choose an existing Antigravity conversation or create a new one from the coordination view."</string>
+    <string name="product_e0bee452d43833f5643e03d5" formatted="false">"Antigravity does not support stopping an active reply from mobile yet."</string>
+    <string name="product_159a9a97eba2fcd2bead17a5" formatted="false">"Antigravity does not support uploading attachments yet."</string>
+    <string name="product_fde37e8771f133f7c3372e85" formatted="false">"Direct computer connection"</string>
+    <string name="product_78b9b7b0a5caf808dc5a7bef" formatted="false">"Antigravity Coordination &amp; Receipts"</string>
+    <string name="product_0eefc54255293cd2eee9bece" formatted="false">"Switch client, Antigravity, %@, %@"</string>
+    <string name="product_4ce218874bc990ad5fef002d" formatted="false">"System message"</string>
+    <string name="product_72bf57992fe0cd4b7e27b1d5" formatted="false">"Select an Antigravity conversation from the sidebar, or open the coordination view to create one."</string>
+    <string name="product_afd05bebeee88995c2c02f9f" formatted="false">"Select an existing Antigravity conversation from the sidebar, or open the coordination view to create one."</string>
+    <string name="product_61d380e595d0ab822b9e2bb8" formatted="false">"%@ · Bound Session"</string>
+    <string name="product_899023589bf08bb82a426a5f" formatted="false">"%@ · Ready"</string>
+    <string name="product_2847b1f08de674aab3ac8dc6" formatted="false">"Antigravity · Live"</string>
+    <string name="product_aa6cc5335d410b2224cf0c67" formatted="false">"Antigravity · Bound Session"</string>
+    <string name="product_41eb27a404276a491779c23f" formatted="false">"%@ does not support switching computer directories yet. Open the workspace you want on desktop."</string>
+    <string name="product_507f920d4ad17bca5a2e76d8" formatted="false">"Open Coordination &amp; Receipts"</string>
+    <string name="product_fd18a69c9aec50bc77392c50" formatted="false">"Switch client, Antigravity, %@ · %@, %@"</string>
+    <string name="product_0a55901546db599f197ef79c" formatted="false">"Unmapped Antigravity conversations"</string>
+    <string name="product_fb053229892d5bbcce5d9af3" formatted="false">"This Host does not support history sync yet. Bind a conversation on the coordination page to send."</string>
+    <string name="product_be0bdc7004a88c27b25c82d3" formatted="false">"Compatibility &amp; coordination mode only. Return to shared chat for normal messages."</string>
 </resources>

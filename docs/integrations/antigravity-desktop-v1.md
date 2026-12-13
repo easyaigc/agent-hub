@@ -17,16 +17,36 @@ Host 持久化不可变请求，原桌面 Sidecar 取得独占本地提交标记
 
 Google agentapi 将消息显示为系统消息。首版提供指定会话的发送记录和回复。新建、主动打开、附件输入、停止和审批未开放。
 
-## iOS 接入机器模式（v2）
+## iOS 接入机器模式（v2）与共用对话页
 
-iOS 从电脑能力进入同一个 Antigravity 页面。没有 `mode` 的旧 Host 继续使用固定会话路径。机器模式的 `GET /v1/antigravity` 可以返回空的 `conversationId`，iOS 通过同一已认证电脑的 `GET /v1/antigravity/conversations` 读取会话列表。直接恢复完整运行目标上次打开的未归档会话。首次进入或上次会话已不可用时，按最近活动时间打开会话，也可以手动切换。发送前重新核对 Host、运行目标、会话和就绪状态。
+iOS 从客户端列表或自动发现进入同一 Host 的 Antigravity 后，通过 `AntigravityAgentClient` 直接进入复用 Codex 导航、侧栏与时间线的共用聊天页；不支持 `antigravity:history:v1` 的旧 Host 自动退化为操作回执投影，并可在对话菜单与设置中打开独立“Antigravity 协调消息与回执”表单（固定模式继续走版本号 1 与绑定目标）。
 
-固定模式的请求仍使用版本 1 及原绑定目标。机器模式通过版本 2 的 `send` 动作提交选中的会话 UUID。手机继续使用同一个操作查询接口，结果未知时仅查询原操作 ID，两种模式均按会话显示回执。首次发送文字前提示该电脑上 Antigravity 的模型处理范围，允许后由用户再次主动发送。
+Host 在 `antigravity:desktop:v2` 基础上按能力通告 `antigravity:history:v1`，新增同一 device/host 鉴权下的只读历史与增量端点：
 
-机器模式的 iOS 页面支持现有会话选择及文字往返。Android 继续使用固定会话模式。当前实现和适用验收按 [F78](../plans/android-ios-alignment-20261107/progress.md) 登记。
+- `GET /v1/antigravity/conversations` 支持分页游标（`cursor`/`limit`）与可选 `target` 校验，优先从可信本地项目配置目录（`projectConfigRoot`，默认 `~/.gemini/config/projects`；过滤内部 `sidecar` 项目、防符号链接并排除凭据/权限字段）读取独立项目主记录（`name`、多根 `roots`）并与会话元数据合并，输出 `projects`、`projectCompleteness`（`full`/`partial`）和 `sidebar`（含 `pinned`、`recentThreadIds`、`projectIds`、`projectThreadIds`）；iOS 消费多根并去除未知项目硬编码 `"Antigravity"` 兜底；
+- `GET /v1/antigravity/history?hostId=...&conversationId=...&cursor=...&limit=...` 读取只读对话记录：优先读 `transcript.jsonl`，遇到截断正文或思考内容按 `step_index` 从 `transcript_full.jsonl` 补全；将 `USER_INPUT`、`SYSTEM_MESSAGE`（标为 `kind: "systemMessage"`）、`PLANNER_RESPONSE` 思考/工具调用与回答（含实际 `model`）分别投影；对本机已登记附件操作剥离受控引用区块并还原标准 `attachments`；将 `GENERIC` 原始工具输出与前序工具调用状态合并而不污染正文时间线，同时纳入本地未落盘的活动发送操作；
+- `GET /v1/antigravity/events?hostId=...&conversationId=...&after=...` 基于 transcript、活动操作与 `runState` 指纹执行长轮询，变化时立即返回 `history.updated` 供时间线实时刷新。
+- **路由与目标隔离、受控附件及转写边界（Batch 0–1C，源码与辅助集成测试已实现，真机实测另计）**：
+  - `operation-scope.ts` 精确按 `method + path + target + allowedAgents` 鉴权；纯 Antigravity 授权访问 `/healthz`、`/v1/workspace` 不再投影 Codex 项目、会话或诊断数据；
+  - `POST /v1/antigravity` 支持严格 `version: 3` 写信封（必填 `target` 与显式 `action`）与完整操作指纹校验；Sidecar 取消 `CreateConversation` 失败后回退 CLI `new-conversation` 的重复创建路径，按会话并发派发并在下一输入边界内归因回复；
+  - 独立文件互传（F59 手机→电脑）复用按完整 `target` 分区的 `/v1/uploads/*` 与 `/v1/file-transfers*`；聊天附件通过 `attachments:reference:v1` 经 Host 私有 staging 校验后原子发布至会话可读 `scratch/mobile-attachments/` 并提供 `/v1/antigravity/attachments` 验签下载（Antigravity 2.39.0 Product API 拒绝原生 `media` 字段）；
+  - `/v1/voice/*` 升级 `voice:target-bound:v1` 按完整 `target` 分派处理方；Antigravity 原生听写尚未获得 Sidecar 正式接口准入，当前显式返回不可用并严禁借用 Codex 登录态，iOS 按 `agentId` 独立隔离聊天与听写 AI 共享同意。
+- **新建、会话管理、模型、已读与独立目标通知（Batch 2A–2B，源码与辅助集成测试已实现，真机实测另计）**：
+  - `POST/GET /v1/antigravity/threads` 通过 Sidecar 调用无 `prompt` 的 `ConversationService/CreateConversation` 创建空会话（支持项目与无项目 `null`），带 `clientOperationId` 幂等持久化并回读校验项目归属；
+  - `POST/GET /v1/antigravity/actions` 支持 `pin`/`unpin`/`archive`/`unarchive`/`rename`（仅提交变更字段；永久 `delete` 默认拒绝返回 403），幂等回执并支持断线查询；
+  - `GET /v1/antigravity/models` 开放已核实的档位别名（`flash`、`pro`、`flash_lite`），`asUser: true` 续聊透传 `model`，历史回显 `PLANNER_RESPONSE.model`；
+  - `POST /v1/antigravity/read` 与 `readerId` 投影提供按完整 `target` + `readerId` 隔离的独立手机已读状态（`threads:read-state`）；
+  - Host 为 Antigravity 维护独立 `NotificationPublisher` 实例（独立状态文件与真实 `agentId: "antigravity"` target、真实会话标题与摘要、首次基线去重），并通过带 `target` 的 `/v1/notifications/*` 接通订阅与偏好管理。
+- **深度阅读、子 Agent、搜索与受控文件链接（Batch 3A，源码与辅助集成测试已实现，真机实测另计）**：
+  - `bridge.ts` 升级分块有界读取（突破原 2 MiB 尾读限制，上限 32 MiB，按页大小 ≤ 1 MiB 分页并按 `step_index` 选择性补全截断正文）、工具输出脱敏（剔除 data URI 与长 Base64）、`update_steps` 只读计划步投影（`plan`）与 `invoke_subagent` 关联提取；
+  - `GET /v1/antigravity/search-history` 提供全历史搜索分页，所有 Antigravity JSON 只读接口接入 `sendReadJSON` gzip 协商；
+  - `GET /v1/antigravity/subagents/history` 仅允许读取父会话 transcript 明确引用的子 Agent 会话（能力 `subagents:history`），拒绝未关联的任意 UUID；
+  - `GET /v1/antigravity/attachments/resolve-link` 与 `resolve-document-link` 在严格白名单（当前会话 `brain/<convId>` 非 `.system_generated` 目录及所属项目根，禁止符号链接、`.git`、`.env` 与密钥文件）内解析消息与文档文件链接，并支持 `GET /v1/antigravity/attachments` 单段 RFC 7233 `Range`（206/416）流式下载。
+
+机器模式共用聊天页以标准用户输入语义（`version: 3` 或兼容 `version: 2`, `action: "send"`, `asUser: true`）提交文字与受控附件引用，而独立协调表单保留系统消息语义（省略 `asUser` / v1）。两种模式均严格按 Host、完整 `target`（区分同机 Codex 与 Antigravity）及会话 UUID 隔离状态，结果未知时只按原操作 UUID 查询。首次发送前沿用该电脑上 Antigravity 的 AI 共享范围许可，允许后由用户再次主动发送。Android 继续使用固定会话模式。当前实现与适用验收按 [F78 / F10](../plans/android-ios-alignment-20261107/progress.md) 登记。
 
 ## 验收
 
-辅助测试覆盖丢弃 POST 回包、重建 HTTP 服务、原操作恢复、重复请求和冲突拒绝、不同会话 Hook 拒绝，以及回复和通知事件去重。运行 node --test scripts/antigravity-desktop.test.mjs；Windows 真实 DACL 测试使用受保护候选编译目录。
+辅助测试覆盖丢弃 POST 回包、重建 HTTP 服务、原操作恢复、重复请求和冲突拒绝、不同会话 Hook 拒绝、回复与通知事件去重，以及只读历史投影（全量补全、`GENERIC` 归并、活动操作合并、游标分页）、长轮询事件唤醒、项目主目录多根与内部项目过滤、纯 Antigravity 路由隔离、严格 v3 指纹、受控附件发布与历史还原、原生转写边界及 Sidecar 防重复新建/防跨轮误归因。运行 `node --test scripts/antigravity-desktop.test.mjs scripts/antigravity-v2-machine-mode.test.mjs scripts/antigravity-history-events.test.mjs scripts/antigravity-protocol-alignment.test.mjs`；隔离 DEV 模拟器原生 UI 验收通过 `scripts/antigravity-shared-chat-ios-acceptance.mjs` 验证切换 Antigravity、两条不同会话读取、标准发送与时间线回复及切回 Codex 回归（不替代物理真机复验）。
 
 独立原桌面和真机分别记录实际投递、回复和完成状态，断线重连验证一次投递，通知分别记录 Host 事件、供应商接受和手机系统到达。

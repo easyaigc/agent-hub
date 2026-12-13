@@ -231,7 +231,7 @@ interface AgentReads {
 typealias HostReads = AgentReads
 
 class HostReadError(message: String, cause: Throwable? = null, val transient: Boolean = false, val status: Int? = null, val errorCode: String? = null): Exception(message, cause)
-class NativeHostReads(private val token: (String) -> String) : HostReads {
+class NativeHostReads(private val token: (String) -> String) : HostReads, AntigravityReadTransport {
     companion object {
         private val executor = Executors.newFixedThreadPool(4)
         fun baseAddress(value: String): URI {
@@ -241,15 +241,31 @@ class NativeHostReads(private val token: (String) -> String) : HostReads {
             return uri
         }
         fun url(endpoint: String, path: String, query: Map<String, String>): URI {
-            require(path in listOf("v1/workspace", "v1/history", "v1/threads/search-history", "v1/threads/next-turn-suggestion", "v1/subagents/history", "host"))
+            require(
+                path in listOf(
+                    "v1/workspace",
+                    "v1/history",
+                    "v1/threads/search-history",
+                    "v1/threads/next-turn-suggestion",
+                    "v1/subagents/history",
+                    "v1/antigravity",
+                    "v1/antigravity/conversations",
+                    "v1/antigravity/history",
+                    "v1/antigravity/search-history",
+                    "v1/antigravity/subagents/history",
+                    "v1/antigravity/events",
+                    "v1/antigravity/models",
+                    "host",
+                ),
+            )
             val base = baseAddress(endpoint).toString().trimEnd('/')
             val encoded = query.entries.joinToString("&") { (k, v) -> URLEncoder.encode(k, "UTF-8") + "=" + URLEncoder.encode(v, "UTF-8") }
             return URI("$base/$path" + if (encoded.isEmpty()) "" else "?$encoded")
         }
     }
-    private suspend fun read(client: MobileClient, path: String, query: Map<String, String>,descriptorBudget: CodexConnectionReadBudget=CodexConnectionReadBudget.BACKGROUND_DISCOVERY): String =
-        readResponse(client,path,query,descriptorBudget) { input,active -> NativeWireReader.read(input,if(path=="host") 65_536 else 64*1024*1024,active) }
-    private suspend fun <T> readResponse(client: MobileClient, path: String, query: Map<String, String>,descriptorBudget: CodexConnectionReadBudget=CodexConnectionReadBudget.BACKGROUND_DISCOVERY,decode: (java.io.InputStream,()->Boolean)->T): T = suspendCancellableCoroutine { continuation ->
+    private suspend fun read(client: MobileClient, path: String, query: Map<String, String>,descriptorBudget: CodexConnectionReadBudget=CodexConnectionReadBudget.BACKGROUND_DISCOVERY, onHeader: ((HttpURLConnection) -> Unit)? = null): String =
+        readResponse(client,path,query,descriptorBudget, onHeader) { input,active -> NativeWireReader.read(input,if(path=="host") 65_536 else 64*1024*1024,active) }
+    private suspend fun <T> readResponse(client: MobileClient, path: String, query: Map<String, String>,descriptorBudget: CodexConnectionReadBudget=CodexConnectionReadBudget.BACKGROUND_DISCOVERY, onHeader: ((HttpURLConnection) -> Unit)? = null, decode: (java.io.InputStream,()->Boolean)->T): T = suspendCancellableCoroutine { continuation ->
         val active = AtomicReference<HttpURLConnection?>()
         val future = NativeMigrationIoWork.submit(executor,continuation.context) {
             var connection: HttpURLConnection? = null
@@ -287,6 +303,7 @@ class NativeHostReads(private val token: (String) -> String) : HostReads {
                     }
                     throw HostReadError(message, transient = status in listOf(502,503,504), status = status, errorCode = errorCode)
                 }
+                onHeader?.invoke(connection)
                 val value = connection.inputStream.use { input -> decode(input) { continuation.isActive } }
                 if (continuation.isActive) continuation.resume(value)
             } catch (error: Exception) {
@@ -338,10 +355,14 @@ class NativeHostReads(private val token: (String) -> String) : HostReads {
     suspend fun descriptor(client: MobileClient): CodexDescriptor=readDescriptor(client,CodexConnectionReadBudget.BACKGROUND_DISCOVERY)
     internal suspend fun connectionDescriptor(client: MobileClient): CodexDescriptor=readDescriptor(client,CodexConnectionReadBudget.EXPLICIT_CONNECTION)
     private suspend fun readDescriptor(client: MobileClient,budget: CodexConnectionReadBudget): CodexDescriptor=codexConnectionRead(budget) {
-        val descriptor = CodexDescriptor.decode(read(client, "host", emptyMap(),budget))
+        var advertisesAntigravity = false
+        val wire = read(client, "host", emptyMap(), budget) { conn ->
+            advertisesAntigravity = conn.getHeaderField("X-Agent-Hub-Antigravity")?.trim() == "1"
+        }
+        val descriptor = CodexDescriptor.decode(wire)
         require(descriptor.target.hostId == client.id && sameScope(descriptor.target, client.scope)) { "电脑运行时身份不匹配" }
         client.codexDirect?.let { require(descriptor.fingerprint == it.fingerprint) { "已配对电脑证书发生变化，请重新配对" } }
-        descriptor.copy(systemEndpoints = connectionRoutes(client, descriptor.target))
+        descriptor.copy(systemEndpoints = connectionRoutes(client, descriptor.target), advertisesAntigravity = advertisesAntigravity)
     }
     suspend fun connectionRoutes(client: MobileClient, target: com.agenthub.core.TargetScope): List<String> = try {
         if(token(client.id).isEmpty()) emptyList() else {
@@ -366,6 +387,135 @@ class NativeHostReads(private val token: (String) -> String) : HostReads {
         if(result.hostId!=client.id||result.threadId!=threadId||client.requiresReadTarget&&result.scope==null||
             client.scope!=null&&result.scope!=null&&!sameScope(client.scope,result.scope))throw HostReadError("电脑或对话身份不匹配")
         return result
+    }
+    override suspend fun antigravitySnapshot(client: MobileClient, operationId: String?): AntigravityDesktopSnapshot {
+        val query = buildMap {
+            put("hostId", client.id)
+            operationId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("operationId", it.lowercase()) }
+        }
+        val wire = read(client, "v1/antigravity", query)
+        return withContext(Dispatchers.Default) {
+            AntigravityDesktopSnapshot.decode(JSONObject(wire), client.id)
+        }
+    }
+    override suspend fun antigravityDirectory(
+        client: MobileClient,
+        limit: Int,
+        cursor: String?,
+        target: TargetScope?,
+        readerId: String?,
+    ): AntigravityDesktopDirectory {
+        val query = buildMap {
+            put("hostId", client.id)
+            put("limit", limit.toString())
+            cursor?.takeIf { it.isNotEmpty() }?.let { put("cursor", it) }
+            target?.let { put("target", CodexCommandCodec.target(it).toString()) }
+            readerId?.takeIf { it.isNotEmpty() }?.let { put("readerId", nativeReaderId(it)) }
+        }
+        val wire = read(client, "v1/antigravity/conversations", query)
+        return withContext(Dispatchers.Default) {
+            AntigravityDesktopDirectory.decode(JSONObject(wire))
+        }
+    }
+    override suspend fun antigravityHistory(
+        client: MobileClient,
+        conversationId: String,
+        cursor: String?,
+        limit: Int,
+        readerId: String?,
+    ): AntigravityDesktopHistorySnapshot {
+        val query = buildMap {
+            put("hostId", client.id)
+            put("conversationId", conversationId)
+            put("limit", limit.toString())
+            cursor?.takeIf { it.isNotEmpty() }?.let { put("cursor", it) }
+            readerId?.takeIf { it.isNotEmpty() }?.let { put("readerId", nativeReaderId(it)) }
+        }
+        val wire = read(client, "v1/antigravity/history", query)
+        return withContext(Dispatchers.Default) {
+            AntigravityDesktopHistorySnapshot.decode(JSONObject(wire), client.id, conversationId)
+        }
+    }
+    override suspend fun antigravitySearchHistory(
+        client: MobileClient,
+        conversationId: String,
+        cursor: String?,
+        target: TargetScope?,
+    ): AntigravityDesktopHistorySnapshot {
+        val query = buildMap {
+            put("hostId", client.id)
+            put("conversationId", conversationId)
+            cursor?.takeIf { it.isNotEmpty() }?.let { put("cursor", it) }
+            target?.let { put("target", CodexCommandCodec.target(it).toString()) }
+        }
+        val wire = read(client, "v1/antigravity/search-history", query)
+        return withContext(Dispatchers.Default) {
+            AntigravityDesktopHistorySnapshot.decode(JSONObject(wire), client.id, conversationId)
+        }
+    }
+    override suspend fun antigravitySubagentHistory(
+        client: MobileClient,
+        request: MobileSubagentHistoryRequest,
+        target: TargetScope,
+    ): MobileSubagentHistory {
+        val query = buildMap {
+            put("hostId", client.id)
+            put("threadId", request.parentThreadId)
+            put("messageId", request.messageId)
+            put("target", CodexCommandCodec.target(target).toString())
+            request.childId?.takeIf { it.isNotEmpty() }?.let { put("childId", it) }
+            request.cursor?.takeIf { it.isNotEmpty() }?.let { put("cursor", it) }
+        }
+        val wire = read(client, "v1/antigravity/subagents/history", query)
+        return withContext(Dispatchers.Default) {
+            val value = JSONObject(wire)
+            val readTarget = checkNotNull(HostReadCodec.target(value.getJSONObject("readTarget")))
+            require(
+                value.getInt("version") == 1 &&
+                    value.getString("hostId") == client.id &&
+                    sameScope(readTarget, target) &&
+                    value.getString("parentThreadId") == request.parentThreadId &&
+                    value.getString("messageId") == request.messageId,
+            ) { "Antigravity 子 Agent 历史目标不匹配" }
+            val children = value.getJSONArray("children").objects().map {
+                MobileSubagentChild(it.getString("id"), it.getString("title"), it.getString("status"))
+            }
+            val childId = value.getString("childId")
+            val messages = value.optJSONArray("messages")?.objects()?.map(HostReadCodec::message).orEmpty()
+            MobileSubagentHistory(
+                hostId = client.id,
+                target = readTarget,
+                parentThreadId = request.parentThreadId,
+                messageId = request.messageId,
+                children = children,
+                childId = childId,
+                source = value.optional("source") ?: "antigravity-transcript",
+                messages = messages,
+                nextCursor = value.optional("nextCursor"),
+                association = value.optional("association") ?: "typed-tool",
+            )
+        }
+    }
+    override suspend fun antigravityModels(client: MobileClient, target: TargetScope): List<CodexModel> {
+        val wire = read(
+            client,
+            "v1/antigravity/models",
+            mapOf("hostId" to client.id, "target" to CodexCommandCodec.target(target).toString()),
+        )
+        return withContext(Dispatchers.Default) {
+            CodexCommandCodec.models(JSONObject(wire))
+        }
+    }
+    override suspend fun antigravityEvents(client: MobileClient, conversationId: String, after: String?): AntigravityDesktopEventBatch {
+        val query = buildMap {
+            put("hostId", client.id)
+            put("conversationId", conversationId)
+            after?.takeIf { it.isNotEmpty() }?.let { put("after", it) }
+        }
+        val wire = read(client, "v1/antigravity/events", query)
+        return withContext(Dispatchers.Default) {
+            AntigravityDesktopEventBatch.decode(JSONObject(wire), client.id)
+        }
     }
     private fun <T> decode(block: ()->T): T = try { block() } catch(_: OutOfMemoryError) {
         throw HostReadError("手机内存不足，未能读取完整历史；原缓存和草稿已保留")

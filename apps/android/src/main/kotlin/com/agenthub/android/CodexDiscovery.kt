@@ -33,7 +33,8 @@ data class PairedCodexConnection(val target: TargetScope, val fingerprint: Strin
     override fun hashCode() = com.agenthub.core.MobileRules.cacheKey("", target, "", "").hashCode() * 31 + fingerprint.hashCode() * 17 + routes.hashCode() + systemEndpoints.hashCode()
 }
 data class CodexDescriptor(val name: String, val target: TargetScope, val fingerprint: String,
-    val routes: List<CodexRoute>, val token: String? = null, val connectionMode: String? = null, val systemEndpoints: List<String> = emptyList()) {
+    val routes: List<CodexRoute>, val token: String? = null, val connectionMode: String? = null,
+    val systemEndpoints: List<String> = emptyList(), val advertisesAntigravity: Boolean = false) {
     companion object {
         fun parsePairing(text: String): CodexDescriptor {
             require(text.length <= 24_000) { "连接二维码内容过大" }
@@ -142,7 +143,7 @@ internal object PairedCodexTLS {
     }
 }
 
-data class DiscoveredCodexHost(val id: String, val name: String, val endpoint: String, val known: Boolean, val reachable: Boolean, val networkKind: String? = null, val target: TargetScope? = null, val fingerprint: String? = null)
+data class DiscoveredCodexHost(val id: String, val name: String, val endpoint: String, val known: Boolean, val reachable: Boolean, val networkKind: String? = null, val target: TargetScope? = null, val fingerprint: String? = null, val advertisesAntigravity: Boolean = false)
 
 /** Foreground NSD and saved VPN routes; TXT data is only a discovery hint. */
 class CodexHostDiscovery internal constructor(context: Context, private val session: MobileSession, storage: NativeSessionStorage?,
@@ -231,10 +232,11 @@ class CodexHostDiscovery internal constructor(context: Context, private val sess
     private fun resolved(service: NsdServiceInfo) {
         try {
             val id=service.attributes["hostId"]?.let {Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(it)).toString()}.orEmpty()
+            val antigravityTxt=service.attributes["antigravity"]?.let {Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(it)).toString()} == "1"
             val host=service.host?.hostAddress?:throw HostReadError("Missing discovered host")
             require(id.isNotBlank()&&id.length<=256&&service.port in 1..65535)
             val endpoint=CodexEndpoints.local("https://"+if(':' in host)"[$host]:${service.port}" else "$host:${service.port}")
-            if(advertised.containsKey(service.serviceName)||advertised.size<32)advertised[service.serviceName]=DiscoveredCodexHost(id,service.serviceName.take(256),endpoint,false,false)
+            if(advertised.containsKey(service.serviceName)||advertised.size<32)advertised[service.serviceName]=DiscoveredCodexHost(id,service.serviceName.take(256),endpoint,false,false,advertisesAntigravity=antigravityTxt)
             rebuild();scan()
         }catch(_: Exception){}
     }
@@ -260,7 +262,7 @@ class CodexHostDiscovery internal constructor(context: Context, private val sess
                     // A newer healthy current route defeats an older offline scan's alternate.
                     if(!route.client.online&&now.online&&route.endpoint!=now.endpoint)return@accept false
                     val accepted=session.updateCodexRoute(route.client,route.endpoint,route.descriptor)
-                    if(accepted) { hosts=hosts.map { if(it.id==route.client.id&&it.known)it.copy(endpoint=route.endpoint,reachable=true) else it };rebuild() }
+                    if(accepted) { hosts=hosts.map { if(it.id==route.client.id&&it.known)it.copy(endpoint=route.endpoint,reachable=true,advertisesAntigravity=it.advertisesAntigravity||route.descriptor.advertisesAntigravity) else it };rebuild() }
                     accepted
                 },{ original->
                     val now=session.clients.firstOrNull { it.id==original.id }

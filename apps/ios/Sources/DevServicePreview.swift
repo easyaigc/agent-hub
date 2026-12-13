@@ -14,7 +14,7 @@ struct DevPreviewConfiguration: Codable, Sendable {
 }
 struct DevServiceSource: Identifiable { let client: Client; let threadId: String; var id: String { client.id + ":" + threadId } }
 extension SessionStore {
-  var supportsDevPreview: Bool { client.map { saved.workspaces[$0.id]?.capabilities?.contains("preview:http:v1") == true } ?? false }
+  var supportsDevPreview: Bool { client.map { currentWorkspace(for: $0)?.capabilities?.contains("preview:http:v1") == true } ?? false }
   var devPreviewClient: Client? {
     guard var result = client else { return nil }
     result.readingTarget = mobileReadingTarget(result)

@@ -1,6 +1,15 @@
 import { startOptionalCpuProfile } from './cpu-profile-control.js';
-import { antigravityDesktop } from './antigravity/routes.js';
+import { antigravityDesktop, deriveAntigravityTarget } from './antigravity/routes.js';
 import { BridgeError } from './antigravity/bridge.js';
+import {
+  ANTIGRAVITY_VOICE_PROVIDER_ID,
+  AntigravityTranscription,
+} from './antigravity/transcription.js';
+import {
+  assertDeviceRouteScope,
+  filterScopedCapabilities,
+  isAntigravityRoutePath,
+} from './operation-scope.js';
 import { parseUsageTarget, usageTargetKey, usageTarget } from '@codex-manage/protocol';
 import { createServer as httpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
@@ -396,12 +405,109 @@ export async function startRuntimeServer() {
     makePrivateDirectory: makePrivateDirectorySync,
   });
   let antigravity: ReturnType<typeof antigravityDesktop> | undefined;
+  let antigravityFileTransfers: FileTransfers | undefined;
+  let antigravityUploads: ResumableUploads | undefined;
+  let antigravityVoice: VoiceTranscriptions | undefined;
+  let antigravityNotifications: NotificationPublisher | undefined;
   if (process.env.HOST_ANTIGRAVITY_BINDING_FILE) {
     try {
+      const agyBindingPath = resolve(process.env.HOST_ANTIGRAVITY_BINDING_FILE);
+      const agyStateDir = join(directory, 'antigravity-state');
+      makePrivateDirectorySync(agyStateDir);
+      protectWindowsStateDirectory(agyStateDir);
+      const agyTarget = deriveAntigravityTarget(agyBindingPath, session.notificationTarget());
+      const agyNotifPath = join(agyStateDir, 'notifications.json');
+      antigravityNotifications = new NotificationPublisher({
+        target: agyTarget,
+        statePath: agyNotifPath,
+        ...(process.env.HOST_NOTIFICATION_RELAY_URL
+          ? { relayURL: process.env.HOST_NOTIFICATION_RELAY_URL }
+          : {}),
+        ...(process.env.HOST_NOTIFICATION_PUBLISHER_TOKEN_FILE
+          ? {
+              publisherToken: readFileSync(
+                process.env.HOST_NOTIFICATION_PUBLISHER_TOKEN_FILE,
+                'utf8',
+              ).trim(),
+            }
+          : {}),
+        protectFile: (path) => notificationFile(path, () => protectWindowsStateFile(path)),
+        createPrivateFile: (path) => notificationFile(path, () => openPrivateFileSync(path, 'wx')),
+        makePrivateDirectory: makePrivateDirectorySync,
+      });
       antigravity = antigravityDesktop(
-        resolve(process.env.HOST_ANTIGRAVITY_BINDING_FILE),
+        agyBindingPath,
         session.notificationTarget(),
-        notifications,
+        antigravityNotifications,
+      );
+      antigravityFileTransfers = new FileTransfers(
+        session.hostId,
+        agyStateDir,
+        resolve(process.env.HOST_AGENT_TRANSFER_DIR ?? join(homedir(), 'Downloads', 'Agent Hub')),
+      );
+      const agyUploadScope = createHash('sha256')
+        .update(
+          JSON.stringify([
+            antigravity.target.agentId,
+            antigravity.target.hostId,
+            antigravity.target.workspaceId,
+            antigravity.target.runtimeId,
+          ]),
+        )
+        .digest('hex');
+      const agyHandle = antigravity;
+      const agyTransfers = antigravityFileTransfers;
+      antigravityUploads = new ResumableUploads(
+        session.hostId,
+        join(directory, 'upload-scopes', agyUploadScope),
+        {
+          async validate(manifest) {
+            if (manifest.purpose === 'file-transfer') return;
+            if (manifest.purpose === 'attachment') {
+              agyHandle.attachments.validateUpload({
+                threadId: manifest.threadId,
+                name: manifest.name,
+                sizeBytes: manifest.sizeBytes,
+                mediaType: manifest.mediaType,
+              });
+              return;
+            }
+            throw new RuntimeError(409, 'Antigravity 暂不支持首条预创建附件上传');
+          },
+          async complete(manifest, path) {
+            if (manifest.purpose === 'file-transfer') {
+              const {
+                version: _version,
+                purpose: _purpose,
+                threadId: _thread,
+                creationId: _creation,
+                attachmentId: _attachment,
+                ...file
+              } = manifest;
+              await agyTransfers.prepare(file);
+              return { ...(await agyTransfers.upload(manifest.id, createReadStream(path))) };
+            }
+            if (manifest.purpose === 'attachment') {
+              return {
+                ...agyHandle.attachments.registerFromFile({
+                  id: manifest.id,
+                  threadId: manifest.threadId ?? '',
+                  name: manifest.name,
+                  mediaType: manifest.mediaType,
+                  sizeBytes: manifest.sizeBytes,
+                  sha256: manifest.sha256,
+                  sourcePath: path,
+                }),
+              };
+            }
+            throw new RuntimeError(409, 'Antigravity 暂不支持首条预创建附件上传');
+          },
+        },
+      );
+      antigravityVoice = new VoiceTranscriptions(
+        session.hostId,
+        agyStateDir,
+        new AntigravityTranscription(),
       );
     } catch {
       process.stderr.write(
@@ -573,6 +679,7 @@ export async function startRuntimeServer() {
       ...suggestionObserver.capabilities,
       ...domSuggestions.capabilities,
       ...(desktopTranscription?.capabilityAvailable ? ['voice:transcribe'] : []),
+      'voice:target-bound:v1',
       ...(chatActions ? ['threads:manage'] : []),
       ...(workspaceView ? ['workspace:refresh:v1', 'projects:create:receipts:v1'] : []),
       'notifications',
@@ -650,36 +757,138 @@ export async function startRuntimeServer() {
         }))
       )
         return;
-      // Enforce per-agent scope restrictions for grant-issued device credentials
-      if (authenticatedDevice) {
-        const isAntigravityRoute =
-          url.pathname === '/v1/antigravity' || url.pathname === '/v1/antigravity/conversations';
-        const isWorkspaceRoute = request.method === 'GET' && url.pathname === '/v1/workspace';
-        const isHealthRoute =
-          request.method === 'GET' && (url.pathname === '/health' || url.pathname === '/healthz');
-        if (isAntigravityRoute && !authenticatedDevice.allowedAgents.includes('antigravity')) {
-          throw new RuntimeError(
-            403,
-            '当前授权未开放 Antigravity 访问权限',
-            'AGENT_SCOPE_FORBIDDEN',
-          );
-        }
-        if (
-          !isAntigravityRoute &&
-          !isWorkspaceRoute &&
-          !isHealthRoute &&
-          !authenticatedDevice.allowedAgents.includes('codex')
-        ) {
-          throw new RuntimeError(403, '当前授权未开放 Codex 访问权限', 'AGENT_SCOPE_FORBIDDEN');
+      const isAntigravityPath = isAntigravityRoutePath(url.pathname);
+      const earlyScopedTarget = url.searchParams.get('target');
+      let parsedQueryTarget: ReturnType<typeof parseNotificationTarget> | undefined;
+      if (earlyScopedTarget !== null) {
+        try {
+          if (earlyScopedTarget.length > 8192) throw new Error('target-too-large');
+          parsedQueryTarget = parseNotificationTarget(JSON.parse(earlyScopedTarget));
+        } catch {
+          throw new RuntimeError(400, '无效操作目标');
         }
       }
-      if (url.pathname === '/v1/antigravity' || url.pathname === '/v1/antigravity/conversations') {
+      // Enforce per-agent route and target scope restrictions for grant-issued device credentials
+      if (authenticatedDevice) {
+        assertDeviceRouteScope(
+          request.method ?? 'GET',
+          url.pathname,
+          authenticatedDevice.allowedAgents,
+          parsedQueryTarget?.agentId,
+        );
+      }
+      if (isAntigravityPath) {
         if (!antigravity) throw new RuntimeError(404, 'Antigravity desktop is not configured');
+        if (request.method === 'GET' && url.pathname === '/v1/antigravity/attachments') {
+          if (
+            url.searchParams.get('hostId') !== session.hostId ||
+            [...url.searchParams.keys()].some(
+              (key) =>
+                !['hostId', 'threadId', 'conversationId', 'id', 'target'].includes(key) ||
+                url.searchParams.getAll(key).length !== 1,
+            )
+          ) {
+            throw new RuntimeError(400, '无效 Antigravity 附件下载请求');
+          }
+          if (
+            parsedQueryTarget &&
+            machineRuntimeTargetKey(parsedQueryTarget) !==
+              machineRuntimeTargetKey(antigravity.target)
+          ) {
+            throw new RuntimeError(409, 'Antigravity 运行目标已变化，请刷新连接');
+          }
+          const convId =
+            url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
+          const attId = url.searchParams.get('id') ?? '';
+          const { record, bytes } = antigravity.attachments.readVerifiedAttachmentBytes(
+            convId,
+            attId,
+          );
+          const rangeHeader = request.headers.range;
+          if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
+            const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+            if (!match || (!match[1] && !match[2])) {
+              response.writeHead(416, {
+                'Content-Range': `bytes */${bytes.length}`,
+                'Cache-Control': 'no-store',
+              });
+              response.end();
+              return;
+            }
+            const total = bytes.length;
+            let start: number;
+            let end: number;
+            if (!match[1] && match[2]) {
+              const suffix = Number(match[2]);
+              if (!Number.isInteger(suffix) || suffix <= 0) {
+                response.writeHead(416, {
+                  'Content-Range': `bytes */${total}`,
+                  'Cache-Control': 'no-store',
+                });
+                response.end();
+                return;
+              }
+              start = Math.max(0, total - suffix);
+              end = total - 1;
+            } else {
+              start = Number(match[1]);
+              end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+            }
+            if (
+              !Number.isInteger(start) ||
+              !Number.isInteger(end) ||
+              start < 0 ||
+              start >= total ||
+              end < start
+            ) {
+              response.writeHead(416, {
+                'Content-Range': `bytes */${total}`,
+                'Cache-Control': 'no-store',
+              });
+              response.end();
+              return;
+            }
+            const slice = bytes.subarray(start, end + 1);
+            response.writeHead(206, {
+              'Content-Type': record.mediaType,
+              'Content-Length': String(slice.length),
+              'Content-Range': `bytes ${start}-${end}/${total}`,
+              'Accept-Ranges': 'bytes',
+              'X-Content-SHA256': record.sha256,
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            response.end(slice);
+            return;
+          }
+          response.writeHead(200, {
+            'Content-Type': record.mediaType,
+            'Content-Length': String(bytes.length),
+            'Accept-Ranges': 'bytes',
+            'X-Content-SHA256': record.sha256,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          response.end(bytes);
+          return;
+        }
+        const abortController = new AbortController();
+        const abortWait = () => abortController.abort();
+        request.on('aborted', abortWait);
+        response.on('close', abortWait);
         try {
-          json(response, 200, await antigravity.respond(request, url, body));
+          const payload = await antigravity.respond(request, url, body, abortController.signal);
+          if (request.method === 'GET') {
+            await sendReadJSON(request, response, payload);
+          } else {
+            json(response, 200, payload);
+          }
         } catch (error) {
           if (!(error instanceof BridgeError)) throw error;
           throw new RuntimeError(error.status, error.message);
+        } finally {
+          request.off('aborted', abortWait);
+          response.off('close', abortWait);
         }
         return;
       }
@@ -774,18 +983,32 @@ export async function startRuntimeServer() {
         json(response, 200, await session.usage(requestId));
         return;
       }
-      const scopedTarget = url.searchParams.get('target');
-      let commandTarget: ReturnType<typeof parseNotificationTarget> | undefined;
-      if (scopedTarget !== null) {
-        try {
-          if (scopedTarget.length > 8192) throw new Error('target-too-large');
-          commandTarget = parseNotificationTarget(JSON.parse(scopedTarget));
-        } catch {
-          throw new RuntimeError(400, '无效操作目标');
-        }
+      const commandTarget = parsedQueryTarget;
+      const isTargetBoundAntigravity = commandTarget?.agentId === 'antigravity';
+      const allowAntigravityTargetRoute =
+        url.pathname === '/v1/uploads' ||
+        url.pathname.startsWith('/v1/uploads/') ||
+        url.pathname.startsWith('/v1/voice/') ||
+        url.pathname === '/v1/file-transfers' ||
+        url.pathname === '/v1/file-transfers/content' ||
+        url.pathname.startsWith('/v1/notifications/') ||
+        url.pathname === '/v1/connection-routes' ||
+        url.pathname === '/v1/discovery/peers' ||
+        url.pathname === '/v1/discovery/networks';
+      if (isTargetBoundAntigravity && !allowAntigravityTargetRoute) {
+        throw new RuntimeError(409, '运行目标与接口所属客户端不匹配');
       }
       const verifyCommandTarget = () => {
         if (!commandTarget) return;
+        if (commandTarget.agentId === 'antigravity') {
+          if (!antigravity) throw new RuntimeError(404, 'Antigravity desktop is not configured');
+          if (
+            machineRuntimeTargetKey(commandTarget) !== machineRuntimeTargetKey(antigravity.target)
+          ) {
+            throw new RuntimeError(409, '运行目标已变化，请刷新连接');
+          }
+          return;
+        }
         const current = session.readingTarget();
         if (
           commandTarget.agentId !== current.agentId ||
@@ -797,14 +1020,6 @@ export async function startRuntimeServer() {
       };
       verifyCommandTarget();
       if (url.pathname === '/v1/uploads' || url.pathname.startsWith('/v1/uploads/')) {
-        const currentUploadTarget = session.readingTarget();
-        if (
-          currentUploadTarget.agentId !== uploadTarget.agentId ||
-          currentUploadTarget.hostId !== uploadTarget.hostId ||
-          currentUploadTarget.workspaceId !== uploadTarget.workspaceId ||
-          currentUploadTarget.runtimeId !== uploadTarget.runtimeId
-        )
-          throw new RuntimeError(409, '上传运行目标已变化，请刷新连接');
         if (
           !commandTarget ||
           url.searchParams.get('hostId') !== session.hostId ||
@@ -815,12 +1030,32 @@ export async function startRuntimeServer() {
           )
         )
           throw new RuntimeError(400, '上传必须指定准确机器运行目标');
+        let activeUploads: ResumableUploads;
+        let activeTarget: ReturnType<typeof session.readingTarget>;
+        if (isTargetBoundAntigravity) {
+          if (!antigravity || !antigravityUploads) {
+            throw new RuntimeError(404, 'Antigravity desktop is not configured');
+          }
+          activeUploads = antigravityUploads;
+          activeTarget = antigravity.target;
+        } else {
+          const currentUploadTarget = session.readingTarget();
+          if (
+            currentUploadTarget.agentId !== uploadTarget.agentId ||
+            currentUploadTarget.hostId !== uploadTarget.hostId ||
+            currentUploadTarget.workspaceId !== uploadTarget.workspaceId ||
+            currentUploadTarget.runtimeId !== uploadTarget.runtimeId
+          )
+            throw new RuntimeError(409, '上传运行目标已变化，请刷新连接');
+          activeUploads = uploads;
+          activeTarget = currentUploadTarget;
+        }
         const id = url.searchParams.get('id') ?? '';
         let result;
         if (request.method === 'GET' && url.pathname === '/v1/uploads/capabilities') {
           result = {
             version: 1,
-            target: session.readingTarget(),
+            target: activeTarget,
             maxChunkBytes: UPLOAD_CHUNK_BYTES,
           };
         } else if (request.method === 'POST' && url.pathname === '/v1/uploads') {
@@ -830,25 +1065,25 @@ export async function startRuntimeServer() {
           } catch {
             throw new RuntimeError(400, '无效上传清单');
           }
-          result = await uploads.prepare(input);
+          result = await activeUploads.prepare(input);
         } else if (request.method === 'GET' && url.pathname === '/v1/uploads') {
-          result = await uploads.status(id);
+          result = await activeUploads.status(id);
         } else if (request.method === 'POST' && url.pathname === '/v1/uploads/chunk') {
           if (
             request.headers['content-type'] !== 'application/octet-stream' ||
             !/^(0|[1-9]\d*)$/.test(url.searchParams.get('offset') ?? '')
           )
             throw new RuntimeError(400, '无效上传分块');
-          result = await uploads.chunk(
+          result = await activeUploads.chunk(
             id,
             Number(url.searchParams.get('offset')),
             text(request.headers['x-content-sha256']),
             await body(request, UPLOAD_CHUNK_BYTES),
           );
         } else if (request.method === 'POST' && url.pathname === '/v1/uploads/complete') {
-          result = await uploads.complete(id);
+          result = await activeUploads.complete(id);
         } else if (request.method === 'POST' && url.pathname === '/v1/uploads/cancel') {
-          result = await uploads.cancel(id);
+          result = await activeUploads.cancel(id);
         } else throw new RuntimeError(405, '上传操作不支持');
         verifyCommandTarget();
         json(response, 200, result);
@@ -901,14 +1136,30 @@ export async function startRuntimeServer() {
       if (readerId !== undefined && !/^[a-f0-9]{64}$/.test(readerId))
         throw new RuntimeError(400, '无效阅读身份');
       if (request.method === 'GET' && url.pathname === '/healthz') {
+        if (authenticatedDevice && !authenticatedDevice.allowedAgents.includes('codex')) {
+          const scopedCaps = filterScopedCapabilities(
+            mergeHostCapabilities(['health']),
+            authenticatedDevice.allowedAgents,
+          );
+          json(response, 200, {
+            service: 'host-agent',
+            status: antigravity?.ready() ? 'ok' : 'degraded',
+            protocolVersion: '0.1',
+            capabilities: scopedCaps,
+          });
+          return;
+        }
         await session.refreshDesktopCreationAvailability();
+        const allCaps = mergeHostCapabilities(['health', ...session.capabilities]);
         json(response, 200, {
           service: 'host-agent',
           status:
             !session.ready || workspaceView?.status.state === 'unavailable' ? 'degraded' : 'ok',
           ...(workspaceView ? { workspaceCatalog: workspaceView.status } : {}),
           protocolVersion: '0.1',
-          capabilities: mergeHostCapabilities(['health', ...session.capabilities]),
+          capabilities: authenticatedDevice
+            ? filterScopedCapabilities(allCaps, authenticatedDevice.allowedAgents)
+            : allCaps,
           persistence: session.persistenceStatus,
           runtime: session.diagnosticStatus(),
           diagnostics: {
@@ -939,6 +1190,34 @@ export async function startRuntimeServer() {
       if (request.method === 'GET' && url.pathname === '/v1/workspace') {
         if (url.searchParams.has('refresh') && url.searchParams.get('refresh') !== '1')
           throw new RuntimeError(400, '无效目录刷新参数');
+        // Pure Antigravity grants MUST NOT read or project Codex projects/threads.
+        if (authenticatedDevice && !authenticatedDevice.allowedAgents.includes('codex')) {
+          const scopedCaps = filterScopedCapabilities(
+            mergeHostCapabilities(['health']),
+            authenticatedDevice.allowedAgents,
+          );
+          await sendReadJSON(request, response, {
+            hostId: session.hostId,
+            name: process.env.HOST_AGENT_NAME ?? 'Agent Hub Host',
+            connectionMode: 'antigravity-only',
+            projects: [],
+            threads: [],
+            nextProjectCursor: null,
+            nextThreadCursor: null,
+            capabilities: scopedCaps,
+            ...(antigravity ? { readTarget: antigravity.target } : {}),
+            authorization: {
+              grantType: authenticatedDevice.grantType,
+              ...(authenticatedDevice.grantId ? { grantId: authenticatedDevice.grantId } : {}),
+              ...(authenticatedDevice.grantLabel
+                ? { grantLabel: authenticatedDevice.grantLabel }
+                : {}),
+              allowedAgents: authenticatedDevice.allowedAgents,
+              expiresAt: authenticatedDevice.expiresAt,
+            },
+          });
+          return;
+        }
         for (const id of chatActions?.deletedThreadIds() ?? []) {
           workspaceView?.removed(id);
           session.removeSharedThread(id);
@@ -964,12 +1243,7 @@ export async function startRuntimeServer() {
         }
         const allCaps = mergeHostCapabilities(workspace.capabilities);
         const scopedCaps = authenticatedDevice
-          ? allCaps.filter((cap) => {
-              if (cap === 'health') return true;
-              const isAgyCap = cap.startsWith('antigravity:');
-              if (isAgyCap) return authenticatedDevice.allowedAgents.includes('antigravity');
-              return authenticatedDevice.allowedAgents.includes('codex');
-            })
+          ? filterScopedCapabilities(allCaps, authenticatedDevice.allowedAgents)
           : allCaps;
         const projected = session.projectReadState(
           {
@@ -1192,42 +1466,66 @@ export async function startRuntimeServer() {
           throw new RuntimeError(400, '转写目标字段不一致或重复');
         if (
           Object.keys(Object.fromEntries(url.searchParams)).some(
-            (key) => !['hostId', 'id'].includes(key),
+            (key) => !['hostId', 'id', 'target'].includes(key),
           )
         )
           throw new RuntimeError(400, '转写接口包含未声明字段');
+        const activeVoice = isTargetBoundAntigravity ? antigravityVoice : voice;
+        if (!activeVoice) throw new RuntimeError(404, 'Antigravity desktop is not configured');
+        const activeVoiceTarget = isTargetBoundAntigravity
+          ? antigravity!.target
+          : session.readingTarget();
+        const providerId = isTargetBoundAntigravity
+          ? ANTIGRAVITY_VOICE_PROVIDER_ID
+          : 'codex-desktop';
         let result;
-        if (request.method === 'GET' && url.pathname === '/v1/voice/readiness')
-          result = await voice.readiness();
+        const isReadiness = request.method === 'GET' && url.pathname === '/v1/voice/readiness';
+        if (isReadiness) result = await activeVoice.readiness();
         else if (url.pathname === '/v1/voice/transcriptions' && request.method === 'POST')
-          result = await voice.prepare(data);
+          result = await activeVoice.prepare(data);
         else if (url.pathname === '/v1/voice/transcriptions' && request.method === 'GET')
-          result = await voice.status(
+          result = await activeVoice.status(
             url.searchParams.get('id') ?? '',
             request.headers.prefer === 'wait=20' ? 20_000 : 0,
           );
         else if (url.pathname === '/v1/voice/transcriptions/audio' && request.method === 'POST') {
           if (request.headers['content-type'] !== 'audio/wav')
             throw new RuntimeError(415, '需要 WAV 录音文件');
-          result = await voice.upload(
+          result = await activeVoice.upload(
             url.searchParams.get('id') ?? '',
             await body(request, VOICE_MAX_BYTES),
           );
         } else throw new RuntimeError(405, '转写接口或方法不支持');
-        json(response, 200, result);
+        json(
+          response,
+          200,
+          commandTarget
+            ? {
+                version: 1,
+                target: activeVoiceTarget,
+                providerId,
+                ...(isReadiness ? { readiness: result } : { receipt: result }),
+              }
+            : result,
+        );
         return;
       }
       if (url.pathname === '/v1/file-transfers' || url.pathname === '/v1/file-transfers/content') {
+        const activeTransfers = isTargetBoundAntigravity ? antigravityFileTransfers : fileTransfers;
+        if (!activeTransfers) throw new RuntimeError(404, 'Antigravity desktop is not configured');
         let transferResult;
         try {
           if (url.pathname === '/v1/file-transfers' && request.method === 'GET') {
             transferResult = url.searchParams.has('id')
-              ? await fileTransfers.status(url.searchParams.get('id') ?? '')
-              : await fileTransfers.catalog();
+              ? await activeTransfers.status(url.searchParams.get('id') ?? '')
+              : await activeTransfers.catalog();
           } else if (url.pathname === '/v1/file-transfers' && request.method === 'POST') {
-            transferResult = await fileTransfers.prepare(data);
+            transferResult = await activeTransfers.prepare(data);
           } else if (url.pathname === '/v1/file-transfers/content' && request.method === 'POST') {
-            transferResult = await fileTransfers.upload(url.searchParams.get('id') ?? '', request);
+            transferResult = await activeTransfers.upload(
+              url.searchParams.get('id') ?? '',
+              request,
+            );
           } else throw new RuntimeError(405, '请求方法不支持');
         } catch (error) {
           if (error instanceof RuntimeError) throw error;
@@ -1512,16 +1810,25 @@ export async function startRuntimeServer() {
         return;
       }
       if (url.pathname.startsWith('/v1/notifications/')) {
+        const activeNotifications = isTargetBoundAntigravity
+          ? antigravityNotifications
+          : notifications;
+        const activeNotifTarget = isTargetBoundAntigravity
+          ? antigravity?.target
+          : session.readingTarget();
+        if (!activeNotifications || !activeNotifTarget) {
+          throw new RuntimeError(404, 'Antigravity desktop is not configured');
+        }
         const recoveryResponse = notificationRecoveryRoute(
           request.method,
           url,
           data,
-          notifications,
-          session.readingTarget(),
+          activeNotifications,
+          activeNotifTarget,
         );
         if (recoveryResponse !== undefined) {
           json(response, 200, recoveryResponse);
-          if (request.method === 'POST') void monitor();
+          if (request.method === 'POST' && !isTargetBoundAntigravity) void monitor();
           return;
         }
 
@@ -1541,8 +1848,8 @@ export async function startRuntimeServer() {
           } catch {
             throw new RuntimeError(400, '无效通知注册');
           }
-          const status = await notifications.register(registration);
-          void monitor();
+          const status = await activeNotifications.register(registration);
+          if (!isTargetBoundAntigravity) void monitor();
           json(response, 200, status);
           return;
         }
@@ -1559,22 +1866,26 @@ export async function startRuntimeServer() {
           } catch {
             throw new RuntimeError(400, '无效通知偏好');
           }
-          json(response, 200, await notifications.updatePreferences(deviceId, target, preferences));
+          json(
+            response,
+            200,
+            await activeNotifications.updatePreferences(deviceId, target, preferences),
+          );
           return;
         }
         if (request.method === 'POST' && url.pathname === '/v1/notifications/unregister') {
-          await notifications.unregister(deviceId);
-          json(response, 200, notifications.status(deviceId));
+          await activeNotifications.unregister(deviceId);
+          json(response, 200, activeNotifications.status(deviceId));
           return;
         }
         if (request.method === 'GET' && url.pathname === '/v1/notifications/status') {
-          json(response, 200, notifications.status(deviceId));
+          json(response, 200, activeNotifications.status(deviceId));
           return;
         }
         if (request.method === 'GET' && url.pathname === '/v1/notifications/events') {
           const after = url.searchParams.get('after') ?? '';
           if (after && !/^[a-f0-9]{64}$/.test(after)) throw new RuntimeError(400, '无效通知游标');
-          json(response, 200, notifications.foreground(deviceId, after));
+          json(response, 200, activeNotifications.foreground(deviceId, after));
           return;
         }
         throw new RuntimeError(404, '未知通知操作');

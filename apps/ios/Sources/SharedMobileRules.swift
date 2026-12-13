@@ -127,8 +127,10 @@ enum SharedMobileRules {
   static func toolStatus(_ status: String?) -> String { ToolPresentation.shared.status(status: status) }
   static func compactionLabel(_ status: String?, live: Bool) -> String { ToolPresentation.shared.compaction(status: status, live: live) }
   static func cacheKey(_ client: Client, threadId: String?, projectId: String?, workspace: WorkspaceSnapshot? = nil) -> String {
-    let target = client.agentConnection?.target ?? workspace?.readTarget ?? client.codexDirect?.target ?? (client.isDemo ? nil : AgentRuntimeTarget(
-      agentId: workspace?.clientType?.id ?? "codex", hostId: client.id, workspaceId: client.id,
+    let preferredTarget: AgentRuntimeTarget? =
+      client.readingTarget?.agentId == "antigravity" ? client.readingTarget : nil
+    let target = client.agentConnection?.target ?? preferredTarget ?? workspace?.readTarget ?? client.codexDirect?.target ?? (client.isDemo ? nil : AgentRuntimeTarget(
+      agentId: workspace?.clientType?.id ?? preferredTarget?.agentId ?? "codex", hostId: client.id, workspaceId: client.id,
       runtimeId: workspace?.connectionMode ?? "unknown"))
     guard let target else { return MobileRules.shared.cacheKey(clientId: client.id, target: nil, threadId: threadId, projectId: projectId) }
     // Cache only this exact codec's pure output. Account-bearing legacy bytes

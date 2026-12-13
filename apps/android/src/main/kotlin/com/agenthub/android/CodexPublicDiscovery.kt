@@ -176,7 +176,7 @@ internal class CodexPublicDiscovery(private val storage: NativeSessionStorage?,
                 if(found!=null&&resolved.add(found.probe.key)) {
                     val verified=found.codex?.let { host->
                         remember(host,found.probe.endpoint)
-                        val row=DiscoveredCodexHost(host.target.hostId,host.name,found.probe.endpoint,false,true,"vpn",host.target,host.fingerprint)
+                        val row=DiscoveredCodexHost(host.target.hostId,host.name,found.probe.endpoint,false,true,"vpn",host.target,host.fingerprint,host.advertisesAntigravity)
                         record(row);Verified(row,host)
                     }
                     found.easywork?.let { host->host.deviceId?.let { id->easywork.putIfAbsent(id,host) } }

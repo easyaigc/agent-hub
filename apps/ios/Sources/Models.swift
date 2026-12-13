@@ -1120,6 +1120,8 @@ struct SavedSession: Codable {
   var historyCacheEncrypted: Bool? = nil
   var clients: [Client] = []
   var workspaces: [String: WorkspaceSnapshot] = [:]
+  var antigravityWorkspaces: [String: WorkspaceSnapshot]? = nil
+  var selectedClientAgents: [String: String]? = nil
   var drafts: [String: Draft] = [:]
   var history: [String: [ChatMessage]] = [:]
   var demoThreads: [Conversation] = []

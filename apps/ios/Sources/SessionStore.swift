@@ -59,7 +59,7 @@ final class SessionStore: ObservableObject {
      "replySendWorkCount":hostedReplySendWorkCount,
      "replyQueryWorkCount":hostedReplyQueryWorkCount,
      "eventWorkCount":hostedEventWorkCount,
-     "eventsCapability":saved.workspaces[client?.id ?? ""]?.capabilities?.contains("events")==true,
+     "eventsCapability":client.flatMap { currentWorkspace(for: $0) }?.capabilities?.contains("events")==true,
      "applicationActive":UIApplication.shared.applicationState == .active,
      "runtimeState":runtime?.state ?? "none","historyLoading":historyLoading,
      "selectedThreadId":selectedThreadId ?? "none"]
@@ -735,16 +735,73 @@ private var userRequestedWorkspaceGeneration: UUID?
     return saved.clients.first { $0.id == id }
   }
 
+  func activeAgentId(for host: Client) -> String {
+    if host.isDemo { return "codex" }
+    if let explicit = host.agentConnection?.target.agentId { return explicit }
+    if host.isAntigravityOnly { return "antigravity" }
+    return saved.selectedClientAgents?[host.id] ?? "codex"
+  }
+
+  var isAntigravityActive: Bool {
+    client.map { activeAgentId(for: $0) == "antigravity" } ?? false
+  }
+
+  var supportsChatAttachments: Bool {
+    guard let host = client else { return false }
+    if host.isDemo { return true }
+    if activeAgentId(for: host) == "antigravity" {
+      return currentWorkspace(for: host)?.capabilities?.contains("attachments:reference:v1") == true
+    }
+    return true
+  }
+
+  func currentWorkspace(for host: Client, agentId explicitAgentId: String? = nil) -> WorkspaceSnapshot? {
+    let agent = explicitAgentId ?? activeAgentId(for: host)
+    return agent == "antigravity" ? saved.antigravityWorkspaces?[host.id] : saved.workspaces[host.id]
+  }
+
+  private func setWorkspace(_ snapshot: WorkspaceSnapshot?, for hostId: String, agentId: String) {
+    if agentId == "antigravity" {
+      if saved.antigravityWorkspaces == nil { saved.antigravityWorkspaces = [:] }
+      saved.antigravityWorkspaces?[hostId] = snapshot
+    } else {
+      saved.workspaces[hostId] = snapshot
+    }
+  }
+
+  func selectionScopeKey(for host: Client, agentId explicitAgentId: String? = nil) -> String {
+    let agent = explicitAgentId ?? activeAgentId(for: host)
+    return agent == "antigravity" ? "antigravity:" + host.id : host.id
+  }
+
+  var sidebarScopeKey: String {
+    client.map { selectionScopeKey(for: $0) } ?? "none"
+  }
+
+  func scopedClient(_ host: Client, agentId explicitAgentId: String? = nil) -> Client {
+    let agent = explicitAgentId ?? activeAgentId(for: host)
+    guard !host.isDemo, host.agentConnection == nil, agent == "antigravity" else { return host }
+    var scoped = host
+    scoped.codexDirect = nil
+    scoped.readingTarget = saved.antigravityWorkspaces?[host.id]?.readTarget
+      ?? AgentRuntimeTarget(agentId: "antigravity", hostId: host.id, workspaceId: host.id, runtimeId: "pending")
+    return scoped
+  }
+
   struct VoiceReadinessScope: Hashable {
     let generation: UUID
     let connection: Client
     let target: AgentRuntimeTarget
     func hash(into hasher: inout Hasher) { hasher.combine(generation) }
   }
+  private func voiceDictationModel(for host: Client) -> String {
+    activeAgentId(for: host) == "antigravity" ? "antigravity-dictation" : "codex-dictation"
+  }
+
   var voiceReadinessScope: VoiceReadinessScope? {
     guard VoiceTranscriptionPreference.current == .desktop, let host = client else { return nil }
     return VoiceReadinessScope(generation: clientGeneration, connection: readingClient(host),
-      target: aiSharingScope(host, model: "codex-dictation").target)
+      target: aiSharingScope(host, model: voiceDictationModel(for: host)).target)
   }
   private var preparedVoiceScope: VoiceReadinessScope?
   private var desktopVoiceAvailable = false
@@ -798,7 +855,8 @@ private var userRequestedWorkspaceGeneration: UUID?
   func voiceProvider(draftId: String) -> VoiceTranscriptionProvider? {
     guard let host = client else { return nil }
     if VoiceTranscriptionPreference.current == .local { return .local(scopeKey: draftId) }
-    let scope = aiSharingScope(host, model: "codex-dictation")
+    let dictationModel = voiceDictationModel(for: host)
+    let scope = aiSharingScope(host, model: dictationModel)
     let scopeEncoder = JSONEncoder(); scopeEncoder.outputFormatting = [.sortedKeys]
     guard let encodedScope = try? scopeEncoder.encode(scope),
       let encodedDraft = try? scopeEncoder.encode([encodedScope.base64EncodedString(), draftId]) else { return nil }
@@ -814,7 +872,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       // Selection is presentation state. The captured machine, TLS trust,
       // device credential and sharing grant remain the authority for this job.
       guard let current = saved.clients.first(where: { $0.id == host.id }),
-        aiSharingScope(current, model: "codex-dictation") == scope,
+        aiSharingScope(current, model: dictationModel) == scope,
         current.codexDirect?.fingerprint == host.codexDirect?.fingerprint,
         current.agentConnection == host.agentConnection,
         CredentialVault.token(host.id) == deviceToken else {
@@ -828,7 +886,7 @@ private var userRequestedWorkspaceGeneration: UUID?
         let checkedAt = self.voiceCheckedAt, checkedAt.duration(to: .now) < .seconds(60) else { return false }
       if self.desktopVoiceWrongHost { throw HostServiceError.wrongHost }
       guard self.desktopVoiceAvailable, agent != nil else { return false }
-      guard self.requireAISharing(host, model: "codex-dictation") else { throw CancellationError() }
+      guard self.requireAISharing(host, model: dictationModel) else { throw CancellationError() }
       try self.validateAISharing(host, scope: scope)
       return true
     }, transcribe: { recording in
@@ -847,11 +905,21 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
 
   private func aiSharingScope(_ host: Client, model: String?) -> AISharingScope {
-    let workspace = saved.workspaces[host.id]
-    let identity = host.agentConnection?.target ?? host.codexDirect?.target ?? workspace?.readTarget
-      ?? AgentRuntimeTarget(agentId: workspace?.clientType?.id ?? "codex", hostId: host.id,
-        workspaceId: host.id, runtimeId: workspace?.connectionMode ?? "unknown")
-    return AISharingScope(target: identity, model: AISharingRules.shared.model(value: model))
+    let agent = activeAgentId(for: host)
+    let workspace = currentWorkspace(for: host, agentId: agent)
+    let fallback = AgentRuntimeTarget(agentId: agent, hostId: host.id,
+      workspaceId: host.id, runtimeId: workspace?.connectionMode ?? "unknown")
+    let identity = host.agentConnection?.target
+      ?? (agent == "codex" ? host.codexDirect?.target : nil)
+      ?? workspace?.readTarget
+      ?? fallback
+    let effectiveModel: String
+    if agent == "antigravity" {
+      effectiveModel = model == "antigravity-dictation" ? "antigravity-dictation" : "Antigravity"
+    } else {
+      effectiveModel = AISharingRules.shared.model(value: model)
+    }
+    return AISharingScope(target: identity, model: effectiveModel)
   }
 
   private func requireAISharing(_ host: Client, model: String? = nil) -> Bool {
@@ -864,9 +932,10 @@ private var userRequestedWorkspaceGeneration: UUID?
       error = "原输入的授权目标已变化，请查询原回执。"; return false
     }
     if saved.aiSharingGrants?.contains(where: { $0.scope == scope }) == true { return true }
+    let agentName = scope.target.agentId == "antigravity" ? "Antigravity" : L10n.tr("电脑端客户端")
     aiSharingRequest = AISharingRequest(scope: scope, targetKey: targetKey, computerName: host.displayName,
-      agentName: L10n.tr("电脑端客户端"),
-      modelName: scope.model == "codex-dictation" ? L10n.tr("电脑端转写") : scope.model == "follow-computer" ? L10n.tr("跟随电脑端配置") : models.first(where: { $0.id == scope.model })?.name ?? scope.model)
+      agentName: agentName,
+      modelName: scope.model == "codex-dictation" || scope.model == "antigravity-dictation" ? L10n.tr("电脑端转写") : scope.model == "follow-computer" ? L10n.tr("跟随电脑端配置") : models.first(where: { $0.id == scope.model })?.name ?? scope.model)
     sheet = .aiSharing
     return false
   }
@@ -914,8 +983,8 @@ private var userRequestedWorkspaceGeneration: UUID?
     guard let client else { return [] }
     return client.isDemo
       ? DemoData.projects.filter { $0.hostId == client.id && !(saved.demoDeletedProjectIds ?? []).contains($0.id) }
-        + (saved.workspaces[client.id]?.projects ?? []).filter { !(saved.demoDeletedProjectIds ?? []).contains($0.id) }
-      : saved.workspaces[client.id]?.projects ?? []
+        + (currentWorkspace(for: client)?.projects ?? []).filter { !(saved.demoDeletedProjectIds ?? []).contains($0.id) }
+      : currentWorkspace(for: client)?.projects ?? []
   }
   private var recentProjectScope: String? {
     guard let host = client else { return nil }
@@ -940,7 +1009,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     return client.isDemo
       ? saved.demoThreads.filter { $0.hostId == client.id && !(saved.demoArchivedThreadIds ?? []).contains($0.id) }
         + DemoData.threads.filter { $0.hostId == client.id && !(saved.demoArchivedThreadIds ?? []).contains($0.id) }
-      : saved.workspaces[client.id]?.threads ?? []
+      : currentWorkspace(for: client)?.threads ?? []
   }
   var conversation: Conversation? {
     let id = selectedThreadId
@@ -951,16 +1020,20 @@ private var userRequestedWorkspaceGeneration: UUID?
     let canonical: AgentRuntimeTarget
     let machine: AgentRuntimeTarget
     init(_ host: Client, workspace: WorkspaceSnapshot?) {
-      let fallback = AgentRuntimeTarget(agentId: workspace?.clientType?.id ?? "codex",
+      let agentId = host.agentConnection?.target.agentId ?? workspace?.clientType?.id ?? host.readingTarget?.agentId ?? "codex"
+      let fallback = AgentRuntimeTarget(agentId: agentId,
         hostId: host.id, workspaceId: host.id, runtimeId: workspace?.connectionMode ?? "unknown")
-      canonical = host.agentConnection?.target ?? workspace?.readTarget ?? host.codexDirect?.target ?? fallback
-      machine = host.agentConnection?.target ?? host.codexDirect?.target ?? workspace?.readTarget ?? fallback
+      let direct = agentId == "codex" ? host.codexDirect?.target : nil
+      canonical = host.agentConnection?.target ?? workspace?.readTarget ?? direct ?? fallback
+      machine = host.agentConnection?.target ?? direct ?? workspace?.readTarget ?? fallback
     }
   }
   nonisolated private static func restoredReadingCacheKey(_ host: Client, thread: String, state: SavedSession) -> String {
-    let machine = ReadingKeyContext(host, workspace: state.workspaces[host.id]).machine
+    let agent = host.isDemo ? "codex" : (host.agentConnection?.target.agentId ?? (host.isAntigravityOnly ? "antigravity" : state.selectedClientAgents?[host.id] ?? "codex"))
+    let workspace = agent == "antigravity" ? state.antigravityWorkspaces?[host.id] : state.workspaces[host.id]
+    let machine = ReadingKeyContext(host, workspace: workspace).machine
     guard !host.isDemo, machine.agentId == "codex" else {
-      return SharedMobileRules.cacheKey(host, threadId: thread, projectId: nil, workspace: state.workspaces[host.id])
+      return SharedMobileRules.cacheKey(host, threadId: thread, projectId: nil, workspace: workspace)
     }
     let canonical = SharedMobileRules.machineCacheKey(machine, threadId: thread, projectId: nil)
     let keys = Set(state.historyCacheKeys ?? []).union(state.history.keys).union(state.drafts.keys)
@@ -970,8 +1043,9 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
   private func readingKey(_ host: Client, threadId: String?) -> String {
     let state = saved
-    return readingKey(host, threadId: threadId,
-      context: ReadingKeyContext(host, workspace: state.workspaces[host.id]), state: state)
+    let workspace = currentWorkspace(for: host)
+    return readingKey(scopedClient(host), threadId: threadId,
+      context: ReadingKeyContext(scopedClient(host), workspace: workspace), state: state)
   }
   private func readingKey(_ host: Client, threadId: String?, context: ReadingKeyContext, state: SavedSession, readingIndex: CodexMachineStorage.ReadingKeyIndex? = nil) -> String {
     func canonicalKey() -> String {
@@ -990,13 +1064,20 @@ private var userRequestedWorkspaceGeneration: UUID?
       state.mobileReads?[value.candidate] != nil || state.mobileReadBaselines?[value.candidate] != nil
     }
   }
-  func mobileReadingTarget(_ host: Client) -> AgentRuntimeTarget {
-    ReadingKeyContext(host, workspace: saved.workspaces[host.id]).machine
+  func mobileReadingTarget(_ host: Client, agentId explicitAgentId: String? = nil) -> AgentRuntimeTarget {
+    let agent = explicitAgentId ?? activeAgentId(for: host)
+    let workspace = currentWorkspace(for: host, agentId: agent)
+    return ReadingKeyContext(scopedClient(host, agentId: agent), workspace: workspace).machine
   }
-  private func readingClient(_ host: Client) -> Client {
-    var result = host
-    result.readingTarget = host.agentConnection?.target ?? saved.workspaces[host.id]?.readTarget ?? host.codexDirect?.target
-    let machine = mobileReadingTarget(host)
+  private func readingClient(_ host: Client, agentId explicitAgentId: String? = nil) -> Client {
+    let agent = explicitAgentId ?? activeAgentId(for: host)
+    var result = scopedClient(host, agentId: agent)
+    let workspace = currentWorkspace(for: host, agentId: agent)
+    result.readingTarget = host.agentConnection?.target
+      ?? workspace?.readTarget
+      ?? (agent == "codex" ? host.codexDirect?.target : nil)
+      ?? AgentRuntimeTarget(agentId: agent, hostId: host.id, workspaceId: host.id, runtimeId: workspace?.connectionMode ?? "unknown")
+    let machine = mobileReadingTarget(host, agentId: agent)
     result.readingScopeId = machine.agentId == "codex"
       ? saved.codexReaderScopeIds?[CodexMachineStorage.readerScope(machine)] ?? ReadingIdentity.readerId(deviceId: saved.readingDeviceId ?? "", targetKey: readingKey(host, threadId: nil))
       : ReadingIdentity.readerId(deviceId: saved.readingDeviceId ?? "", targetKey: readingKey(host, threadId: nil))
@@ -1125,8 +1206,8 @@ private var userRequestedWorkspaceGeneration: UUID?
       $0.threadId == thread.id && $0.interactionMode == "async"
     }.count ?? 0
   }
-  func unreadCount(for host: Client, snapshot: MobileUnreadBadge.Snapshot) -> Int {
-    host.isDemo ? 0 : snapshot.count(for: mobileReadingTarget(host))
+  func unreadCount(for host: Client, snapshot: MobileUnreadBadge.Snapshot, agentId explicitAgentId: String? = nil) -> Int {
+    host.isDemo ? 0 : snapshot.count(for: mobileReadingTarget(host, agentId: explicitAgentId))
   }
   func clearMobileUnread(for host: Client, target: AgentRuntimeTarget) {
     guard !host.isDemo, !localRecoveryRequired,
@@ -1142,8 +1223,8 @@ private var userRequestedWorkspaceGeneration: UUID?
       }
     }
   }
-  func runningConversationCount(for host: Client) -> Int? {
-    let workspace = saved.workspaces[host.id]
+  func runningConversationCount(for host: Client, agentId explicitAgentId: String? = nil) -> Int? {
+    let workspace = currentWorkspace(for: host, agentId: explicitAgentId)
     let conversations = host.isDemo
       ? saved.demoThreads.filter { $0.hostId == host.id } + DemoData.threads.filter { $0.hostId == host.id }
       : workspace?.threads ?? []
@@ -1626,7 +1707,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     guard host.migrationNeedsVerification != true else { return }
     let key = knownKey ?? readingKey(host, threadId: threadId)
     guard readingTasks[key] == nil, host.online,
-      saved.workspaces[host.id]?.capabilities?.contains("threads:read-state") == true,
+      currentWorkspace(for: host)?.capabilities?.contains("threads:read-state") == true,
       let record = saved.mobileReads?[key], record.pending else { return }
     let scoped = readingClient(host), position = record.position
     readingTasks[key] = Task {
@@ -1698,12 +1779,18 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
   private func cacheKey(_ host: Client, threadId: String?, projectId: String? = nil) -> String {
     let state = saved
-    let machine = ReadingKeyContext(host, workspace: state.workspaces[host.id]).machine
+    let agent = activeAgentId(for: host)
+    let workspace = currentWorkspace(for: host, agentId: agent)
+    let machine = ReadingKeyContext(scopedClient(host, agentId: agent), workspace: workspace).machine
     return cacheKey(host, threadId: threadId, projectId: projectId, state: state, machine: machine)
   }
   private func cacheKey(_ host: Client, threadId: String?, projectId: String? = nil,
     state: SavedSession, machine: AgentRuntimeTarget) -> String {
-    guard !host.isDemo, machine.agentId == "codex" else { return SharedMobileRules.cacheKey(host, threadId: threadId, projectId: projectId, workspace: state.workspaces[host.id]) }
+    guard !host.isDemo, machine.agentId == "codex" else {
+      let agent = machine.agentId == "antigravity" ? "antigravity" : activeAgentId(for: host)
+      let workspace = agent == "antigravity" ? state.antigravityWorkspaces?[host.id] : state.workspaces[host.id]
+      return SharedMobileRules.cacheKey(scopedClient(host, agentId: agent), threadId: threadId, projectId: projectId, workspace: workspace)
+    }
     let canonical = SharedMobileRules.machineCacheKey(machine, threadId: threadId, projectId: projectId)
     return SharedMobileRules.preferredRuntimeKey(canonical, candidates: compatibleCodexStorageKeys(host, machine: machine, threadId: threadId, projectId: projectId, canonical: canonical), selectedLegacy: state.codexStorageAliases?[canonical])
   }
@@ -1789,7 +1876,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       persist()
     }
   }
-  var supportsGenerationSpeed: Bool { client?.isDemo == true || saved.workspaces[client?.id ?? ""]?.capabilities?.contains("generation-speed") == true }
+  var supportsGenerationSpeed: Bool { client?.isDemo == true || client.flatMap { currentWorkspace(for: $0) }?.capabilities?.contains("generation-speed") == true }
   var availableSpeeds: [String] { selectedModel?.supportedSpeeds ?? [] }
   var selectedSpeed: String? { draft.speed ?? runtime?.generationSettings?.speed ?? selectedModel?.defaultSpeed }
   func speedLabel(_ speed: String?) -> String {
@@ -1823,10 +1910,10 @@ private var userRequestedWorkspaceGeneration: UUID?
     updated.speed = preference.speed
     drafts.values[targetKey] = updated
   }
-  var supportsGenerationSettings: Bool { client?.isDemo == true || saved.workspaces[client?.id ?? ""]?.capabilities?.contains("generation-settings") == true }
+  var supportsGenerationSettings: Bool { client?.isDemo == true || client.flatMap { currentWorkspace(for: $0) }?.capabilities?.contains("generation-settings") == true }
   var modelLoadingKey: String? {
     guard pendingConnection == nil, supportsGenerationSettings, let host = client else { return nil }
-    return host.id + ":" + clientGeneration.uuidString
+    return host.id + ":" + activeAgentId(for: host) + ":" + clientGeneration.uuidString
   }
   var canConfigureGeneration: Bool { canCompose && SessionPolicies.shared.configureGeneration(access: accessPolicy, state: submissionPolicy) }
   var selectedModel: CodexModel? { models.first { $0.id == (draft.model ?? runtime?.generationSettings?.model) } }
@@ -1854,7 +1941,12 @@ private var userRequestedWorkspaceGeneration: UUID?
     runtime?.generationSettings?.effort.map { effortLabel($0) } ?? L10n.tr("跟随电脑")
   }
   var selectedPermissionMode: String? { draft.permissionMode ?? runtime?.generationSettings?.permissionMode }
-  var permissionOptions: [AgentPermissionOption] { guard let client, let agent = try? AgentClients.resolve(client) else { return [] }; return agent.permissionOptions(client) }
+  var permissionOptions: [AgentPermissionOption] {
+    guard let client else { return [] }
+    let scoped = scopedClient(client)
+    guard let agent = try? AgentClients.resolve(scoped) else { return [] }
+    return agent.permissionOptions(scoped)
+  }
   var selectedPermissionOption: AgentPermissionOption? { permissionOptions.first { $0.id == selectedPermissionMode } }
   var permissionLabel: String { selectedPermissionOption?.title ?? L10n.tr("跟随电脑权限") }
   func effortLabel(_ value: String?) -> String {
@@ -1880,7 +1972,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       : [ChatMessage(id: "sample", role: "assistant", text: L10n.tr("这是本地示例对话，可以继续输入文字或选择附件来体验界面。"))]
   }
   private var accessPolicy: SessionAccess {
-    let workspace = saved.workspaces[client?.id ?? ""]
+    let workspace = client.flatMap { currentWorkspace(for: $0) }
     let ready = client.map { connectionReady($0) } ?? false
     return SessionAccess(demo: client?.isDemo == true, online: client?.online == true && ready,
       runtimeConnected: (!ready ? false : runtime?.canControl == true ? true : workspace?.agentConnectionState?.runtimeConnected).map { KotlinBoolean(bool: $0) },
@@ -1902,16 +1994,17 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
   var canCompose: Bool {
     client?.migrationNeedsVerification != true && conversation?.archived != true && codexStorageConflictMessage == nil
-      && (client?.isDemo == true || saved.workspaces[client?.id ?? ""]?.capabilities?.contains("reply") == true)
+      && (client?.isDemo == true || client.flatMap { currentWorkspace(for: $0) }?.capabilities?.contains("reply") == true)
       && (selectedThreadId != nil || project != nil || isProjectlessDraft)
   }
   var canCreateThread: Bool { client.map { workspaceReady($0) } == true && SessionPolicies.shared.createThread(access: accessPolicy) }
   var canCreateProject: Bool {
-    client?.isDemo == true || (client.map { workspaceReady($0) } == true && saved.workspaces[client?.id ?? ""]?.capabilities?.contains("projects:create") == true)
+    client?.isDemo == true || (client.map { workspaceReady($0) } == true && client.flatMap { currentWorkspace(for: $0) }?.capabilities?.contains("projects:create") == true)
   }
   var canCreateProjectless: Bool { client.map { workspaceReady($0) } == true && SessionPolicies.shared.createProjectless(access: accessPolicy) }
   private func hasDesktopCapability(_ name: String, hostId: String? = nil) -> Bool {
-    let workspace = saved.workspaces[hostId ?? client?.id ?? ""]
+    let targetHost = (hostId.flatMap { id in saved.clients.first(where: { $0.id == id }) }) ?? client
+    let workspace = targetHost.flatMap { currentWorkspace(for: $0) }
     let access = SessionAccess(demo: false, online: false, runtimeConnected: nil,
       capabilities: workspace?.capabilities ?? [], threadSelected: false, hasProject: false,
       projectlessDraft: false, canControl: false, testing: testMode)
@@ -2147,7 +2240,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     }
     persist()
   }
-  var isProjectlessDraft: Bool { selectedThreadId == nil && saved.newProjects[client?.id ?? ""] == "__projectless__" }
+  var isProjectlessDraft: Bool { selectedThreadId == nil && client.map { saved.newProjects[selectionScopeKey(for: $0)] == "__projectless__" } == true }
   var runtime: ThreadRuntime? { saved.runtimes?[targetKey] }
   // Real connection/navigation lifetime, including A→B→A; unrelated history refreshes do not advance it.
   var subagentHistoryReadContext: String { clientGeneration.uuidString + ":" + historyGeneration.uuidString }
@@ -2159,11 +2252,13 @@ private var userRequestedWorkspaceGeneration: UUID?
     if client?.isDemo == true, testMode,
       ProcessInfo.processInfo.arguments.contains("-subagent-timeline-fixture") { return true }
     #endif
-    guard let client, let provider = try? AgentClients.resolve(client) else { return false }
-    return provider.supportsSubagentHistory(client, workspace: saved.workspaces[client.id])
+    guard let client else { return false }
+    let scoped = scopedClient(client)
+    guard let provider = try? AgentClients.resolve(scoped) else { return false }
+    return provider.supportsSubagentHistory(scoped, workspace: currentWorkspace(for: client))
   }
   var supportsPlanMode: Bool {
-    client?.isDemo == true || saved.workspaces[client?.id ?? ""]?.capabilities?.contains("plan-mode") == true
+    client?.isDemo == true || client.flatMap { currentWorkspace(for: $0) }?.capabilities?.contains("plan-mode") == true
   }
   var selectedCollaborationMode: String { draft.collaborationMode ?? runtime?.collaborationMode ?? "default" }
   var canSelectPlanMode: Bool { canCompose && SessionPolicies.shared.selectPlan(access: accessPolicy, state: submissionPolicy) }
@@ -2333,18 +2428,20 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
   #endif
   var transferStatus: String? { transfers[targetKey] }
-  var clientTypeName: String { L10n.tr("电脑端") }
+  var clientTypeName: String { isAntigravityActive ? "Antigravity" : L10n.tr("电脑端") }
   func sourceLabel(for host: Client?) -> String {
     guard let host else { return L10n.tr("未连接") }
     if host.isDemo { return L10n.tr("界面体验 · 本地示例") }
     if host.agentConnection != nil {
       return L10n.tr("\(clientTypeName) · 同一运行时 · \(connectionRoutes[host.id] ?? L10n.tr("等待连接"))")
     }
-    switch saved.workspaces[host.id]?.connectionMode {
+    switch currentWorkspace(for: host)?.connectionMode {
     case "history-only": return L10n.tr("\(clientTypeName) 历史 · 只读")
     case "managed-runtime": return L10n.tr("\(clientTypeName) · Agent 托管")
     case "shared-runtime": return L10n.tr("\(clientTypeName) · 共享运行时")
     case "desktop-runtime": return L10n.tr("\(clientTypeName) · 同一运行时")
+    case "machine-v2": return L10n.tr("\(clientTypeName) · 实时连接")
+    case "bound-v1": return L10n.tr("\(clientTypeName) · 绑定会话")
     default: return L10n.tr("等待确认数据来源")
     }
   }
@@ -2352,23 +2449,26 @@ private var userRequestedWorkspaceGeneration: UUID?
     guard let client else { return L10n.tr("未连接") }
     if client.isDemo { return L10n.tr("界面体验 · 本地示例") }
     if !client.online { return L10n.tr("\(connectionLabel(for: client)) · 缓存与草稿已保留") }
-    if saved.workspaces[client.id]?.capabilities?.contains("runtime:control-required") == true {
+    let workspace = currentWorkspace(for: client)
+    if workspace?.capabilities?.contains("runtime:control-required") == true {
       if selectedThreadId == nil {
         return isWritable ? L10n.tr("\(clientTypeName) 新聊天 · 首条发送时创建") : L10n.tr("\(clientTypeName) 新建暂不可用 · 草稿已保留")
       }
       if runtime?.canControl == true { return L10n.tr("\(clientTypeName) · 实时连接") }
       return canConnectForReply ? L10n.tr("\(clientTypeName) · 发送时自动连接") : L10n.tr("\(clientTypeName) 未打开此对话 · 当前只读")
     }
-    if saved.workspaces[client.id]?.agentConnectionState?.runtimeConnected == false {
+    if workspace?.agentConnectionState?.runtimeConnected == false {
       return L10n.tr("\(clientTypeName) · 正在连接运行时")
     }
-    if saved.workspaces[client.id]?.connectionMode != "history-only" && !isWritable {
+    if workspace?.connectionMode != "history-only" && !isWritable {
       return L10n.tr("\(clientTypeName) · 已连接 · 当前只读")
     }
     if client.agentConnection != nil { return L10n.tr("\(clientTypeName) · \(connectionRoutes[client.id] ?? L10n.tr("连接中")) · 实时连接") }
-    switch saved.workspaces[client.id]?.connectionMode {
+    switch workspace?.connectionMode {
     case "managed-runtime": return L10n.tr("\(clientTypeName) · Agent 托管 · 实时连接")
     case "shared-runtime": return L10n.tr("\(clientTypeName) · 共享运行时 · 实时连接")
+    case "machine-v2": return L10n.tr("\(clientTypeName) · 实时连接")
+    case "bound-v1": return L10n.tr("\(clientTypeName) · 绑定会话")
     default: return L10n.tr("\(clientTypeName) 历史连接 · 运行状态未同步")
     }
   }
@@ -2382,7 +2482,10 @@ private var userRequestedWorkspaceGeneration: UUID?
     if !connectionReady(client) {
       return foregroundCheckTimedOut ? L10n.tr("连接未完成 · 查看缓存") : L10n.tr("同步中")
     }
-    let workspace = saved.workspaces[client.id]
+    let workspace = currentWorkspace(for: client)
+    if isAntigravityActive && selectedThreadId == nil && !canCreateThread {
+      return L10n.tr("请在左侧选择 Antigravity 会话，或打开协调消息创建新会话。")
+    }
     if selectedThreadId == nil,
       workspace?.capabilities?.contains("runtime:control-required") == true, !isWritable {
       return L10n.tr("\(clientTypeName) 暂不能新建聊天。草稿已保留。")
@@ -2402,8 +2505,10 @@ private var userRequestedWorkspaceGeneration: UUID?
     return SessionPolicies.shared.submit(access: accessPolicy, state: submissionPolicy,
       text: content.text, attachmentCount: Int32(content.attachments.count))
   }
-  var canStop: Bool { SessionPolicies.shared.stop(running: isRunning, writable: isWritable,
-    online: client?.online == true, stopping: stoppingKeys.contains(targetKey)) }
+  var canStop: Bool {
+    !isAntigravityActive && SessionPolicies.shared.stop(running: isRunning, writable: isWritable,
+      online: client?.online == true, stopping: stoppingKeys.contains(targetKey))
+  }
   var canRunAgain: Bool {
     guard SessionPolicies.shared.recoveryPrerequisites(threadSelected: selectedThreadId != nil,
       running: isRunning, runtimeState: runtime?.state, runtimePresent: runtime != nil) else { return false }
@@ -2612,15 +2717,23 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
 
   func supportsAntigravity(_ client: Client) -> Bool {
-    !client.isDemo && AntigravityDesktopMode.supported(by: saved.workspaces[client.id]?.capabilities)
+    !client.isDemo && (
+      client.isAntigravityOnly ||
+      AntigravityDesktopMode.supported(by: saved.workspaces[client.id]?.capabilities) ||
+      AntigravityDesktopMode.supported(by: saved.antigravityWorkspaces?[client.id]?.capabilities)
+    )
   }
 
   @discardableResult
-  func openAntigravityClient(_ id: String) -> Bool {
+  func openAntigravityClient(_ id: String, dismissSheet: Bool = true) -> Bool {
     guard let host = saved.clients.first(where: { $0.id == id }), supportsAntigravity(host) else { return false }
-    if id != client?.id { selectClient(id, dismissSheet: false) }
-    sheet = .antigravity
+    selectClient(id, agentId: "antigravity", dismissSheet: dismissSheet)
     return true
+  }
+
+  func openAntigravityCoordinationSheet() {
+    guard let host = client, supportsAntigravity(host) else { return }
+    sheet = .antigravity
   }
 
   func lastAntigravityConversation(for target: AgentRuntimeTarget) -> String? {
@@ -2637,12 +2750,19 @@ private var userRequestedWorkspaceGeneration: UUID?
     persist(reconcileUnread: false)
   }
 
-  func selectClient(_ id: String, refreshAutomatically: Bool = true, dismissSheet: Bool = true) {
-    guard saved.clients.contains(where: { $0.id == id }) else { return }
+  func selectClient(_ id: String, agentId explicitAgentId: String? = nil, refreshAutomatically: Bool = true, dismissSheet: Bool = true) {
+    guard let host = saved.clients.first(where: { $0.id == id }) else { return }
     clientGeneration = UUID()
     historyGeneration = UUID()
     eventTask?.cancel()
     saved.selectedClientId = id
+    if let explicitAgentId, host.agentConnection == nil, !host.isDemo {
+      if saved.selectedClientAgents == nil { saved.selectedClientAgents = [:] }
+      saved.selectedClientAgents?[id] = host.isAntigravityOnly ? "antigravity" : explicitAgentId
+    } else if host.isAntigravityOnly {
+      if saved.selectedClientAgents == nil { saved.selectedClientAgents = [:] }
+      saved.selectedClientAgents?[id] = "antigravity"
+    }
     models = []
     loading = false
     restoreSelection(id)
@@ -2904,30 +3024,46 @@ private var userRequestedWorkspaceGeneration: UUID?
 
   private func restoreSelection(_ id: String) {
     defer { applyNewConversationDefaults() }
-    if saved.newProjects[id] == "__projectless__" {
+    let host = saved.clients.first(where: { $0.id == id })
+    let scopeKey = host.map { selectionScopeKey(for: $0) } ?? id
+    if saved.newProjects[scopeKey] == "__projectless__" {
       selectedThreadId = nil
       selectedProjectId = nil
       return
     }
-    if let projectId = saved.newProjects[id], projects.contains(where: { $0.id == projectId }) {
+    if let projectId = saved.newProjects[scopeKey], projects.contains(where: { $0.id == projectId }) {
       selectedThreadId = nil
       selectedProjectId = projectId
       return
     }
-    selectedThreadId = threads.first { $0.id == saved.lastThreads[id] }?.id ?? threads.first?.id
-    selectedProjectId = conversation?.projectId ?? saved.lastThreadProjects?[id]
+    if let lastId = saved.lastThreads[scopeKey], let match = threads.first(where: { $0.id == lastId }) {
+      selectedThreadId = match.id
+    } else if let host, activeAgentId(for: host) == "antigravity",
+      let target = currentWorkspace(for: host)?.readTarget,
+      let remembered = lastAntigravityConversation(for: target),
+      let match = threads.first(where: { $0.id == remembered })
+    {
+      selectedThreadId = match.id
+    } else {
+      selectedThreadId = threads.first?.id
+    }
+    selectedProjectId = conversation?.projectId ?? saved.lastThreadProjects?[scopeKey]
     if selectedThreadId == nil { selectedProjectId = selectedProjectId ?? projects.first?.id }
   }
 
   func openThread(_ thread: Conversation, in project: Project? = nil, loadAutomatically: Bool = true) {
-    guard thread.hostId == client?.id else { return }
+    guard let host = client, thread.hostId == host.id else { return }
     if let project, !thread.belongs(to: project) { return }
+    let scopeKey = selectionScopeKey(for: host)
     selectedProjectId = thread.projectId ?? project?.id
     rememberRecentProject(project?.id ?? selectedProjectId)
     if saved.lastThreadProjects == nil { saved.lastThreadProjects = [:] }
-    saved.lastThreadProjects?[thread.hostId] = selectedProjectId
-    saved.lastThreads[thread.hostId] = thread.id
-    saved.newProjects.removeValue(forKey: thread.hostId)
+    saved.lastThreadProjects?[scopeKey] = selectedProjectId
+    saved.lastThreads[scopeKey] = thread.id
+    saved.newProjects.removeValue(forKey: scopeKey)
+    if activeAgentId(for: host) == "antigravity", let target = currentWorkspace(for: host)?.readTarget {
+      rememberAntigravityConversation(thread.id, for: target)
+    }
     if selectedThreadId == thread.id {
       // Opening the already selected chat is presentation navigation. Retain
       // its read generation so an in-flight catch-up and this tap coalesce.
@@ -2973,7 +3109,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     NewChatTarget(connection: clientGeneration, navigation: historyGeneration)
   }
   var hasMoreNewChatProjects: Bool {
-    saved.workspaces[client?.id ?? ""]?.nextProjectCursor != nil
+    client.flatMap { currentWorkspace(for: $0) }?.nextProjectCursor != nil
   }
   var canChooseNewChatProject: Bool { canCreateThread && client?.online == true }
   var newChatUnavailableReason: String? {
@@ -2982,7 +3118,10 @@ private var userRequestedWorkspaceGeneration: UUID?
     guard let host = client, host.online else {
       return L10n.tr("电脑连接尚未确认，请连接后刷新。")
     }
-    let mode = saved.workspaces[host.id]?.connectionMode
+    if isAntigravityActive {
+      return L10n.tr("请在左侧选择已有 Antigravity 会话，或打开协调消息创建新会话。")
+    }
+    let mode = currentWorkspace(for: host)?.connectionMode
     if mode == "history" || mode == "history-only" {
       return L10n.tr("历史连接仅支持查看，不能新建对话。")
     }
@@ -2995,15 +3134,15 @@ private var userRequestedWorkspaceGeneration: UUID?
 
   func newConversation(in project: Project, target: NewChatTarget? = nil) {
     guard target == nil || target == newChatTarget else { return }
-    guard project.hostId == client?.id, projects.contains(where: { $0.id == project.id }),
-      canCreateThread, client?.online == true else {
+    guard let host = client, project.hostId == host.id, projects.contains(where: { $0.id == project.id }),
+      canCreateThread, host.online == true else {
       return
     }
     historyGeneration = UUID()
     selectedThreadId = nil
     selectedProjectId = project.id
     rememberRecentProject(project.id)
-    saved.newProjects[project.hostId] = project.id
+    saved.newProjects[selectionScopeKey(for: host)] = project.id
     applyNewConversationDefaults()
     drawerOpen = false
     sheet = nil
@@ -3017,7 +3156,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     historyGeneration = UUID()
     selectedThreadId = nil
     selectedProjectId = nil
-    saved.newProjects[host.id] = "__projectless__"
+    saved.newProjects[selectionScopeKey(for: host)] = "__projectless__"
     applyNewConversationDefaults()
     drawerOpen = false
     sheet = nil
@@ -3050,6 +3189,9 @@ private var userRequestedWorkspaceGeneration: UUID?
       }
     }
     saved.clients.removeAll { $0.id == id }
+    saved.workspaces.removeValue(forKey: id)
+    saved.antigravityWorkspaces?.removeValue(forKey: id)
+    saved.selectedClientAgents?.removeValue(forKey: id)
     saved.antigravityConversationSelections?.removeAll { $0.target.hostId == id }
     if saved.selectedClientId == id {
       eventTask?.cancel()
@@ -3062,10 +3204,11 @@ private var userRequestedWorkspaceGeneration: UUID?
   }
   func toggleProject(_ id: String) {
     guard let client else { return }
-    if saved.expanded[client.id, default: []].contains(id) {
-      saved.expanded[client.id]?.remove(id)
+    let key = selectionScopeKey(for: client)
+    if saved.expanded[key, default: []].contains(id) {
+      saved.expanded[key]?.remove(id)
     } else {
-      saved.expanded[client.id, default: []].insert(id)
+      saved.expanded[key, default: []].insert(id)
     }
     persist(reconcileUnread: false)
   }
@@ -3450,7 +3593,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     scheduleAuthorizationExpiryWatch()
     _ = foregroundReadiness.confirmWorkspace(scope: proofScope(host), observedRevision: foregroundReadiness.revision)
     let generation = clientGeneration
-    let initialEvents = saved.workspaces[id]?.capabilities?.contains("events") == true && selectedThreadId != nil
+    let initialEvents = currentWorkspace(for: host)?.capabilities?.contains("events") == true && selectedThreadId != nil
     startEvents(initialReadGrace: initialEvents ? 8 : 0)
     if initialEvents { return }
     Task {
@@ -3817,7 +3960,9 @@ private var userRequestedWorkspaceGeneration: UUID?
     let generation = clientGeneration
     if userInitiated { userRequestedWorkspaceGeneration = generation }
     let foregroundRevision = foregroundReadiness.revision
-    let expectedReadTarget = readingClient(host).readingTarget
+    let agent = activeAgentId(for: host)
+    let scoped = scopedClient(host, agentId: agent)
+    let expectedReadTarget = currentWorkspace(for: host, agentId: agent)?.readTarget ?? (agent == "codex" ? host.codexDirect?.target : nil)
     let requestedHistoryGeneration = historyGeneration
     guard workspaceRefreshGeneration != generation else { return .obsolete }
     let owner = UUID()
@@ -3840,29 +3985,29 @@ private var userRequestedWorkspaceGeneration: UUID?
       }
     }
     do {
-      let previous = saved.workspaces[host.id]
-      let provider = try AgentClients.resolve(host)
+      let previous = currentWorkspace(for: host, agentId: agent)
+      let provider = try AgentClients.resolve(scoped)
       var first: WorkspaceSnapshot
       if userInitiated, !loadMore, previous?.capabilities?.contains("workspace:refresh:v1") == true {
-        first = try await provider.latestWorkspace(readingClient(host))
+        first = try await provider.latestWorkspace(readingClient(host, agentId: agent))
       } else {
-        first = try await provider.workspace(readingClient(host),
+        first = try await provider.workspace(readingClient(host, agentId: agent),
           projectCursor: nil,
           threadCursor: loadMore ? previous?.nextThreadCursor : nil)
       }
       if userInitiated, !loadMore, previous?.capabilities?.contains("workspace:refresh:v1") != true,
         first.capabilities?.contains("workspace:refresh:v1") == true {
-        first = try await provider.latestWorkspace(readingClient(host))
+        first = try await provider.latestWorkspace(readingClient(host, agentId: agent))
       }
-      var result = try await completeWorkspacePages(first, host: host, includeThreads: false) {
+      var result = try await completeWorkspacePages(first, host: scoped, includeThreads: false) {
         self.clientGeneration == generation && self.workspaceRefreshOwner == owner && self.workspacePublicationCurrent(host.id, publication)
       }
       try await waitForSidebarInteraction()
       try Task.checkCancellation()
       guard clientGeneration == generation, client?.id == host.id, workspaceRefreshOwner == owner else { return .obsolete }
       var connectionMetadata: AgentConnectionMetadata?
-      if host.agentConnection != nil {
-        connectionMetadata = await (try AgentClients.resolve(host)).connectionMetadata(host)
+      if scoped.agentConnection != nil {
+        connectionMetadata = await (try AgentClients.resolve(scoped)).connectionMetadata(scoped)
         try await waitForSidebarInteraction()
         try Task.checkCancellation()
         guard clientGeneration == generation, client?.id == host.id, workspaceRefreshOwner == owner else { return .obsolete }
@@ -3870,9 +4015,9 @@ private var userRequestedWorkspaceGeneration: UUID?
       guard result.hostId == host.id, result.projects.allSatisfy({ $0.hostId == host.id }),
         result.threads.allSatisfy({ $0.hostId == host.id })
       else { throw HostServiceError.wrongHost }
-      if host.agentConnection == nil, let expected = expectedReadTarget, let received = result.readTarget,
+      if scoped.agentConnection == nil, let expected = expectedReadTarget, let received = result.readTarget,
         expected != received { throw HostServiceError.wrongHost }
-      if host.agentConnection == nil, let target = result.readTarget,
+      if scoped.agentConnection == nil, let target = result.readTarget,
         target.hostId != host.id || target.agentId != (result.clientType?.id ?? "codex") {
         throw HostServiceError.wrongHost
       }
@@ -3916,12 +4061,12 @@ private var userRequestedWorkspaceGeneration: UUID?
           nextThreadCursor: previous.nextThreadCursor == nil
             ? nil : result.nextThreadCursor, capabilities: result.capabilities, clientType: result.clientType, agentConnectionState: result.agentConnectionState, readTarget: result.readTarget,
           pinnedThreadIds: result.pinnedThreadIds ?? previous.pinnedThreadIds, sidebar: result.sidebar ?? previous.sidebar)
-        if saved.workspaces[host.id] != mergedWorkspace {
-          saved.workspaces[host.id] = mergedWorkspace
+        if previous != mergedWorkspace {
+          setWorkspace(mergedWorkspace, for: host.id, agentId: agent)
           workspaceApplied[host.id, default: 0] &+= 1
         }
-      } else if saved.workspaces[host.id] != result {
-        saved.workspaces[host.id] = result
+      } else if previous != result {
+        setWorkspace(result, for: host.id, agentId: agent)
         workspaceApplied[host.id, default: 0] &+= 1
       }
       recordConnectionSuccess(host)
@@ -3943,14 +4088,14 @@ private var userRequestedWorkspaceGeneration: UUID?
       }
       if client?.id == host.id { scheduleAuthorizationExpiryWatch() }
       reconcileReading(host)
-      if client?.id == host.id {
+      if client?.id == host.id, activeAgentId(for: host) == agent {
         if selectedThreadId == nil { restoreSelection(host.id) }
         // A restored pending input must be queried even if the first history
         // request never returns. The workspace above has validated this target.
         let mayReadHistory = includeHistory && historyGeneration == requestedHistoryGeneration
         let initialEvents = !userInitiated && mayReadHistory && selectedThreadId != nil
           && loadedHistoryGeneration != historyGeneration
-          && saved.workspaces[host.id]?.capabilities?.contains("events") == true
+          && currentWorkspace(for: host, agentId: agent)?.capabilities?.contains("events") == true
           && latestHistoryReads[targetKey] != historyGeneration
         startEvents(initialReadGrace: initialEvents ? 8 : 0)
         if mayReadHistory, !initialEvents, let thread = conversation { await loadHistory(threadId: thread.id, userInitiated: userInitiated) }
@@ -4037,10 +4182,13 @@ private var userRequestedWorkspaceGeneration: UUID?
       let managementRevision = managementRevisions[host.id]
       let expectedTarget = readingClient(host).readingTarget
       do {
-        let provider = try AgentClients.resolve(host)
-        let previous = saved.workspaces[host.id]
-        var result = try await provider.workspace(readingClient(host), projectCursor: nil, threadCursor: nil)
-        result = try await completeWorkspacePages(result, host: host, includeThreads: true) {
+        let agent = activeAgentId(for: host)
+        let scoped = scopedClient(host, agentId: agent)
+        let previous = currentWorkspace(for: host, agentId: agent)
+        let expectedTarget = previous?.readTarget ?? (agent == "codex" ? host.codexDirect?.target : nil)
+        let provider = try AgentClients.resolve(scoped)
+        var result = try await provider.workspace(readingClient(host, agentId: agent), projectCursor: nil, threadCursor: nil)
+        result = try await completeWorkspacePages(result, host: scoped, includeThreads: true) {
           self.workspacePublicationCurrent(host.id, publication) && self.managementRevisions[host.id] == managementRevision
         }
         try await waitForSidebarInteraction()
@@ -4049,7 +4197,7 @@ private var userRequestedWorkspaceGeneration: UUID?
         guard workspacePublicationCurrent(host.id, publication), managementRevisions[host.id] == managementRevision,
           saved.clients.contains(where: { $0.id == host.id && $0.endpoint == host.endpoint && $0.agentConnection == host.agentConnection && $0.codexDirect == host.codexDirect }),
           allowsPassiveClientRead(host),
-          saved.workspaces[host.id]?.readTarget == previous?.readTarget else { continue }
+          currentWorkspace(for: host, agentId: agent)?.readTarget == previous?.readTarget else { continue }
         guard result.hostId == host.id, result.threads.allSatisfy({ $0.hostId == host.id }),
           result.projects.allSatisfy({ $0.hostId == host.id }),
           (expectedTarget == nil || result.readTarget == nil || expectedTarget == result.readTarget),
@@ -4059,8 +4207,8 @@ private var userRequestedWorkspaceGeneration: UUID?
           result.threads = result.threads.map { incoming in mergeReadingSummary(incoming, prior: priorById[incoming.id]) }
         }
         let savedBefore = savedMutationGeneration
-        if saved.workspaces[host.id] != result {
-          saved.workspaces[host.id] = result
+        if previous != result {
+          setWorkspace(result, for: host.id, agentId: agent)
           workspaceApplied[host.id, default: 0] &+= 1
         }
         if let index = saved.clients.firstIndex(where: { $0.id == host.id }), !saved.clients[index].online {
@@ -4087,7 +4235,7 @@ private var userRequestedWorkspaceGeneration: UUID?
   var supportsDesktopOpen: Bool {
     guard let host = client, !host.isDemo, host.online, connectionReady(host), conversation?.archived != true,
       selectedThreadId != nil else { return false }
-    return saved.workspaces[host.id]?.capabilities?.contains("desktop:open") == true
+    return currentWorkspace(for: host)?.capabilities?.contains("desktop:open") == true
   }
 
   var desktopOpenBusy: Bool {
@@ -4403,7 +4551,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     guard host.migrationNeedsVerification != true, connectionPhases[host.id] != .failed else { return }
     let generation = clientGeneration
     guard eventTask == nil || eventTask?.isCancelled == true,
-      saved.workspaces[host.id]?.capabilities?.contains("events") == true else { return }
+      currentWorkspace(for: host)?.capabilities?.contains("events") == true else { return }
     eventRecoveryTask?.cancel()
     let initialCatchUpAfter = ProcessInfo.processInfo.systemUptime + initialReadGrace
     eventRecoveryTask = Task {
@@ -4469,11 +4617,13 @@ private var userRequestedWorkspaceGeneration: UUID?
           }
           let snapshotAtStart = acceptedConversationSnapshot?.revision
           let currentHost = client ?? host
-          let expectedReadingTarget = mobileReadingTarget(currentHost)
+          let activeAgent = activeAgentId(for: currentHost)
+          let expectedReadingTarget = mobileReadingTarget(currentHost, agentId: activeAgent)
           let readGeneration = historyGeneration
           let fence = currentSnapshotFence()
           var snapshotReadRevision = fence.beginRead()
-          let batch = try await AgentClients.resolve(currentHost).events(readingClient(currentHost), epoch: epoch, after: cursor, threadId: threadId)
+          let scopedCurrent = readingClient(currentHost, agentId: activeAgent)
+          let batch = try await AgentClients.resolve(scopedCurrent).events(scopedCurrent, epoch: epoch, after: cursor, threadId: threadId)
           try Task.checkCancellation()
           guard clientGeneration == generation, client?.id == host.id else { break }
           guard selectedThreadId == threadId, historyGeneration == readGeneration else {
@@ -4481,7 +4631,7 @@ private var userRequestedWorkspaceGeneration: UUID?
             cursor = 0
             continue
           }
-          let route = await (try AgentClients.resolve(host)).connectionTitle(host)
+          let route = await (try AgentClients.resolve(scopedCurrent)).connectionTitle(scopedCurrent)
           try await waitForSidebarInteraction()
           try Task.checkCancellation()
           guard clientGeneration == generation, client?.id == host.id, selectedThreadId == threadId,
@@ -4506,10 +4656,11 @@ private var userRequestedWorkspaceGeneration: UUID?
           if connectionRoutes[host.id] != route { connectionRoutes[host.id] = route }
           var capabilitiesChanged = false
           if let rawCapabilities = batch.capabilities {
-            let capabilities = try AgentClients.resolve(host).normalizedCapabilities(
-              rawCapabilities, connectionMode: saved.workspaces[host.id]?.connectionMode)
-            if let workspace = saved.workspaces[host.id], workspace.capabilities != capabilities {
-              saved.workspaces[host.id]?.capabilities = capabilities
+            let capabilities = try AgentClients.resolve(scopedCurrent).normalizedCapabilities(
+              rawCapabilities, connectionMode: currentWorkspace(for: currentHost, agentId: activeAgent)?.connectionMode)
+            if var workspace = currentWorkspace(for: currentHost, agentId: activeAgent), workspace.capabilities != capabilities {
+              workspace.capabilities = capabilities
+              setWorkspace(workspace, for: host.id, agentId: activeAgent)
               capabilitiesChanged = true
             }
           }
@@ -4621,8 +4772,13 @@ private var userRequestedWorkspaceGeneration: UUID?
     let workStart = HistoryScrollProbe.workStart()
     defer { HistoryScrollProbe.workEnd(3, workStart) }
     #endif
+    let snapshotAgent = snapshot.readTarget?.agentId
+      ?? saved.clients.first(where: { $0.id == snapshot.hostId }).map { activeAgentId(for: $0) }
+      ?? "codex"
+    let snapshotHost = saved.clients.first(where: { $0.id == snapshot.hostId })
+    let snapshotWorkspace = snapshotHost.flatMap { currentWorkspace(for: $0, agentId: snapshotAgent) }
     if let target = snapshot.readTarget,
-      let current = saved.workspaces[snapshot.hostId]?.readTarget, target != current { return }
+      let current = snapshotWorkspace?.readTarget, target != current { return }
     let savedBefore = savedMutationGeneration
     let invalidationsBefore = pendingRecoveryInvalidations.count
     let checkpointsBefore = pendingReadingCheckpoints.count
@@ -4630,11 +4786,14 @@ private var userRequestedWorkspaceGeneration: UUID?
     if !snapshot.messages.isEmpty {
       NativeReadAcceptanceTiming.record("history-applying", hostId: snapshot.hostId, threadId: snapshot.threadId)
     }
-    let key = saved.clients.first(where: { $0.id == snapshot.hostId }).map { cacheKey($0, threadId: snapshot.threadId) } ?? snapshot.hostId + ":" + snapshot.threadId
+    let key = snapshotHost.map {
+      cacheKey(scopedClient($0, agentId: snapshotAgent), threadId: snapshot.threadId,
+        state: saved, machine: ReadingKeyContext(scopedClient($0, agentId: snapshotAgent), workspace: snapshotWorkspace).machine)
+    } ?? snapshot.hostId + ":" + snapshot.threadId
     let liveWindow = snapshot.synchronization?.state == "live-window"
     let historyFresh = (snapshot.synchronization?.state == "history" || liveWindow) && snapshot.synchronization?.checkedAt != nil
     let unavailable = snapshot.synchronization?.state == "unavailable"
-      || (saved.workspaces[snapshot.hostId]?.connectionMode == "desktop-runtime"
+      || (snapshotWorkspace?.connectionMode == "desktop-runtime"
         && snapshot.runtime?.canControl == false && snapshot.runtime?.state == "unknown")
     let archivedHistory = snapshot.thread?.archived == true && snapshot.runtime?.canControl == false
       && ["unknown", "idle", "failed"].contains(snapshot.runtime?.state ?? "") && saved.outbox?[key] == nil
@@ -4678,13 +4837,13 @@ private var userRequestedWorkspaceGeneration: UUID?
     }
     if let summary = snapshot.thread, summary.hostId == snapshot.hostId,
       summary.id == snapshot.threadId,
-      let index = saved.workspaces[snapshot.hostId]?.threads.firstIndex(where: {
-        $0.id == summary.id
-      })
+      var workspace = snapshotHost.flatMap({ currentWorkspace(for: $0, agentId: snapshotAgent) }),
+      let index = workspace.threads.firstIndex(where: { $0.id == summary.id })
     {
-      let merged = mergeReadingSummary(summary, prior: saved.workspaces[snapshot.hostId]?.threads[index])
-      if saved.workspaces[snapshot.hostId]?.threads[index] != merged {
-        saved.workspaces[snapshot.hostId]?.threads[index] = merged
+      let merged = mergeReadingSummary(summary, prior: workspace.threads[index])
+      if workspace.threads[index] != merged {
+        workspace.threads[index] = merged
+        setWorkspace(workspace, for: snapshot.hostId, agentId: snapshotAgent)
       }
     }
     if !historyPage, snapshot.hostId == client?.id, snapshot.threadId == selectedThreadId {
@@ -4745,20 +4904,24 @@ private var userRequestedWorkspaceGeneration: UUID?
     if let host = saved.clients.first(where: { $0.id == snapshot.hostId }) { reconcileReading(host, updatedThreadId: snapshot.threadId) }
     if let runtime = snapshot.runtime {
       storeRuntime(runtime, key: key)
-      if let index = saved.workspaces[snapshot.hostId]?.threads.firstIndex(where: {
-        $0.id == snapshot.threadId
-      }) {
-        if saved.workspaces[snapshot.hostId]?.threads[index].state != runtime.state {
-          saved.workspaces[snapshot.hostId]?.threads[index].state = runtime.state
+      if var workspace = snapshotHost.flatMap({ currentWorkspace(for: $0, agentId: snapshotAgent) }),
+        let index = workspace.threads.firstIndex(where: { $0.id == snapshot.threadId })
+      {
+        var changed = false
+        if workspace.threads[index].state != runtime.state {
+          workspace.threads[index].state = runtime.state
+          changed = true
         }
         if runtime.state != "unknown" {
           let count = runtime.approvals.filter {
             $0.threadId == snapshot.threadId && $0.interactionMode == "async"
           }.count
-          if saved.workspaces[snapshot.hostId]?.threads[index].pendingAsyncQuestionCount != count {
-            saved.workspaces[snapshot.hostId]?.threads[index].pendingAsyncQuestionCount = count
+          if workspace.threads[index].pendingAsyncQuestionCount != count {
+            workspace.threads[index].pendingAsyncQuestionCount = count
+            changed = true
           }
         }
+        if changed { setWorkspace(workspace, for: snapshot.hostId, agentId: snapshotAgent) }
       }
       if let pending = saved.outbox?[key],
         let receipt = runtime.receipts.first(where: {
@@ -4815,7 +4978,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       : content.model ?? draft.model ?? runtime?.generationSettings?.model ?? selectedModel?.id
     guard requireAISharing(host, model: sharingModel) else { return }
     let sharingScope = aiSharingScope(host, model: sharingModel ?? runtime?.generationSettings?.model ?? selectedModel?.id)
-    if selectedThreadId == nil && saved.workspaces[host.id]?.capabilities?.contains("threads:create:staged") == true {
+    if selectedThreadId == nil && currentWorkspace(for: host)?.capabilities?.contains("threads:create:staged") == true {
       Task { await startDesktopCreation(host) }
       return
     }
@@ -4893,7 +5056,8 @@ private var userRequestedWorkspaceGeneration: UUID?
           try await persistBeforeCommand()
           if firstCreation != nil, replySendFlights[oldKey] != sendFlight { return }
           try validateAISharing(host, scope: sharingScope)
-          let provider = try AgentClients.resolve(host)
+          let scopedHost = scopedClient(host)
+          let provider = try AgentClients.resolve(scopedHost)
           let thread: Conversation
           if let firstCreation {
             guard firstCreation.target == host.agentConnection?.target else { throw HostServiceError.wrongHost }
@@ -4905,13 +5069,13 @@ private var userRequestedWorkspaceGeneration: UUID?
                   try devMetadataCreateBeforeTransportForAcceptance?(originalId)
                 }
                 #endif
-                return try await provider.createThread(host, projectId: firstCreation.projectId, operationId: originalId)
+                return try await provider.createThread(scopedHost, projectId: firstCreation.projectId, operationId: originalId)
               },
-              status: { try await provider.threadCreationStatus(host, projectId: firstCreation.projectId, operationId: $0) })
+              status: { try await provider.threadCreationStatus(scopedHost, projectId: firstCreation.projectId, operationId: $0) })
           } else if host.agentConnection?.target.agentId == "easywork", originalOperationId != nil {
             // An already captured metadata intent may have committed before the
             // App lost its result. Absence is not permission to write it again.
-            guard let recovered = try await provider.threadCreationStatus(host,
+            guard let recovered = try await provider.threadCreationStatus(scopedHost,
               projectId: selectedProject?.id, operationId: operationId) else {
               throw HostServiceError.message(L10n.tr("操作结果仍不确定，请查询状态并核对桌面结果。"))
             }
@@ -4923,7 +5087,7 @@ private var userRequestedWorkspaceGeneration: UUID?
               try devMetadataCreateBeforeTransportForAcceptance?(operationId)
             }
             #endif
-            thread = try await provider.createThread(host, projectId: selectedProject?.id, operationId: operationId)
+            thread = try await provider.createThread(scopedHost, projectId: selectedProject?.id, operationId: operationId)
           }
           guard thread.hostId == host.id else { throw HostServiceError.wrongHost }
           #if DEBUG
@@ -4951,8 +5115,9 @@ private var userRequestedWorkspaceGeneration: UUID?
           drafts.values.removeValue(forKey: oldKey)
           if targetKey == oldKey {
             selectedThreadId = thread.id
-            saved.lastThreads[host.id] = thread.id
-            saved.newProjects.removeValue(forKey: host.id)
+            let scopeKey = selectionScopeKey(for: host)
+            saved.lastThreads[scopeKey] = thread.id
+            saved.newProjects.removeValue(forKey: scopeKey)
           }
           replySendFlights[key] = sendFlight
           sendingKeys.insert(key)
@@ -4970,16 +5135,17 @@ private var userRequestedWorkspaceGeneration: UUID?
           transfers[key] = L10n.tr("上传附件 \(index + 1)/\(content.attachments.count) · \(file.name)")
           let source = attachmentURL(file)
           let batch = UploadBatch(id: sendFlight.uuidString, index: index, count: content.attachments.count, totalBytes: content.attachments.reduce(0) { $0 + $1.size })
+          let scopedUploadHost = scopedClient(host)
           if let firstCreation {
             guard let manifest = firstCreation.manifest.first(where: { $0.id == file.id }) else { throw HostServiceError.invalidResponse }
             attachments.append(
               try await UploadBatch.$current.withValue(batch) {
-                try await AgentClients.resolve(host).uploadFile(host, threadId: threadId, file: file, source: source, manifest: manifest)
+                try await AgentClients.resolve(scopedUploadHost).uploadFile(scopedUploadHost, threadId: threadId, file: file, source: source, manifest: manifest)
               })
           } else {
             attachments.append(
               try await UploadBatch.$current.withValue(batch) {
-                try await AgentClients.resolve(host).uploadFile(host, threadId: threadId, file: file, source: source)
+                try await AgentClients.resolve(scopedUploadHost).uploadFile(scopedUploadHost, threadId: threadId, file: file, source: source)
               })
           }
         }
@@ -5036,11 +5202,12 @@ private var userRequestedWorkspaceGeneration: UUID?
         if connectsDesktop { try requireReplyTarget(host, threadId: threadId, generation: generation) }
         try validateAISharing(host, scope: sharingScope)
         mayHaveSubmitted = true
-        let provider = try AgentClients.resolve(host)
+        let scopedHost = scopedClient(host)
+        let provider = try AgentClients.resolve(scopedHost)
         let receipt: DeliveryReceipt
-        if host.codexDirect != nil || host.agentConnection != nil {
-          receipt = try await provider.sendCapturedReply(host, reply: configuredReply, target: capturedTarget)
-        } else { receipt = try await provider.send(host, reply: configuredReply) }
+        if scopedHost.codexDirect != nil || scopedHost.agentConnection != nil {
+          receipt = try await provider.sendCapturedReply(scopedHost, reply: configuredReply, target: capturedTarget)
+        } else { receipt = try await provider.send(scopedHost, reply: configuredReply) }
         try accept(receipt, reply: configuredReply, key: key)
         if !isDetachedReply(configuredReply, key: key), ["submitted", "completed"].contains(receipt.state), let clearedDraft,
           drafts.values[key] == clearedDraft {
@@ -5633,7 +5800,9 @@ private var userRequestedWorkspaceGeneration: UUID?
           && codexStorageConflictMessage == nil && isDetachedReply(reply, key: target)
       }
       do {
-        let receipt = try await AgentClients.resolve(host).receipt(host, id: reply.clientMessageId, threadId: reply.threadId)
+        let agentHint = aiSharingScope(host, model: reply.model).target.agentId
+        let scopedHost = scopedClient(host, agentId: agentHint)
+        let receipt = try await AgentClients.resolve(scopedHost).receipt(scopedHost, id: reply.clientMessageId, threadId: reply.threadId)
         guard stillCurrent() else { return }
         try accept(receipt, reply: reply, key: target)
       } catch {
@@ -5709,16 +5878,18 @@ private var userRequestedWorkspaceGeneration: UUID?
         if replyRecoveryFlights[key] == flight { replyRecoveryFlights.removeValue(forKey: key) }
       }
       do {
-        let provider = try AgentClients.resolve(host)
+        let queryRecord = replyQueryRecord(host, reply: pending)
+        let scopedHost = scopedClient(host, agentId: queryRecord?.target.agentId ?? activeAgentId(for: host))
+        let provider = try AgentClients.resolve(scopedHost)
         do {
-          let receipt = try await provider.receipt(host, id: pending.clientMessageId, threadId: pending.threadId)
+          let receipt = try await provider.receipt(scopedHost, id: pending.clientMessageId, threadId: pending.threadId)
           guard currentReplyRecovery(host, reply: pending, key: key, epoch: epoch) else { return }
           try accept(receipt, reply: pending, key: key, reportUnknown: !automatically)
         } catch {
           guard currentReplyRecovery(host, reply: pending, key: key, epoch: epoch) else { return }
           // A missing receipt is unknown. Only Codex's exact canonical GET can
           // supply its fenced negative proof; other adapters remain receipt-only.
-          guard let record = replyQueryRecord(host, reply: pending), record.target.agentId == "codex" else { throw error }
+          guard let record = queryRecord, record.target.agentId == "codex" else { throw error }
           var queryHost = host
           queryHost.readingTarget = record.target
           let value = try await provider.replyDeliveryStatus(queryHost, reply: pending, target: record.target)
@@ -5758,10 +5929,11 @@ private var userRequestedWorkspaceGeneration: UUID?
     Task {
       defer { if replyRecoveryFlights[key] == flight { replyRecoveryFlights.removeValue(forKey: key) } }
       do {
-        let provider = try AgentClients.resolve(host)
+        let scopedHost = scopedClient(host, agentId: record.target.agentId)
+        let provider = try AgentClients.resolve(scopedHost)
         var freshAuthority = record.inspection
         if record.phase == "strong-not-accepted" {
-          let fresh = try await provider.replyDeliveryStatus(host, reply: pending, target: record.target)
+          let fresh = try await provider.replyDeliveryStatus(scopedHost, reply: pending, target: record.target)
           guard currentReplyRecovery(host, reply: pending, key: key, epoch: epoch),
             ReplyRecoveryPolicy.strongNotAccepted(fresh, record: record) else { return }
           freshAuthority = fresh
@@ -5781,7 +5953,7 @@ private var userRequestedWorkspaceGeneration: UUID?
           guard let freshAuthority, ReplyRecoveryPolicy.strongNotAccepted(freshAuthority, record: record) else { return }
         }
         try validateAISharing(host, scope: sharing)
-        let receipt = try await provider.sendCapturedReply(host, reply: pending, target: record.target)
+        let receipt = try await provider.sendCapturedReply(scopedHost, reply: pending, target: record.target)
         if isDetachedReply(pending, key: key) {
           try accept(receipt, reply: pending, key: key)
           return
@@ -5831,7 +6003,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     }
   }
   func queueActionPending(_ receipt: DeliveryReceipt) -> Bool { queueActionOwners[targetKey + ":" + receipt.id] != nil }
-  var supportsQueueExecution: Bool { saved.workspaces[client?.id ?? ""]?.capabilities?.contains("queue:execute") == true }
+  var supportsQueueExecution: Bool { client.flatMap { currentWorkspace(for: $0) }?.capabilities?.contains("queue:execute") == true }
   private func currentQueueReceipt(_ receipt: DeliveryReceipt) -> DeliveryReceipt? {
     guard receipt.hostId == client?.id, receipt.threadId == selectedThreadId, !receipt.clientMessageId.isEmpty,
       QueueRules.shared.active(state: receipt.state, source: receipt.queueSource, present: receipt.queuePresent.map { KotlinBoolean(bool: $0) }, disposition: receipt.queueDisposition) else { return nil }
@@ -6281,7 +6453,8 @@ private var userRequestedWorkspaceGeneration: UUID?
       return
     }
     do {
-      let result: ModelList = try await AgentClients.resolve(host).models(host)
+      let scoped = scopedClient(host)
+      let result: ModelList = try await AgentClients.resolve(scoped).models(scoped)
       try Task.checkCancellation()
       guard modelLoadingKey == key else { return }
       models = result.models
@@ -6368,11 +6541,11 @@ extension SessionStore {
   var archivedChats: [Conversation] { threads.filter { $0.archived == true } }
   var supportsChatManagement: Bool {
     guard let host = client, !host.isDemo else { return false }
-    return saved.workspaces[host.id]?.capabilities?.contains("threads:manage") == true
+    return currentWorkspace(for: host)?.capabilities?.contains("threads:manage") == true
   }
   var currentChatPinned: Bool {
     guard let host = client, let id = selectedThreadId else { return false }
-    return saved.workspaces[host.id]?.pinnedThreadIds?.contains(id) == true
+    return currentWorkspace(for: host)?.pinnedThreadIds?.contains(id) == true
   }
   func chatActionRecordLabel(_ receipt: ChatActionReceipt) -> String {
     let title = threads.first { $0.hostId == receipt.hostId && $0.id == receipt.threadId }?.title ?? receipt.threadId
@@ -6447,7 +6620,8 @@ extension SessionStore {
         persist(); return false
       }
       do {
-        let receipt = try await AgentClients.resolve(host).chatAction(host, request: operation.request)
+        let scoped = scopedClient(host)
+        let receipt = try await AgentClients.resolve(scoped).chatAction(scoped, request: operation.request)
         try await acceptChatAction(receipt, original: operation, host: host, originGeneration: generation)
       } catch {
         if let phase = saved.chatActionReceipts?[operation.id]?.phase, ["confirmed", "rejected"].contains(phase) { return phase == "confirmed" }
@@ -6469,7 +6643,7 @@ extension SessionStore {
   }
   var supportsChatRename: Bool {
     guard let host = client else { return false }
-    return supportsChatManagement && saved.workspaces[host.id]?.capabilities?.contains("threads:rename") == true
+    return supportsChatManagement && currentWorkspace(for: host)?.capabilities?.contains("threads:rename") == true
   }
   func captureChatRename() -> ChatRenameContext? {
     guard supportsChatRename, let host = client, let thread = conversation, canManageChat(thread) else { return nil }
@@ -6507,7 +6681,8 @@ extension SessionStore {
     chatActionQueryErrors.removeValue(forKey: operation.id)
     return Task {
       do {
-        let receipt = try await AgentClients.resolve(host).chatActionStatus(host, threadId: operation.threadId, operationId: operation.id)
+        let scoped = scopedClient(host)
+        let receipt = try await AgentClients.resolve(scoped).chatActionStatus(scoped, threadId: operation.threadId, operationId: operation.id)
         try await acceptChatAction(receipt, original: operation, host: host, originGeneration: generation)
         chatActionQueryErrors.removeValue(forKey: operation.id)
         return receipt.phase == "confirmed"
@@ -6558,7 +6733,8 @@ extension SessionStore {
   func completeChatSearchHistory(targetKey: String) async throws -> [ChatMessage] {
     guard self.targetKey == targetKey, let host = client, let id = selectedThreadId else { throw CancellationError() }
     let target = mobileReadingTarget(host), generation = historyGeneration
-    let provider = try AgentClients.resolve(host)
+    let scoped = readingClient(host)
+    let provider = try AgentClients.resolve(scoped)
     var cursor: String?, seen: [String] = [], collected: [ChatMessage] = []
     repeat {
       try Task.checkCancellation()

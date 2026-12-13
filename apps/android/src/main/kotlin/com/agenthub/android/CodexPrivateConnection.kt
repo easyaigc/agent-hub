@@ -124,7 +124,7 @@ internal class CodexHostKeyRequired : IllegalStateException("请输入这台电�
 /** No caller credential enters an unpaired probe. A first certificate is bound to the returned descriptor. */
 internal object CodexDiscoveryAPI {
     private val executor = Executors.newFixedThreadPool(4)
-    private data class Response(val wire: String, val certificate: String?)
+    private data class Response(val wire: String, val certificate: String?, val advertisesAntigravity: Boolean = false)
     private suspend fun request(endpoint: String, path: String, fingerprint: String? = null,
         body: JSONObject? = null, token: String = "", maximum: Int = 65_536, discover: Boolean = false, queryHost: String? = null,
         connectionBudget: CodexConnectionReadBudget? = null): Response = suspendCancellableCoroutine { c ->
@@ -190,8 +190,9 @@ internal object CodexDiscoveryAPI {
                     }
                     throw HostReadError(message, status = status, errorCode = errorCode)
                 }
+                val antigravityHeader = connection.getHeaderField("X-Agent-Hub-Antigravity")?.trim() == "1"
                 val wire = connection.inputStream.use { NativeWireReader.read(it, maximum) { c.isActive } }
-                if (c.isActive) c.resume(Response(wire, observed.get()))
+                if (c.isActive) c.resume(Response(wire, observed.get(), antigravityHeader))
             } catch (failure: Exception) { if (c.isActive) c.resumeWithException(failure) }
             finally { NativeMigrationIoWork.finishHttp(c.context,active) }
         }
@@ -203,7 +204,7 @@ internal object CodexDiscoveryAPI {
         readDescriptor(endpoint,expected,CodexConnectionReadBudget.EXPLICIT_CONNECTION)
     private suspend fun readDescriptor(endpoint: String,expected: CodexPublicSource?,budget: CodexConnectionReadBudget): CodexDescriptor=codexConnectionRead(budget) {
         val response = request(endpoint, "host", expected?.fingerprint, discover = expected == null,connectionBudget=budget)
-        val descriptor = CodexDescriptor.decode(response.wire)
+        val descriptor = CodexDescriptor.decode(response.wire).copy(advertisesAntigravity = response.advertisesAntigravity)
         require(if (expected == null) descriptor.fingerprint == response.certificate else descriptor.fingerprint == expected.fingerprint && sameScope(descriptor.target, expected.target)) { "电脑证书或运行时身份不匹配，未保存连接" }
         descriptor
     }

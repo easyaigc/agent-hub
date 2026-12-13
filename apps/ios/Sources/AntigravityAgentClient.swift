@@ -1,0 +1,1020 @@
+import Foundation
+import UniformTypeIdentifiers
+
+private actor AntigravityClientState {
+  private var sequences: [String: (seq: Int, serverCursor: String)] = [:]
+  private var capabilitiesByHost: [String: [String]] = [:]
+  private var cachedSnapshots: [String: AntigravityDesktopSnapshot] = [:]
+
+  func key(hostId: String, conversationId: String) -> String {
+    hostId + ":" + conversationId
+  }
+
+  func recordWorkspace(_ hostId: String, snapshot: AntigravityDesktopSnapshot, capabilities: [String]) {
+    cachedSnapshots[hostId] = snapshot
+    capabilitiesByHost[hostId] = capabilities
+  }
+
+  func cachedSnapshot(for hostId: String) -> AntigravityDesktopSnapshot? {
+    cachedSnapshots[hostId]
+  }
+
+  func capabilities(for hostId: String) -> [String]? {
+    capabilitiesByHost[hostId]
+  }
+
+  func currentSequence(hostId: String, conversationId: String) -> Int {
+    max(1, sequences[key(hostId: hostId, conversationId: conversationId)]?.seq ?? 1)
+  }
+
+  func serverCursor(hostId: String, conversationId: String, afterSeq: Int) -> String? {
+    guard let entry = sequences[key(hostId: hostId, conversationId: conversationId)],
+      entry.seq == afterSeq else { return nil }
+    return entry.serverCursor
+  }
+
+  func update(hostId: String, conversationId: String, serverCursor: String, changed: Bool) -> Int {
+    let k = key(hostId: hostId, conversationId: conversationId)
+    let existing = sequences[k]
+    let nextSeq: Int
+    if let existing {
+      if changed || existing.serverCursor != serverCursor {
+        nextSeq = max(existing.seq + 1, 2)
+      } else {
+        nextSeq = existing.seq
+      }
+    } else {
+      nextSeq = changed ? 2 : 1
+    }
+    sequences[k] = (nextSeq, serverCursor)
+    return nextSeq
+  }
+}
+
+struct AntigravityAgentClient: AgentClient {
+  private let state = AntigravityClientState()
+
+  static func epoch(for conversationId: String) -> String {
+    "antigravity:" + conversationId
+  }
+
+  static func mapRunState(_ raw: String) -> String {
+    switch raw {
+    case "RUN_STATE_RUNNING", "RUN_STATE_CANCELLING":
+      return "running"
+    case "RUN_STATE_IDLE":
+      return "idle"
+    default:
+      return "unknown"
+    }
+  }
+
+  static func mapPhase(_ phase: String) -> String {
+    switch phase {
+    case "running":
+      return "running"
+    case "idle":
+      return "idle"
+    default:
+      return "unknown"
+    }
+  }
+
+  static func mapReceiptState(_ raw: String) -> String {
+    switch raw {
+    case "accepted", "running":
+      return "submitted"
+    case "completed", "interrupted", "failed", "cancelled", "submitting", "uncertain":
+      return raw
+    default:
+      return "uncertain"
+    }
+  }
+
+  func normalizedCapabilities(_ capabilities: [String], connectionMode: String?) -> [String] {
+    var result: [String] = []
+    func appendUnique(_ cap: String) {
+      if !result.contains(cap) { result.append(cap) }
+    }
+    for cap in capabilities { appendUnique(cap) }
+    appendUnique("antigravity:desktop:v1")
+    if connectionMode == AntigravityDesktopMode.machine.rawValue ||
+      result.contains("antigravity:desktop:v2")
+    {
+      appendUnique("antigravity:desktop:v2")
+    }
+    if result.contains("antigravity:desktop:v1") || result.contains("antigravity:desktop:v2") {
+      appendUnique("reply")
+    }
+    if result.contains("antigravity:history:v1") {
+      appendUnique("events")
+    }
+    return result
+  }
+
+  func connectionTitle(_ client: Client) async -> String? {
+    client.endpoint?.hasPrefix("http") == true ? L10n.tr("直连电脑") : nil
+  }
+
+  func workspace(_ client: Client, projectCursor: String?, threadCursor: String?) async throws
+    -> WorkspaceSnapshot
+  {
+    let snapshot = try await HostService.antigravitySnapshot(client)
+    var rawCaps = snapshot.capabilities ?? ["antigravity:desktop:v1"]
+    if snapshot.capabilities == nil && snapshot.connectionMode == .machine {
+      rawCaps.append("antigravity:desktop:v2")
+    }
+    let caps = normalizedCapabilities(rawCaps, connectionMode: snapshot.connectionMode.rawValue)
+    await state.recordWorkspace(client.id, snapshot: snapshot, capabilities: caps)
+
+    var projects: [Project] = []
+    var threads: [Conversation] = []
+
+    if snapshot.connectionMode == .machine {
+      let directory = try await HostService.antigravityDirectory(
+        client, cursor: threadCursor, target: snapshot.target, readerId: client.readingScopeId)
+      var projectById: [String: Project] = [:]
+      for item in directory.projects ?? [] {
+        let project = Project(
+          id: item.id, hostId: client.id, name: item.name,
+          roots: item.resolvedRoots)
+        projectById[item.id] = project
+        projects.append(project)
+      }
+      for item in directory.activeConversations {
+        let projectId = item.projectId.flatMap {
+          $0.isEmpty || $0 == "outside-of-project" ? nil : $0
+        }
+        if let projectId, projectById[projectId] == nil {
+          let shortId = String(projectId.prefix(6))
+          let fallback = Project(
+            id: projectId, hostId: client.id,
+            name: L10n.tr("未命名项目") + " · " + shortId, roots: [])
+          projectById[projectId] = fallback
+          projects.append(fallback)
+        }
+        let cleanedTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryTitle = item.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title =
+          (cleanedTitle?.isEmpty == false ? cleanedTitle : nil)
+          ?? (summaryTitle?.isEmpty == false ? summaryTitle : nil)
+          ?? String(item.id.prefix(8))
+        threads.append(Conversation(
+          id: item.id,
+          hostId: client.id,
+          projectId: projectId,
+          title: title,
+          state: Self.mapRunState(item.runState),
+          readState: item.readState,
+          archived: item.archived))
+      }
+      let pinnedThreadIds = directory.sidebar?.pinned
+        .filter { $0.kind == "thread" }
+        .map(\.id)
+      return WorkspaceSnapshot(
+        hostId: client.id,
+        name: client.name,
+        connectionMode: snapshot.connectionMode.rawValue,
+        projects: projects,
+        threads: threads,
+        nextProjectCursor: nil,
+        nextThreadCursor: directory.nextCursor,
+        capabilities: caps,
+        clientType: ClientType(id: "antigravity", name: "Antigravity"),
+        agentConnectionState: AgentConnectionState(
+          target: snapshot.target,
+          phase: snapshot.ready ? .connected : .connecting,
+          transportId: nil,
+          processHealthy: snapshot.ready,
+          runtimeConnected: snapshot.ready,
+          historyReadable: caps.contains("antigravity:history:v1")),
+        readTarget: snapshot.target,
+        pinnedThreadIds: pinnedThreadIds,
+        sidebar: directory.sidebar)
+    } else if let conversationId = snapshot.conversationId, UUID(uuidString: conversationId) != nil {
+      threads.append(Conversation(
+        id: conversationId,
+        hostId: client.id,
+        projectId: nil,
+        title: L10n.tr("Antigravity 绑定会话"),
+        state: Self.mapPhase(snapshot.phase),
+        archived: false))
+    }
+
+    return WorkspaceSnapshot(
+      hostId: client.id,
+      name: client.name,
+      connectionMode: snapshot.connectionMode.rawValue,
+      projects: projects,
+      threads: threads,
+      nextProjectCursor: nil,
+      nextThreadCursor: nil,
+      capabilities: caps,
+      clientType: ClientType(id: "antigravity", name: "Antigravity"),
+      agentConnectionState: AgentConnectionState(
+        target: snapshot.target,
+        phase: snapshot.ready ? .connected : .connecting,
+        transportId: nil,
+        processHealthy: snapshot.ready,
+        runtimeConnected: snapshot.ready,
+        historyReadable: caps.contains("antigravity:history:v1")),
+      readTarget: snapshot.target)
+  }
+
+  func history(_ client: Client, threadId: String, cursor: String?) async throws -> HistorySnapshot {
+    let epoch = Self.epoch(for: threadId)
+    do {
+      let remote = try await HostService.antigravityHistory(
+        client, conversationId: threadId, cursor: cursor, readerId: client.readingScopeId)
+      let seq = await state.currentSequence(hostId: client.id, conversationId: threadId)
+      let runtime = ThreadRuntime(
+        state: Self.mapRunState(remote.runState),
+        turnId: remote.activeTurnId,
+        plan: remote.plan ?? [],
+        error: nil,
+        approvals: [],
+        receipts: [],
+        canControl: remote.turnInProgress ? false : nil,
+        generationSettings: remote.lastObservedModel.map {
+          GenerationOptions(model: $0, effort: nil, permissionMode: nil)
+        })
+      let projectedThread = remote.readState.map {
+        Conversation(
+          id: threadId, hostId: client.id, projectId: nil, title: "",
+          state: Self.mapRunState(remote.runState), readState: $0)
+      }
+      return HistorySnapshot(
+        readTarget: remote.target,
+        hostId: client.id,
+        threadId: threadId,
+        thread: projectedThread,
+        messages: remote.messages,
+        nextCursor: remote.nextCursor,
+        runtime: runtime,
+        epoch: epoch,
+        cursor: seq,
+        historyWindow: remote.nextCursor != nil ? HistoryWindow(version: 1, kind: "latest") : nil)
+    } catch HostServiceError.rejected(404, _) {
+      // Backward-compatible fallback for Hosts without /v1/antigravity/history
+      let snapshot = try await HostService.antigravitySnapshot(client)
+      let seq = await state.currentSequence(hostId: client.id, conversationId: threadId)
+      let matchingOps = snapshot.operations.filter {
+        $0.conversationId == nil || $0.conversationId == threadId
+      }
+      var messages: [ChatMessage] = [
+        ChatMessage(
+          id: "agy-legacy-notice-" + threadId,
+          role: "assistant",
+          text: L10n.tr("当前电脑连接程序暂不支持完整 Antigravity 历史同步，可升级 Host 或使用协调消息视图查看发送回执。"),
+          kind: "systemMessage",
+          status: "completed")
+      ]
+      for op in matchingOps.reversed() {
+        if let completion = op.completion, !completion.reply.isEmpty {
+          messages.append(ChatMessage(
+            id: "agy-legacy-reply-" + op.operationId,
+            role: "assistant",
+            text: completion.reply,
+            kind: "agentMessage",
+            status: "completed"))
+        }
+      }
+      let runtime = ThreadRuntime(
+        state: Self.mapPhase(snapshot.phase),
+        turnId: nil,
+        plan: [],
+        error: nil,
+        approvals: [],
+        receipts: [],
+        canControl: false)
+      return HistorySnapshot(
+        readTarget: snapshot.target,
+        hostId: client.id,
+        threadId: threadId,
+        thread: nil,
+        messages: messages,
+        nextCursor: nil,
+        runtime: runtime,
+        epoch: epoch,
+        cursor: seq)
+    }
+  }
+
+  func events(_ client: Client, epoch: String, after: Int, threadId: String) async throws
+    -> EventBatch
+  {
+    let expectedEpoch = Self.epoch(for: threadId)
+    let serverAfter = epoch == expectedEpoch
+      ? await state.serverCursor(hostId: client.id, conversationId: threadId, afterSeq: after)
+      : nil
+    let remote = try await HostService.antigravityEvents(
+      client, conversationId: threadId, after: serverAfter)
+    let isInitialSync = serverAfter == nil
+    let changed = !remote.events.isEmpty || isInitialSync
+    let nextSeq = await state.update(
+      hostId: client.id, conversationId: threadId, serverCursor: remote.cursor, changed: !remote.events.isEmpty)
+    var events: [HostEvent] = []
+    if changed {
+      let snapshot = try await history(client, threadId: threadId, cursor: nil)
+      let alignedSnapshot = HistorySnapshot(
+        readTarget: snapshot.readTarget,
+        hostId: snapshot.hostId,
+        threadId: snapshot.threadId,
+        thread: snapshot.thread,
+        messages: snapshot.messages,
+        nextCursor: snapshot.nextCursor,
+        runtime: snapshot.runtime,
+        epoch: expectedEpoch,
+        cursor: nextSeq,
+        historyWindow: snapshot.historyWindow)
+      events.append(HostEvent(threadId: threadId, snapshot: alignedSnapshot))
+    }
+    let caps = await state.capabilities(for: client.id)
+    return EventBatch(
+      hostId: client.id,
+      epoch: expectedEpoch,
+      cursor: nextSeq,
+      reset: isInitialSync,
+      events: events,
+      ready: true,
+      capabilities: caps)
+  }
+
+  private func resolvedTarget(_ client: Client) async throws -> (scoped: Client, snapshot: AntigravityDesktopSnapshot, caps: [String]) {
+    let snapshot: AntigravityDesktopSnapshot
+    if let cached = await state.cachedSnapshot(for: client.id) {
+      snapshot = cached
+    } else {
+      snapshot = try await HostService.antigravitySnapshot(client)
+    }
+    if let expected = client.agentConnection?.target ?? client.readingTarget,
+      expected.runtimeId != "pending",
+      expected != snapshot.target
+    {
+      throw HostServiceError.wrongHost
+    }
+    let caps = await state.capabilities(for: client.id)
+      ?? normalizedCapabilities(snapshot.capabilities ?? [], connectionMode: snapshot.connectionMode.rawValue)
+    var scoped = client
+    scoped.codexDirect = nil
+    scoped.readingTarget = snapshot.target
+    return (scoped, snapshot, caps)
+  }
+
+  private func encodedTarget(_ target: AgentRuntimeTarget) throws -> String {
+    String(decoding: try JSONEncoder().encode(target), as: UTF8.self)
+  }
+
+  func send(_ client: Client, reply: PendingReply) async throws -> DeliveryReceipt {
+    let (_, snapshot, caps) = try await resolvedTarget(client)
+    if !reply.attachmentIds.isEmpty && !caps.contains("attachments:reference:v1") {
+      throw HostServiceError.message(L10n.tr("当前电脑连接程序暂不支持 Antigravity 聊天附件引用，请更新电脑端后重试。"))
+    }
+    let operation = AntigravityDesktopSend(
+      operationId: reply.clientMessageId.lowercased(),
+      target: snapshot.target,
+      mode: snapshot.connectionMode,
+      conversationId: reply.threadId,
+      text: reply.text,
+      asUser: snapshot.connectionMode == .machine ? true : nil,
+      model: snapshot.connectionMode == .machine ? reply.model : nil,
+      attachmentIds: reply.attachmentIds,
+      strictV3: snapshot.connectionMode == .machine && caps.contains("antigravity:write:v3"))
+    let receipt: AntigravityDesktopReceipt = try await HostService.post(
+      client, "v1/antigravity", try operation.payload())
+    return DeliveryReceipt(
+      clientMessageId: reply.clientMessageId,
+      hostId: client.id,
+      threadId: receipt.conversationId ?? reply.threadId,
+      state: Self.mapReceiptState(receipt.state),
+      turnId: receipt.state == "running" ? receipt.operationId : nil,
+      error: nil)
+  }
+
+  func receipt(_ client: Client, id: String, threadId: String) async throws -> DeliveryReceipt {
+    let normalized = id.lowercased()
+    let snapshot = try await HostService.antigravitySnapshot(client, operationId: normalized)
+    guard let op = snapshot.operations.first(where: { $0.operationId.lowercased() == normalized }) else {
+      return DeliveryReceipt(
+        clientMessageId: id,
+        hostId: client.id,
+        threadId: threadId,
+        state: "uncertain",
+        turnId: nil,
+        error: nil)
+    }
+    if let opConv = op.conversationId, opConv != threadId {
+      throw HostServiceError.wrongHost
+    }
+    return DeliveryReceipt(
+      clientMessageId: id,
+      hostId: client.id,
+      threadId: op.conversationId ?? threadId,
+      state: Self.mapReceiptState(op.state),
+      turnId: op.state == "running" ? op.operationId : nil,
+      error: nil)
+  }
+
+  func createThread(_ client: Client, projectId: String?, operationId: String) async throws
+    -> Conversation
+  {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    struct CreationResponse: Decodable {
+      let phase: String
+      let conversation: Conversation?
+      let error: String?
+    }
+    let targetObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot.target))
+    var body: [String: Any] = [
+      "target": targetObj,
+      "projectId": projectId as Any? ?? NSNull(),
+      "clientOperationId": operationId,
+    ]
+    body["hostId"] = client.id
+    let response: CreationResponse = try await HostService.post(client, "v1/antigravity/threads", body)
+    if response.phase == "confirmed", let conversation = response.conversation {
+      guard conversation.hostId == client.id else { throw HostServiceError.wrongHost }
+      return conversation
+    }
+    throw HostServiceError.message(response.error ?? L10n.tr("Antigravity 新建会话结果待确认，请查询原操作。"))
+  }
+
+  func threadCreationStatus(_ client: Client, projectId: String?, operationId: String) async throws
+    -> Conversation?
+  {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    struct CreationResponse: Decodable {
+      let phase: String
+      let conversation: Conversation?
+      let error: String?
+    }
+    let response: CreationResponse = try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/antigravity/threads", [
+        "id": operationId, "target": try encodedTarget(snapshot.target),
+      ]),
+      token: CredentialVault.token(client.id)))
+    if response.phase == "confirmed", let conversation = response.conversation {
+      guard conversation.hostId == client.id else { throw HostServiceError.wrongHost }
+      return conversation
+    }
+    if response.phase == "rejected" {
+      throw HostServiceError.message(response.error ?? L10n.tr("Antigravity 拒绝了此次新建会话"))
+    }
+    return nil
+  }
+
+  func chatAction(_ client: Client, request: ChatActionRequest) async throws -> ChatActionReceipt {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    guard request.hostId == client.id, request.target == snapshot.target else {
+      throw HostServiceError.wrongHost
+    }
+    return try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/antigravity/actions"),
+      token: CredentialVault.token(client.id),
+      method: "POST",
+      body: try JSONEncoder().encode(request)))
+  }
+
+  func chatActionStatus(_ client: Client, threadId: String, operationId: String) async throws
+    -> ChatActionReceipt
+  {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    return try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/antigravity/actions", [
+        "threadId": threadId, "id": operationId, "target": try encodedTarget(snapshot.target),
+      ]),
+      token: CredentialVault.token(client.id)))
+  }
+
+  func models(_ client: Client) async throws -> ModelList {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    return try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/antigravity/models", [
+        "target": try encodedTarget(snapshot.target),
+      ]),
+      token: CredentialVault.token(client.id)))
+  }
+
+  func acknowledgeRead(_ client: Client, threadId: String, readerId: String, position: ReadPosition)
+    async throws -> ReadAcknowledgement
+  {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    let posValue = try JSONSerialization.jsonObject(with: JSONEncoder().encode(position))
+    let targetValue = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot.target))
+    return try await HostService.post(client, "v1/antigravity/read", [
+      "threadId": threadId,
+      "readerId": readerId,
+      "position": posValue,
+      "target": targetValue,
+    ])
+  }
+
+  func registerNotifications(_ client: Client, registration: TaskNotificationRegistration) async throws
+    -> TaskNotificationStatus
+  {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    let value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(registration))
+    return try await HostService.post(
+      client, "v1/notifications/register", ["registration": value],
+      query: ["target": try encodedTarget(snapshot.target)])
+  }
+
+  func unregisterNotifications(_ client: Client, deviceId: String) async throws {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    let _: TaskNotificationStatus = try await HostService.post(
+      client, "v1/notifications/unregister", ["deviceId": deviceId],
+      query: ["target": try encodedTarget(snapshot.target)])
+  }
+
+  func notificationEvents(_ client: Client, deviceId: String, after: String) async throws
+    -> TaskNotificationFeed
+  {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    return try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/notifications/events", [
+        "deviceId": deviceId, "after": after, "target": try encodedTarget(snapshot.target),
+      ]),
+      token: CredentialVault.token(client.id)))
+  }
+
+  func updateNotificationPreferences(
+    _ client: Client, deviceId: String, target: AgentRuntimeTarget, preferences: TaskNotificationPreferences
+  ) async throws -> TaskNotificationStatus {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    guard target == snapshot.target else { throw HostServiceError.wrongHost }
+    let prefs = try JSONSerialization.jsonObject(with: JSONEncoder().encode(preferences))
+    let identity = try JSONSerialization.jsonObject(with: JSONEncoder().encode(target))
+    return try await HostService.post(
+      client, "v1/notifications/preferences",
+      ["deviceId": deviceId, "target": identity, "preferences": prefs],
+      query: ["target": try encodedTarget(snapshot.target)])
+  }
+
+  func stop(_ client: Client, threadId: String, turnId: String) async throws -> CommandResult {
+    throw HostServiceError.message(L10n.tr("Antigravity 暂不支持从手机端中断正在执行的回复"))
+  }
+
+  func approve(
+    _ client: Client, approval: Approval, decision: String, answers: [String: [String]]
+  ) async throws -> CommandResult {
+    throw HostServiceError.unavailable
+  }
+
+  func voiceReadiness(_ client: Client) async throws -> VoiceTranscriptionReadiness {
+    let (_, snapshot, caps) = try await resolvedTarget(client)
+    guard caps.contains("voice:target-bound:v1") else {
+      return VoiceTranscriptionReadiness(
+        hostId: client.id, available: false,
+        reason: L10n.tr("当前电脑连接程序暂不支持 Antigravity 电脑端转写，请使用手机本地听写。"),
+        maxBytes: 12 * 1024 * 1024, maxDurationMs: 300_000)
+    }
+    struct Envelope: Decodable {
+      let version: Int
+      let target: AgentRuntimeTarget
+      let providerId: String
+      let readiness: VoiceTranscriptionReadiness
+    }
+    let query = ["target": try encodedTarget(snapshot.target)]
+    do {
+      let envelope: Envelope = try await HostService.load(HostService.request(
+        try HostService.url(client, "v1/voice/readiness", query),
+        token: CredentialVault.token(client.id)))
+      guard envelope.version == 1, envelope.target == snapshot.target,
+        envelope.providerId == "antigravity-native",
+        envelope.readiness.hostId == client.id
+      else {
+        throw HostServiceError.wrongHost
+      }
+      return envelope.readiness
+    } catch HostServiceError.rejected(400, _), HostServiceError.rejected(404, _) {
+      return VoiceTranscriptionReadiness(
+        hostId: client.id, available: false,
+        reason: L10n.tr("当前电脑连接程序暂不支持 Antigravity 电脑端转写，请使用手机本地听写。"),
+        maxBytes: 12 * 1024 * 1024, maxDurationMs: 300_000)
+    }
+  }
+
+  func transcribeVoice(_ client: Client, recording: VoiceRecording, threadId: String?, draftId: String) async throws -> String {
+    try await targetBoundVoiceResult(client, recording: recording, threadId: threadId, draftId: draftId, queryOnly: false)
+  }
+
+  func recoverVoice(_ client: Client, recording: VoiceRecording, threadId: String?, draftId: String) async throws -> String {
+    try await targetBoundVoiceResult(client, recording: recording, threadId: threadId, draftId: draftId, queryOnly: true)
+  }
+
+  private func targetBoundVoiceResult(
+    _ client: Client, recording: VoiceRecording, threadId: String?, draftId: String, queryOnly: Bool
+  ) async throws -> String {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    let targetParam = try encodedTarget(snapshot.target)
+    struct ReceiptEnvelope: Decodable {
+      let version: Int
+      let target: AgentRuntimeTarget
+      let providerId: String
+      let receipt: VoiceTranscriptionReceipt
+    }
+    let manifest = VoiceTranscriptionRequest(
+      hostId: client.id, threadId: threadId, draftId: draftId,
+      operationId: recording.operationId, mediaType: "audio/wav",
+      sizeBytes: recording.data.count, sha256: recording.sha256, durationMs: recording.durationMs)
+    func validate(_ env: ReceiptEnvelope) throws -> VoiceTranscriptionReceipt {
+      guard env.version == 1, env.target == snapshot.target,
+        env.providerId == "antigravity-native",
+        try env.receipt.matches(manifest)
+      else {
+        throw HostServiceError.message(L10n.tr("转写回执与原录音或目标不一致"))
+      }
+      return env.receipt
+    }
+    func status(wait: Bool = false) async throws -> VoiceTranscriptionReceipt {
+      var request = HostService.request(
+        try HostService.url(client, "v1/voice/transcriptions", ["id": manifest.operationId, "target": targetParam]),
+        token: CredentialVault.token(client.id))
+      if wait { request.setValue("wait=20", forHTTPHeaderField: "Prefer") }
+      return try validate(try await HostService.load(request))
+    }
+    var receipt: VoiceTranscriptionReceipt
+    do {
+      receipt = try await status()
+    } catch HostServiceError.rejected(404, _) {
+      guard !queryOnly else {
+        throw HostServiceError.message(L10n.tr("转写仍在处理中，录音已保留；点击重试查询原结果。"))
+      }
+      let env: ReceiptEnvelope = try await HostService.load(HostService.request(
+        try HostService.url(client, "v1/voice/transcriptions", ["target": targetParam]),
+        token: CredentialVault.token(client.id), method: "POST", body: try JSONEncoder().encode(manifest)))
+      receipt = try validate(env)
+    }
+    if receipt.phase == "awaiting-audio", !queryOnly {
+      var request = HostService.request(
+        try HostService.url(client, "v1/voice/transcriptions/audio", ["id": manifest.operationId, "target": targetParam]),
+        token: CredentialVault.token(client.id), method: "POST", body: recording.data)
+      request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
+      receipt = try validate(try await HostService.load(request))
+    }
+    let deadline = Date().addingTimeInterval(100)
+    while receipt.phase == "transcribing", Date() < deadline {
+      try Task.checkCancellation()
+      receipt = try await status(wait: true)
+      if receipt.phase == "transcribing" { try await Task.sleep(for: .milliseconds(700)) }
+    }
+    if receipt.phase == "completed", let text = receipt.text { return text }
+    throw HostServiceError.message(receipt.error ?? L10n.tr("转写仍在处理中，录音已保留；点击重试查询原结果。"))
+  }
+
+  func upload(_ client: Client, threadId: String, file: LocalAttachment, data: Data) async throws
+    -> RemoteAttachment
+  {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    let sha = HostService.hash(data)
+    let mediaType = UTType(filenameExtension: (file.name as NSString).pathExtension)?.preferredMIMEType
+      ?? "application/octet-stream"
+    var req = HostService.request(
+      try HostService.url(client, "v1/antigravity/attachments", [
+        "threadId": threadId, "name": file.name, "target": try encodedTarget(snapshot.target),
+      ]),
+      token: CredentialVault.token(client.id), method: "POST", body: data)
+    req.setValue(mediaType, forHTTPHeaderField: "Content-Type")
+    req.setValue(sha, forHTTPHeaderField: "X-Content-SHA256")
+    let result: RemoteAttachment = try await HostService.load(req)
+    guard result.hostId == client.id, result.threadId == threadId, result.sha256 == sha,
+      result.sizeBytes == data.count
+    else { throw HostServiceError.wrongHost }
+    return result
+  }
+
+  func uploadFile(_ client: Client, threadId: String, file: LocalAttachment, source: URL)
+    async throws -> RemoteAttachment
+  {
+    let (scoped, snapshot, _) = try await resolvedTarget(client)
+    let (size, hash) = try await Task.detached { try UploadCenter.fileHash(source) }.value
+    guard size > 0, size == file.size else { throw HostServiceError.invalidResponse }
+    let mediaType = UTType(filenameExtension: (file.name as NSString).pathExtension)?.preferredMIMEType
+      ?? "application/octet-stream"
+    let manifest = UploadManifest(
+      hostId: client.id,
+      id: UploadCenter.identifier(scoped, purpose: "attachment", parent: threadId, fileId: file.id),
+      name: file.name, mediaType: mediaType, sizeBytes: size, sha256: hash,
+      purpose: "attachment", threadId: threadId, creationId: nil, attachmentId: nil)
+    let result: RemoteAttachment
+    if try await CodexUploadAPI.supported(scoped) {
+      let receipt = try await UploadCenter.shared.transfer(scoped, manifest: manifest, source: source)
+      result = try receipt.value(RemoteAttachment.self)
+    } else {
+      var req = HostService.request(
+        try HostService.url(client, "v1/antigravity/attachments", [
+          "threadId": threadId, "name": file.name, "id": manifest.id,
+          "target": try encodedTarget(snapshot.target),
+        ]),
+        token: CredentialVault.token(client.id), method: "POST")
+      req.setValue(mediaType, forHTTPHeaderField: "Content-Type")
+      req.setValue(hash, forHTTPHeaderField: "X-Content-SHA256")
+      let data = try await UploadCenter.shared.legacyUpload(scoped, manifest: manifest, source: source, request: req)
+      result = try JSONDecoder().decode(RemoteAttachment.self, from: data)
+    }
+    guard result.hostId == client.id, result.threadId == threadId, result.sha256 == hash,
+      result.sizeBytes == size
+    else { throw HostServiceError.wrongHost }
+    return result
+  }
+
+  func uploadFile(
+    _ client: Client, threadId: String, file: LocalAttachment, source: URL,
+    manifest: DesktopCreationFile
+  ) async throws -> RemoteAttachment {
+    try await uploadFile(client, threadId: threadId, file: file, source: source)
+  }
+
+  func uploadCreationFile(_ client: Client, id: String, file: LocalAttachment, source: URL)
+    async throws
+  {
+    throw HostServiceError.unavailable
+  }
+
+  func fileTransfers(_ client: Client) async throws -> ComputerFileCatalog {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    let value: ComputerFileCatalog = try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/file-transfers", ["target": try encodedTarget(snapshot.target)]),
+      token: CredentialVault.token(client.id)))
+    guard value.hostId == client.id else { throw HostServiceError.wrongHost }
+    return value
+  }
+
+  func prepareFileTransfer(_ client: Client, file: ComputerFileManifest) async throws -> ComputerFileReceipt {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    guard file.hostId == client.id else { throw HostServiceError.wrongHost }
+    let body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(file)) as! [String: Any]
+    let value: ComputerFileReceipt = try await HostService.post(
+      client, "v1/file-transfers", body, query: ["target": try encodedTarget(snapshot.target)])
+    try value.validate(file)
+    return value
+  }
+
+  func fileTransfer(_ client: Client, id: String) async throws -> ComputerFileReceipt {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    let value: ComputerFileReceipt = try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/file-transfers", ["id": id, "target": try encodedTarget(snapshot.target)]),
+      token: CredentialVault.token(client.id)))
+    guard value.hostId == client.id, value.id == id else { throw HostServiceError.wrongHost }
+    return value
+  }
+
+  func uploadFileTransfer(_ client: Client, file: ComputerFileManifest, data: Data) async throws -> ComputerFileReceipt {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    guard file.hostId == client.id, data.count == file.sizeBytes, HostService.hash(data) == file.sha256 else {
+      throw HostServiceError.invalidResponse
+    }
+    var req = HostService.request(
+      try HostService.url(client, "v1/file-transfers/content", ["id": file.id, "target": try encodedTarget(snapshot.target)]),
+      token: CredentialVault.token(client.id), method: "POST", body: data)
+    req.setValue(file.mediaType, forHTTPHeaderField: "Content-Type")
+    let value: ComputerFileReceipt = try await HostService.load(req)
+    try value.validate(file)
+    guard value.phase == "completed" else { throw HostServiceError.invalidResponse }
+    return value
+  }
+
+  func uploadTransferFile(_ client: Client, file: ComputerFileManifest, source: URL) async throws
+    -> ComputerFileReceipt
+  {
+    let (scoped, snapshot, _) = try await resolvedTarget(client)
+    let manifest = UploadManifest(
+      hostId: client.id, id: file.id, name: file.name, mediaType: file.mediaType,
+      sizeBytes: file.sizeBytes, sha256: file.sha256, purpose: "file-transfer",
+      threadId: nil, creationId: nil, attachmentId: nil)
+    let result: ComputerFileReceipt
+    if try await CodexUploadAPI.supported(scoped) {
+      let receipt = try await UploadCenter.shared.transfer(scoped, manifest: manifest, source: source)
+      result = try receipt.value(ComputerFileReceipt.self)
+    } else {
+      var req = HostService.request(
+        try HostService.url(client, "v1/file-transfers/content", [
+          "id": file.id, "target": try encodedTarget(snapshot.target),
+        ]),
+        token: CredentialVault.token(client.id), method: "POST")
+      req.setValue(file.mediaType, forHTTPHeaderField: "Content-Type")
+      let data = try await UploadCenter.shared.legacyUpload(scoped, manifest: manifest, source: source, request: req)
+      result = try JSONDecoder().decode(ComputerFileReceipt.self, from: data)
+    }
+    try result.validate(file)
+    return result
+  }
+
+  func uploadRequest(
+    _ client: Client, manifest: UploadManifest, action: UploadAction, bytes: Data?,
+    sent: (@Sendable (Int64) -> Void)?
+  ) async throws -> UploadReceipt {
+    let (scoped, _, _) = try await resolvedTarget(client)
+    return try await CodexUploadAPI.request(scoped, manifest: manifest, action: action, bytes: bytes, sent: sent)
+  }
+
+  func searchHistory(_ client: Client, threadId: String, cursor: String?) async throws -> HistorySnapshot {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    var query = ["conversationId": threadId, "target": try encodedTarget(snapshot.target)]
+    if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
+    do {
+      let remote: AntigravityDesktopHistorySnapshot = try await HostService.load(HostService.request(
+        try HostService.url(client, "v1/antigravity/search-history", query),
+        token: CredentialVault.token(client.id)))
+      guard remote.version == 1, remote.hostId == client.id, remote.conversationId == threadId,
+        remote.target == snapshot.target
+      else {
+        throw HostServiceError.wrongHost
+      }
+      return HistorySnapshot(
+        readTarget: remote.target,
+        hostId: client.id,
+        threadId: threadId,
+        thread: nil,
+        messages: remote.messages,
+        nextCursor: remote.nextCursor,
+        runtime: nil,
+        epoch: Self.epoch(for: threadId),
+        cursor: nil)
+    } catch HostServiceError.rejected(404, _) {
+      return try await history(client, threadId: threadId, cursor: cursor)
+    }
+  }
+
+  func subagentHistory(
+    _ client: Client, parentThreadId: String, messageId: String, childId: String?, cursor: String?
+  ) async throws -> SubagentHistorySnapshot {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    var query = [
+      "threadId": parentThreadId,
+      "messageId": messageId,
+      "target": try encodedTarget(snapshot.target),
+    ]
+    if let childId, !childId.isEmpty { query["childId"] = childId }
+    if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
+    let value: SubagentHistorySnapshot = try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/antigravity/subagents/history", query),
+      token: CredentialVault.token(client.id)))
+    guard value.version == 1, value.hostId == client.id, value.parentThreadId == parentThreadId,
+      value.messageId == messageId, value.readTarget == snapshot.target
+    else {
+      throw HostServiceError.wrongHost
+    }
+    return value
+  }
+
+  func resolveMessageFile(
+    _ client: Client, threadId: String, messageId: String, reference: String
+  ) async throws -> RemoteAttachment {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    struct Resolution: Decodable {
+      let hostId: String
+      let threadId: String
+      let messageId: String
+      let reference: String
+      let readTarget: AgentRuntimeTarget
+      let attachment: RemoteAttachment
+    }
+    let result: Resolution = try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/antigravity/attachments/resolve-link", [
+        "threadId": threadId,
+        "messageId": messageId,
+        "reference": reference,
+        "target": try encodedTarget(snapshot.target),
+      ]),
+      token: CredentialVault.token(client.id)))
+    let file = result.attachment
+    guard result.hostId == client.id, result.threadId == threadId, result.messageId == messageId,
+      result.reference == reference, result.readTarget == snapshot.target,
+      file.hostId == client.id, file.threadId == threadId, !file.id.isEmpty,
+      file.id != ".", file.id != "..", (file.id as NSString).lastPathComponent == file.id,
+      !file.name.isEmpty, (file.name as NSString).lastPathComponent == file.name,
+      file.sizeBytes >= 0,
+      file.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+    else {
+      throw HostServiceError.wrongHost
+    }
+    return file
+  }
+
+  func resolveDocumentFile(
+    _ client: Client, file: RemoteAttachment, reference: String, sourceSha256: String
+  ) async throws -> RemoteAttachment {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    struct Resolution: Decodable {
+      let hostId: String
+      let threadId: String
+      let sourceAttachmentId: String
+      let reference: String
+      let readTarget: AgentRuntimeTarget
+      let attachment: RemoteAttachment
+    }
+    let result: Resolution = try await HostService.load(HostService.request(
+      try HostService.url(client, "v1/antigravity/attachments/resolve-document-link", [
+        "threadId": file.threadId,
+        "sourceAttachmentId": file.id,
+        "reference": reference,
+        "sourceSha256": sourceSha256,
+        "target": try encodedTarget(snapshot.target),
+      ]),
+      token: CredentialVault.token(client.id)))
+    let current = result.attachment
+    guard result.hostId == client.id, result.threadId == file.threadId,
+      result.sourceAttachmentId == file.id, result.reference == reference,
+      result.readTarget == snapshot.target,
+      current.hostId == client.id, current.threadId == file.threadId,
+      !current.id.isEmpty, current.id != ".", current.id != "..",
+      (current.id as NSString).lastPathComponent == current.id,
+      !current.name.isEmpty, (current.name as NSString).lastPathComponent == current.name,
+      current.sizeBytes >= 0,
+      current.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+    else {
+      throw HostServiceError.wrongHost
+    }
+    return current
+  }
+
+  func download(
+    _ client: Client, file: RemoteAttachment, progress: FileDownloadProgressHandler?
+  ) async throws -> URL {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    guard file.hostId == client.id else { throw HostServiceError.wrongHost }
+    let req = HostService.request(
+      try HostService.url(client, "v1/antigravity/attachments", [
+        "threadId": file.threadId, "id": file.id, "target": try encodedTarget(snapshot.target),
+      ]),
+      token: CredentialVault.token(client.id))
+    let bytes = try await HostService.bytes(req, maxBytes: 25 * 1024 * 1024)
+    guard bytes.count == file.sizeBytes, HostService.hash(bytes) == file.sha256 else {
+      throw HostServiceError.invalidResponse
+    }
+    progress?(FileDownloadProgress(
+      phase: .downloading, receivedBytes: Int64(bytes.count), totalBytes: Int64(file.sizeBytes)))
+    let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("AntigravityAttachments", isDirectory: true)
+      .appendingPathComponent(file.sha256, isDirectory: true)
+    try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    let safeName = (file.name as NSString).lastPathComponent.isEmpty ? file.id : (file.name as NSString).lastPathComponent
+    let dest = cacheDir.appendingPathComponent(safeName)
+    try bytes.write(to: dest, options: [.atomic])
+    return dest
+  }
+}
+
+struct AntigravityDesktopHistorySnapshot: Decodable {
+  let version: Int
+  let hostId: String
+  let target: AgentRuntimeTarget
+  let conversationId: String
+  let messages: [ChatMessage]
+  let nextCursor: String?
+  let turnInProgress: Bool
+  let activeTurnId: String?
+  let lastObservedModel: String?
+  let plan: [PlanStep]?
+  let runState: String
+  let readState: ThreadReadState?
+}
+
+struct AntigravityDesktopEvent: Decodable {
+  let type: String
+  let conversationId: String
+  let turnInProgress: Bool?
+  let activeTurnId: String?
+  let runState: String?
+}
+
+struct AntigravityDesktopEventBatch: Decodable {
+  let version: Int
+  let hostId: String
+  let cursor: String
+  let events: [AntigravityDesktopEvent]
+}
+
+extension HostService {
+  static func antigravityHistory(
+    _ host: Client, conversationId: String, cursor: String? = nil, limit: Int = 80,
+    readerId: String? = nil
+  ) async throws -> AntigravityDesktopHistorySnapshot {
+    var query = ["conversationId": conversationId, "limit": String(limit)]
+    if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
+    if let readerId, !readerId.isEmpty { query["readerId"] = readerId }
+    let value: AntigravityDesktopHistorySnapshot = try await load(request(
+      try url(host, "v1/antigravity/history", query), token: CredentialVault.token(host.id)))
+    guard value.version == 1, value.hostId == host.id, value.conversationId == conversationId,
+      value.target.agentId == "antigravity", value.target.hostId == host.id
+    else {
+      throw HostServiceError.wrongHost
+    }
+    return value
+  }
+
+  static func antigravityEvents(_ host: Client, conversationId: String, after: String?) async throws
+    -> AntigravityDesktopEventBatch
+  {
+    var query = ["conversationId": conversationId]
+    if let after, !after.isEmpty { query["after"] = after }
+    var req = request(try url(host, "v1/antigravity/events", query), token: CredentialVault.token(host.id))
+    req.timeoutInterval = 30
+    let value: AntigravityDesktopEventBatch = try await load(req)
+    guard value.version == 1, value.hostId == host.id else {
+      throw HostServiceError.wrongHost
+    }
+    return value
+  }
+}

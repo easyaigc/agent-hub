@@ -1906,7 +1906,12 @@
     <string name="product_ffcd0668e97cc20fb1092d24" formatted="false">"查询创建结果"</string>
     <string name="product_a410452649b38b31e9df0e8b" formatted="false">"输入消息"</string>
     <string name="product_96e1e26776403667715f71de" formatted="false">"发送系统消息"</string>
+    <string name="product_a63280253f17d4401f9d5b66" formatted="false">"会话"</string>
+    <string name="product_c771248e511fbf9328abdf31" formatted="false">"打开"</string>
     <string name="product_657b42c4d20db7fbb2b6913e" formatted="false">"选择 Antigravity 会话"</string>
+    <string name="product_46d540a8271a3542ab5cde1b" formatted="false">"此设备已撤销或未获得连接权限"</string>
+    <string name="product_88cc39904894396f96d7db60" formatted="false">"此连接未提供 Antigravity，请核对电脑端的服务和授权范围。"</string>
+    <string name="product_0d53f08678d8101b0c7e5053" formatted="false">"示例"</string>
     <string name="product_6dc105e4fb2e04a4b6d9d41c" formatted="false">"没有可用的 Antigravity 会话"</string>
     <string name="product_6dbbece49438f0dad1f0aa39" formatted="false">"Antigravity 会话暂不可发送，请刷新后重试。"</string>
     <string name="product_3df5c6e81a8c1bfd76948a1b" formatted="false">"发送的文字将由这台电脑上的 Antigravity 和当前配置的模型处理，用于生成回复。"</string>
@@ -2376,4 +2381,27 @@
     <string name="product_9eaccfc694fc680fb4bd7610" formatted="false">"电脑 → 手机"</string>
     <string name="product_ed8560311d6661efcbbdaab1" formatted="false">"电脑暂无待接收文件。"</string>
     <string name="product_020a1ca9c17d81b1632d7338" formatted="false">"电脑未提供独立收件目录。"</string>
+    <string name="product_86b09742c211a4928ae0fd4f" formatted="false">"电脑端 Antigravity 尚未连接"</string>
+    <string name="product_7bd0c4aa71ba2ad49c3c6a76" formatted="false">"Antigravity 绑定会话"</string>
+    <string name="product_e103e740ace954a36e119514" formatted="false">"当前电脑连接程序暂不支持完整 Antigravity 历史同步，可升级 Host 或使用协调消息视图查看发送回执。"</string>
+    <string name="product_1c1419a4a2830243f7fb30d5" formatted="false">"Antigravity 暂不支持随消息上传附件"</string>
+    <string name="product_afa54263f2e7f4ec3bba513e" formatted="false">"请在 Antigravity 中选择已有会话，或通过“协调消息”创建新会话"</string>
+    <string name="product_e0bee452d43833f5643e03d5" formatted="false">"Antigravity 暂不支持从手机端中断正在执行的回复"</string>
+    <string name="product_159a9a97eba2fcd2bead17a5" formatted="false">"Antigravity 暂不支持上传附件"</string>
+    <string name="product_fde37e8771f133f7c3372e85" formatted="false">"直连电脑"</string>
+    <string name="product_78b9b7b0a5caf808dc5a7bef" formatted="false">"Antigravity 协调消息与回执"</string>
+    <string name="product_0eefc54255293cd2eee9bece" formatted="false">"切换客户端，Antigravity，%@，%@"</string>
+    <string name="product_4ce218874bc990ad5fef002d" formatted="false">"系统消息"</string>
+    <string name="product_72bf57992fe0cd4b7e27b1d5" formatted="false">"请在左侧选择 Antigravity 会话，或打开协调消息创建新会话。"</string>
+    <string name="product_afd05bebeee88995c2c02f9f" formatted="false">"请在左侧选择已有 Antigravity 会话，或打开协调消息创建新会话。"</string>
+    <string name="product_61d380e595d0ab822b9e2bb8" formatted="false">"%@ · 绑定会话"</string>
+    <string name="product_899023589bf08bb82a426a5f" formatted="false">"%@ · 就绪"</string>
+    <string name="product_2847b1f08de674aab3ac8dc6" formatted="false">"Antigravity · 实时连接"</string>
+    <string name="product_aa6cc5335d410b2224cf0c67" formatted="false">"Antigravity · 绑定会话"</string>
+    <string name="product_41eb27a404276a491779c23f" formatted="false">"%@暂不支持切换电脑目录。请在桌面端打开所需工作区。"</string>
+    <string name="product_507f920d4ad17bca5a2e76d8" formatted="false">"打开协调消息与回执"</string>
+    <string name="product_fd18a69c9aec50bc77392c50" formatted="false">"切换客户端，Antigravity，%@ · %@，%@"</string>
+    <string name="product_0a55901546db599f197ef79c" formatted="false">"未发现的 Antigravity 对话"</string>
+    <string name="product_fb053229892d5bbcce5d9af3" formatted="false">"此 Host 暂不支持历史同步，请在协调页绑定会话发送。"</string>
+    <string name="product_be0bdc7004a88c27b25c82d3" formatted="false">"当前仅展示兼容模式，发普通对话请回到共享聊天页。"</string>
 </resources>

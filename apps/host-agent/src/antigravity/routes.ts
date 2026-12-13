@@ -2,23 +2,62 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import type { NotificationPublisher } from '@codex-manage/notification-runtime';
-import { machineRuntimeTargetKey, type RuntimeTarget } from '@codex-manage/protocol';
+import {
+  machineRuntimeTargetKey,
+  parseReadPosition,
+  UPLOAD_CAPABILITY,
+  type RuntimeTarget,
+} from '@codex-manage/protocol';
 import {
   accept,
+  acceptChatAction,
+  acceptThreadCreation,
+  ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
   ANTIGRAVITY_CAPABILITY,
+  ANTIGRAVITY_HISTORY_CAPABILITY,
+  ANTIGRAVITY_MODELS,
+  ANTIGRAVITY_PROJECTS_CAPABILITY,
+  ANTIGRAVITY_STRICT_WRITE_CAPABILITY,
   ANTIGRAVITY_V2_CAPABILITY,
+  antigravityChatActionNames,
   BridgeError,
+  buildAntigravitySidebar,
+  chatActionRecords,
   commands,
+  findConversationMessageById,
   localBinding,
   observation,
   operationPath,
   putObject,
+  readChatActionReceipt,
+  readConversationHistory,
   readConversationsSnapshot,
   readObject,
+  readSubagentConversationHistory,
+  readThreadCreationResult,
   receipt,
   sidecarReady,
+  threadCreations,
+  transcriptSignature,
   uuid,
+  type AntigravityChatActionName,
 } from './bridge.js';
+import { AntigravityAttachments, formatAttachmentReferenceBlock } from './attachments.js';
+import { AntigravityReadStateStore } from './read-state.js';
+
+export function deriveAntigravityTarget(filename: string, parent: RuntimeTarget): RuntimeTarget {
+  const binding = localBinding(filename);
+  const hash = (...values: string[]) =>
+    createHash('sha256').update(JSON.stringify(values)).digest('hex');
+  return {
+    agentId: 'antigravity',
+    hostId: parent.hostId,
+    workspaceId: binding.workspace ? hash(binding.workspace) : hash('machine-v2', parent.hostId),
+    runtimeId: binding.conversationId
+      ? hash(parent.runtimeId, binding.conversationId)
+      : hash(parent.runtimeId, 'machine-v2'),
+  };
+}
 
 export function antigravityDesktop(
   filename: string,
@@ -37,16 +76,32 @@ export function antigravityDesktop(
       : hash(parent.runtimeId, 'machine-v2'),
   };
 
+  // Seed pre-existing completed operations so subscribing never replays historical completions.
+  for (const command of commands(binding)) {
+    const current = receipt(binding, command);
+    if (!current.completion) continue;
+    const file = join(operationPath(binding, command.operationId), 'notification.json');
+    if (!readObject(file)) {
+      putObject(file, { baselineSkipped: true });
+    }
+  }
+
   function publish() {
     if (!notifications.hasSubscribers) return;
+    const convSnap = readConversationsSnapshot(binding);
+    const convById = new Map(convSnap.conversations.map((c) => [c.id, c]));
     for (const command of commands(binding)) {
       const current = receipt(binding, command);
       if (!current.completion) continue;
       const completed = current.completion;
       const file = join(operationPath(binding, command.operationId), 'notification.json');
       if (readObject(file)) continue;
+      const convId = current.conversationId ?? binding.conversationId ?? 'machine-v2';
+      const conv = convById.get(convId);
+      const threadTitle = conv?.title?.trim() || conv?.summary?.trim() || 'Antigravity';
+      const taskSummary = completed.reply.trim().replace(/\s+/g, ' ').slice(0, 120) || threadTitle;
       const id = hash(
-        'antigravity-v1',
+        'antigravity-v2',
         machineRuntimeTargetKey(target),
         command.operationId,
         completed.outcome,
@@ -56,16 +111,16 @@ export function antigravityDesktop(
           {
             version: 1,
             id,
-            target: parent,
+            target,
             kind: completed.outcome,
             occurredAt: completed.finishedAt,
             runId: 'antigravity-' + command.operationId,
             operationId: command.operationId,
-            threadTitle: 'Antigravity',
-            taskSummary: 'Antigravity',
+            threadTitle,
+            taskSummary,
           },
         ],
-        'antigravity:' + (current.conversationId ?? binding.conversationId ?? 'machine-v2'),
+        convId,
         [],
         true,
       );
@@ -84,18 +139,648 @@ export function antigravityDesktop(
   }, 1500);
   timer.unref();
 
+  const capabilities = [
+    ANTIGRAVITY_CAPABILITY,
+    ...(binding.mode === 'machine-v2'
+      ? [
+          ANTIGRAVITY_V2_CAPABILITY,
+          ANTIGRAVITY_PROJECTS_CAPABILITY,
+          ANTIGRAVITY_STRICT_WRITE_CAPABILITY,
+          ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
+          'threads:create',
+          'threads:create:projectless',
+          'threads:manage',
+          'threads:rename',
+          'threads:read-state',
+          'generation-settings',
+        ]
+      : []),
+    ANTIGRAVITY_HISTORY_CAPABILITY,
+    'subagents:history',
+    'files:upload',
+    UPLOAD_CAPABILITY,
+    'voice:target-bound:v1',
+    'notifications',
+  ];
+  const targetKey = machineRuntimeTargetKey(target);
+  const attachments = new AntigravityAttachments(parent.hostId, targetKey, binding);
+  const readStateStore = new AntigravityReadStateStore(binding, targetKey);
+
+  const verifyOptionalTarget = (rawTarget: unknown) => {
+    if (
+      !rawTarget ||
+      typeof rawTarget !== 'object' ||
+      Array.isArray(rawTarget) ||
+      Object.keys(rawTarget as Record<string, unknown>).some(
+        (key) => !['agentId', 'hostId', 'workspaceId', 'runtimeId'].includes(key),
+      ) ||
+      machineRuntimeTargetKey(rawTarget as RuntimeTarget) !== machineRuntimeTargetKey(target)
+    ) {
+      throw new BridgeError(409, 'Antigravity conversation binding changed');
+    }
+  };
+
   return {
     mode: binding.mode,
-    capabilities: [
-      ANTIGRAVITY_CAPABILITY,
-      ...(binding.mode === 'machine-v2' ? [ANTIGRAVITY_V2_CAPABILITY] : []),
-    ],
+    target,
+    binding,
+    attachments,
+    ready: () => sidecarReady(binding),
+    capabilities,
     close: () => clearInterval(timer),
     async respond(
       request: IncomingMessage,
       url: URL,
       body: (request: IncomingMessage, limit: number) => Promise<Buffer>,
+      signal?: AbortSignal,
     ) {
+      if (url.pathname === '/v1/antigravity/models') {
+        if (request.method !== 'GET') {
+          throw new BridgeError(405, 'Unsupported Antigravity models method');
+        }
+        if (
+          url.searchParams.get('hostId') !== parent.hostId ||
+          [...url.searchParams.keys()].some(
+            (key) =>
+              !['hostId', 'target'].includes(key) || url.searchParams.getAll(key).length !== 1,
+          )
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity models request');
+        }
+        const rawTargetParam = url.searchParams.get('target');
+        if (rawTargetParam !== null) {
+          let parsedTarget: unknown;
+          try {
+            if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+            parsedTarget = JSON.parse(rawTargetParam);
+          } catch {
+            throw new BridgeError(400, 'Invalid Antigravity target');
+          }
+          verifyOptionalTarget(parsedTarget);
+        }
+        return { models: [...ANTIGRAVITY_MODELS] };
+      }
+
+      if (url.pathname === '/v1/antigravity/threads') {
+        if (request.method === 'GET') {
+          if (
+            url.searchParams.get('hostId') !== parent.hostId ||
+            [...url.searchParams.keys()].some(
+              (key) =>
+                !['hostId', 'id', 'target'].includes(key) ||
+                url.searchParams.getAll(key).length !== 1,
+            )
+          ) {
+            throw new BridgeError(400, 'Invalid Antigravity thread creation status request');
+          }
+          const rawTargetParam = url.searchParams.get('target');
+          if (rawTargetParam !== null) {
+            let parsedTarget: unknown;
+            try {
+              if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+              parsedTarget = JSON.parse(rawTargetParam);
+            } catch {
+              throw new BridgeError(400, 'Invalid Antigravity target');
+            }
+            verifyOptionalTarget(parsedTarget);
+          }
+          const opId = url.searchParams.get('id') ?? '';
+          const record = threadCreations(binding).find((r) => r.clientOperationId === opId);
+          if (!record) throw new BridgeError(404, 'Antigravity thread creation record not found');
+          return readThreadCreationResult(binding, opId);
+        }
+        if (request.method !== 'POST') {
+          throw new BridgeError(405, 'Unsupported Antigravity threads method');
+        }
+        let bodyData: Record<string, unknown>;
+        try {
+          bodyData = JSON.parse((await body(request, 16_384)).toString('utf8')) as Record<
+            string,
+            unknown
+          >;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          throw new BridgeError(400, 'Invalid Antigravity thread creation JSON');
+        }
+        const allowed = new Set(['hostId', 'target', 'projectId', 'clientOperationId']);
+        if (
+          !bodyData ||
+          Object.keys(bodyData).some((k) => !allowed.has(k)) ||
+          bodyData.hostId !== parent.hostId ||
+          typeof bodyData.clientOperationId !== 'string' ||
+          !/^[a-zA-Z0-9_-]{8,100}$/.test(bodyData.clientOperationId) ||
+          (bodyData.projectId !== null &&
+            bodyData.projectId !== undefined &&
+            (typeof bodyData.projectId !== 'string' || !bodyData.projectId.trim()))
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity thread creation request');
+        }
+        if (bodyData.target !== undefined) {
+          verifyOptionalTarget(bodyData.target);
+        }
+        const projectId =
+          typeof bodyData.projectId === 'string' && bodyData.projectId.trim()
+            ? bodyData.projectId.trim()
+            : null;
+        let result = acceptThreadCreation(binding, {
+          clientOperationId: bodyData.clientOperationId,
+          hostId: parent.hostId,
+          targetKey,
+          projectId,
+        });
+        const deadline = Date.now() + 6_000;
+        while (result.phase === 'submitted' && !signal?.aborted && Date.now() < deadline) {
+          await new Promise<void>((r) => {
+            const t = setTimeout(r, 150);
+            t.unref?.();
+          });
+          result = readThreadCreationResult(binding, bodyData.clientOperationId);
+        }
+        return result;
+      }
+
+      if (url.pathname === '/v1/antigravity/actions') {
+        if (request.method === 'GET') {
+          if (
+            url.searchParams.get('hostId') !== parent.hostId ||
+            [...url.searchParams.keys()].some(
+              (key) =>
+                !['hostId', 'threadId', 'id', 'target'].includes(key) ||
+                url.searchParams.getAll(key).length !== 1,
+            )
+          ) {
+            throw new BridgeError(400, 'Invalid Antigravity chat action query');
+          }
+          const rawTargetParam = url.searchParams.get('target');
+          if (rawTargetParam !== null) {
+            let parsedTarget: unknown;
+            try {
+              if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+              parsedTarget = JSON.parse(rawTargetParam);
+            } catch {
+              throw new BridgeError(400, 'Invalid Antigravity target');
+            }
+            verifyOptionalTarget(parsedTarget);
+          }
+          const opId = url.searchParams.get('id') ?? '';
+          const threadId = url.searchParams.get('threadId') ?? '';
+          const rec = chatActionRecords(binding).find(
+            (r) => r.clientOperationId === opId && r.threadId === threadId,
+          );
+          if (!rec) throw new BridgeError(404, 'Antigravity chat action not found');
+          return readChatActionReceipt(binding, rec);
+        }
+        if (request.method !== 'POST') {
+          throw new BridgeError(405, 'Unsupported Antigravity actions method');
+        }
+        let bodyData: Record<string, unknown>;
+        try {
+          bodyData = JSON.parse((await body(request, 16_384)).toString('utf8')) as Record<
+            string,
+            unknown
+          >;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          throw new BridgeError(400, 'Invalid Antigravity chat action JSON');
+        }
+        if (bodyData?.action === 'delete') {
+          throw new BridgeError(
+            403,
+            'Antigravity 默认不开放远程永久删除，请使用归档或在桌面端删除',
+          );
+        }
+        const allowed = new Set([
+          'hostId',
+          'target',
+          'threadId',
+          'clientOperationId',
+          'action',
+          'title',
+        ]);
+        if (
+          !bodyData ||
+          Object.keys(bodyData).some((k) => !allowed.has(k)) ||
+          bodyData.hostId !== parent.hostId ||
+          typeof bodyData.threadId !== 'string' ||
+          !uuid(bodyData.threadId) ||
+          typeof bodyData.clientOperationId !== 'string' ||
+          !/^[a-zA-Z0-9_-]{8,100}$/.test(bodyData.clientOperationId) ||
+          typeof bodyData.action !== 'string' ||
+          !antigravityChatActionNames.includes(bodyData.action as AntigravityChatActionName)
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity chat action request');
+        }
+        verifyOptionalTarget(bodyData.target);
+        let title: string | undefined;
+        if (bodyData.action === 'rename') {
+          if (
+            typeof bodyData.title !== 'string' ||
+            !bodyData.title.trim() ||
+            bodyData.title.trim().length > 120
+          ) {
+            throw new BridgeError(400, 'Rename requires a valid title');
+          }
+          title = bodyData.title.trim();
+        } else if (bodyData.title !== undefined && bodyData.title !== null) {
+          throw new BridgeError(400, 'title is only allowed for rename');
+        }
+        let current = acceptChatAction(binding, {
+          clientOperationId: bodyData.clientOperationId,
+          hostId: parent.hostId,
+          target,
+          targetKey,
+          threadId: bodyData.threadId,
+          action: bodyData.action as AntigravityChatActionName,
+          ...(title !== undefined ? { title } : {}),
+        });
+        const deadline = Date.now() + 6_000;
+        while (current.phase === 'submitted' && !signal?.aborted && Date.now() < deadline) {
+          await new Promise<void>((r) => {
+            const t = setTimeout(r, 150);
+            t.unref?.();
+          });
+          const rec = chatActionRecords(binding).find(
+            (r) => r.clientOperationId === bodyData.clientOperationId,
+          );
+          if (!rec) break;
+          current = readChatActionReceipt(binding, rec);
+        }
+        return current;
+      }
+
+      if (url.pathname === '/v1/antigravity/read') {
+        if (request.method !== 'POST') {
+          throw new BridgeError(405, 'Unsupported Antigravity read method');
+        }
+        let bodyData: Record<string, unknown>;
+        try {
+          bodyData = JSON.parse((await body(request, 16_384)).toString('utf8')) as Record<
+            string,
+            unknown
+          >;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          throw new BridgeError(400, 'Invalid Antigravity read JSON');
+        }
+        const allowed = new Set(['hostId', 'threadId', 'readerId', 'position', 'target']);
+        if (
+          !bodyData ||
+          Object.keys(bodyData).some((k) => !allowed.has(k)) ||
+          bodyData.hostId !== parent.hostId ||
+          typeof bodyData.threadId !== 'string' ||
+          !uuid(bodyData.threadId) ||
+          typeof bodyData.readerId !== 'string'
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity read acknowledgement');
+        }
+        verifyOptionalTarget(bodyData.target);
+        let position;
+        try {
+          position = parseReadPosition(bodyData.position);
+        } catch {
+          throw new BridgeError(400, 'Invalid read position');
+        }
+        const ack = readStateStore.acknowledge(bodyData.threadId, bodyData.readerId, position);
+        return {
+          target,
+          hostId: parent.hostId,
+          threadId: ack.threadId,
+          readerId: bodyData.readerId,
+          read: ack.readState.read ?? position,
+          readState: ack.readState,
+        };
+      }
+
+      if (url.pathname === '/v1/antigravity/attachments') {
+        if (request.method === 'POST') {
+          if (
+            url.searchParams.get('hostId') !== parent.hostId ||
+            [...url.searchParams.keys()].some(
+              (key) =>
+                !['hostId', 'threadId', 'conversationId', 'name', 'target', 'id'].includes(key) ||
+                url.searchParams.getAll(key).length !== 1,
+            )
+          ) {
+            throw new BridgeError(400, 'Invalid Antigravity attachment upload request');
+          }
+          const rawTargetParam = url.searchParams.get('target');
+          if (rawTargetParam !== null) {
+            let parsedTarget: unknown;
+            try {
+              if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+              parsedTarget = JSON.parse(rawTargetParam);
+            } catch {
+              throw new BridgeError(400, 'Invalid Antigravity target');
+            }
+            verifyOptionalTarget(parsedTarget);
+          }
+          const threadId =
+            url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
+          const name = url.searchParams.get('name') ?? '';
+          const mediaType = String(request.headers['content-type'] ?? 'application/octet-stream');
+          const sha256 = String(request.headers['x-content-sha256'] ?? '').trim();
+          if (!/^[a-f0-9]{64}$/i.test(sha256)) {
+            throw new BridgeError(400, 'Missing or invalid X-Content-SHA256');
+          }
+          const bytes = await body(request, 20 * 1024 * 1024);
+          return attachments.registerFromBuffer({
+            ...(url.searchParams.get('id') ? { id: url.searchParams.get('id')! } : {}),
+            threadId,
+            name,
+            mediaType,
+            sha256,
+            bytes,
+          });
+        }
+        throw new BridgeError(405, 'Unsupported Antigravity attachments method');
+      }
+
+      if (url.pathname === '/v1/antigravity/attachments/resolve') {
+        if (request.method !== 'GET') {
+          throw new BridgeError(405, 'Unsupported Antigravity attachment resolve method');
+        }
+        if (
+          url.searchParams.get('hostId') !== parent.hostId ||
+          [...url.searchParams.keys()].some(
+            (key) =>
+              !['hostId', 'threadId', 'conversationId', 'id', 'target'].includes(key) ||
+              url.searchParams.getAll(key).length !== 1,
+          )
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity attachment resolve request');
+        }
+        const rawTargetParam = url.searchParams.get('target');
+        if (rawTargetParam !== null) {
+          let parsedTarget: unknown;
+          try {
+            if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+            parsedTarget = JSON.parse(rawTargetParam);
+          } catch {
+            throw new BridgeError(400, 'Invalid Antigravity target');
+          }
+          verifyOptionalTarget(parsedTarget);
+        }
+        const threadId =
+          url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
+        const id = url.searchParams.get('id') ?? '';
+        const { record } = attachments.readVerifiedAttachmentBytes(threadId, id);
+        return {
+          hostId: parent.hostId,
+          threadId,
+          sourceAttachmentId: id,
+          readTarget: target,
+          attachment: record,
+        };
+      }
+      if (url.pathname === '/v1/antigravity/attachments/resolve-link') {
+        if (request.method !== 'GET') {
+          throw new BridgeError(405, 'Unsupported Antigravity resolve-link method');
+        }
+        if (
+          url.searchParams.get('hostId') !== parent.hostId ||
+          [...url.searchParams.keys()].some(
+            (key) =>
+              ![
+                'hostId',
+                'threadId',
+                'conversationId',
+                'messageId',
+                'reference',
+                'target',
+              ].includes(key) || url.searchParams.getAll(key).length !== 1,
+          )
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity resolve-link request');
+        }
+        const rawTargetParam = url.searchParams.get('target');
+        if (rawTargetParam !== null) {
+          let parsedTarget: unknown;
+          try {
+            if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+            parsedTarget = JSON.parse(rawTargetParam);
+          } catch {
+            throw new BridgeError(400, 'Invalid Antigravity target');
+          }
+          verifyOptionalTarget(parsedTarget);
+        }
+        const threadId =
+          url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
+        const messageId = url.searchParams.get('messageId') ?? '';
+        const reference = url.searchParams.get('reference') ?? '';
+        if (!uuid(threadId) || !messageId || messageId.length > 256 || !reference) {
+          throw new BridgeError(400, 'Invalid Antigravity resolve-link parameters');
+        }
+        const msg = findConversationMessageById(binding, threadId, messageId);
+        if (!msg) throw new BridgeError(404, '消息记录不存在');
+        const snap = readConversationsSnapshot(binding);
+        const conv = snap.conversations.find((c) => c.id === threadId);
+        const proj = conv?.projectId
+          ? (snap.projects ?? []).find((p) => p.id === conv.projectId)
+          : undefined;
+        const projectRoots = proj?.roots ?? (proj?.path ? [proj.path] : []);
+        const attachment = attachments.resolveMessageLink({
+          conversationId: threadId,
+          messageText: [msg.text, msg.detail ?? ''].filter(Boolean).join('\n'),
+          reference,
+          projectRoots,
+        });
+        return {
+          hostId: parent.hostId,
+          threadId,
+          messageId,
+          reference,
+          readTarget: target,
+          attachment,
+        };
+      }
+
+      if (url.pathname === '/v1/antigravity/attachments/resolve-document-link') {
+        if (request.method !== 'GET') {
+          throw new BridgeError(405, 'Unsupported Antigravity resolve-document-link method');
+        }
+        if (
+          url.searchParams.get('hostId') !== parent.hostId ||
+          [...url.searchParams.keys()].some(
+            (key) =>
+              ![
+                'hostId',
+                'threadId',
+                'conversationId',
+                'sourceAttachmentId',
+                'sourceSha256',
+                'reference',
+                'target',
+              ].includes(key) || url.searchParams.getAll(key).length !== 1,
+          )
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity resolve-document-link request');
+        }
+        const rawTargetParam = url.searchParams.get('target');
+        if (rawTargetParam !== null) {
+          let parsedTarget: unknown;
+          try {
+            if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+            parsedTarget = JSON.parse(rawTargetParam);
+          } catch {
+            throw new BridgeError(400, 'Invalid Antigravity target');
+          }
+          verifyOptionalTarget(parsedTarget);
+        }
+        const threadId =
+          url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
+        const sourceAttachmentId = url.searchParams.get('sourceAttachmentId') ?? '';
+        const sourceSha256 = url.searchParams.get('sourceSha256') ?? '';
+        const reference = url.searchParams.get('reference') ?? '';
+        if (
+          !uuid(threadId) ||
+          !uuid(sourceAttachmentId) ||
+          !/^[a-f0-9]{64}$/i.test(sourceSha256) ||
+          !reference
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity resolve-document-link parameters');
+        }
+        const snap = readConversationsSnapshot(binding);
+        const conv = snap.conversations.find((c) => c.id === threadId);
+        const proj = conv?.projectId
+          ? (snap.projects ?? []).find((p) => p.id === conv.projectId)
+          : undefined;
+        const projectRoots = proj?.roots ?? (proj?.path ? [proj.path] : []);
+        const attachment = attachments.resolveDocumentLink({
+          conversationId: threadId,
+          sourceAttachmentId,
+          sourceSha256,
+          reference,
+          projectRoots,
+        });
+        return {
+          hostId: parent.hostId,
+          threadId,
+          sourceAttachmentId,
+          reference,
+          readTarget: target,
+          attachment,
+        };
+      }
+
+      if (url.pathname === '/v1/antigravity/search-history') {
+        if (request.method !== 'GET') {
+          throw new BridgeError(405, 'Unsupported Antigravity search-history method');
+        }
+        if (
+          url.searchParams.get('hostId') !== parent.hostId ||
+          [...url.searchParams.keys()].some(
+            (key) =>
+              !['hostId', 'conversationId', 'threadId', 'cursor', 'limit', 'target'].includes(
+                key,
+              ) || url.searchParams.getAll(key).length !== 1,
+          )
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity search-history request');
+        }
+        const rawTargetParam = url.searchParams.get('target');
+        if (rawTargetParam !== null) {
+          let parsedTarget: unknown;
+          try {
+            if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+            parsedTarget = JSON.parse(rawTargetParam);
+          } catch {
+            throw new BridgeError(400, 'Invalid Antigravity target');
+          }
+          verifyOptionalTarget(parsedTarget);
+        }
+        const conversationId =
+          url.searchParams.get('conversationId') ?? url.searchParams.get('threadId') ?? '';
+        const cursorParam = url.searchParams.get('cursor');
+        if (cursorParam !== null && !/^\d+$/.test(cursorParam)) {
+          throw new BridgeError(400, 'Invalid search-history cursor');
+        }
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : 120;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+          throw new BridgeError(400, 'Invalid search-history limit');
+        }
+        const history = readConversationHistory(
+          binding,
+          conversationId,
+          cursorParam ?? undefined,
+          limit,
+        );
+        return {
+          version: 1,
+          hostId: parent.hostId,
+          target,
+          ...history,
+        };
+      }
+
+      if (url.pathname === '/v1/antigravity/subagents/history') {
+        if (request.method !== 'GET') {
+          throw new BridgeError(405, 'Unsupported Antigravity subagents history method');
+        }
+        if (
+          url.searchParams.get('hostId') !== parent.hostId ||
+          [...url.searchParams.keys()].some(
+            (key) =>
+              ![
+                'hostId',
+                'threadId',
+                'conversationId',
+                'messageId',
+                'childId',
+                'cursor',
+                'limit',
+                'target',
+              ].includes(key) || url.searchParams.getAll(key).length !== 1,
+          )
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity subagents history request');
+        }
+        const rawTargetParam = url.searchParams.get('target');
+        if (rawTargetParam !== null) {
+          let parsedTarget: unknown;
+          try {
+            if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+            parsedTarget = JSON.parse(rawTargetParam);
+          } catch {
+            throw new BridgeError(400, 'Invalid Antigravity target');
+          }
+          verifyOptionalTarget(parsedTarget);
+        }
+        const parentId =
+          url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
+        const messageId = url.searchParams.get('messageId') ?? '';
+        const childId = url.searchParams.get('childId') ?? undefined;
+        const cursorParam = url.searchParams.get('cursor') ?? undefined;
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : 80;
+        if (
+          !uuid(parentId) ||
+          !messageId ||
+          messageId.length > 256 ||
+          (childId !== undefined && !uuid(childId)) ||
+          (cursorParam !== undefined && !/^\d+$/.test(cursorParam)) ||
+          !Number.isInteger(limit) ||
+          limit < 1 ||
+          limit > 200
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity subagents history parameters');
+        }
+        const page = readSubagentConversationHistory(
+          binding,
+          parentId,
+          messageId,
+          childId,
+          cursorParam,
+          limit,
+        );
+        return {
+          version: 1,
+          hostId: parent.hostId,
+          readTarget: target,
+          ...page,
+        };
+      }
+
       if (url.pathname === '/v1/antigravity/conversations') {
         if (request.method !== 'GET') {
           throw new BridgeError(405, 'Unsupported Antigravity conversations method');
@@ -104,24 +789,174 @@ export function antigravityDesktop(
           url.searchParams.get('hostId') !== parent.hostId ||
           [...url.searchParams.keys()].some(
             (key) =>
-              !['hostId', 'limit'].includes(key) || url.searchParams.getAll(key).length !== 1,
+              !['hostId', 'limit', 'cursor', 'target', 'readerId'].includes(key) ||
+              url.searchParams.getAll(key).length !== 1,
           )
         ) {
           throw new BridgeError(400, 'Invalid Antigravity conversations request');
         }
+        const readerIdParam = url.searchParams.get('readerId') ?? undefined;
+        if (readerIdParam !== undefined && !/^[a-f0-9]{64}$/.test(readerIdParam)) {
+          throw new BridgeError(400, 'Invalid readerId');
+        }
+        const rawTargetParam = url.searchParams.get('target');
+        if (rawTargetParam !== null) {
+          let parsedTarget: unknown;
+          try {
+            if (rawTargetParam.length > 8192) throw new Error('target-too-large');
+            parsedTarget = JSON.parse(rawTargetParam);
+          } catch {
+            throw new BridgeError(400, 'Invalid Antigravity target');
+          }
+          verifyOptionalTarget(parsedTarget);
+        }
         const rawLimit = url.searchParams.get('limit');
         const limit = rawLimit ? Number(rawLimit) : 50;
-        if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
           throw new BridgeError(400, 'Invalid limit');
         }
+        const rawCursor = url.searchParams.get('cursor');
+        let offset = 0;
+        if (rawCursor !== null) {
+          if (!/^\d+$/.test(rawCursor)) {
+            throw new BridgeError(400, 'Invalid conversations cursor');
+          }
+          offset = Number(rawCursor);
+        }
         const snap = readConversationsSnapshot(binding);
+        const page = snap.conversations.slice(offset, offset + limit).map((conv) => {
+          const readState = readStateStore.project(conv.id, readerIdParam);
+          return readState ? { ...conv, readState } : conv;
+        });
+        const nextCursor =
+          offset + page.length < snap.conversations.length ? String(offset + page.length) : null;
+        const projects = snap.projects ?? [];
+        const sidebar = buildAntigravitySidebar(snap.conversations, projects);
         return {
           version: 2,
           hostId: parent.hostId,
+          target,
           mode: binding.mode,
           ready: sidecarReady(binding),
           updatedAt: snap.updatedAt > 0 ? new Date(snap.updatedAt).toISOString() : null,
-          conversations: snap.conversations.slice(0, limit),
+          conversations: page,
+          ...(nextCursor !== null ? { nextCursor } : {}),
+          ...(projects.length > 0 ? { projects } : {}),
+          projectCompleteness: snap.projectCompleteness ?? 'partial',
+          sidebar,
+        };
+      }
+
+      if (url.pathname === '/v1/antigravity/history') {
+        if (request.method !== 'GET') {
+          throw new BridgeError(405, 'Unsupported Antigravity history method');
+        }
+        if (
+          url.searchParams.get('hostId') !== parent.hostId ||
+          [...url.searchParams.keys()].some(
+            (key) =>
+              !['hostId', 'conversationId', 'cursor', 'limit', 'readerId'].includes(key) ||
+              url.searchParams.getAll(key).length !== 1,
+          )
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity history request');
+        }
+        const readerIdParam = url.searchParams.get('readerId') ?? undefined;
+        if (readerIdParam !== undefined && !/^[a-f0-9]{64}$/.test(readerIdParam)) {
+          throw new BridgeError(400, 'Invalid readerId');
+        }
+        const conversationId = url.searchParams.get('conversationId') ?? '';
+        const cursorParam = url.searchParams.get('cursor');
+        if (cursorParam !== null && !/^\d+$/.test(cursorParam)) {
+          throw new BridgeError(400, 'Invalid history cursor');
+        }
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : 80;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+          throw new BridgeError(400, 'Invalid history limit');
+        }
+        const history = readConversationHistory(
+          binding,
+          conversationId,
+          cursorParam ?? undefined,
+          limit,
+        );
+        const readState =
+          cursorParam === null
+            ? readStateStore.observeMessages(conversationId, history.messages, readerIdParam)
+            : readStateStore.project(conversationId, readerIdParam);
+        return {
+          version: 1,
+          hostId: parent.hostId,
+          target,
+          ...history,
+          ...(readState ? { readState } : {}),
+        };
+      }
+
+      if (url.pathname === '/v1/antigravity/events') {
+        if (request.method !== 'GET') {
+          throw new BridgeError(405, 'Unsupported Antigravity events method');
+        }
+        if (
+          url.searchParams.get('hostId') !== parent.hostId ||
+          [...url.searchParams.keys()].some(
+            (key) =>
+              !['hostId', 'conversationId', 'after'].includes(key) ||
+              url.searchParams.getAll(key).length !== 1,
+          )
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity events request');
+        }
+        const conversationId = url.searchParams.get('conversationId') ?? '';
+        if (!uuid(conversationId)) {
+          throw new BridgeError(400, 'Invalid conversationId');
+        }
+        if (binding.mode === 'bound-v1' && conversationId !== binding.conversationId) {
+          throw new BridgeError(409, 'Antigravity conversation binding changed');
+        }
+        const after = url.searchParams.get('after');
+        let currentSig = transcriptSignature(binding, conversationId);
+        if (after && after === currentSig) {
+          const deadline = Date.now() + 20_000;
+          while (!signal?.aborted && Date.now() < deadline) {
+            await new Promise<void>((resolveWait) => {
+              const sleep = setTimeout(resolveWait, 350);
+              sleep.unref?.();
+              signal?.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(sleep);
+                  resolveWait();
+                },
+                { once: true },
+              );
+            });
+            if (signal?.aborted) break;
+            currentSig = transcriptSignature(binding, conversationId);
+            if (currentSig !== after) break;
+          }
+        }
+        const changed = Boolean(after && currentSig !== after);
+        const snap = changed
+          ? readConversationHistory(binding, conversationId, undefined, 1)
+          : undefined;
+        return {
+          version: 1,
+          hostId: parent.hostId,
+          cursor: currentSig,
+          events:
+            changed && snap
+              ? [
+                  {
+                    type: 'history.updated',
+                    conversationId,
+                    turnInProgress: snap.turnInProgress,
+                    ...(snap.activeTurnId ? { activeTurnId: snap.activeTurnId } : {}),
+                    runState: snap.runState,
+                  },
+                ]
+              : [],
         };
       }
 
@@ -146,6 +981,7 @@ export function antigravityDesktop(
         return {
           version: 1,
           mode: binding.mode,
+          capabilities,
           target,
           ...(binding.conversationId
             ? { conversationId: binding.conversationId }
@@ -177,41 +1013,58 @@ export function antigravityDesktop(
         throw new BridgeError(400, 'Invalid Antigravity JSON');
       }
 
-      const isValidText = (val: unknown): val is string =>
+      const isValidText = (val: unknown, allowEmpty = false): val is string =>
         typeof val === 'string' &&
-        Boolean(val.trim()) &&
+        (allowEmpty || Boolean(val.trim())) &&
         val.length <= 4000 &&
         ![...val].some(
           (character) => character.charCodeAt(0) < 32 && !['\n', '\t', '\r'].includes(character),
         ) &&
-        !/\[Agent Hub operation /.test(val);
+        !/\[Agent Hub operation /.test(val) &&
+        !/\[Agent Hub attachments /.test(val);
 
-      // v2 machine-level dynamic create/send request
-      if (data?.version === 2) {
+      // v2 / strict v3 machine-level dynamic create/send request
+      if (data?.version === 2 || data?.version === 3) {
         if (binding.mode !== 'machine-v2') {
           throw new BridgeError(409, 'Antigravity Host is running in v1 single-conversation mode');
         }
-        const allowedV2 = new Set([
+        const isV3 = data.version === 3;
+        const allowedKeys = new Set([
           'version',
           'hostId',
+          'target',
           'action',
           'conversationId',
           'title',
           'model',
           'projectId',
           'asUser',
+          'attachmentIds',
           'operationId',
           'text',
         ]);
+        const hasAttachments = Array.isArray(data.attachmentIds) && data.attachmentIds.length > 0;
         if (
-          Object.keys(data).some((key) => !allowedV2.has(key)) ||
+          Object.keys(data).some((key) => !allowedKeys.has(key)) ||
           data.hostId !== parent.hostId ||
           !uuid(data.operationId) ||
-          !isValidText(data.text)
+          !isValidText(data.text, hasAttachments)
         ) {
           throw new BridgeError(400, 'Invalid Antigravity v2 message');
         }
-        const action =
+        if (isV3 && data.target === undefined) {
+          throw new BridgeError(400, 'target is required for Antigravity v3 write');
+        }
+        if (data.target !== undefined) {
+          verifyOptionalTarget(data.target);
+        }
+        if (isV3 && data.action !== 'create' && data.action !== 'send') {
+          throw new BridgeError(400, 'Explicit action is required for Antigravity v3 write');
+        }
+        if (data.action !== undefined && data.action !== 'create' && data.action !== 'send') {
+          throw new BridgeError(400, 'Invalid Antigravity action');
+        }
+        const action: 'send' | 'create' =
           data.action === 'create' || data.action === 'send'
             ? data.action
             : data.conversationId !== undefined
@@ -223,28 +1076,88 @@ export function antigravityDesktop(
         if (action === 'create' && data.conversationId !== undefined) {
           throw new BridgeError(400, 'conversationId cannot be set for v2 create');
         }
-        const title =
-          typeof data.title === 'string' && data.title.trim()
-            ? data.title.trim().slice(0, 120)
-            : undefined;
-        const model =
-          typeof data.model === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(data.model)
-            ? data.model
-            : undefined;
-        const projectId =
-          typeof data.projectId === 'string' && data.projectId.trim()
-            ? data.projectId.trim().slice(0, 128)
-            : undefined;
-        const asUser = typeof data.asUser === 'boolean' ? data.asUser : undefined;
+        let title: string | undefined;
+        if (data.title !== undefined) {
+          if (
+            typeof data.title !== 'string' ||
+            !data.title.trim() ||
+            data.title.trim().length > 120
+          ) {
+            throw new BridgeError(400, 'Invalid title');
+          }
+          title = data.title.trim();
+        }
+        let model: string | undefined;
+        if (data.model !== undefined) {
+          if (typeof data.model !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(data.model)) {
+            throw new BridgeError(400, 'Invalid model');
+          }
+          model = data.model;
+        }
+        let projectId: string | undefined;
+        if (data.projectId !== undefined) {
+          if (
+            typeof data.projectId !== 'string' ||
+            !data.projectId.trim() ||
+            data.projectId.trim().length > 128
+          ) {
+            throw new BridgeError(400, 'Invalid projectId');
+          }
+          projectId = data.projectId.trim();
+        }
+        let asUser: boolean | undefined;
+        if (data.asUser !== undefined) {
+          if (typeof data.asUser !== 'boolean') {
+            throw new BridgeError(400, 'Invalid asUser flag');
+          }
+          asUser = data.asUser;
+        }
+        if (action === 'send' && asUser === true && title !== undefined) {
+          throw new BridgeError(400, 'title cannot be combined with asUser send');
+        }
+        let attachmentIds: string[] | undefined;
+        let publishedAttachments:
+          ReturnType<AntigravityAttachments['publicAttachmentsForIds']> | undefined;
+        let attachmentBlock: string | undefined;
+        if (data.attachmentIds !== undefined) {
+          if (
+            !Array.isArray(data.attachmentIds) ||
+            data.attachmentIds.length > 16 ||
+            data.attachmentIds.some((id) => !uuid(id))
+          ) {
+            throw new BridgeError(400, 'Invalid attachmentIds');
+          }
+          if (action !== 'send' && data.attachmentIds.length > 0) {
+            throw new BridgeError(400, 'Attachments require an existing Antigravity conversation');
+          }
+          attachmentIds = data.attachmentIds as string[];
+          if (attachmentIds.length > 0) {
+            const published = attachments.publishForConversation(
+              data.conversationId as string,
+              attachmentIds,
+            );
+            publishedAttachments = attachments.publicAttachmentsForIds(
+              data.conversationId as string,
+              attachmentIds,
+            );
+            attachmentBlock = formatAttachmentReferenceBlock(data.operationId, published);
+          }
+        }
 
         return accept(binding, {
           operationId: data.operationId,
           action,
+          targetKey: machineRuntimeTargetKey(target),
           ...(action === 'send' ? { conversationId: data.conversationId as string } : {}),
           ...(title ? { title } : {}),
           ...(model ? { model } : {}),
           ...(projectId ? { projectId } : {}),
           ...(asUser !== undefined ? { asUser } : {}),
+          ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
+          ...(publishedAttachments && publishedAttachments.length > 0
+            ? { attachments: publishedAttachments }
+            : {}),
+          ...(attachmentBlock ? { attachmentBlock } : {}),
           text: data.text.replace(/\r\n?/g, '\n'),
         });
       }

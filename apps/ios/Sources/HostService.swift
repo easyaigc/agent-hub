@@ -589,6 +589,7 @@ struct AntigravityDesktopReceipt: Decodable, Identifiable {
 struct AntigravityDesktopSnapshot: Decodable {
   let version: Int
   let mode: AntigravityDesktopMode?
+  let capabilities: [String]?
   let target: AgentRuntimeTarget
   let conversationId: String?
   let ready: Bool
@@ -610,21 +611,43 @@ struct AntigravityDesktopSnapshot: Decodable {
   }
 }
 
+struct AntigravityDesktopProject: Decodable, Identifiable {
+  let id: String
+  let name: String
+  let path: String?
+  let roots: [String]?
+
+  var resolvedRoots: [String] {
+    if let roots, !roots.isEmpty { return roots }
+    return path.map { [$0] } ?? []
+  }
+}
+
 struct AntigravityDesktopConversation: Decodable, Identifiable {
   let id: String
   let title: String?
+  let summary: String?
+  let projectId: String?
   let runState: String
   let archived: Bool?
+  let pinned: Bool?
+  let starred: Bool?
   let updateTime: String?
   let createTime: String?
+  let readState: ThreadReadState?
 }
 
 struct AntigravityDesktopDirectory: Decodable {
   let version: Int
   let hostId: String
+  let target: AgentRuntimeTarget?
   let mode: AntigravityDesktopMode
   let ready: Bool
   let conversations: [AntigravityDesktopConversation]
+  let nextCursor: String?
+  let projects: [AntigravityDesktopProject]?
+  let projectCompleteness: String?
+  let sidebar: WorkspaceSidebar?
 
   var activeConversations: [AntigravityDesktopConversation] {
     var seen = Set<String>()
@@ -658,18 +681,28 @@ struct AntigravityDesktopSend: Codable {
   let mode: AntigravityDesktopMode
   let conversationId: String
   let text: String
+  var asUser: Bool? = nil
+  var model: String? = nil
+  var attachmentIds: [String] = []
+  var strictV3: Bool = false
 
   func payload() throws -> [String: Any] {
     var values: [String: Any] = [
-      "operationId": operationId, "conversationId": conversationId, "text": text,
+      "operationId": operationId.lowercased(), "conversationId": conversationId, "text": text,
     ]
     switch mode {
     case .bound:
       values["version"] = 1
       values["target"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(target))
     case .machine:
-      values["version"] = 2
+      values["version"] = strictV3 ? 3 : 2
       values["action"] = "send"
+      if strictV3 {
+        values["target"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(target))
+      }
+      if let asUser { values["asUser"] = asUser }
+      if asUser == true, let model, !model.isEmpty { values["model"] = model }
+      if !attachmentIds.isEmpty { values["attachmentIds"] = attachmentIds.map { $0.lowercased() } }
     }
     return values
   }
@@ -679,18 +712,29 @@ extension HostService {
   static func antigravitySnapshot(_ host: Client, operationId: String? = nil) async throws
     -> AntigravityDesktopSnapshot
   {
-    let query = operationId.map { ["operationId": $0] } ?? [:]
+    let query = operationId.map { ["operationId": $0.lowercased()] } ?? [:]
     let snapshot: AntigravityDesktopSnapshot = try await load(request(
       try url(host, "v1/antigravity", query), token: CredentialVault.token(host.id)))
     try snapshot.validate(hostId: host.id)
     return snapshot
   }
 
-  static func antigravityDirectory(_ host: Client) async throws -> AntigravityDesktopDirectory {
+  static func antigravityDirectory(
+    _ host: Client, cursor: String? = nil, target: AgentRuntimeTarget? = nil, readerId: String? = nil
+  ) async throws -> AntigravityDesktopDirectory {
+    var query: [String: String] = ["limit": "100"]
+    if let cursor, !cursor.isEmpty { query["cursor"] = cursor }
+    if let target {
+      query["target"] = String(decoding: try JSONEncoder().encode(target), as: UTF8.self)
+    }
+    if let readerId, !readerId.isEmpty { query["readerId"] = readerId }
     let value: AntigravityDesktopDirectory = try await load(request(
-      try url(host, "v1/antigravity/conversations", ["limit": "100"]),
+      try url(host, "v1/antigravity/conversations", query),
       token: CredentialVault.token(host.id)))
     guard value.version == 2, value.hostId == host.id, value.mode == .machine else {
+      throw HostServiceError.wrongHost
+    }
+    if let target, let responseTarget = value.target, responseTarget != target {
       throw HostServiceError.wrongHost
     }
     return value

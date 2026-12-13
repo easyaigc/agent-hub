@@ -26970,6 +26970,73 @@
         "apps/ios/Sources/SessionStore.swift": "1e7bfbfe5008a93a2363c1085b1c41c68189d97d2a3a12921d67aaf9a67f1d47",
         "apps/ios/Sources/Sheets.swift": "192b064f15d4ef8013fc7ccf227cf1a7a6a47d9ca5e00ef1ad4994545130d262"
       }
+    },
+    {
+      "id": "ios-antigravity-shared-chat-20261212",
+      "baseCommit": "f73fcc1bf9ffd96e3e17abb3660ab8782c383616",
+      "features": ["F02", "F05", "F10", "F57"],
+      "summary": "Unify iOS Antigravity into the shared chat UI via AntigravityAgentClient with Host read-only history/events routes, per-agent selection/workspace/cache isolation, asUser standard input semantics, preserved coordination sheet fallback, and isolated simulator native UI acceptance.",
+      "files": {
+        "apps/host-agent/src/antigravity/bridge.ts": "2d41dc92f490b1f17a70365abf547f91be9889538ce597e4fa3d0061fe10c907",
+        "apps/host-agent/src/antigravity/routes.ts": "06c2ab3baa860d5fb2924f9f94cb856003cb655238344e980f212ed337f477e9",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "c036d6317ad48e93414d11760dd5f6715a160820fbe3be9d5a5e0024957d11d4",
+        "apps/host-agent/src/runtime-server.ts": "b884c265a8d9f7ba4c3655bd54dd1396eba516d5d76a3dc97b4f1a052cfb9565",
+        "apps/ios/CodexManage.xcodeproj/project.pbxproj": "2ee69da2949f7e6b7089707132c938a579246d85ccf170f21f762f88cebaf804",
+        "apps/ios/Resources/en.lproj/IOSNative.strings": "98654c99ac0a54cdb8013d3f6f92b63f0d9bc91cd0c60108bb14c6c277b59cd7",
+        "apps/ios/Resources/zh-Hans.lproj/IOSNative.strings": "ab55de4c4b30caff4c50940c41f536af09b76961feaddce8888a691667721654",
+        "apps/ios/Sources/AgentClient.swift": "43207ec6c879ff257918f3097a57b08ca80d5137de00cbae6e75e2da731a362f",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "c78dd2b4a8ebdc82e41eae501f06cdd7cddcde3bb6d99b3c7c1c94f7f6becc6f",
+        "apps/ios/Sources/DevServicePreview.swift": "9305d59c768b99159b6078a5f885a34e1bc86ec13ef7b8a691c8d06dbe107536",
+        "apps/ios/Sources/HostService.swift": "6d1a1d57f7b76016a31e4d3cf75395feff952df0a115ad683ed12c1e684af05d",
+        "apps/ios/Sources/Models.swift": "5bfe1e92e8e8925f71120099aec31a823a7b6f0c9b8ff8e235446b3e33a06cc9",
+        "apps/ios/Sources/ProjectGit.swift": "4d49be852857b1e7b40603fca3fb453d5a02d05595b70cbd73161422adffec41",
+        "apps/ios/Sources/RootView.swift": "1161662e8302368197060f13ccd263934bc31f94d539839b92faa9af42f399cd",
+        "apps/ios/Sources/SessionStore.swift": "c79314fda843291f85e7061bd5401c164a981c496122b7d093d4bb6c44916b8a",
+        "apps/ios/Sources/SharedMobileRules.swift": "c18154d11dc4ef69e7dcaa11230a10f4993f2ba75666d8c6a09f45e7c02ee40f",
+        "apps/ios/Sources/Sheets.swift": "ce753fc7c3346227df25f0039be6d16ce375faad7a19370ee737e36b78a79210",
+        "apps/ios/Tests/AntigravitySharedChatUITests.swift": "68e25602a83430a169c345384434d90b5728dca95e429fd0012ae3d93803aaa9"
+      }
+    },
+    {
+      "id": "android-antigravity-shared-chat-20261212",
+      "baseCommit": "1efcc2fc48a08b9c2868bac6d2461ca150bfe467",
+      "features": ["F02", "F05", "F10", "F57"],
+      "summary": "Merge Android Antigravity shared chat UI, sync Host/iOS Antigravity alignment digests and formatting, and record physical iPhone 15 Pro Max + Android emulator acceptance in progress/parity docs.",
+      "files": {
+        "apps/android/localization/native-copy.json": "5a7c5e31cbfb99b50adfc68dc7fdfd75437c5cdd11fe8734d39f4c459d3ac308",
+        "apps/android/src/androidTest/assets/localization-catalog.json": "4877ca199d7c84bdd55d7bbe526b43d576cdc94c6925127f0d4fc83d5fd35e9b",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/AntigravitySharedChatAcceptanceTest.kt": "ae99249c55a38f1271d4a8e8c07ea274df03c36f1835fe12a1b0ad3699209aad",
+        "apps/android/src/main/kotlin/com/agenthub/android/AgentHubApp.kt": "a5361606ea979fd6864d7aa8f95349f44120fa980cdb386598351cbc73b86eb5",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "cb33cabde5f5e0a8b726d01ff1154fbe5eb0d662c499b61476bb441eb3613195",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityDesktopPage.kt": "04ff0ced732997fc4a786554397ad68103ecefad3612980c34cbca44b3997566",
+        "apps/android/src/main/kotlin/com/agenthub/android/CodexDiscovery.kt": "6c1dcb7de1ff00e01ad9673bdf2b8a1262912f20447d5e66b0a32680b6cedca1",
+        "apps/android/src/main/kotlin/com/agenthub/android/CodexPrivateConnection.kt": "44c49822c896840ad3be91f231e958a4b32395f4265b4f1f445741f8b02d7c78",
+        "apps/android/src/main/kotlin/com/agenthub/android/CodexPublicDiscovery.kt": "777abd750b6c975c10a65964f5aacbb2b97262e83ee6dcf9d5aa276f271f377a",
+        "apps/android/src/main/kotlin/com/agenthub/android/HostReads.kt": "53c05d7e22ac5e1cd83c85c8408cb5d77d925e0c83d1ad4cd009e24d589b6040",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "97562e1c4bba75d5209bf86d93e56c64b18116c76a84e3f29577a3666c454e55",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSnapshotCodec.kt": "76ffb81cad3df5bff514cdfedf1dde6d03f71a0208b8da9df67feaf18cdc66a7",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeCodexCommands.kt": "a291507a53aeaea732fb4a16cf40a350f8beca75a61c78b898ff9af27cd48e51",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeNewChatDestination.kt": "dfa45e73480f4f73caa412ac881c6637374e7cae56dd9b7a405c23f6012a43ae",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeSheets.kt": "c03d873e42466fa4516c97fb06b0d06fe73d1f6295a85f0fde4084a3072b21a0",
+        "apps/android/src/main/kotlin/com/agenthub/android/Sidebar.kt": "78972fde3c775531a8ac0a407d1410f775869ec617092144eea2aee4efd0eef4",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "118227cacb1d224b2ed131f29792356a64099e020f1b8bbe84e94965dc56ccad",
+        "apps/android/src/main/res/values/product_strings.xml": "f7ff2b5cb824c2213d8f36f7b1d76af6942d18a85d3bac9243daf5507cb5bde6",
+        "apps/host-agent/src/antigravity/attachments.ts": "0b64b973f1929a61f1069f5c39d97e167bdabc6648ffe94dea5c87f1d46313e0",
+        "apps/host-agent/src/antigravity/bridge.ts": "90e97e2268a1cd22b33da385a836400d364c61c224cbd10501e95d07d1791d6d",
+        "apps/host-agent/src/antigravity/project-catalog.ts": "229289a5e239a7b99c594db725df3b773df6804499da964b7f8bbf67618be41f",
+        "apps/host-agent/src/antigravity/read-state.ts": "34e701932c3ed624f4dea990852b8a10339bcfb8ca0e785cdf7b730225acc4ba",
+        "apps/host-agent/src/antigravity/routes.ts": "447ee784570e02cf1cd4797139bedcf0c42be0fbb32d6bf012b9af5c2b36ed0f",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "8dc97d4609f2789fcd544367ebd4b90c5302efa311db272a64403fe4cecf2e0e",
+        "apps/host-agent/src/antigravity/transcription.ts": "0990551bb4e8022cc678be95355612a466a3d83fe24efebc9b5524bb797e74d7",
+        "apps/host-agent/src/operation-scope.ts": "44e3905605adf6d369c8f979e9234778b6a8b8049917bc52a5c320b298a986b4",
+        "apps/host-agent/src/runtime-server.ts": "d1de0c14d9d9abe7d4020b62bfc4b7a5990f5ee8a2c9d04149481f6c595c86d0",
+        "apps/ios/Resources/en.lproj/IOSNative.strings": "872edc6d0839a0ae1515b9d585bf93a1d1a013beca6b3de3036299983248e5df",
+        "apps/ios/Resources/zh-Hans.lproj/IOSNative.strings": "c254a6feda953b357f13810a6116dc12937996fe69901f3d6a423f03762c10c5",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "337eb64f0054267d51b9eca8efab7aab47505b9aa32a5e2ed2944392a7f2daed",
+        "apps/ios/Sources/HostService.swift": "a2c9aac1405a85b1c9843c9133d9ded8c09697035ae661cf29eb2b787c665862",
+        "apps/ios/Sources/SessionStore.swift": "4ca17367a7c5bc36080ff685a294ca589c1b3b92f7caad110a15264f676ae997",
+        "apps/ios/Tests/AntigravitySharedChatUITests.swift": "30b83ca744ebc8f798cf6dc98c002034306e13ac4cd02d40915177fec6464a13"
+      }
     }
   ]
 }

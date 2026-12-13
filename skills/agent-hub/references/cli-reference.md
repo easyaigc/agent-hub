@@ -33,7 +33,7 @@ agent-hub codex workspace --peer <peer> [--limit 20] [--offset 0]
 # 读取指定会话状态、当前 turnId 与最近消息（limit 1..20 默认 5，单条正文截断至 3000 字符；不含 canControl/generationSettings）
 agent-hub codex history --peer <peer> --thread-id <threadId> [--limit 5]
 
-# 新建专用会话并提交首轮任务（默认 permissionMode=full-access，不默认传 effort；若 prepare 后 submit 超时，同 ID 重跑只查回执不自动续交）
+# 新建专用会话并提交首轮任务（默认 permissionMode=full-access，不默认传 effort/model/speed；若 prepare 后 submit 超时，同 ID 重跑只查回执不自动续交）
 agent-hub codex create --peer <peer> \
   [--project-id <projectId>] \
   [--operation-id <uuid>] \
@@ -44,7 +44,7 @@ agent-hub codex create --peer <peer> \
 # 查询新建会话回执（含创建出的 threadId 与阶段）
 agent-hub codex create-status --peer <peer> --operation-id <uuid>
 
-# 向已有会话发送消息（mode 默认 auto：空闲 next-turn，运行中 queue）
+# 向已有会话发送消息（mode 默认 auto：空闲 next-turn，运行中 queue；auto/next-turn/queue 均默认 permissionMode=full-access，不默认传 effort）
 agent-hub codex send --peer <peer> --thread-id <threadId> \
   (--text "..." | --text-file /path/to/msg.txt) \
   [--mode auto|next-turn|queue|steer] \
@@ -64,7 +64,7 @@ agent-hub codex queue-execute --peer <peer> --thread-id <threadId> \
 agent-hub codex receipt --peer <peer> --operation-id <uuid>
 ```
 
-> 说明：`codex create` 与 `codex send --mode next-turn` 未指定权限时默认注入 `permissionMode: full-access`（不默认传 `effort`）；`--mode queue`（含 `--mode auto` 遇忙转 `queue`）默认不注入 `permissionMode` 或 `effort`，如需在排队时保持完全权限或指定推理档位请显式传参；`--mode steer` **禁止**传入 `--effort` 或 `--permission-mode`，且必须传入匹配的 `--expected-turn-id`。
+> 说明：`codex create` 与 `codex send`（`--mode auto` / `next-turn` / `queue`，含 `--mode auto` 遇忙转 `queue`）未指定权限时默认**均自动注入 `permissionMode: full-access`**，同时省略 `effort`/`model`/`speed` 以保留目标现有模型与速度设置；已获准的只读评审、核对与回传不得因“不改文件”自行传 `--permission-mode read-only`。仅在用户明确要求低权限时才显式传入 `--permission-mode read-only` 或 `guardian-approvals`（原样保留）。`--mode steer` 与 `codex queue-execute` **禁止**传入 `--effort` 或 `--permission-mode`（`steer` 必须传入匹配的 `--expected-turn-id`），保留当前轮或原队列项的设置与意图。兼容旧端与旧版本账本（不重放、不改写旧回执）；若运行中桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
 > 异步约定：`codex create` / `codex send` 确认受理并记录 `operationId` 与目标 `threadId`（异步新建时以受理回执为准）后即结束本轮等待，不在本地循环轮询 `history`/`receipt`；由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动发回发起方原会话（除非用户明确要求持续等待／持续跟进）。
 
 ## 3. Antigravity 协作命令（原生 v2）

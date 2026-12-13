@@ -1,5 +1,6 @@
 package com.agenthub.android
 
+import com.agenthub.core.TargetScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
@@ -16,7 +17,7 @@ import kotlin.coroutines.resumeWithException
 class CodexCommandError(message: String, val status: Int? = null, cause: Throwable? = null,val appOwnedCopy: Boolean=false): Exception(message,cause)
 
 /** Single-attempt HTTP transport. Recovery and durable intent belong to the session, never here. */
-class NativeCodexCommands(private val token: (String)->String): CodexCommands {
+class NativeCodexCommands(private val token: (String)->String): CodexCommands, AntigravityWriteTransport {
     companion object { private val executor=Executors.newFixedThreadPool(4) }
     private suspend fun request(client: MobileClient, path: String, query: Map<String,String> = emptyMap(),
         body: JSONObject? = null, definition: String? = null, bytes: ByteArray? = null, mediaType: String? = null): JSONObject =
@@ -33,11 +34,20 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands {
             require(definition!=null)
             if(path=="v1/uploads") {require(definition=="nativeUploadManifest");NativeUploadManifest.decode(body)}
             else if(path=="v1/file-transfers") {require(definition=="computerFileManifest");ComputerFileCodec.manifest(body)}
-            else if(path=="v1/threads/read") { require(definition=="phoneReadRequest");NativeThreadReadingWire.validateRequest(body) }
+            else if(path=="v1/threads/read" || path=="v1/antigravity/read") { require(definition=="phoneReadRequest");NativeThreadReadingWire.validateRequest(body) }
+            else if(path=="v1/antigravity" && body.optInt("version") in setOf(2,3)) validateAntigravityV2OrV3(body)
+            else if(path=="v1/antigravity/threads") validateAntigravityThreadCreation(body)
+            else if(path=="v1/antigravity/actions") { require(definition=="chatActionRequest");require(com.agenthub.core.ChatManagementRules.validIntent(body.toString())) { "Antigravity 聊天操作格式无效" } }
             else CodexCommandCodec.validate(body,definition)
         }
         val base=NativeHostReads.baseAddress(client.endpoint ?: throw CodexCommandError("尚未配置电脑地址")).toString().trimEnd('/')
-        val parameters=if(path=="v1/usage")query else mapOf("hostId" to client.id)+query+if(path in setOf("v1/file-transfers","v1/file-transfers/content") || path.startsWith("v1/voice/") || !post&&path in RESOURCE_QUERYLESS_ROUTES || path=="v1/antigravity") emptyMap() else mapOf("target" to CodexCommandCodec.target(client.scope!!).toString())
+        val isAntigravityTarget = client.scope?.agentId == "antigravity"
+        val omitTargetQuery =
+            (!isAntigravityTarget && (path in setOf("v1/file-transfers","v1/file-transfers/content") || path.startsWith("v1/voice/"))) ||
+                (!post && path in RESOURCE_QUERYLESS_ROUTES) ||
+                path == "v1/antigravity" ||
+                (post && path in setOf("v1/antigravity/threads","v1/antigravity/actions","v1/antigravity/read"))
+        val parameters=if(path=="v1/usage")query else mapOf("hostId" to client.id)+query+if(omitTargetQuery || "target" in query) emptyMap() else mapOf("target" to CodexCommandCodec.target(client.scope!!).toString())
         val encoded=parameters.entries.joinToString("&") { (k,v)->URLEncoder.encode(k,"UTF-8")+"="+URLEncoder.encode(v,"UTF-8") }
         val url=URI("$base/$path?$encoded").toURL()
         return suspendCancellableCoroutine { continuation ->
@@ -56,7 +66,7 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands {
                     connection.instanceFollowRedirects=false; connection.useCaches=false
                     connection.connectTimeout=10_000; connection.readTimeout=35_000
                     connection.requestMethod=if(post) "POST" else "GET"
-                    connection.setRequestProperty("Accept",if(!post&&path=="v1/attachments") "application/octet-stream" else "application/json")
+                    connection.setRequestProperty("Accept",if(!post && (path=="v1/attachments" || path=="v1/antigravity/attachments")) "application/octet-stream" else "application/json")
                     connection.setRequestProperty("X-Agent-Hub-Approvals","mcp-v1")
                     token(client.id).takeIf { it.isNotEmpty() }?.let { connection.setRequestProperty("Authorization","Bearer $it") }
                     if(post) {
@@ -167,16 +177,287 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands {
     override suspend fun usage(client: MobileClient)=request(client,"v1/usage",mapOf("target" to usageTarget(client).toString())).toString()
     internal suspend fun antigravityDesktop(client: MobileClient, operationId: String? = null): AntigravityDesktopSnapshot =
         AntigravityDesktopSnapshot.decode(request(client, "v1/antigravity",
-            operationId?.let { mapOf("operationId" to it) }.orEmpty()), client.id)
+            operationId?.let { mapOf("operationId" to it.lowercase()) }.orEmpty()), client.id)
+
+    override suspend fun antigravitySend(client: MobileClient, send: AntigravityDesktopSend): AntigravityDesktopReceipt {
+        val body = send.payload(client.id)
+        return AntigravityDesktopReceipt.decode(
+            request(client, "v1/antigravity", body = body, definition = "antigravityMessage"),
+            expectedConversationId = send.conversationId,
+        )
+    }
 
     internal suspend fun antigravitySend(client: MobileClient, snapshot: AntigravityDesktopSnapshot,
         id: String, text: String): AntigravityDesktopReceipt {
-        val body = JSONObject().put("version", 1).put("hostId", client.id)
-            .put("target", CodexCommandCodec.target(snapshot.target)).put("conversationId", snapshot.conversationId)
-            .put("operationId", id).put("text", text)
-        return AntigravityDesktopReceipt.decode(request(client, "v1/antigravity", body = body,
-            definition = "antigravityMessage"), snapshot.conversationId)
+        val convId = checkNotNull(snapshot.conversationId) { "Antigravity 会话 ID 缺失" }
+        return antigravitySend(client, AntigravityDesktopSend(id, snapshot.target, snapshot.mode, convId, text))
     }
+
+    override suspend fun antigravityCreateThread(
+        client: MobileClient,
+        target: TargetScope,
+        projectId: String?,
+        operationId: String,
+    ): JSONObject {
+        val body = JSONObject()
+            .put("hostId", client.id)
+            .put("target", CodexCommandCodec.target(target))
+            .put("projectId", projectId ?: JSONObject.NULL)
+            .put("clientOperationId", operationId)
+        return request(client.copy(scope = target), "v1/antigravity/threads", body = body, definition = "antigravityCreateThread")
+    }
+
+    override suspend fun antigravityCreatedThread(
+        client: MobileClient,
+        target: TargetScope,
+        operationId: String,
+    ): JSONObject = request(
+        client.copy(scope = target),
+        "v1/antigravity/threads",
+        mapOf("id" to operationId, "target" to CodexCommandCodec.target(target).toString()),
+    )
+
+    override suspend fun antigravityChatAction(client: MobileClient, request: ChatActionRequest): ChatActionReceipt {
+        require(request.hostId == client.id && sameScope(request.target, client.scope)) { "聊天操作目标不匹配" }
+        return ChatActionCodec.receipt(
+            request(client, "v1/antigravity/actions", body = request.body(), definition = "chatActionRequest"),
+        )
+    }
+
+    override suspend fun antigravityChatActionStatus(
+        client: MobileClient,
+        target: TargetScope,
+        threadId: String,
+        operationId: String,
+    ): ChatActionReceipt = ChatActionCodec.receipt(
+        request(
+            client.copy(scope = target),
+            "v1/antigravity/actions",
+            mapOf("threadId" to threadId, "id" to operationId, "target" to CodexCommandCodec.target(target).toString()),
+        ),
+    )
+
+    override suspend fun antigravityAcknowledgeRead(client: MobileClient, request: NativePendingRead): JSONObject {
+        require(
+            sameScope(client.scope, request.target) &&
+                client.id == request.target.hostId &&
+                client.readerId?.let(::nativeReaderId) == request.readerId,
+        )
+        return NativeThreadReadingWire.acknowledgement(
+            request,
+            this.request(client, "v1/antigravity/read", body = NativeThreadReadingWire.request(request), definition = "phoneReadRequest"),
+        )
+    }
+
+    override suspend fun antigravityUploadAttachment(
+        client: MobileClient,
+        target: TargetScope,
+        threadId: String,
+        file: CreationFile,
+        bytes: ByteArray,
+    ): MobileFile {
+        bytes(file, bytes)
+        val scoped = client.copy(scope = target)
+        val v = CodexCommandCodec.validate(
+            request(
+                scoped,
+                "v1/antigravity/attachments",
+                mapOf("threadId" to threadId, "name" to file.name, "target" to CodexCommandCodec.target(target).toString()),
+                bytes = bytes,
+                mediaType = file.mediaType,
+            ),
+            "attachment",
+        )
+        require(
+            v.getString("hostId") == client.id &&
+                v.getString("threadId") == threadId &&
+                v.getString("sha256") == file.sha256 &&
+                v.getLong("sizeBytes") == file.sizeBytes &&
+                v.getString("name") == file.name,
+        ) { "附件回执不匹配" }
+        return MobileFile(v.getString("id"), v.getString("name"), v.getString("mediaType"), v.getLong("sizeBytes"), client.id, threadId, v.getString("sha256"))
+    }
+
+    override suspend fun antigravityResolveMessageFile(
+        client: MobileClient,
+        target: TargetScope,
+        threadId: String,
+        messageId: String,
+        reference: String,
+    ): MobileFile {
+        require(threadId.isNotEmpty() && messageId.isNotEmpty() && reference.isNotEmpty())
+        val scoped = client.copy(scope = target)
+        return CodexResources.fromMessage(
+            scoped,
+            threadId,
+            messageId,
+            reference,
+            request(
+                scoped,
+                "v1/antigravity/attachments/resolve-link",
+                mapOf("threadId" to threadId, "messageId" to messageId, "reference" to reference, "target" to CodexCommandCodec.target(target).toString()),
+            ),
+            expectedAgentId = "antigravity",
+        )
+    }
+
+    override suspend fun antigravityResolveDocumentFile(
+        client: MobileClient,
+        target: TargetScope,
+        file: MobileFile,
+        reference: String,
+        sourceSha256: String,
+    ): MobileFile {
+        val scoped = client.copy(scope = target)
+        CodexResources.validate(scoped, file, expectedAgentId = "antigravity")
+        val value = request(
+            scoped,
+            "v1/antigravity/attachments/resolve-document-link",
+            mapOf(
+                "threadId" to file.threadId,
+                "sourceAttachmentId" to file.id,
+                "reference" to reference,
+                "sourceSha256" to sourceSha256,
+                "target" to CodexCommandCodec.target(target).toString(),
+            ),
+        )
+        return CodexResources.fromDocument(scoped, file, reference, sourceSha256, value, expectedAgentId = "antigravity")
+    }
+
+    override suspend fun antigravityDownloadResource(
+        client: MobileClient,
+        target: TargetScope,
+        file: MobileFile,
+        cache: java.io.File,
+        progress: ResourceDownloadProgressHandler?,
+    ): ResourceDownloadSnapshot {
+        val scoped = client.copy(scope = target)
+        val targetParam = CodexCommandCodec.target(target).toString()
+        return CodexResources.downloadSnapshot(
+            scoped,
+            file,
+            cache,
+            progress,
+            resolve = {
+                try {
+                    CodexResources.current(
+                        scoped,
+                        file,
+                        request(
+                            scoped,
+                            "v1/antigravity/attachments/resolve",
+                            mapOf("threadId" to file.threadId, "id" to file.id, "target" to targetParam),
+                        ),
+                        expectedAgentId = "antigravity",
+                    )
+                } catch (error: CodexCommandError) {
+                    if (error.status == 404) null else throw error
+                }
+            },
+            fetch = { current, destination ->
+                exchange(
+                    scoped,
+                    "v1/antigravity/attachments",
+                    mapOf("threadId" to current.threadId, "id" to current.id, "target" to targetParam),
+                ) { input, active ->
+                    CodexResources.write(input, active, current, destination, progress)
+                }
+            },
+            expectedAgentId = "antigravity",
+        )
+    }
+
+    override suspend fun antigravityVoiceReadiness(client: MobileClient, target: TargetScope): VoiceReadiness {
+        val scoped = client.copy(scope = target)
+        val raw = request(scoped, "v1/voice/readiness", mapOf("target" to CodexCommandCodec.target(target).toString()))
+        require(
+            raw.optInt("version") == 1 &&
+                raw.optString("providerId") == "antigravity-native" &&
+                sameScope(HostReadCodec.target(raw.getJSONObject("target")), target),
+        ) { "Antigravity 语音转写目标不匹配" }
+        return VoiceCodec.readiness(raw.getJSONObject("readiness")).also { require(it.hostId == client.id) }
+    }
+
+    override suspend fun antigravityVoiceStatus(client: MobileClient, target: TargetScope, request: VoiceManifest): VoiceReceipt {
+        require(request.hostId == client.id)
+        val scoped = client.copy(scope = target)
+        val raw = this.request(
+            scoped,
+            "v1/voice/transcriptions",
+            mapOf("id" to request.operationId, "target" to CodexCommandCodec.target(target).toString()),
+        )
+        require(
+            raw.optInt("version") == 1 &&
+                raw.optString("providerId") == "antigravity-native" &&
+                sameScope(HostReadCodec.target(raw.getJSONObject("target")), target),
+        ) { "Antigravity 语音转写回执目标不匹配" }
+        return VoiceCodec.receipt(raw.getJSONObject("receipt"), request)
+    }
+
+    override suspend fun antigravityPrepareVoice(client: MobileClient, target: TargetScope, request: VoiceManifest): VoiceReceipt {
+        val scoped = client.copy(scope = target)
+        val raw = this.request(
+            scoped,
+            "v1/voice/transcriptions",
+            mapOf("target" to CodexCommandCodec.target(target).toString()),
+            body = request.json(),
+            definition = "voiceManifest",
+        )
+        require(
+            raw.optInt("version") == 1 &&
+                raw.optString("providerId") == "antigravity-native" &&
+                sameScope(HostReadCodec.target(raw.getJSONObject("target")), target),
+        ) { "Antigravity 语音转写准备目标不匹配" }
+        return VoiceCodec.receipt(raw.getJSONObject("receipt"), request)
+    }
+
+    override suspend fun antigravityUploadVoice(
+        client: MobileClient,
+        target: TargetScope,
+        request: VoiceManifest,
+        bytes: ByteArray,
+    ): VoiceReceipt {
+        require(request.hostId == client.id)
+        request.verify(bytes)
+        val scoped = client.copy(scope = target)
+        val raw = this.request(
+            scoped,
+            "v1/voice/transcriptions/audio",
+            mapOf("id" to request.operationId, "target" to CodexCommandCodec.target(target).toString()),
+            bytes = bytes,
+            mediaType = "audio/wav",
+        )
+        require(
+            raw.optInt("version") == 1 &&
+                raw.optString("providerId") == "antigravity-native" &&
+                sameScope(HostReadCodec.target(raw.getJSONObject("target")), target),
+        ) { "Antigravity 语音转写上传目标不匹配" }
+        return VoiceCodec.receipt(raw.getJSONObject("receipt"), request)
+    }
+
+    override suspend fun antigravityComputerFiles(client: MobileClient, target: TargetScope) =
+        computerFiles(client.copy(scope = target))
+
+    override suspend fun antigravityPrepareComputerFile(client: MobileClient, target: TargetScope, file: ComputerFileManifest) =
+        prepareComputerFile(client.copy(scope = target), file)
+
+    override suspend fun antigravityComputerFile(client: MobileClient, target: TargetScope, id: String) =
+        computerFile(client.copy(scope = target), id)
+
+    override suspend fun antigravityUploadComputerFile(client: MobileClient, target: TargetScope, source: ComputerFileUpload, progress: (Long) -> Unit) =
+        uploadComputerFile(client.copy(scope = target), source, progress)
+
+    override suspend fun antigravityUploadCapability(client: MobileClient, target: TargetScope, manifest: NativeUploadManifest) =
+        uploadCapability(client.copy(scope = target), manifest)
+
+    override suspend fun antigravityUploadRequest(
+        client: MobileClient,
+        target: TargetScope,
+        manifest: NativeUploadManifest,
+        action: NativeUploadAction,
+        offset: Long,
+        bytes: ByteArray?,
+    ) = uploadRequest(client.copy(scope = target), manifest, action, offset, bytes)
 
     override suspend fun models(client: MobileClient) = CodexCommandCodec.models(request(client,"v1/models"))
     override suspend fun events(client: MobileClient,threadId: String,epoch: String,cursor: Long): EventBatch {
@@ -305,8 +586,45 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands {
 
 
 }
+private fun validateAntigravityV2OrV3(body: JSONObject) {
+    require(body.optInt("version") in setOf(2, 3)) { "Antigravity 版本无效" }
+    require(body.optString("action") in setOf("send", "create")) { "Antigravity 操作无效" }
+    val hostId = body.optString("hostId")
+    require(hostId.isNotEmpty() && hostId.length <= 128) { "Antigravity 主机 ID 无效" }
+    val target = body.getJSONObject("target")
+    require(
+        target.optString("agentId") == "antigravity" &&
+            target.optString("hostId") == hostId &&
+            target.optString("workspaceId").matches(Regex("^[a-f0-9]{64}$")) &&
+            target.optString("runtimeId").matches(Regex("^[a-f0-9]{64}$")),
+    ) { "Antigravity 目标无效" }
+    if (body.optString("action") == "send") {
+        val convId = body.optString("conversationId")
+        require(java.util.UUID.fromString(convId).toString().equals(convId, ignoreCase = true)) { "Antigravity 对话 ID 无效" }
+    }
+    val opId = body.optString("operationId")
+    require(java.util.UUID.fromString(opId).toString().equals(opId, ignoreCase = true)) { "Antigravity 操作 ID 无效" }
+    val attachmentIds = body.optJSONArray("attachmentIds")
+    val hasAttachments = attachmentIds != null && attachmentIds.length() > 0
+    val text = body.optString("text")
+    require((hasAttachments || text.isNotEmpty()) && text.length <= 4000) { "Antigravity 消息长度无效" }
+    if (body.has("asUser")) require(body.opt("asUser") is Boolean) { "Antigravity asUser 无效" }
+}
+private fun validateAntigravityThreadCreation(body: JSONObject) {
+    val hostId = body.optString("hostId")
+    require(hostId.isNotEmpty() && hostId.length <= 128) { "Antigravity 主机 ID 无效" }
+    val target = body.getJSONObject("target")
+    require(
+        target.optString("agentId") == "antigravity" &&
+            target.optString("hostId") == hostId &&
+            target.optString("workspaceId").matches(Regex("^[a-f0-9]{64}$")) &&
+            target.optString("runtimeId").matches(Regex("^[a-f0-9]{64}$")),
+    ) { "Antigravity 目标无效" }
+    val opId = body.optString("clientOperationId")
+    require(opId.matches(Regex("^[a-zA-Z0-9_-]{8,100}$"))) { "Antigravity 新建操作 ID 无效" }
+}
 private fun hash(bytes: ByteArray)=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-private val POST_ROUTES=setOf("v1/antigravity","v1/uploads","v1/uploads/chunk","v1/uploads/complete","v1/uploads/cancel","v1/file-transfers","v1/file-transfers/content","v1/threads/read","v1/workspace-management","v1/threads/actions","v1/replies","v1/threads/fork","v1/threads","v1/desktop/creations","v1/desktop/creations/submit","v1/desktop/creations/detach","v1/desktop/open","v1/stop","v1/queue/execute","v1/queue/cancel","v1/approvals","v1/attachments","v1/desktop/creation-attachments","v1/voice/transcriptions","v1/voice/transcriptions/audio")
+private val POST_ROUTES=setOf("v1/antigravity","v1/antigravity/threads","v1/antigravity/actions","v1/antigravity/read","v1/antigravity/attachments","v1/uploads","v1/uploads/chunk","v1/uploads/complete","v1/uploads/cancel","v1/file-transfers","v1/file-transfers/content","v1/threads/read","v1/workspace-management","v1/threads/actions","v1/replies","v1/threads/fork","v1/threads","v1/desktop/creations","v1/desktop/creations/submit","v1/desktop/creations/detach","v1/desktop/open","v1/stop","v1/queue/execute","v1/queue/cancel","v1/approvals","v1/attachments","v1/desktop/creation-attachments","v1/voice/transcriptions","v1/voice/transcriptions/audio")
 private val RESOURCE_QUERYLESS_ROUTES=setOf("v1/attachments/resolve","v1/attachments/resolve-link","v1/attachments/resolve-document-link")
-private val RESOURCE_READ_ROUTES=setOf("v1/uploads","v1/uploads/capabilities","v1/attachments","v1/attachments/resolve","v1/attachments/resolve-link","v1/attachments/resolve-document-link")
-private val ROUTES=POST_ROUTES+RESOURCE_READ_ROUTES+setOf("v1/threads/fork-options","v1/models","v1/usage","v1/events","v1/receipts","v1/replies/status","v1/desktop/creation-receipts","v1/desktop/open-status","v1/voice/readiness")
+private val RESOURCE_READ_ROUTES=setOf("v1/uploads","v1/uploads/capabilities","v1/attachments","v1/attachments/resolve","v1/attachments/resolve-link","v1/attachments/resolve-document-link","v1/antigravity/attachments","v1/antigravity/attachments/resolve","v1/antigravity/attachments/resolve-link","v1/antigravity/attachments/resolve-document-link")
+private val ROUTES=POST_ROUTES+RESOURCE_READ_ROUTES+setOf("v1/antigravity/models","v1/threads/fork-options","v1/models","v1/usage","v1/events","v1/receipts","v1/replies/status","v1/desktop/creation-receipts","v1/desktop/open-status","v1/voice/readiness")

@@ -18,7 +18,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.2.1';
+export const AGENT_HUB_CLI_VERSION = '0.2.2';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
@@ -94,11 +94,11 @@ const USAGE = [
   '  agent-hub antigravity send --peer <name|alias|hostId> [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
-  '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]',
+  '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]  (default permissionMode: full-access)',
   '  agent-hub codex create-status --peer <name|alias|hostId> --operation-id <uuid>',
-  '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]',
+  '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]  (auto/next-turn/queue default: full-access; steer forbids --permission-mode & --effort)',
   '  agent-hub codex queue --peer <name|alias|hostId> --thread-id <id>',
-  '  agent-hub codex queue-execute --peer <name|alias|hostId> --thread-id <id> --queued-message-id <uuid> [--expected-turn-id <id>]',
+  '  agent-hub codex queue-execute --peer <name|alias|hostId> --thread-id <id> --queued-message-id <uuid> [--expected-turn-id <id>]  (reuses original item; forbids --permission-mode & --effort)',
   '  agent-hub codex receipt --peer <name|alias|hostId> --operation-id <uuid>',
   '  agent-hub transfer send --peer <name|alias|hostId> --file <path> [--operation-id <uuid>] [--media-type <mime>]',
   '  agent-hub transfer status --peer <name|alias|hostId> --operation-id <uuid>',
@@ -409,6 +409,16 @@ export async function runAgentHubCli(
         if (!values['queued-message-id']) {
           throw Object.assign(new Error('--queued-message-id is required'), {
             code: 'QUEUED_MESSAGE_ID_REQUIRED',
+          });
+        }
+        if (
+          values.text !== undefined ||
+          values['text-file'] !== undefined ||
+          values.effort !== undefined ||
+          values['permission-mode'] !== undefined
+        ) {
+          throw Object.assign(new Error('QUEUE_EXECUTE_REUSES_ORIGINAL_INPUT'), {
+            code: 'QUEUE_EXECUTE_REUSES_ORIGINAL_INPUT',
           });
         }
         const res = await executePeerCodexQueuedMessage(activeRegistry, peerSelector, {

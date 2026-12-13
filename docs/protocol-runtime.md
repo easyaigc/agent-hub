@@ -1,5 +1,11 @@
 # 运行时 HTTP 协议 v1
 
+## 目标隔离的 Host 公共服务与 Antigravity 对齐（2026-12-12，源码与辅助测试已实现）
+
+- **路由与授权作用域**：`GET /healthz` 与 `GET /v1/workspace` 在仅授权 Antigravity（`allowedAgents` 不含 `codex`）时不再读取或投影 Codex 项目、会话与运行时诊断，仅返回最小兼容引导信封与已授权能力；非目标化旧版 `/v1/voice/*`、`/v1/file-transfers*` 保持严格 Codex 授权，绝不因唯一在线 Agent 猜测为 Antigravity。
+- **目标化转写（`voice:target-bound:v1`）**：`/v1/voice/readiness`、`POST/GET /v1/voice/transcriptions`、`POST /v1/voice/transcriptions/audio` 支持可选完整 `target` 查询参数，按 `target.agentId` 隔离状态目录与处理方，返回 `{ version: 1, target, providerId, readiness | receipt }` 外层信封（内层保持既有 5 字段/8 字段严格契约）；省略 `target` 保持旧 Codex 响应兼容。Antigravity 原生听写尚未获得 Sidecar 正式接口准入，当前显式返回不可用并禁止借用 Codex 登录态。
+- **目标化上传、文件互传与受控附件引用（`attachments:reference:v1`）**：`/v1/uploads/*` 与 `/v1/file-transfers*` 按 `target` 分别路由至 Codex 与 Antigravity 独立持久目录（复用既有 `file-transfer`、`attachment`、`creation-attachment` 用途）；Antigravity 聊天附件通过 Host 私有 staging 验签后发布至会话受控 `scratch/mobile-attachments/`，经 `POST /v1/antigravity`（`version: 3` 严格写信封，必填 `target` 与显式 `action`）提交受控引用，并通过 `GET/POST /v1/antigravity/attachments` 与 `/v1/antigravity/attachments/resolve` 提供验签下载。详见 [Antigravity 原桌面接入](integrations/antigravity-desktop-v1.md)。
+
 ## 可选附件固定版本分段读取
 
 2026-11-21 源码候选：独立能力 `attachments:range-read:v1`，可用 `HOST_AGENT_ATTACHMENT_RANGE_READ=0` 关闭。新模式与旧完整下载共享具名附件授权，不替换旧请求/响应。iOS 已接入共同媒体会话；限定物理播放器已通过，其他 Provider 保持旧模式。辅助/播放/部署结果见 [专项验收](acceptance/mobile-video-streaming-20261121.md)。

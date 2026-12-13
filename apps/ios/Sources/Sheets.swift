@@ -117,15 +117,16 @@ struct ClientPickerView: View {
 
     private func clientRow(_ entry: Entry, now: Date) -> some View {
         let client = entry.client
-        let target = store.mobileReadingTarget(client)
+        let agentId = client.agentConnection?.target.agentId ?? "codex"
+        let target = store.mobileReadingTarget(client, agentId: agentId)
         let expired = client.isAuthorizationExpired(at: now)
-        let selected = client.id == store.client?.id
+        let selected = client.id == store.client?.id && !store.isAntigravityActive
         let status = store.connectionLabel(for: client)
-        let running = store.runningConversationCount(for: client)
-        let unread = store.unreadCount(for: client, snapshot: notifications.unreadSnapshot)
+        let running = store.runningConversationCount(for: client, agentId: agentId)
+        let unread = store.unreadCount(for: client, snapshot: notifications.unreadSnapshot, agentId: agentId)
         return HStack(spacing: 8) {
             Button {
-                store.selectClient(client.id)
+                store.selectClient(client.id, agentId: agentId)
             } label: {
                 ClientCardLabel(kind: entry.kind, name: client.displayName) {
                     HStack(spacing: 5) {
@@ -169,24 +170,36 @@ struct ClientPickerView: View {
 
     private func antigravityRow(_ entry: Entry, now: Date) -> some View {
         let client = entry.client
+        let selected = client.id == store.client?.id && store.isAntigravityActive
+        let expired = client.isAuthorizationExpired(at: now)
+        let status = store.connectionLabel(for: client)
+        let running = store.runningConversationCount(for: client, agentId: "antigravity")
         return HStack(spacing: 8) {
             Button {
                 store.openAntigravityClient(client.id)
             } label: {
                 ClientCardLabel(kind: .antigravity, name: client.displayName) {
-                    Text(store.connectionLabel(for: client)).minimumScaleFactor(0.8)
+                    HStack(spacing: 5) {
+                        Text(status).foregroundStyle(expired ? Color.red : Palette.secondary)
+                        if let running {
+                            Text("·")
+                            Text(L10n.tr("进行中 \(running.formatted())")).monospacedDigit()
+                        }
+                    }.minimumScaleFactor(0.8)
                     if let summary = client.authorizationExpirySummary(now: now) {
                         clientAuthorizationBadge(client, summary: summary, now: now)
                     }
                 }
             }.buttonStyle(.plain).foregroundStyle(Color.primary)
                 .accessibilityIdentifier("client-antigravity-\(client.id)")
-                .disabled(!store.supportsAntigravity(client) || client.isAuthorizationExpired(at: now))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .disabled(!store.supportsAntigravity(client) || expired)
+            if selected {
+                Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor).accessibilityHidden(true)
+            }
             if entry.ownsConnection {
-                connectionActions(client, expired: client.isAuthorizationExpired(at: now))
-            } else {
-                Image(systemName: "chevron.right").font(.caption)
-                    .foregroundStyle(Palette.secondary).accessibilityHidden(true)
+                connectionActions(client, expired: expired)
             }
         }.swipeActions {
             if entry.ownsConnection {
@@ -1220,7 +1233,7 @@ struct WorkspaceManagementView: View {
             .accessibilityLabel(row.title)
             .accessibilityValue(selected.contains(row.id) ? L10n.tr("已选择") : L10n.tr("未选择"))
         }
-        if store.client.flatMap({ store.saved.workspaces[$0.id] }).map({ $0.nextProjectCursor != nil || $0.nextThreadCursor != nil }) == true {
+        if store.client.flatMap({ store.currentWorkspace(for: $0) }).map({ $0.nextProjectCursor != nil || $0.nextThreadCursor != nil }) == true {
           Button(L10n.tr("加载更多")) { Task { await store.refresh(loadMore: true, includeHistory: false) } }.disabled(store.loading || store.managementBusy)
         }
       } header: { Text(action == .deleteProjects ? L10n.tr("选择要删除的项目") : L10n.tr("选择要归档的对话")) }
@@ -1319,7 +1332,7 @@ struct SettingsView: View {
                     }
                     .accessibilityIdentifier("settings-add-client")
                     if let host = store.client, store.supportsAntigravity(host) {
-                        NavigationLink("Antigravity") { AntigravityDesktopView(host: host, store: store) }
+                        NavigationLink(L10n.tr("Antigravity 协调消息与回执")) { AntigravityDesktopView(host: host, store: store) }
                             .accessibilityIdentifier("settings-antigravity-desktop")
                     }
                 }

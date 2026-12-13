@@ -21,6 +21,8 @@ import { PeerConnectionManager } from '../apps/host-desktop/dist/main/peer-clien
 import { runAgentHubCli, UnifiedPeerRegistry } from '../packages/service-runtime/dist/index.js';
 import { main as runContactHost } from '../skills/cross-host-agent-coordination/scripts/contact-host.mjs';
 import { main as runTransferHost } from '../skills/cross-host-agent-coordination/scripts/transfer-host.mjs';
+import { permissionSettings } from '../packages/codex-adapter/dist/generation-settings.js';
+import { RuntimeSession } from '../packages/codex-adapter/dist/runtime-session.js';
 
 function makeTempPrivateDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -462,7 +464,7 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
   }
 });
 
-test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart queue send without forced effort/permission, file transfer + transfer-host v2, and structured grant expiry/scope hints', async () => {
+test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default full-access on create/next-turn/queue/auto without forced effort, steer/queue-execute guards, legacy ledger compatibility, file transfer + transfer-host v2, and structured grant expiry/scope hints', async () => {
   const certDir = makeTempPrivateDir('unified-p0-cert-');
   const unifiedDir = makeTempPrivateDir('unified-p0-cfg-');
   const srcDir = makeTempPrivateDir('unified-p0-src-');
@@ -481,6 +483,12 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
 
   let authErrorMode = null; // null | 'expired' | 'scope'
   let lastReplyBody = null;
+  let lastCreateBody = null;
+  let threadState = 'running';
+  let threadTurnId = 'turn-active-1';
+  let threadPermissionMode = 'full-access';
+  let historyCalls = 0;
+  let replyCalls = 0;
   let createCalls = 0;
   let submitCalls = 0;
   let queueExecBody = null;
@@ -547,6 +555,7 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
     }
 
     if (req.method === 'GET' && url.pathname === '/v1/history') {
+      historyCalls += 1;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -554,8 +563,11 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
           threadId: url.searchParams.get('threadId'),
           ready: true,
           runtime: {
-            state: 'running',
-            turnId: 'turn-active-1',
+            state: threadState,
+            turnId: threadTurnId,
+            generationSettings: {
+              permissionMode: threadPermissionMode,
+            },
             receipts: [
               {
                 hostId,
@@ -579,15 +591,35 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
+        replyCalls += 1;
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         lastReplyBody = body;
-        // Real Host rejects queue replies carrying effort/permissionMode
+        // Match real Host RuntimeSession: steer rejects generation settings; queue inherits
+        // desktop thread settings and rejects mismatches rather than silently downgrading.
         if (
-          body.mode === 'queue' &&
+          body.mode === 'steer' &&
           (body.effort !== undefined || body.permissionMode !== undefined)
         ) {
           res.writeHead(400, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: '原生队列沿用当前桌面设置，请保持当前设置后排队' }));
+          res.end(JSON.stringify({ error: '运行中补充指令不能改变设置，请排队到下一轮' }));
+          return;
+        }
+        if (
+          body.mode === 'queue' &&
+          (body.effort !== undefined ||
+            (body.permissionMode !== undefined && body.permissionMode !== threadPermissionMode))
+        ) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              hostId,
+              threadId: body.threadId,
+              clientMessageId: body.clientMessageId,
+              state: 'failed',
+              submissionState: 'not-submitted',
+              error: '原生队列沿用当前桌面设置，请保持当前设置后排队',
+            }),
+          );
           return;
         }
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -632,6 +664,7 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
       req.on('end', () => {
         createCalls += 1;
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        lastCreateBody = body;
         const rec = {
           hostId,
           clientOperationId: body.clientOperationId,
@@ -789,7 +822,7 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
     assert.equal(createCalls, 0);
     assert.equal(submitCalls, 0);
 
-    // 2. codex send in auto mode on running thread resolves to queue & omits effort/permissionMode!
+    // 2. codex send in auto mode on running thread resolves to queue & defaults permissionMode=full-access while omitting effort!
     const sendOpId = randomUUID();
     const queueSend = await runCli([
       'codex',
@@ -801,14 +834,222 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
       '--operation-id',
       sendOpId,
       '--text',
-      'queue-without-overriding-settings',
+      'queue-default-full-access',
     ]);
     assert.equal(queueSend.code, 0);
+    assert.equal(queueSend.json.result.state, 'queued');
     assert.equal(lastReplyBody.mode, 'queue');
     assert.equal(lastReplyBody.effort, undefined);
-    assert.equal(lastReplyBody.permissionMode, undefined);
+    assert.equal(lastReplyBody.permissionMode, 'full-access');
 
-    // 3. codex queue + queue-execute + receipt
+    // Re-entering the same auto operationId after thread turns idle stays read-only via receipts (no history poll, no replay).
+    const historyBeforeReentry = historyCalls;
+    const repliesBeforeReentry = replyCalls;
+    threadState = 'idle';
+    threadTurnId = null;
+    const queueSendReentry = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--operation-id',
+      sendOpId,
+      '--text',
+      'queue-default-full-access',
+    ]);
+    assert.equal(queueSendReentry.code, 0);
+    assert.equal(queueSendReentry.json.reusedExisting, true);
+    assert.equal(historyCalls, historyBeforeReentry);
+    assert.equal(replyCalls, repliesBeforeReentry);
+
+    // Reusing the same operationId with explicit read-only conflicts before any POST.
+    const sendConflict = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--operation-id',
+      sendOpId,
+      '--permission-mode',
+      'read-only',
+      '--text',
+      'queue-default-full-access',
+    ]);
+    assert.equal(sendConflict.code, 1);
+    assert.equal(sendConflict.json.error, 'OPERATION_ID_CONFLICT');
+    assert.equal(replyCalls, repliesBeforeReentry);
+
+    // Auto mode on idle thread -> next-turn with permissionMode=full-access and omitted effort.
+    const idleAutoOpId = randomUUID();
+    const idleAutoSend = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--operation-id',
+      idleAutoOpId,
+      '--text',
+      'idle-auto-default-full-access',
+    ]);
+    assert.equal(idleAutoSend.code, 0);
+    assert.equal(lastReplyBody.mode, 'next-turn');
+    assert.equal(lastReplyBody.permissionMode, 'full-access');
+    assert.equal(lastReplyBody.effort, undefined);
+
+    // Explicit queue preserves full-access by default; explicit low permission is preserved!
+    threadState = 'running';
+    threadTurnId = 'turn-active-1';
+    const explicitQueueOpId = randomUUID();
+    const explicitQueueSend = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--mode',
+      'queue',
+      '--operation-id',
+      explicitQueueOpId,
+      '--text',
+      'explicit-queue-default-full-access',
+    ]);
+    assert.equal(explicitQueueSend.code, 0);
+    assert.equal(lastReplyBody.mode, 'queue');
+    assert.equal(lastReplyBody.permissionMode, 'full-access');
+    assert.equal(lastReplyBody.effort, undefined);
+
+    threadPermissionMode = 'read-only';
+    const explicitReadOnlyOpId = randomUUID();
+    const explicitReadOnlySend = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--mode',
+      'queue',
+      '--permission-mode',
+      'read-only',
+      '--operation-id',
+      explicitReadOnlyOpId,
+      '--text',
+      'explicit-low-permission-preserved',
+    ]);
+    assert.equal(explicitReadOnlySend.code, 0);
+    assert.equal(explicitReadOnlySend.json.result.state, 'queued');
+    assert.equal(lastReplyBody.permissionMode, 'read-only');
+
+    // Busy read-only desktop thread refuses default full-access queue instead of silently downgrading.
+    const mismatchedQueueOpId = randomUUID();
+    const mismatchedQueueSend = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--mode',
+      'queue',
+      '--operation-id',
+      mismatchedQueueOpId,
+      '--text',
+      'refuse-silent-downgrade-on-readonly-thread',
+    ]);
+    assert.equal(mismatchedQueueSend.code, 0);
+    assert.equal(mismatchedQueueSend.json.result.state, 'failed');
+    assert.equal(mismatchedQueueSend.json.result.submissionState, 'not-submitted');
+    assert.equal(lastReplyBody.permissionMode, 'full-access');
+    threadPermissionMode = 'full-access';
+
+    // Steer omits permissionMode/effort, requires expected-turn-id, and rejects setting overrides before POST.
+    const repliesBeforeSteerGuards = replyCalls;
+    const steerWithPerm = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--mode',
+      'steer',
+      '--expected-turn-id',
+      'turn-active-1',
+      '--permission-mode',
+      'full-access',
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'steer-must-reject-permission',
+    ]);
+    assert.equal(steerWithPerm.code, 1);
+    assert.equal(steerWithPerm.json.error, 'STEER_CANNOT_CHANGE_GENERATION_SETTINGS');
+
+    const steerNoTurn = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--mode',
+      'steer',
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'steer-needs-turn-id',
+    ]);
+    assert.equal(steerNoTurn.code, 1);
+    assert.equal(steerNoTurn.json.error, 'EXPECTED_TURN_ID_REQUIRED');
+
+    const invalidPerm = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--permission-mode',
+      'bogus',
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'invalid-permission-mode',
+    ]);
+    assert.equal(invalidPerm.code, 1);
+    assert.equal(invalidPerm.json.error, 'INVALID_PERMISSION_MODE');
+    assert.equal(replyCalls, repliesBeforeSteerGuards);
+
+    const validSteer = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--mode',
+      'steer',
+      '--expected-turn-id',
+      'turn-active-1',
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'valid-steer-keeps-current-turn',
+    ]);
+    assert.equal(validSteer.code, 0);
+    assert.equal(lastReplyBody.mode, 'steer');
+    assert.equal(lastReplyBody.expectedTurnId, 'turn-active-1');
+    assert.equal(lastReplyBody.permissionMode, undefined);
+    assert.equal(lastReplyBody.effort, undefined);
+
+    // 3. codex queue + queue-execute (rejects permission/effort overrides) + receipt
     const queueRes = await runCli([
       'codex',
       'queue',
@@ -819,6 +1060,22 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
     ]);
     assert.equal(queueRes.code, 0);
     assert.equal(queueRes.json.queuedMessages.length, 1);
+
+    const blockedExecRes = await runCli([
+      'codex',
+      'queue-execute',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--queued-message-id',
+      '11111111-1111-4111-8111-111111111111',
+      '--permission-mode',
+      'full-access',
+    ]);
+    assert.equal(blockedExecRes.code, 1);
+    assert.equal(blockedExecRes.json.error, 'QUEUE_EXECUTE_REUSES_ORIGINAL_INPUT');
+    assert.equal(queueExecBody, null);
 
     const execRes = await runCli([
       'codex',
@@ -864,8 +1121,31 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
     assert.equal(created1.code, 0);
     assert.equal(created1.json.reusedExisting, false);
     assert.equal(created1.json.result.phase, 'submitted');
+    assert.equal(lastCreateBody.permissionMode, 'full-access');
+    assert.equal(lastCreateBody.effort, undefined);
     assert.equal(createCalls, 1);
     assert.equal(submitCalls, 1);
+
+    // Explicit low permission on codex create is preserved.
+    const roCreateOpId = randomUUID();
+    const createdRo = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'p0host',
+      '--project-id',
+      'proj-main',
+      '--operation-id',
+      roCreateOpId,
+      '--permission-mode',
+      'guardian-approvals',
+      '--text',
+      'explicit guardian approvals create',
+    ]);
+    assert.equal(createdRo.code, 0);
+    assert.equal(lastCreateBody.permissionMode, 'guardian-approvals');
+    assert.equal(createCalls, 2);
+    assert.equal(submitCalls, 2);
 
     const created2 = await runCli([
       'codex',
@@ -881,8 +1161,8 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
     ]);
     assert.equal(created2.code, 0);
     assert.equal(created2.json.reusedExisting, true);
-    assert.equal(createCalls, 1);
-    assert.equal(submitCalls, 1);
+    assert.equal(createCalls, 2);
+    assert.equal(submitCalls, 2);
 
     const createStatus = await runCli([
       'codex',
@@ -924,6 +1204,66 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
     assert.equal(existing.json.reusedExisting, true);
     assert.equal(existing.json.result.clientMessageId, oldId);
     assert.equal(lastReplyBody, previousReply);
+
+    // Seed an old-version codex-create ledger (no permissionMode/effort). Re-entry stays read-only.
+    const oldCreateId = randomUUID();
+    const oldCreateText = '来自：旧版创建\n任务：只读查询回执';
+    creations.set(oldCreateId, {
+      hostId,
+      clientOperationId: oldCreateId,
+      projectId: 'proj-main',
+      phase: 'submitted',
+      threadId: 'thread-legacy-created',
+    });
+    writeFileSync(
+      join(unifiedDir, 'operations', 'codex-create-' + oldCreateId + '.json'),
+      JSON.stringify({
+        version: 1,
+        kind: 'codex-create',
+        operationId: oldCreateId,
+        hostId,
+        projectId: 'proj-main',
+        textSha256: createHash('sha256').update(oldCreateText).digest('hex'),
+      }),
+      { mode: 0o600 },
+    );
+    const existingCreate = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'p0host',
+      '--project-id',
+      'proj-main',
+      '--operation-id',
+      oldCreateId,
+      '--text',
+      oldCreateText,
+    ]);
+    assert.equal(existingCreate.code, 0);
+    assert.equal(existingCreate.json.reusedExisting, true);
+    assert.equal(existingCreate.json.result.threadId, 'thread-legacy-created');
+    assert.equal(createCalls, 2);
+    assert.equal(submitCalls, 2);
+
+    // New create operation rejects conflicting permissionMode reuse before any POST.
+    const createConflict = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'p0host',
+      '--project-id',
+      'proj-main',
+      '--operation-id',
+      createOpId,
+      '--permission-mode',
+      'read-only',
+      '--text',
+      'hello new thread',
+    ]);
+    assert.equal(createConflict.code, 1);
+    assert.equal(createConflict.json.error, 'OPERATION_ID_CONFLICT');
+    assert.equal(createCalls, 2);
+    assert.equal(submitCalls, 2);
 
     // 5. agent-hub transfer send + status + legacy transfer-host.mjs v2 compatibility
     const sampleFile = join(srcDir, 'sample-artifact.txt');
@@ -999,6 +1339,257 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, smart que
   } finally {
     await new Promise((r) => server.close(r));
     for (const d of [certDir, unifiedDir, srcDir]) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
+});
+
+test('legacy hosts.json peer & real RuntimeSession wire params verify unattended full-access turns without approvals, preserve explicit low permissions, and keep steer/model/speed untouched', async () => {
+  const workDir = makeTempPrivateDir('unified-legacy-runtime-');
+  const certDir = makeTempPrivateDir('unified-legacy-cert-');
+  const unifiedDir = makeTempPrivateDir('unified-legacy-cfg-');
+  chmodSync(unifiedDir, 0o700);
+  const cert = makeSelfSignedCert(certDir, 'Legacy-Host');
+  const certPath = join(certDir, 'cert.pem');
+  chmodSync(certPath, 0o600);
+
+  const wireLog = [];
+  const fakeCodexPath = join(workDir, 'fake-codex.mjs');
+  writeFileSync(
+    fakeCodexPath,
+    `#!${process.execPath}
+import readline from 'node:readline';
+let count = 0;
+let turnCount = 0;
+const threads = new Map();
+const send = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line);
+  const p = m.params || {};
+  if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'fixture' } });
+  if (m.method === 'config/read') return send({ id: m.id, result: { config: {} } });
+  if (m.method === 'thread/start') {
+    const id = '00000000-0000-4000-8000-' + String(++count).padStart(12, '0');
+    threads.set(id, { id, turns: [] });
+    return send({ id: m.id, result: { thread: { id, turns: [] } } });
+  }
+  if (m.method === 'turn/start') {
+    process.stderr.write('WIRE:' + JSON.stringify({ method: m.method, params: p }) + '\\n');
+    const id = 'turn-' + (++turnCount);
+    send({ id: m.id, result: { turn: { id, status: 'inProgress', items: [] } } });
+    const text = p.input?.find((x) => x.type === 'text')?.text || '';
+    if (!text.includes('hold-active')) {
+      setTimeout(() => {
+        send({ method: 'turn/completed', params: { threadId: p.threadId, turn: { id, status: 'completed', items: [] } } });
+      }, 20);
+    }
+    return;
+  }
+  if (m.method === 'turn/steer') {
+    process.stderr.write('WIRE:' + JSON.stringify({ method: m.method, params: p }) + '\\n');
+    return send({ id: m.id, result: { turnId: p.expectedTurnId } });
+  }
+  if (m.id !== undefined) send({ id: m.id, result: {} });
+});
+`,
+    { mode: 0o700 },
+  );
+
+  const session = new RuntimeSession({
+    root: workDir,
+    directory: join(workDir, 'session-state'),
+    name: 'Legacy Runtime Host',
+    mode: 'managed-runtime',
+    executable: fakeCodexPath,
+  });
+  const origCall = session.runtime.call.bind(session.runtime);
+  session.runtime.call = async (method, params) => {
+    if (method === 'turn/start' || method === 'turn/steer') {
+      wireLog.push({ method, params: structuredClone(params) });
+    }
+    return origCall(method, params);
+  };
+
+  let server;
+  try {
+    await session.connect();
+    const createdThread = await session.createThread(null, randomUUID());
+    const threadId = createdThread.id;
+    const hostId = session.hostId;
+    const clientKey = randomBytes(32).toString('base64url');
+    const target = session.readingTarget();
+
+    server = createHttpsServer({ cert: cert.cert, key: cert.key }, (req, res) => {
+      const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+      if (req.headers.authorization !== `Bearer ${clientKey}`) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/healthz') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ service: 'host-agent', status: 'ok', hostId }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/workspace') {
+        const ws = session.workspace();
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ...ws, hostId, connectionMode: 'desktop-runtime' }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/history') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(session.history(url.searchParams.get('threadId'))));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/receipts') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(session.receipt(url.searchParams.get('id'))));
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/v1/replies') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', async () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            const receipt = await session.submit(body, target);
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(receipt));
+          } catch (err) {
+            res.writeHead(err?.status ?? 400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: err?.message ?? 'error' }));
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const endpoint = `https://127.0.0.1:${server.address().port}`;
+
+    // Legacy hosts.json ONLY (no peers-v2.json), verifying full backward compatibility with old peer configs.
+    writeFileSync(
+      join(unifiedDir, 'hosts.json'),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          hosts: [
+            {
+              hostId,
+              name: 'Legacy Peer Mac',
+              endpoint,
+              clientKey,
+              tlsPin: { sha256: cert.fingerprint, certificatePath: certPath },
+            },
+          ],
+        },
+        null,
+        2,
+      ) + '\n',
+      { mode: 0o600 },
+    );
+
+    const runCli = async (args) => {
+      const lines = [];
+      const code = await runAgentHubCli(args, {
+        configDir: unifiedDir,
+        stdout: (line) => lines.push(line),
+      });
+      return { code, json: JSON.parse(lines.join('\n')) };
+    };
+
+    const probe = await runCli(['probe', '--peer', hostId]);
+    assert.equal(probe.code, 0);
+    assert.equal(probe.json.authKind, 'legacy-client-key');
+
+    // 1. Default full-access on auto->next-turn: wire turn/start receives approvalPolicy='never', dangerFullAccess, no effort/serviceTier override
+    const fullTurn = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      hostId,
+      '--thread-id',
+      threadId,
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'unattended readonly review without manual approvals',
+    ]);
+    assert.equal(fullTurn.code, 0);
+    assert.equal(fullTurn.json.result.state, 'submitted');
+    const wire1 = wireLog.at(-1);
+    assert.equal(wire1.method, 'turn/start');
+    assert.equal(wire1.params.approvalPolicy, 'never');
+    assert.deepEqual(wire1.params.sandboxPolicy, { type: 'dangerFullAccess' });
+    assert.equal(wire1.params.effort, undefined);
+    assert.equal(wire1.params.model, undefined);
+    assert.equal(wire1.params.serviceTier, undefined);
+    assert.deepEqual(
+      {
+        approvalPolicy: wire1.params.approvalPolicy,
+        sandboxPolicy: wire1.params.sandboxPolicy,
+      },
+      {
+        approvalPolicy: permissionSettings('full-access', workDir).approvalPolicy,
+        sandboxPolicy: permissionSettings('full-access', workDir).sandboxPolicy,
+      },
+    );
+
+    // Wait for Turn 1 completion before next turn
+    await new Promise((r) => setTimeout(r, 60));
+
+    // 2. Explicit --permission-mode read-only is preserved on the wire
+    const roTurn = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      hostId,
+      '--thread-id',
+      threadId,
+      '--permission-mode',
+      'read-only',
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'hold-active explicit low permission',
+    ]);
+    assert.equal(roTurn.code, 0);
+    const wire2 = wireLog.at(-1);
+    assert.equal(wire2.method, 'turn/start');
+    assert.equal(wire2.params.approvalPolicy, 'on-request');
+    assert.deepEqual(wire2.params.sandboxPolicy, { type: 'readOnly' });
+
+    // 3. Steer while Turn 2 is active omits permission/effort/model/speed and keeps original turn
+    const steerRes = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      hostId,
+      '--thread-id',
+      threadId,
+      '--mode',
+      'steer',
+      '--expected-turn-id',
+      roTurn.json.result.turnId,
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'steer-keeps-original-turn',
+    ]);
+    assert.equal(steerRes.code, 0);
+    const wire3 = wireLog.at(-1);
+    assert.equal(wire3.method, 'turn/steer');
+    assert.equal(wire3.params.expectedTurnId, roTurn.json.result.turnId);
+    assert.equal(wire3.params.approvalPolicy, undefined);
+    assert.equal(wire3.params.sandboxPolicy, undefined);
+    assert.equal(wire3.params.effort, undefined);
+    assert.equal(wire3.params.serviceTier, undefined);
+  } finally {
+    if (server) await new Promise((r) => server.close(r));
+    session.close();
+    for (const d of [workDir, certDir, unifiedDir]) {
       rmSync(d, { recursive: true, force: true });
     }
   }

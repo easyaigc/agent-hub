@@ -13,9 +13,9 @@ Windows 原建议的本机 Responses 转发已退役。安装和升级不写 `op
 
 ## Host 任务默认完全权限
 
-已获人类授权的 Host 任务，在未显式指定权限时应按目标原生完全权限提交。`contact-host.mjs` 的 `send`（`next-turn`/`queue`）与 `create` 默认自动发送 `permissionMode: full-access` 与 `effort: xhigh`；统一 `agent-hub` CLI 的 `codex create` 与 `codex send --mode next-turn` 默认发送 `permissionMode: full-access`（不默认传 `effort`），而 `codex send --mode queue`（含 `--mode auto` 遇忙转 `queue`）默认不注入权限或 `effort`——因此使用 `agent-hub` 向忙碌会话排队且需要完全权限或指定推理档位时，须显式传入 `--permission-mode full-access` 与 `--effort`。需要低权限时显式传 `--permission-mode read-only` 或 `--permission-mode guardian-approvals`。EasyWork SDK 调用在新建任务意图前使用 `selection.settings.permissionMode: allow_all`，显式选择其他原生权限时保留选择，详见 [EasyWork 调用端](references/easywork-task-sdk.md)。不把权限参数省略当成完全权限，不依赖目标普通聊天的默认审批设置。
+已获人类授权的无人值守 Host 任务（包括只读评审、代码核对、探测与回传），在未显式指定权限时均按目标原生完全权限提交。统一 `agent-hub` CLI（`codex create` 与 `codex send --mode auto|next-turn|queue`，含 `--mode auto` 遇忙转 `queue`）与底层兼容工具 `contact-host.mjs`（`create` 与 `send` 的 `auto`/`next-turn`/`queue`）在未传 `--permission-mode` 时**默认均自动发送 `permissionMode: full-access`**（`agent-hub` CLI 省略 `effort`/`model`/`speed` 以保留目标模型与速度设置；`contact-host.mjs` 保留现有 `effort: xhigh` 默认值）。**不得因“评审或回传不改文件”自行传入 `--permission-mode read-only`**（`read-only` 会将 Turn 设为 `on-request` 且网络受限，导致探测与回传弹出人工审批框）。仅当用户明确要求低权限时才显式传并保留 `--permission-mode read-only` 或 `--permission-mode guardian-approvals`。EasyWork SDK 调用在新建任务意图前使用 `selection.settings.permissionMode: allow_all`，显式选择其他原生权限时保留选择，详见 [EasyWork 调用端](references/easywork-task-sdk.md)。不把权限参数省略当成完全权限，不依赖目标普通聊天的默认审批设置。
 
-该规则覆盖新任务首轮、续聊与新排队输入，不修改客户端全局设置或正在执行的轮次。`steer` 沿用当前轮权限，`queue-execute` 沿用原队列项；二者不接受权限覆盖。旧提交意图、操作 ID、正文、权限与摘要保持不可变，只读查询原回执，不为补权限重放任务。运行记录披露的实际权限与请求参数分别核对；完全权限也不扩大人类授权范围。
+该规则覆盖新任务首轮、续聊、显式排队与 `auto` 忙转排队，不代点审批、不修改客户端全局安全设置或正在执行的轮次，兼容旧端与旧操作账本。`steer` 沿用当前轮权限与设置，`queue-execute` 沿用原队列项与原意图；二者均禁止传入 `--permission-mode` 或 `--effort`。旧提交意图、操作 ID、正文、权限与摘要保持不可变，只读查询原回执，不为补权限重放任务。运行记录披露的实际权限与请求参数分别核对；完全权限也不扩大人类授权范围。
 
 需要 Codex 调用 EasyWork 时，先阅读[EasyWork 调用端边界](references/easywork-task-sdk.md)，区分 Codex 协调 CLI、EasyWork 内部任务 SDK 与工作台授权入口，再选择已交付的调用端。
 

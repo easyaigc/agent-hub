@@ -56,14 +56,16 @@ import kotlinx.coroutines.isActive
     }
     val source=if(session.hasClient)clientSourceText(client) else productText("尚未连接客户端")
     val connection=if(session.hasClient)clientConnectionText(client) else productText("未连接")
-    val switchDescription=productText("切换客户端，%@，%@",if(session.hasClient)client.name else productText("未连接"),source)
+    val switchDescription=if(session.isAntigravityActive) productText("切换客户端，Antigravity，%@，%@",if(session.hasClient)client.name else productText("未连接"),source)
+        else productText("切换客户端，%@，%@",if(session.hasClient)client.name else productText("未连接"),source)
     val threads=session.threads
     val projects=session.projects
-    val order=remember(client.cacheKey(null),threads,projects,session.workspace?.pinnedThreadIds,session.workspace?.sidebar) {
+    val scopeKey=session.workspaceKey(client)
+    val order=remember(scopeKey,client.cacheKey(null),threads,projects,session.workspace?.pinnedThreadIds,session.workspace?.sidebar) {
         mobileSidebarOrder(client,threads,projects,session.workspace)
     }
-    val byThread=remember(client.id,threads) { threads.filter { it.hostId==client.id }.distinctBy { it.id }.associateBy { it.id } }
-    val byProject=remember(client.id,projects) { projects.filter { it.hostId==client.id }.distinctBy { it.id }.associateBy { it.id } }
+    val byThread=remember(scopeKey,threads) { threads.filter { it.hostId==client.id }.distinctBy { it.id }.associateBy { it.id } }
+    val byProject=remember(scopeKey,projects) { projects.filter { it.hostId==client.id }.distinctBy { it.id }.associateBy { it.id } }
     val children=remember(order,byThread) { order.projectThreads.associate { it.projectId to it.threadIds.mapNotNull(byThread::get) } }
     fun matches(text: String)=!searching||text.contains(query,ignoreCase=true)
     fun projectMatches(project: MobileProject)=matches(project.name)||children[project.id].orEmpty().any { matches(it.title) }

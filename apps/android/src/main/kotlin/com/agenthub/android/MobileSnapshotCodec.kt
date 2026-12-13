@@ -74,7 +74,7 @@ object MobileSnapshotCodec {
      * provider's physical host ID. Do not reinterpret an EasyWork cache as wire. */
     internal fun historyCacheHeader(client: MobileClient): JSONObject = when(client.scope?.agentId) {
         "easywork" -> header(client)
-        "codex" -> JSONObject().put("hostId",client.id).put("readTarget",CodexCommandCodec.target(client.scope))
+        "codex","antigravity" -> JSONObject().put("hostId",client.id).put("readTarget",CodexCommandCodec.target(client.scope))
         else -> error("Unsupported reading cache provider")
     }
 }

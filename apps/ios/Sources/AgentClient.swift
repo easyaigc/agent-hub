@@ -637,13 +637,14 @@ struct CodexAgentClient: AgentClient {
 }
 /// Explicit registration keeps UI/state management independent of provider names.
 @MainActor enum AgentClients {
-  private static var providers: [String: any AgentClient] = ["codex": CodexAgentClient(), "easywork": EasyWorkAgentClient()]
+  private static var providers: [String: any AgentClient] = ["codex": CodexAgentClient(), "easywork": EasyWorkAgentClient(), "antigravity": AntigravityAgentClient()]
   static func register(_ id: String, client: any AgentClient) { providers[id] = client }
   static func resolve(_ client: Client) throws -> any AgentClient {
     #if R2_REAL_DEV_ACCEPTANCE
     try R2Admission.client(client)
     #endif
-    guard let provider = providers[client.agentConnection?.target.agentId ?? "codex"] else { throw HostServiceError.message(L10n.tr("此 Agent 客户端尚未注册")) }
+    let agentId = client.agentConnection?.target.agentId ?? client.readingTarget?.agentId ?? "codex"
+    guard let provider = providers[agentId] else { throw HostServiceError.message(L10n.tr("此 Agent 客户端尚未注册")) }
     return provider
   }
 }

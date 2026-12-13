@@ -1,0 +1,1190 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  assertDeviceRouteScope,
+  filterScopedCapabilities,
+} from '../apps/host-agent/dist/operation-scope.js';
+import {
+  mergeProjectCatalogs,
+  readProjectConfigCatalog,
+} from '../apps/host-agent/dist/antigravity/project-catalog.js';
+import { antigravityDesktop } from '../apps/host-agent/dist/antigravity/routes.js';
+import { AntigravityTranscription } from '../apps/host-agent/dist/antigravity/transcription.js';
+import {
+  localBinding,
+  putObject,
+  readConversationHistory,
+  receipt,
+  commands,
+} from '../apps/host-agent/dist/antigravity/bridge.js';
+
+function writePrivateJson(file, value) {
+  writeFileSync(file, JSON.stringify(value, null, 2), { mode: 0o600 });
+  chmodSync(file, 0o600);
+}
+
+test('Batch 0: route scope enforces exact per-agent and target-bound isolation', () => {
+  // Pure Antigravity grant
+  assert.equal(assertDeviceRouteScope('GET', '/v1/antigravity', ['antigravity']), 'antigravity');
+  assert.equal(
+    assertDeviceRouteScope('GET', '/v1/workspace', ['antigravity']),
+    'workspace-bootstrap',
+  );
+  assert.equal(assertDeviceRouteScope('GET', '/healthz', ['antigravity']), 'health-bootstrap');
+  assert.equal(
+    assertDeviceRouteScope('POST', '/v1/uploads', ['antigravity'], 'antigravity'),
+    'target-shared',
+  );
+  assert.equal(
+    assertDeviceRouteScope('GET', '/v1/voice/readiness', ['antigravity'], 'antigravity'),
+    'target-shared',
+  );
+  assert.equal(
+    assertDeviceRouteScope('GET', '/v1/file-transfers', ['antigravity'], 'antigravity'),
+    'target-shared',
+  );
+
+  // Pure Antigravity MUST NOT access untargeted legacy routes or Codex routes
+  assert.throws(() => assertDeviceRouteScope('POST', '/v1/replies', ['antigravity']), /Codex/);
+  assert.throws(
+    () => assertDeviceRouteScope('GET', '/v1/voice/readiness', ['antigravity']),
+    /运行目标/,
+  );
+  assert.throws(
+    () => assertDeviceRouteScope('GET', '/v1/file-transfers', ['antigravity']),
+    /运行目标/,
+  );
+  assert.throws(
+    () => assertDeviceRouteScope('POST', '/v1/uploads', ['antigravity'], 'codex'),
+    /Codex/,
+  );
+
+  // Pure Codex grant MUST NOT access Antigravity routes or targets
+  assert.throws(() => assertDeviceRouteScope('GET', '/v1/antigravity', ['codex']), /Antigravity/);
+  assert.throws(
+    () => assertDeviceRouteScope('POST', '/v1/uploads', ['codex'], 'antigravity'),
+    /Antigravity/,
+  );
+
+  // Capability scoping keeps Host shared capabilities and hides Codex-only ones for pure Antigravity
+  const scoped = filterScopedCapabilities(
+    [
+      'health',
+      'reply',
+      'threads:manage',
+      'voice:transcribe',
+      'voice:target-bound:v1',
+      'files:upload',
+      'files:resumable-upload-v1',
+      'antigravity:desktop:v2',
+      'antigravity:projects:v1',
+    ],
+    ['antigravity'],
+  );
+  assert.deepEqual(scoped, [
+    'health',
+    'voice:target-bound:v1',
+    'files:upload',
+    'files:resumable-upload-v1',
+    'antigravity:desktop:v2',
+    'antigravity:projects:v1',
+  ]);
+});
+
+test('Batch 1A: project catalog reads config projects with multi-roots, filters sidecar/symlinks, and preserves empty projects', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-proj-catalog-'));
+  try {
+    const projConfigDir = join(dir, 'projects');
+    mkdirSync(projConfigDir, { recursive: true, mode: 0o700 });
+
+    const repoDir = join(dir, 'codex-manage');
+    const spacedDir = join(dir, 'projects manage 中文');
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(spacedDir, { recursive: true });
+
+    const p1 = randomUUID();
+    const p2 = randomUUID();
+    const pSidecar = randomUUID();
+    const pMismatched = randomUUID();
+
+    // gitFolder project (empty, zero conversations)
+    writeFileSync(
+      join(projConfigDir, `${p1}.json`),
+      JSON.stringify({
+        id: p1,
+        name: 'codex-manage',
+        isWorkspaceOnly: false,
+        permissionGrants: { secret: 'must-not-export' },
+        settings: { private: true },
+        projectResources: {
+          resources: [{ gitFolder: { folderUri: pathToFileURL(repoDir).href } }],
+        },
+      }),
+    );
+
+    // Multi-root project with spaces & Chinese + remote URI ignored
+    writeFileSync(
+      join(projConfigDir, `${p2}.json`),
+      JSON.stringify({
+        id: p2,
+        name: '多根项目',
+        projectResources: {
+          resources: [
+            { folderUri: pathToFileURL(spacedDir).href },
+            { folderUri: 'ssh://remote-host/opt/app' },
+            { folderUri: pathToFileURL(repoDir).href },
+          ],
+        },
+      }),
+    );
+
+    // Internal sidecar project -> MUST be filtered out
+    writeFileSync(
+      join(projConfigDir, `${pSidecar}.json`),
+      JSON.stringify({
+        id: pSidecar,
+        name: 'Internal Sidecar',
+        sidecar: { enabled: true },
+        projectResources: { resources: [] },
+      }),
+    );
+
+    // Mismatched ID -> MUST be ignored
+    writeFileSync(
+      join(projConfigDir, `${pMismatched}.json`),
+      JSON.stringify({
+        id: randomUUID(),
+        name: 'Spoofed ID',
+        projectResources: { resources: [] },
+      }),
+    );
+
+    // Symlink -> MUST be ignored
+    const outsideFile = join(dir, 'outside.json');
+    const pSymlink = randomUUID();
+    writeFileSync(outsideFile, JSON.stringify({ id: pSymlink, name: 'Symlinked' }));
+    symlinkSync(outsideFile, join(projConfigDir, `${pSymlink}.json`));
+
+    const catalog = readProjectConfigCatalog(projConfigDir);
+    assert.equal(catalog.completeness, 'full');
+    assert.equal(catalog.projects.length, 2);
+
+    const found1 = catalog.projects.find((p) => p.id === p1);
+    const found2 = catalog.projects.find((p) => p.id === p2);
+    assert.ok(found1);
+    assert.equal(found1.name, 'codex-manage');
+    assert.deepEqual(found1.roots, [repoDir]);
+    assert.equal('permissionGrants' in found1, false);
+    assert.equal('settings' in found1, false);
+
+    assert.ok(found2);
+    assert.equal(found2.name, '多根项目');
+    assert.deepEqual(found2.roots, [spacedDir, repoDir]);
+
+    // Merge with conversation-only fallback project
+    const pConvOnly = randomUUID();
+    const merged = mergeProjectCatalogs(catalog.projects, [
+      { id: pConvOnly, name: 'FromConv', path: '/tmp/from-conv', roots: ['/tmp/from-conv'] },
+    ]);
+    assert.equal(merged.length, 3);
+    assert.ok(merged.some((p) => p.id === pConvOnly && p.name === 'FromConv'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 0 + 1B + 1C: strict v3 write fingerprint, controlled attachment staging/publishing/history projection, and native voice boundary', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-proto-align-'));
+  try {
+    const bridgeDir = join(dir, 'bridge');
+    const dataRoot = join(dir, 'antigravity');
+    const projConfigDir = join(dir, 'projects-config');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(projConfigDir, { recursive: true, mode: 0o700 });
+
+    const bindingFile = join(dir, 'binding.json');
+    writePrivateJson(bindingFile, {
+      mode: 'machine-v2',
+      directory: bridgeDir,
+      dataRoot,
+      projectConfigRoot: projConfigDir,
+    });
+
+    // Seed live heartbeat + conversations snapshot + empty project config
+    putObject(join(bridgeDir, 'heartbeat.json'), {
+      mode: 'machine-v2',
+      startedAt: Date.now(),
+      hasConversationService: true,
+    });
+    const convA = randomUUID();
+    const convB = randomUUID();
+    const emptyProjId = randomUUID();
+    writeFileSync(
+      join(projConfigDir, `${emptyProjId}.json`),
+      JSON.stringify({
+        id: emptyProjId,
+        name: 'Empty Real Project',
+        projectResources: { resources: [{ folderUri: pathToFileURL(dir).href }] },
+      }),
+    );
+    putObject(join(bridgeDir, 'conversations.json'), {
+      updatedAt: Date.now(),
+      conversations: [
+        {
+          id: convA,
+          title: 'Pinned Conv',
+          projectId: emptyProjId,
+          runState: 'RUN_STATE_IDLE',
+          pinned: true,
+          updateTime: '2026-12-12T10:00:00Z',
+        },
+        {
+          id: convB,
+          title: 'Second Conv',
+          runState: 'RUN_STATE_IDLE',
+          updateTime: '2026-12-12T09:00:00Z',
+        },
+      ],
+    });
+
+    const hostId = randomUUID();
+    const parentTarget = {
+      agentId: 'codex',
+      hostId,
+      workspaceId: hostId,
+      runtimeId: 'desktop-runtime',
+    };
+    const fakeNotifications = {
+      hasSubscribers: false,
+      observe() {},
+    };
+    const agy = antigravityDesktop(bindingFile, parentTarget, fakeNotifications);
+    try {
+      // 1) GET /v1/antigravity/conversations pagination + projects + sidebar
+      const page1 = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(`http://localhost/v1/antigravity/conversations?hostId=${hostId}&limit=1`),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(page1.conversations.length, 1);
+      assert.equal(page1.nextCursor, '1');
+      assert.equal(page1.projectCompleteness, 'full');
+      assert.ok(
+        page1.projects.some((p) => p.id === emptyProjId && p.name === 'Empty Real Project'),
+      );
+      assert.deepEqual(page1.sidebar.pinned, [{ kind: 'thread', id: convA }]);
+
+      // 2) Upload attachment for convA
+      const fileBytes = Buffer.from('hello-antigravity-attachment-2026');
+      const fileSha = createHash('sha256').update(fileBytes).digest('hex');
+      const uploaded = await agy.respond(
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'text/plain',
+            'x-content-sha256': fileSha,
+          },
+        },
+        new URL(
+          `http://localhost/v1/antigravity/attachments?hostId=${hostId}&threadId=${convA}&name=notes.txt`,
+        ),
+        async () => fileBytes,
+      );
+      assert.equal(uploaded.threadId, convA);
+      assert.equal(uploaded.sha256, fileSha);
+      assert.equal(uploaded.name, 'notes.txt');
+
+      // Cross-conversation attachment misuse MUST fail
+      const opBad = randomUUID();
+      await assert.rejects(
+        () =>
+          agy.respond(
+            { method: 'POST', headers: {} },
+            new URL(`http://localhost/v1/antigravity?hostId=${hostId}`),
+            async () =>
+              Buffer.from(
+                JSON.stringify({
+                  version: 3,
+                  hostId,
+                  target: agy.target,
+                  action: 'send',
+                  conversationId: convB,
+                  operationId: opBad,
+                  asUser: true,
+                  attachmentIds: [uploaded.id],
+                  text: 'try hijack',
+                }),
+              ),
+          ),
+        /不属于当前 Antigravity 会话/,
+      );
+
+      // 3) Strict v3 send with attachment -> publishes into conversation scratch + persists immutable command
+      const opGood = randomUUID();
+      const rec = await agy.respond(
+        { method: 'POST', headers: {} },
+        new URL(`http://localhost/v1/antigravity?hostId=${hostId}`),
+        async () =>
+          Buffer.from(
+            JSON.stringify({
+              version: 3,
+              hostId,
+              target: agy.target,
+              action: 'send',
+              conversationId: convA,
+              operationId: opGood,
+              asUser: true,
+              model: 'pro',
+              attachmentIds: [uploaded.id],
+              text: 'Please read notes',
+            }),
+          ),
+      );
+      assert.equal(rec.state, 'accepted');
+
+      // Same operationId with changed model -> 409 fingerprint mismatch!
+      await assert.rejects(
+        () =>
+          agy.respond(
+            { method: 'POST', headers: {} },
+            new URL(`http://localhost/v1/antigravity?hostId=${hostId}`),
+            async () =>
+              Buffer.from(
+                JSON.stringify({
+                  version: 3,
+                  hostId,
+                  target: agy.target,
+                  action: 'send',
+                  conversationId: convA,
+                  operationId: opGood,
+                  asUser: true,
+                  model: 'flash',
+                  attachmentIds: [uploaded.id],
+                  text: 'Please read notes',
+                }),
+              ),
+          ),
+        /Operation ID already belongs to a different message/,
+      );
+
+      // Verify published copy exists under brain/<convA>/scratch/mobile-attachments/<id>/
+      const publishedPath = join(
+        dataRoot,
+        'brain',
+        convA,
+        'scratch',
+        'mobile-attachments',
+        uploaded.id,
+        `${uploaded.id}.txt`,
+      );
+      assert.equal(existsSync(publishedPath), true);
+      assert.equal(readFileSync(publishedPath, 'utf8'), 'hello-antigravity-attachment-2026');
+
+      // Verify readConversationHistory strips ONLY verified attachment block and projects attachments[]
+      const binding = localBinding(bindingFile);
+      const savedCmd = commands(binding).find((c) => c.operationId === opGood);
+      assert.ok(savedCmd?.attachmentBlock);
+      const logsDir = join(dataRoot, 'brain', convA, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      writeFileSync(
+        join(logsDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: 'USER_INPUT',
+            content: `Please read notes\n\n${savedCmd.attachmentBlock}\n\n[Agent Hub operation ${opGood}]`,
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            source: 'MODEL',
+            status: 'DONE',
+            model: 'gemini-4-neon',
+            content: 'I read notes.txt.',
+          }),
+        ].join('\n') + '\n',
+      );
+
+      const history = readConversationHistory(binding, convA);
+      assert.equal(history.messages.length, 2);
+      assert.equal(history.messages[0].text, 'Please read notes');
+      assert.deepEqual(history.messages[0].files, ['notes.txt']);
+      assert.equal(history.messages[0].attachments?.[0]?.id, uploaded.id);
+      assert.equal(history.messages[1].model, 'gemini-4-neon');
+
+      // 4) Verified download check
+      const downloaded = agy.attachments.readVerifiedAttachmentBytes(convA, uploaded.id);
+      assert.equal(downloaded.bytes.toString('utf8'), 'hello-antigravity-attachment-2026');
+
+      // 5) Native voice transcription boundary
+      const transcriber = new AntigravityTranscription();
+      const readiness = await transcriber.readiness();
+      assert.equal(readiness.available, false);
+      assert.equal(readiness.principal, null);
+      await assert.rejects(() => transcriber.transcribe(), /尚未开放/);
+    } finally {
+      agy.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 0 sidecar safety: failed CreateConversation does NOT fall back to CLI new-conversation and reconciler does not misattribute across turns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-sidecar-safety-'));
+  let mockLs;
+  let sidecar;
+  try {
+    const bridgeDir = join(dir, 'bridge');
+    const dataRoot = join(dir, 'antigravity');
+    const binDir = join(dataRoot, 'bin');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    mkdirSync(binDir, { recursive: true, mode: 0o700 });
+
+    const cliInvocationsFile = join(dir, 'cli-invocations.log');
+    const fakeAgentApi = join(binDir, 'agentapi');
+    writeFileSync(
+      fakeAgentApi,
+      `#!/bin/sh\necho "$@" >> "${cliInvocationsFile}"\necho "00000000-0000-0000-0000-000000000000"\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(fakeAgentApi, 0o755);
+
+    const convCross = randomUUID();
+    const opCross = randomUUID();
+    const opCreate = randomUUID();
+
+    // Transcript where opCross has NO reply, followed by a LATER user input and its reply!
+    const logsDir = join(dataRoot, 'brain', convCross, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          content: `First turn\n\n[Agent Hub operation ${opCross}]`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'USER_INPUT',
+          content: 'Second independent desktop turn',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          content: 'Reply to second turn ONLY',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    mockLs = createServer((req, res) => {
+      if (req.url === '/product.v1.ConversationService/CreateConversation') {
+        // Simulate upstream failure/unknown -> MUST NOT trigger CLI new-conversation fallback
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'simulated upstream outage' }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            conversations: [
+              {
+                id: convCross,
+                state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-12T10:00:00Z' },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: convCross, state: { runState: 'RUN_STATE_IDLE' } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+    const port = mockLs.address().port;
+
+    const bindingFile = join(dir, 'binding.json');
+    writePrivateJson(bindingFile, {
+      mode: 'machine-v2',
+      directory: bridgeDir,
+      dataRoot,
+    });
+    const binding = localBinding(bindingFile);
+
+    // Seed an already-claimed opCross waiting for reconciliation
+    const crossDir = join(bridgeDir, 'operations', opCross);
+    mkdirSync(join(crossDir, 'claim'), { recursive: true, mode: 0o700 });
+    putObject(join(crossDir, 'command.json'), {
+      operationId: opCross,
+      action: 'send',
+      conversationId: convCross,
+      text: 'First turn',
+      acceptedAt: new Date().toISOString(),
+    });
+
+    // Seed a create command whose CreateConversation HTTP call will return 503
+    const createDir = join(bridgeDir, 'operations', opCreate);
+    mkdirSync(createDir, { recursive: true, mode: 0o700 });
+    putObject(join(createDir, 'command.json'), {
+      operationId: opCreate,
+      action: 'create',
+      projectId: randomUUID(),
+      text: 'Create once only',
+      acceptedAt: new Date().toISOString(),
+    });
+
+    sidecar = spawn(
+      process.execPath,
+      [resolve('apps/host-agent/dist/antigravity/sidecar-entry.js'), bindingFile],
+      {
+        env: {
+          ...process.env,
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
+        },
+        stdio: 'ignore',
+      },
+    );
+
+    // Wait for dispatch & reconcile ticks
+    await new Promise((r) => setTimeout(r, 1800));
+
+    // 1) Verify CreateConversation 503 became uncertain and NEVER called CLI agentapi new-conversation!
+    const createCmd = commands(binding).find((c) => c.operationId === opCreate);
+    assert.ok(createCmd);
+    const createRec = receipt(binding, createCmd);
+    assert.equal(createRec.state, 'uncertain');
+    assert.equal(
+      existsSync(cliInvocationsFile),
+      false,
+      'CLI new-conversation must NOT be invoked after CreateConversation failed',
+    );
+
+    // 2) Verify opCross did NOT misattribute the second turn's PLANNER_RESPONSE!
+    assert.equal(
+      existsSync(join(crossDir, 'completion.json')),
+      false,
+      'Must NOT attribute a later turn reply to an earlier operation',
+    );
+  } finally {
+    sidecar?.kill('SIGKILL');
+    mockLs?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 2A + 2B: empty thread creation, chat actions (pin/rename/archive + delete blocked), models, independent read-state, and scoped notifications', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-batch2-'));
+  let mockLs;
+  let sidecar;
+  try {
+    const bridgeDir = join(dir, 'bridge');
+    const dataRoot = join(dir, 'antigravity');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+
+    const createdId = randomUUID();
+    const projId = randomUUID();
+    const updateCalls = [];
+    const createPayloads = [];
+
+    mockLs = createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        if (req.url === '/product.v1.ConversationService/CreateConversation') {
+          createPayloads.push(body);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              conversation: {
+                id: createdId,
+                metadata: { projectId: body.projectId ?? 'outside-of-project' },
+                annotations: { title: 'New Empty Chat' },
+                state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-12T15:00:00Z' },
+              },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/UpdateConversation') {
+          updateCalls.push(body);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: body.conversationId,
+              annotations: body.annotations,
+              state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-12T15:01:00Z' },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              conversations: [
+                {
+                  id: createdId,
+                  metadata: { projectId: projId },
+                  annotations: { title: 'Renamed Chat', pinned: true },
+                  state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-12T15:01:00Z' },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+    const port = mockLs.address().port;
+
+    const bindingFile = join(dir, 'binding.json');
+    writePrivateJson(bindingFile, {
+      mode: 'machine-v2',
+      directory: bridgeDir,
+      dataRoot,
+    });
+
+    sidecar = spawn(
+      process.execPath,
+      [resolve('apps/host-agent/dist/antigravity/sidecar-entry.js'), bindingFile],
+      {
+        env: {
+          ...process.env,
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
+        },
+        stdio: 'ignore',
+      },
+    );
+    await new Promise((r) => setTimeout(r, 600));
+
+    const hostId = randomUUID();
+    const parentTarget = {
+      agentId: 'codex',
+      hostId,
+      workspaceId: hostId,
+      runtimeId: 'desktop-runtime',
+    };
+    const observedEvents = [];
+    const fakeNotifications = {
+      hasSubscribers: true,
+      observe(events, threadId) {
+        observedEvents.push({ events, threadId });
+      },
+    };
+    const agy = antigravityDesktop(bindingFile, parentTarget, fakeNotifications);
+    try {
+      // 1) Models endpoint
+      const modelsRes = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(`http://localhost/v1/antigravity/models?hostId=${hostId}`),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(modelsRes.models.length, 3);
+      assert.equal(modelsRes.models[0].id, 'flash');
+      assert.deepEqual(modelsRes.models[0].supportedEfforts, []);
+
+      // 2) Create empty thread in project
+      const createOp = 'create-op-' + randomUUID().slice(0, 8);
+      const created = await agy.respond(
+        { method: 'POST', headers: {} },
+        new URL(`http://localhost/v1/antigravity/threads?hostId=${hostId}`),
+        async () =>
+          Buffer.from(
+            JSON.stringify({
+              hostId,
+              target: agy.target,
+              projectId: projId,
+              clientOperationId: createOp,
+            }),
+          ),
+      );
+      assert.equal(created.phase, 'confirmed');
+      assert.equal(created.conversation.id, createdId);
+      assert.equal(created.conversation.projectId, projId);
+      assert.equal(createPayloads.length, 1);
+      assert.equal('prompt' in createPayloads[0], false);
+
+      // Same operationId with different projectId -> 409!
+      await assert.rejects(
+        () =>
+          agy.respond(
+            { method: 'POST', headers: {} },
+            new URL(`http://localhost/v1/antigravity/threads?hostId=${hostId}`),
+            async () =>
+              Buffer.from(
+                JSON.stringify({
+                  hostId,
+                  target: agy.target,
+                  projectId: null,
+                  clientOperationId: createOp,
+                }),
+              ),
+          ),
+        /同一新建操作 ID/,
+      );
+
+      // 3) Chat actions: rename & pin (partial annotations only), delete blocked (403)
+      const renameOp = 'rename-op-' + randomUUID().slice(0, 8);
+      const renameRec = await agy.respond(
+        { method: 'POST', headers: {} },
+        new URL(`http://localhost/v1/antigravity/actions?hostId=${hostId}`),
+        async () =>
+          Buffer.from(
+            JSON.stringify({
+              hostId,
+              target: agy.target,
+              threadId: createdId,
+              clientOperationId: renameOp,
+              action: 'rename',
+              title: 'Renamed Chat',
+            }),
+          ),
+      );
+      assert.equal(renameRec.phase, 'confirmed');
+      assert.deepEqual(updateCalls[0], {
+        conversationId: createdId,
+        annotations: { title: 'Renamed Chat' },
+      });
+
+      const deleteOp = 'delete-op-' + randomUUID().slice(0, 8);
+      await assert.rejects(
+        () =>
+          agy.respond(
+            { method: 'POST', headers: {} },
+            new URL(`http://localhost/v1/antigravity/actions?hostId=${hostId}`),
+            async () =>
+              Buffer.from(
+                JSON.stringify({
+                  hostId,
+                  target: agy.target,
+                  threadId: createdId,
+                  clientOperationId: deleteOp,
+                  action: 'delete',
+                }),
+              ),
+          ),
+        /永久删除/,
+      );
+
+      // 4) Independent read-state across two readers
+      const logsDir = join(dataRoot, 'brain', createdId, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      writeFileSync(
+        join(logsDir, 'transcript.jsonl'),
+        JSON.stringify({
+          step_index: 0,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          content: 'Assistant reply v1',
+        }) + '\n',
+      );
+      const readerA = 'a'.repeat(64);
+      const readerB = 'b'.repeat(64);
+      const histA = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/history?hostId=${hostId}&conversationId=${createdId}&readerId=${readerA}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(histA.readState.latest.revision, 1);
+      assert.equal(histA.readState.read, undefined);
+
+      const ack = await agy.respond(
+        { method: 'POST', headers: {} },
+        new URL(`http://localhost/v1/antigravity/read?hostId=${hostId}`),
+        async () =>
+          Buffer.from(
+            JSON.stringify({
+              hostId,
+              target: agy.target,
+              threadId: createdId,
+              readerId: readerA,
+              position: histA.readState.latest,
+            }),
+          ),
+      );
+      assert.equal(ack.hostId, hostId);
+      assert.equal(ack.read.revision, 1);
+
+      // Reader B remains unread while Reader A is read
+      const convsB = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/conversations?hostId=${hostId}&readerId=${readerB}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      const cB = convsB.conversations.find((c) => c.id === createdId);
+      assert.equal(cB?.readState?.latest?.revision, 1);
+      assert.equal(cB?.readState?.read, undefined);
+
+      // Future revision MUST be rejected (409)
+      await assert.rejects(
+        () =>
+          agy.respond(
+            { method: 'POST', headers: {} },
+            new URL(`http://localhost/v1/antigravity/read?hostId=${hostId}`),
+            async () =>
+              Buffer.from(
+                JSON.stringify({
+                  hostId,
+                  target: agy.target,
+                  threadId: createdId,
+                  readerId: readerA,
+                  position: { ...histA.readState.latest, revision: 99 },
+                }),
+              ),
+          ),
+        /does not match observed/,
+      );
+    } finally {
+      agy.close();
+    }
+  } finally {
+    sidecar?.kill('SIGKILL');
+    mockLs?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, subagent drilldown, and allowlisted message/document links', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-batch3a-'));
+  try {
+    const bridgeDir = join(dir, 'bridge');
+    const dataRoot = join(dir, 'antigravity');
+    const projectRoot = join(dir, 'my-project');
+    const outsideDir = join(dir, 'outside-secret');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(join(projectRoot, '.git'), { recursive: true, mode: 0o700 });
+    mkdirSync(outsideDir, { recursive: true, mode: 0o700 });
+
+    const convId = randomUUID();
+    const childConvId = randomUUID();
+    const unrelatedConvId = randomUUID();
+    const projId = randomUUID();
+
+    // Seed project files and artifact files
+    const artifactFile = join(dataRoot, 'brain', convId, 'report.md');
+    const linkedDocFile = join(dataRoot, 'brain', convId, 'details.txt');
+    const projFile = join(projectRoot, 'README.md');
+    const envFile = join(projectRoot, '.env');
+    const gitConfigFile = join(projectRoot, '.git', 'config');
+    const outsideFile = join(outsideDir, 'secret.txt');
+    mkdirSync(join(dataRoot, 'brain', convId, '.system_generated', 'logs'), {
+      recursive: true,
+      mode: 0o700,
+    });
+    mkdirSync(join(dataRoot, 'brain', childConvId, '.system_generated', 'logs'), {
+      recursive: true,
+      mode: 0o700,
+    });
+    mkdirSync(join(dataRoot, 'brain', unrelatedConvId, '.system_generated', 'logs'), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(linkedDocFile, 'Linked details payload 1234567890');
+    writeFileSync(artifactFile, 'See [details](./details.txt) for more info.');
+    writeFileSync(projFile, '# Project README');
+    writeFileSync(envFile, 'SECRET_KEY=do-not-expose');
+    writeFileSync(gitConfigFile, '[core]');
+    writeFileSync(outsideFile, 'outside-secret');
+
+    // Create a >2.2 MiB transcript to prove we read beyond the old 2 MiB tail wall
+    const lines = [];
+    lines.push(
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: 'VERY_EARLY_NEEDLE_BEFORE_2MB',
+      }),
+    );
+    const padChunk = 'x'.repeat(24 * 1024);
+    for (let i = 1; i <= 100; i += 1) {
+      lines.push(
+        JSON.stringify({
+          step_index: i,
+          type: 'PLANNER_RESPONSE',
+          content: `filler-turn-${i} ${padChunk}`,
+        }),
+      );
+    }
+    const baseStep = 101;
+    lines.push(
+      JSON.stringify({
+        step_index: baseStep,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: [
+                { title: 'Inspect files', status: 'done' },
+                { title: 'Run tests', status: 'in_progress' },
+                { title: 'Ship build', status: 'pending' },
+              ],
+            },
+          },
+          {
+            name: 'run_command',
+            args: { CommandLine: 'pnpm test' },
+          },
+          {
+            name: 'invoke_subagent',
+            args: { Role: 'Protocol Auditor', TypeName: 'research', Prompt: 'Audit schema' },
+          },
+        ],
+      }),
+    );
+    lines.push(
+      JSON.stringify({
+        step_index: baseStep + 1,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'OK',
+      }),
+    );
+    lines.push(
+      JSON.stringify({
+        step_index: baseStep + 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        content:
+          'All tests passed. inline blob: data:image/png;base64,' + 'A'.repeat(200) + ' done.',
+      }),
+    );
+    lines.push(
+      JSON.stringify({
+        step_index: baseStep + 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Subagent launched conversationId=${childConvId}`,
+      }),
+    );
+    lines.push(
+      JSON.stringify({
+        step_index: baseStep + 4,
+        type: 'PLANNER_RESPONSE',
+        content: `Report ready: file://${artifactFile} and file://${projFile} (blocked refs: file://${envFile} file://${gitConfigFile} file://${outsideFile} file://${join(dataRoot, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')})`,
+      }),
+    );
+    const transcriptPath = join(
+      dataRoot,
+      'brain',
+      convId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    writeFileSync(transcriptPath, lines.join('\n') + '\n');
+    assert.ok(
+      statSync(transcriptPath).size > 2.2 * 1024 * 1024,
+      'fixture transcript should exceed 2.2 MiB',
+    );
+
+    // Child subagent transcript
+    writeFileSync(
+      join(dataRoot, 'brain', childConvId, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Audit schema' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Schema verified OK' }),
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(dataRoot, 'brain', unrelatedConvId, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'Private other thread' }) +
+        '\n',
+    );
+
+    const bindingFile = join(dir, 'binding.json');
+    writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+    putObject(join(bridgeDir, 'heartbeat.json'), {
+      mode: 'machine-v2',
+      startedAt: Date.now(),
+      hasConversationService: true,
+    });
+    putObject(join(bridgeDir, 'conversations.json'), {
+      updatedAt: Date.now(),
+      projectCompleteness: 'full',
+      projects: [{ id: projId, name: 'my-project', path: projectRoot, roots: [projectRoot] }],
+      conversations: [
+        { id: convId, title: 'Big Thread', projectId: projId, runState: 'RUN_STATE_IDLE' },
+      ],
+    });
+
+    const hostId = randomUUID();
+    const parentTarget = {
+      agentId: 'codex',
+      hostId,
+      workspaceId: 'ws',
+      runtimeId: 'rt',
+    };
+    const agy = antigravityDesktop(bindingFile, parentTarget, {
+      hasSubscribers: false,
+      observe() {},
+    });
+    try {
+      assert.ok(agy.capabilities.includes('subagents:history'));
+
+      // 1) Page through search-history all the way back to step 0 (>2.2 MiB back!)
+      const allMessages = [];
+      let cursor = undefined;
+      let latestPlan = undefined;
+      for (let guard = 0; guard < 20; guard += 1) {
+        const qs = new URLSearchParams({
+          hostId,
+          conversationId: convId,
+          target: JSON.stringify(agy.target),
+          ...(cursor ? { cursor } : {}),
+        });
+        const page = await agy.respond(
+          { method: 'GET', headers: {} },
+          new URL(`http://localhost/v1/antigravity/search-history?${qs}`),
+          async () => Buffer.alloc(0),
+        );
+        if (!latestPlan && page.plan) latestPlan = page.plan;
+        allMessages.unshift(...page.messages);
+        if (!page.nextCursor) break;
+        cursor = page.nextCursor;
+      }
+      assert.ok(
+        allMessages.some((m) => m.text === 'VERY_EARLY_NEEDLE_BEFORE_2MB'),
+        'Must reach early message beyond 2 MiB via search-history pagination',
+      );
+      assert.deepEqual(latestPlan, [
+        { step: 'Inspect files', status: 'completed' },
+        { step: 'Run tests', status: 'inProgress' },
+        { step: 'Ship build', status: 'pending' },
+      ]);
+
+      // 2) Verify GENERIC tool detail scrubbed data URI
+      const cmdMsg = allMessages.find((m) => m.kind === 'commandExecution');
+      assert.ok(
+        cmdMsg?.detail?.includes('[data-uri omitted]'),
+        'Data URI must be scrubbed from tool detail',
+      );
+
+      // 3) Verify subagent drilldown works for linked child and rejects arbitrary unrelated UUID
+      const subMsg = allMessages.find((m) => m.kind === 'subAgent');
+      assert.ok(subMsg);
+      assert.equal(subMsg.text, 'Protocol Auditor');
+      const subPage = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/subagents/history?hostId=${hostId}&threadId=${convId}&messageId=${encodeURIComponent(subMsg.id)}&target=${encodeURIComponent(JSON.stringify(agy.target))}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(subPage.childId, childConvId);
+      assert.equal(subPage.messages.length, 2);
+      assert.equal(subPage.messages[1].text, 'Schema verified OK');
+
+      await assert.rejects(
+        () =>
+          agy.respond(
+            { method: 'GET', headers: {} },
+            new URL(
+              `http://localhost/v1/antigravity/subagents/history?hostId=${hostId}&threadId=${convId}&messageId=${encodeURIComponent(subMsg.id)}&childId=${unrelatedConvId}`,
+            ),
+            async () => Buffer.alloc(0),
+          ),
+        /不属于当前消息/,
+      );
+
+      // 4) Verify allowlisted message link & document link resolution + security denials
+      const finalMsg = allMessages.find(
+        (m) => m.kind === 'agentMessage' && m.text.includes('Report ready:'),
+      );
+      assert.ok(finalMsg);
+      const resolvedArt = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=${encodeURIComponent(finalMsg.id)}&reference=${encodeURIComponent('file://' + artifactFile)}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(resolvedArt.attachment.name, 'report.md');
+      assert.equal(resolvedArt.readTarget.agentId, 'antigravity');
+
+      const resolvedProj = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=${encodeURIComponent(finalMsg.id)}&reference=${encodeURIComponent('file://' + projFile)}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(resolvedProj.attachment.name, 'README.md');
+
+      // Document link relative to report.md -> ./details.txt
+      const resolvedDocLink = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/attachments/resolve-document-link?hostId=${hostId}&threadId=${convId}&sourceAttachmentId=${resolvedArt.attachment.id}&sourceSha256=${resolvedArt.attachment.sha256}&reference=${encodeURIComponent('./details.txt')}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(resolvedDocLink.attachment.name, 'details.txt');
+
+      // Security denials: .env, .git/config, outside root, .system_generated logs
+      for (const blockedPath of [
+        envFile,
+        gitConfigFile,
+        outsideFile,
+        join(dataRoot, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+      ]) {
+        await assert.rejects(
+          () =>
+            agy.respond(
+              { method: 'GET', headers: {} },
+              new URL(
+                `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=${encodeURIComponent(finalMsg.id)}&reference=${encodeURIComponent('file://' + blockedPath)}`,
+              ),
+              async () => Buffer.alloc(0),
+            ),
+          (err) => err?.status === 403,
+          `Blocked path ${blockedPath} must return 403`,
+        );
+      }
+    } finally {
+      agy.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

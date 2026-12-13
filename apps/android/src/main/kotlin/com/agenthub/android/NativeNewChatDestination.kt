@@ -12,7 +12,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** Selecting a destination prepares a local draft; the first send owns creation. */
-@Composable internal fun NewChatDestination(session: MobileSession,choose: ()->Unit,modifier: Modifier=Modifier) {
+@Composable internal fun NewChatDestination(session: MobileSession,choose: ()->Unit,modifier: Modifier=Modifier,openAntigravity: ()->Unit = {}) {
+    if (session.isAntigravityActive) {
+        Column(modifier.fillMaxWidth().padding(24.dp).testTag("antigravity-empty-destination"),
+            horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {
+            Text(productText("选择 Antigravity 会话"),fontSize=22.sp,fontWeight=FontWeight.SemiBold)
+            Text(productText("请在左侧选择已有 Antigravity 会话，或打开协调消息创建新会话。"),Modifier.padding(top=10.dp).testTag("new-chat-destination-name"),fontSize=14.sp,textAlign=TextAlign.Center,color=MaterialTheme.colorScheme.onSurface.copy(alpha=.7f))
+            TextButton(onClick=openAntigravity,modifier=Modifier.padding(top=8.dp).heightIn(min=48.dp).testTag("antigravity-empty-coordination")) { Text(productText("打开协调消息与回执")) }
+        }
+        return
+    }
     val project=session.draftProject
     Column(modifier.fillMaxWidth().padding(24.dp).testTag("new-chat-destination"),
         horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {

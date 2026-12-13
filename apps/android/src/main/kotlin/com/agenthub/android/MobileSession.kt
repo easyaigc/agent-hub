@@ -32,6 +32,8 @@ data class MobileClient(val id: String, val name: String, val scope: TargetScope
         if (authorizationExpired) return "临时授权 · 已到期"
         return "永久授权"
     }
+    val isAntigravityOnly: Boolean
+        get() = authorization?.allowedAgents?.map { it.lowercase() }?.toSet() == setOf("antigravity")
     val isConnecting get() = migrationEasyWork==null && !isDemo && !online && !isAuthorizationExpired() && connectionPhase != ConnectionPhase.FAILED
     val connectionLabel get() = if(migrationEasyWork!=null) NativeMigrationEasyWorkGate.STATUS else if(isAuthorizationExpired()) "授权已到期" else if(online) "已连接" else if(isDemo) "离线 · 查看缓存" else when(connectionPhase) {
         ConnectionPhase.CONNECTING -> "正在连接…"
@@ -39,7 +41,7 @@ data class MobileClient(val id: String, val name: String, val scope: TargetScope
         ConnectionPhase.FAILED -> "连接未完成 · 查看缓存"
     }
     val sourceLabel get() = if (isDemo) "界面体验 · 本地示例" else when (mode) {
-        "desktop-runtime" -> "原桌面连接"; "easywork-runtime" -> "EasyWork 连接"; "managed-runtime" -> "托管连接"; "shared-runtime" -> "共享连接"; else -> "历史连接"
+        "desktop-runtime" -> "原桌面连接"; "easywork-runtime" -> "EasyWork 连接"; "managed-runtime" -> "托管连接"; "shared-runtime" -> "共享连接"; "machine-v2" -> "Antigravity · 实时连接"; "bound-v1" -> "Antigravity · 绑定会话"; else -> "历史连接"
     }
 }
 data class PendingAgentLink(val presentation: String=UUID.randomUUID().toString(),val payload: String)
@@ -121,13 +123,14 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val currentStorage=storage ?: return false
         return bindVoicePreferencesIfMissing { NativeEncryptedVoicePreferenceStore(currentStorage) }
     }
-    val canUseVoice get()=canCompose && foreground && !selectedClient.isDemo && transferStatus==null && !importing && questionVoice?.active!=true
+    val canUseVoice get()=canCompose && (!isAntigravityActive || "voice:target-bound:v1" in capabilities) && foreground && !selectedClient.isDemo && transferStatus==null && !importing && questionVoice?.active!=true
     fun beginVoice(recoverSavedFile: Boolean=false) {
         val controller=voice ?: return
         if(!canUseVoice || controller.active) return
         val provider=if(recoverSavedFile)VoiceInputController.Provider.DESKTOP else voiceSettings.defaultProvider
-        val consent=if(recoverSavedFile)AISharingScope(selectedClient.scope ?: return,"codex-dictation")else if(provider==VoiceInputController.Provider.DESKTOP)requireSharing("codex-dictation") ?: return
-            else AISharingScope(selectedClient.scope ?: return,"codex-dictation")
+        val dictationPurpose=if(isAntigravityActive) "antigravity-dictation" else "codex-dictation"
+        val consent=if(recoverSavedFile)AISharingScope(selectedClient.scope ?: return,dictationPurpose)else if(provider==VoiceInputController.Provider.DESKTOP)requireSharing(dictationPurpose) ?: return
+            else AISharingScope(selectedClient.scope ?: return,dictationPurpose)
         val original=VoiceDraft(selectedClient,consent,targetKey,version(targetKey),"voice-v1:"+voiceSHA((consent.key+"\u0000"+targetKey).toByteArray(Charsets.UTF_8)),selectedThread.takeIf { it.isNotEmpty() },text)
         val revision=revisions[selectedClient.id] ?: 0
         fun localCurrent()=localReady && foreground && targetKey==original.key && version(original.key)==original.version &&
@@ -302,13 +305,24 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                     read
                 }
             },commands={providers})
-    private fun registry(reader: HostReads?,commands: CodexCommands?)=AgentRegistry(reader?:NativeHostReads { storage?.token(it).orEmpty() },commands?:NativeCodexCommands { storage?.token(it).orEmpty() }).apply { easyWorkAgent?.let { register("easywork",it,it) };uploads=if(reader==null&&commands==null)uploadJobs else null }
+    private fun registry(reader: HostReads?,commands: CodexCommands?): AgentRegistry {
+        val reads = reader ?: NativeHostReads { storage?.token(it).orEmpty() }
+        val writes = commands ?: NativeCodexCommands { storage?.token(it).orEmpty() }
+        return AgentRegistry(reads,writes).apply {
+            easyWorkAgent?.let { register("easywork",it,it) }
+            if(reads is AntigravityReadTransport && writes is AntigravityWriteTransport) {
+                val antigravity=AntigravityAgentClient(reads,writes)
+                register("antigravity",antigravity,antigravity)
+            }
+            uploads=if(reader==null&&commands==null)uploadJobs else null
+        }
+    }
     private var providers=registry(reader,commandProvider)
     internal var computerFiles by mutableStateOf<NativeComputerFileModel?>(null);private set
     private fun computerFileReadingClient(): MobileClient? {
         val client=selectedClient
         val target=client.agentConnection?.target?:client.scope?:client.codexDirect?.target?:return null
-        if(client.isDemo)return null
+        if(client.isDemo || isAntigravityActive)return null
         val resolved=client.copy(scope=target)
         return runCatching { ComputerFileTarget.capture(resolved);resolved }.getOrNull()
     }
@@ -787,12 +801,57 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
             }
         }
     }
+    private val selectedClientAgents = mutableStateMapOf<String, String>()
+    private val antigravityWorkspaces = mutableStateMapOf<String, MobileWorkspace>()
     private val realClients = mutableStateListOf<MobileClient>()
     val clients: List<MobileClient> get() = realClients.toList() + if (demo) DemoMobileData.clients else emptyList()
     var demo by mutableStateOf(false)
-    var selectedClient by mutableStateOf(DemoMobileData.clients.first())
-        private set
-    val hasClient get() = demo && selectedClient.isDemo || realClients.any { it.id == selectedClient.id }
+    private var rawSelectedClient by mutableStateOf(DemoMobileData.clients.first())
+    val selectedClient: MobileClient get() = scopedClient(rawSelectedClient)
+    fun activeAgentId(client: MobileClient = rawSelectedClient): String {
+        if (client.isDemo || client.agentConnection != null || client.migrationEasyWork != null) {
+            return client.agentConnection?.target?.agentId ?: client.scope?.agentId ?: "codex"
+        }
+        if (client.isAntigravityOnly) return "antigravity"
+        return if (selectedClientAgents[client.id] == "antigravity") "antigravity" else "codex"
+    }
+    val activeAgentId: String get() = activeAgentId(rawSelectedClient)
+    val isAntigravityActive: Boolean get() = !rawSelectedClient.isDemo && activeAgentId == "antigravity"
+    val supportsChatAttachments: Boolean get() = !isAntigravityActive || "attachments:reference:v1" in capabilities || "files:upload" in capabilities
+    fun supportsAntigravity(client: MobileClient): Boolean {
+        if (client.isDemo || client.agentConnection != null || client.migrationEasyWork != null) return false
+        if (client.isAntigravityOnly) return true
+        val codexCaps = workspaces[client.cacheKey(null)]?.capabilities.orEmpty()
+        if ("antigravity:desktop:v1" in codexCaps || "antigravity:desktop:v2" in codexCaps || "antigravity:history:v1" in codexCaps) return true
+        if (discovery?.hosts?.firstOrNull { it.id == client.id }?.advertisesAntigravity == true) return true
+        if (antigravityWorkspaces.containsKey(client.id)) return true
+        return false
+    }
+    private fun scopedClient(base: MobileClient): MobileClient {
+        if (base.isDemo || base.agentConnection != null || base.migrationEasyWork != null) return base
+        if (activeAgentId(base) != "antigravity") return base
+        val agy = antigravityWorkspaces[base.id]
+        val agyScope = agy?.scope ?: TargetScope("antigravity", null, null, base.id, base.id, "pending")
+        return base.copy(
+            scope = agyScope,
+            mode = agy?.mode ?: AntigravityDesktopMode.BOUND.wire,
+            requiresReadTarget = true,
+        )
+    }
+    internal fun workspaceKey(client: MobileClient, agentId: String = activeAgentId(client)): String =
+        if (!client.isDemo && agentId == "antigravity") "antigravity:${client.id}" else client.cacheKey(null)
+    internal fun workspaceFor(client: MobileClient = rawSelectedClient, agentId: String = activeAgentId(client)): MobileWorkspace? =
+        if (!client.isDemo && agentId == "antigravity") antigravityWorkspaces[client.id]
+        else workspaces[client.cacheKey(null)]
+    private fun putWorkspace(key: String, client: MobileClient, value: MobileWorkspace) {
+        if (key.startsWith("antigravity:") || value.scope?.agentId == "antigravity") {
+            antigravityWorkspaces[client.id] = value
+            persistAntigravityState()
+        } else {
+            workspaces[key] = value
+        }
+    }
+    val hasClient get() = demo && rawSelectedClient.isDemo || realClients.any { it.id == rawSelectedClient.id }
     private val selectedThreads = mutableStateMapOf<String, String>()
     var selectedThread: String
         get() = selectedThreads[clientKey] ?: if (selectedClient.isDemo) "demo-chat" else ""
@@ -1251,7 +1310,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         if(presentationTargetKey!=key) { releasePhoneReadingProof();presentationTargetKey=key;visibleMessageLimit=ReadingPolicy.initialMessageLimit().toInt();revealedEarlier=false }
         phoneReading.focus(selectedClient.scope?.takeIf { selectedThread.isNotEmpty() }?.let { ThreadReadingIdentity.key(it,selectedThread) });chatNotifications?.reconcile()
     }
-    private val clientKey get() = selectedClient.cacheKey(null)
+    private val clientKey get() = workspaceKey(rawSelectedClient)
     val recentProjects: List<MobileProject> get() {
         val scope=NativeRecentProjects.scope(selectedClient) ?: return emptyList()
         val available=projects.filter { it.hostId==selectedClient.id }.associateBy { it.id }
@@ -1435,14 +1494,16 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         return if(status.lastKnown)t.tr("上次状态：%@",t.tr(text)) else t.tr(text)
     }
     internal fun chatLifecycleStatus(thread: MobileThread,t: NativeL10n)=t.tr("%@ · 任务状态：%@",t.tr(if(thread.archived==true)"已归档" else "未归档"),chatTaskStatus(thread,t))
-    fun manageChat(action: String,context: ChatManagementContext? = captureChatManagement()) {
+    fun manageChat(action: String,context: ChatManagementContext? = captureChatManagement(),title: String? = null) {
         val captured=context ?: return;val flow=execution ?: return
-        if(!managementCurrent(captured)||!managementAllowed(captured.thread)||action !in listOf("pin","unpin","archive","unarchive","delete")||
+        val normalizedTitle=if(action=="rename") ChatManagementRules.normalizedTitle(title.orEmpty()) else null
+        if(!managementCurrent(captured)||!managementAllowed(captured.thread)||action !in listOf("pin","unpin","archive","unarchive","delete","rename")||
+            (action=="rename" && (normalizedTitle==null || "threads:rename" !in capabilities)) ||
             action in listOf("pin","unpin")&&currentChat?.archived==true)return
         val id=UUID.randomUUID().toString();chatActionBusy[captured.key]=id
         tasks.launch {
             try {
-                val request=ChatActionRequest(captured.client.id,captured.client.scope!!,captured.thread.id,id,action)
+                val request=ChatActionRequest(captured.client.id,captured.client.scope!!,captured.thread.id,id,action,normalizedTitle)
                 val result=NativeChatActionFlow(flow.journal,commands).submit(captured.client,request,captured.key,captured.selection.toString()) {
                     foreground&&managementCurrent(captured)&&managementAllowed(captured.thread,id)
                 }
@@ -1494,13 +1555,16 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
             persistMetadata();refresh()
         } else if(record.error!=null&&observer!=null&&managementCurrent(observer)&&targetKey==record.sourceKey)error=record.error
     }
-    fun runningConversationCount(client: MobileClient): Int? {
-        val snapshot=workspaces[client.cacheKey(null)]
+    fun runningConversationCount(client: MobileClient, agentId: String = if (client.isAntigravityOnly) "antigravity" else "codex"): Int? {
+        val snapshot=workspaceFor(client, agentId)
         val conversations=if(client.isDemo && demo) DemoMobileData.threads else snapshot?.threads.orEmpty()
         return WorkspaceSidebarRules.runningCount(client.id,client.online,client.isDemo,snapshot!=null,snapshot?.mode,
             conversations.map { ConversationActivity(it.id,it.hostId,it.state) })
     }
-    val workspace get() = workspaces[clientKey]
+    fun unreadConversationCount(client: MobileClient, agentId: String = if (client.isAntigravityOnly) "antigravity" else "codex"): Int =
+        if (client.isDemo && demo) DemoMobileData.threads.count { it.hostId == client.id && it.showsUnread }
+        else workspaceFor(client, agentId)?.threads.orEmpty().count { it.showsUnread }
+    val workspace get() = workspaceFor(rawSelectedClient)
     val projects get() = if (selectedClient.isDemo && demo) DemoMobileData.projects.filter { it.hostId == selectedClient.id } else workspace?.projects.orEmpty()
     val threads get() = if (selectedClient.isDemo && demo) DemoMobileData.threads.filter { it.hostId == selectedClient.id } else workspace?.threads.orEmpty()
     private fun workspaceReadBusy(key: String,client: MobileClient) = loadingTargets[key]?.let { it.navigation==clientNavigationRevision && it.connectionRevision==(revisions[client.id] ?: 0)&&it.managementRevision==(workspaceManagementRevisions[key] ?: 0) }==true
@@ -1711,7 +1775,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                 rejected?.let { original -> it.id==original.id&&it.target==original.target }==true) && (it.kind!="reply" || it.phase!="submitted") }
     }
     private val creationWorkPending get()=pendingRecords.any { it.kind in listOf("creation","thread-create")&&it.phase!="rejected" }
-    private fun proofScope(client: MobileClient)=client.cacheKey(null)+"|"+(client.agentConnection?.credentialRef ?: "codex")+"|"+clientNavigationRevision
+    private fun proofScope(client: MobileClient)=workspaceKey(client)+"|"+(client.agentConnection?.credentialRef ?: "codex")+"|"+clientNavigationRevision
     private fun workspaceReady(client: MobileClient)=client.isDemo || foreground && foregroundReadiness.workspaceReady(proofScope(client))
     private fun connectionReady(): Boolean {
         if(selectedClient.isDemo)return true
@@ -1788,6 +1852,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         codexStorageConflictMessage!=null -> codexStorageConflictMessage
         loading -> "正在读取电脑上的项目…"
         !access.online -> "电脑连接尚未确认，请连接后刷新。"
+        isAntigravityActive -> "请在左侧选择已有 Antigravity 会话，或打开协调消息创建新会话。"
         selectedClient.mode in listOf("history","history-only") -> "历史连接仅支持查看，不能新建对话。"
         selectedClient.mode=="desktop-runtime" -> "电脑尚未启用新建对话，请更新 Host 后刷新。"
         else -> "当前连接不支持新建对话。"
@@ -1802,8 +1867,8 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     private val timelineCache=NativeTimelineCache()
     val timeline get() = timelineCache.project(targetKey,messages,visibleMessageLimit,historyPages[targetKey]?.turnId,
         running||runtimeState=="paused",chatSearchJump?.message?.id)
-    val canStop get() = SessionPolicies.stop(running,isWritable,access.online,submission.stopping)
-    val canRunAgain get() = SessionPolicies.recoveryPrerequisites(selectedThread.isNotEmpty(),running,runtimeState,runtime!=null) &&
+    val canStop get() = !isAntigravityActive && SessionPolicies.stop(running,isWritable,access.online,submission.stopping)
+    val canRunAgain get() = !isAntigravityActive && SessionPolicies.recoveryPrerequisites(selectedThread.isNotEmpty(),running,runtimeState,runtime!=null) &&
         messages.any { it.role=="user" } && submitAllowed(MobileRules.runAgainText(false),0)
     private val controlTaskUserMessageId get()=messages.lastOrNull { it.role=="user" }?.id
     private val controlTaskRunId get()=messages.lastOrNull { it.runId!=null }?.runId
@@ -1825,8 +1890,8 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     }
     val decision: ComposerDecision get() {
         val input = ComposerInput(submission.stopping,running,submission.sending,creationWorkPending,text,attachments.size,
-            submitAllowed(text,attachments.size),SessionPolicies.stop(running,isWritable,access.online,submission.stopping),
-            (selectedClient.isDemo && demo && !running || SessionPolicies.recoveryPrerequisites(selectedThread.isNotEmpty(),running,runtimeState,runtime!=null)) &&
+            submitAllowed(text,attachments.size),!isAntigravityActive && SessionPolicies.stop(running,isWritable,access.online,submission.stopping),
+            !isAntigravityActive && (selectedClient.isDemo && demo && !running || SessionPolicies.recoveryPrerequisites(selectedThread.isNotEmpty(),running,runtimeState,runtime!=null)) &&
                 messages.any { it.role=="user" } && submitAllowed(MobileRules.runAgainText(false),0),runtimeState,runtime?.receipts?.lastOrNull()?.state,emptyList())
         return MobileRules.composer(if (MobileRules.needsRecoveryHistory(input)) input.withMessages(messages.map { ComposerMessage(it.role, it.status) }) else input)
     }
@@ -1840,24 +1905,42 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         persistMetadata()
     }
     fun select(client: MobileClient)=selectClient(client,refreshAutomatically=true)
+    fun openCodexClient(client: MobileClient) {
+        if (!client.isDemo && client.agentConnection == null && !client.isAntigravityOnly) {
+            selectedClientAgents[client.id] = "codex"
+            persistAntigravityState()
+        }
+        selectClient(client, refreshAutomatically = true)
+    }
+    fun openAntigravityClient(client: MobileClient): Boolean {
+        if (!supportsAntigravity(client)) return false
+        selectedClientAgents[client.id] = "antigravity"
+        persistAntigravityState()
+        selectClient(client, refreshAutomatically = true)
+        return true
+    }
     private fun selectClient(client: MobileClient,refreshAutomatically: Boolean) {
         invalidatePanelNoticeContext();chatNotifications?.navigationWillChange()
         releasePhoneReadingProof()
         voice?.suspendRecording();questionVoice?.suspendRecording();aiSharingRequest=null
         clientNavigationRevision++;selectionRevision++;networkRecoveryJob?.cancel();networkRecoveryJob=null; workspaceJob?.cancel(); historyJob?.cancel(); eventJob?.cancel(); historyRecoveryJob?.cancel()
-        selectedClient = realClients.firstOrNull { it.id==client.id && sameScope(it.scope,client.scope) } ?: client; search = ""; error = null; synchronizeReadingPresentation()
+        rawSelectedClient = realClients.firstOrNull { it.id==client.id && sameScope(it.scope,client.scope) } ?: realClients.firstOrNull { it.id==client.id } ?: client; search = ""; error = null; synchronizeReadingPresentation()
         persistMetadata()
-        if (!client.isDemo) { if(refreshAutomatically)refresh(); loadCachedHistory(); if(refreshAutomatically)loadHistory(); loadOperations() }
+        if (!rawSelectedClient.isDemo) { if(refreshAutomatically)refresh(); loadCachedHistory(); if(refreshAutomatically)loadHistory(); loadOperations() }
     }
     private fun selectVerifiedClient(client: MobileClient) {
+        if (client.isAntigravityOnly) {
+            selectedClientAgents[client.id] = "antigravity"
+            persistAntigravityState()
+        }
         val key=client.cacheKey(null);val verified=workspaces[key] ?: error("连接快照尚未就绪")
         require(verified.hostId==client.id && (!client.requiresReadTarget || verified.scope!=null) &&
             (client.scope==null || verified.scope==null || sameScope(client.scope,verified.scope))) { "电脑运行目标不匹配" }
         freshWorkspaces[key]=true;recordConnectionSuccess(client);reconcilePhoneReading();refreshPhoneReadingDirectory(seedClient=client,seed=verified)
         selectClient(client,refreshAutomatically=false)
-        foregroundReadiness.confirmWorkspace(proofScope(client),foregroundReadiness.revision)
+        foregroundReadiness.confirmWorkspace(proofScope(selectedClient),foregroundReadiness.revision)
         freshHistories[targetKey]=false
-        val events=selectedThread.isNotEmpty() && verified.capabilities.containsAll(listOf("events","commands:target-bound:v1"))
+        val events=selectedThread.isNotEmpty() && workspace?.capabilities.orEmpty().containsAll(listOf("events","commands:target-bound:v1"))
         if(events)startEvents(initialReadGraceMillis=8_000) else loadHistory()
         loadModels()
     }
@@ -2054,7 +2137,8 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     private suspend fun performWorkspaceRefresh(client: MobileClient,key: String,more: Boolean,userInitiated: Boolean,
         owner: WorkspaceReadOwner): WorkspaceReadResult {
         val foregroundRevision=foregroundReadiness.revision
-        val old=workspaces[key]
+        val isAntigravity = key.startsWith("antigravity:") || client.scope?.agentId == "antigravity"
+        val old=workspaceFor(client, if (isAntigravity) "antigravity" else activeAgentId(client))
             val successAtStart=connectionSuccesses[key] ?: 0
             loadingTargets[key] = owner
             var failureStage="workspace-request-or-decode"
@@ -2066,29 +2150,50 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                 val result = completeWorkspaceProjects(client,first) { currentWorkspace(client,key,owner) }
                 if (!currentWorkspace(client, key, owner)) return WorkspaceReadResult.Obsolete
                 failureStage="workspace-target-validation"
-                require(result.hostId == client.id && (!client.requiresReadTarget || result.scope != null) && (client.scope == null || result.scope == null || sameScope(client.scope, result.scope))) { "电脑身份不匹配" }
+                val pendingAntigravity = isAntigravity && client.scope?.runtimeId == "pending"
+                require(
+                    result.hostId == client.id &&
+                        (!client.requiresReadTarget || result.scope != null) &&
+                        (client.scope == null || result.scope == null || pendingAntigravity && result.scope.agentId == "antigravity" || sameScope(client.scope, result.scope)),
+                ) { "电脑身份不匹配" }
                 failureStage="workspace-merge-and-local-reading"
                 // Each page is merged only with that same scope; refresh replaces removed entries.
                 var merged = if (more && old != null) MobileWorkspaceMetadata.mergePage(old,result).copy(projects=result.projects,nextProjectCursor=null) else result
                 merged = merged.copy(wire=encodeWorkspace(merged).toString())
-                workspaces[key] = merged
+                putWorkspace(key, client, merged)
                 workspaceApplied[key]=(workspaceApplied[key] ?: 0)+1
-                reconcilePhoneReading()
+                if (!isAntigravity) reconcilePhoneReading()
                 if(foreground)foregroundReadiness.confirmWorkspace(proofScope(client),foregroundRevision)
                 freshWorkspaces[key]=true
                 recordConnectionSuccess(client)
+                val baseClient = realClients.firstOrNull { it.id == client.id } ?: client
                 val originalConnection=client.agentConnection
                 val learnedConnection=result.authenticatedConnection?.takeIf { observed ->
-                    originalConnection!=null && selectedClient.agentConnection==originalConnection &&
+                    originalConnection!=null && baseClient.agentConnection==originalConnection &&
                         observed.copy(candidates=originalConnection.candidates)==originalConnection
                 }
-                replaceClient(selectedClient.copy(online = true, mode = result.mode,
-                    agentConnection=learnedConnection ?: selectedClient.agentConnection,
-                    authorization = result.authorization ?: selectedClient.authorization,
+                replaceClient(baseClient.copy(online = true, mode = if (isAntigravity) baseClient.mode else result.mode,
+                    agentConnection=learnedConnection ?: baseClient.agentConnection,
+                    authorization = result.authorization ?: baseClient.authorization,
                     authorizationExpired = false))
                 clearReadError(userInitiated)
                 failureStage="workspace-post-apply"
-                persistMetadata(); startEvents(); loadModels();refreshPhoneReadingDirectory(seedClient=client,seed=result)
+                var freshlyAutoSelected = false
+                if (key == clientKey && client.id == rawSelectedClient.id && isAntigravityActive &&
+                    (selectedThread.isEmpty() || merged.threads.none { it.id == selectedThread })) {
+                    val initial = merged.threads.firstOrNull { it.archived != true }?.id ?: merged.threads.firstOrNull()?.id
+                    if (initial != null) {
+                        updateReadingSelection(initial)
+                        loadCachedHistory()
+                        freshlyAutoSelected = true
+                    }
+                }
+                persistMetadata(); startEvents()
+                if (isAntigravityActive && selectedThread.isNotEmpty() && (freshlyAutoSelected || !histories.containsKey(targetKey))) {
+                    loadHistory()
+                }
+                loadModels()
+                if (!isAntigravity) refreshPhoneReadingDirectory(seedClient=client,seed=result)
                 return WorkspaceReadResult.Published
             } catch (_: WorkspaceReadObsolete) { return WorkspaceReadResult.Obsolete }
             catch (cancel: CancellationException) { throw cancel }
@@ -2150,7 +2255,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         }
         foregroundReadiness.invalidateScope(proofScope(client))
         freshWorkspaces[client.cacheKey(null)]=false
-        val latest=realClients.firstOrNull { it.id==client.id&&sameScope(it.scope,client.scope) }?:client
+        val latest=realClients.firstOrNull { it.id==client.id&&(sameScope(it.scope,client.scope) || client.scope?.agentId=="antigravity" && it.scope?.agentId=="codex") }?:client
         val readError = failure as? HostReadError
         val expiredGrant = readError?.errorCode == "AUTH_GRANT_EXPIRED" ||
             (readError?.status == 401 && latest.authorization?.isTemporary == true && latest.authorization.isExpired())
@@ -2240,7 +2345,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                     receivedConversationSnapshot(key,client,result)
                 }
                 recordConnectionSuccess(client)
-                replaceClient(selectedClient.copy(online=true))
+                replaceClient((realClients.firstOrNull { it.id == client.id } ?: client).copy(online=true))
                 if(!more)prepareSuggestionRead()
                 failureStage="history-cache-enqueue"
                 persistHistory(key, client, thread, page, merged,reuseUnchangedFragments=previous==merged,
@@ -3052,7 +3157,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                         freshHistories[key]=false; freshWorkspaces[clientKey]=false
                         fence.accepted(batch.epoch,batch.cursor);readRevision=fence.beginRead()
                     }
-                    if(currentBatch)batch.capabilities?.let { caps -> workspace?.let { old -> workspaces[clientKey]=old.copy(capabilities=SessionPolicies.codexCapabilities(caps,old.mode)) } }
+                    if(currentBatch)batch.capabilities?.let { caps -> workspace?.let { old -> putWorkspace(clientKey, selectedClient, old.copy(capabilities=if (isAntigravityActive) AntigravityAgentClient.normalizedCapabilities(caps, old.mode) else SessionPolicies.codexCapabilities(caps,old.mode))) } }
                     if(decision.apply) {
                         epoch=decision.epoch; cursor=decision.cursor
                         batch.snapshots.forEach { page ->
@@ -3091,7 +3196,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                     if(currentBatch&&decision.reload && batch.snapshots.isEmpty()) { freshHistories[key]=false; refresh(); loadHistory() }
                     if(currentBatch&&batch.ready==true&&batch.snapshots.isNotEmpty()) {
                         recordConnectionSuccess(client)
-                        replaceClient(selectedClient.copy(online=true))
+                        replaceClient((realClients.firstOrNull { it.id == client.id } ?: client).copy(online=true))
                         if(freshWorkspaces[clientKey]!=true)refresh()
                     }
                     observedSnapshotRevision=conversationSnapshotRevisions[key] ?: 0
@@ -3194,10 +3299,15 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     private fun replaceClient(client: MobileClient): MobileClient {
         val index = realClients.indexOfFirst { it.id == client.id }
         val prior=realClients.getOrNull(index)
-        if(prior!=null&&(!sameScope(prior.scope,client.scope)||prior.readerId!=client.readerId))readingRecoveryEpoch.incrementAndGet()
-        val remembered=if(client.storageIdentity==null && prior?.storageIdentity!=null && sameScope(client.scope,prior.scope)) client.copy(storageIdentity=prior.storageIdentity) else client
+        val candidate = if (prior != null && prior.scope?.agentId == "codex" && client.scope?.agentId == "antigravity" && !client.isAntigravityOnly) {
+            client.copy(scope = prior.scope, mode = prior.mode)
+        } else {
+            client
+        }
+        if(prior!=null&&(!sameScope(prior.scope,candidate.scope)||prior.readerId!=candidate.readerId))readingRecoveryEpoch.incrementAndGet()
+        val remembered=if(candidate.storageIdentity==null && prior?.storageIdentity!=null && sameScope(candidate.scope,prior.scope)) candidate.copy(storageIdentity=prior.storageIdentity) else candidate
         if (index < 0) realClients.add(remembered) else realClients[index] = remembered
-        if (selectedClient.id == client.id) { selectedClient = remembered;synchronizeReadingPresentation() }
+        if (rawSelectedClient.id == remembered.id) { rawSelectedClient = remembered;synchronizeReadingPresentation() }
         chatNotifications?.updateComputers(realClients.toList());chatNotifications?.reconcile()
         if(prior!=remembered)reconcilePhoneReading()
         return remembered
@@ -3415,7 +3525,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         if(uri.scheme=="com.easyai.remote"&&uri.host=="oauth")tasks.launch { try { easyWorkLogin?.callback(uri) } catch(failure: Exception) { error=failure.message?:"登录未完成" } }
     }
     internal fun storedCredential(id: String): String = storage?.token(id).orEmpty()
-    suspend fun connectKnownCodex(host: DiscoveredCodexHost) {
+    suspend fun connectKnownCodex(host: DiscoveredCodexHost, openAntigravity: Boolean = false) {
         val directoryObservation=captureWorkspacePublications()
         check(android.os.Looper.myLooper()==android.os.Looper.getMainLooper())
         check(localReady&&codexDiscoveryAllowed)
@@ -3442,9 +3552,14 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val connected = replaceClient(client.copy(online = true, authorization = snapshot.authorization ?: client.authorization, authorizationExpired = false))
         installWorkspaceDirectory(connected.cacheKey(null),snapshot,observed=directoryObservation)
         selectVerifiedClient(connected)
+        if (openAntigravity || connected.isAntigravityOnly) {
+            selectedClientAgents[connected.id] = "antigravity"
+            persistAntigravityState()
+            selectClient(connected, refreshAutomatically = true)
+        }
         }
     }
-    suspend fun connectCodexDiscovered(host: DiscoveredCodexHost, hostKey: String = "", customName: String? = null, expectedFingerprintPrefix: String? = null): MobileClient {
+    suspend fun connectCodexDiscovered(host: DiscoveredCodexHost, hostKey: String = "", customName: String? = null, expectedFingerprintPrefix: String? = null, openAntigravity: Boolean = false): MobileClient {
         val directoryObservation=captureWorkspacePublications()
         check(android.os.Looper.myLooper()==android.os.Looper.getMainLooper())
         check(localReady&&codexDiscoveryAllowed)
@@ -3485,6 +3600,11 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val remembered = replaceClient(client)
         installWorkspaceDirectory(remembered.cacheKey(null),authorized.workspace,observed=directoryObservation)
         selectVerifiedClient(remembered); discovery?.scan()
+        if (openAntigravity || remembered.isAntigravityOnly) {
+            selectedClientAgents[remembered.id] = "antigravity"
+            persistAntigravityState()
+            selectClient(remembered, refreshAutomatically = true)
+        }
         remembered
         }
     }
@@ -3577,8 +3697,8 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         connectionSuccesses.remove(removed.cacheKey(null))
         phoneReading.lifecycle.leave();attemptedPhoneReading=null
         phoneReadingAcknowledgements.values.forEach { it.cancel() };phoneReadingAcknowledgements.clear()
-        realClients.removeAll { it.id == id };reconcilePhoneReading();chatNotifications?.updateComputers(realClients.toList());chatNotifications?.reconcile()
-        if (selectedClient.id == id) select(realClients.firstOrNull() ?: DemoMobileData.clients.first())
+        realClients.removeAll { it.id == id };antigravityWorkspaces.remove(id);selectedClientAgents.remove(id);selectedThreads.remove("antigravity:$id");newProjects.remove("antigravity:$id");expandedProjects.remove("antigravity:$id");sidebarStates.remove("antigravity:$id");persistAntigravityState();reconcilePhoneReading();chatNotifications?.updateComputers(realClients.toList());chatNotifications?.reconcile()
+        if (rawSelectedClient.id == id) select(realClients.firstOrNull() ?: DemoMobileData.clients.first())
         tasks.launch(Dispatchers.IO) {
             easyWorkSessions?.remove(id)
             removed?.agentConnection?.let { storage?.remove("easywork-credential:${it.credentialRef}") }
@@ -3587,14 +3707,43 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         persistMetadata()
     }
     private fun storageFailure() { tasks.launch { error = "本地保存失败，请保留当前内容并检查手机存储" } }
+    private fun persistAntigravityState() {
+        val context = uploadContext ?: return
+        val prefs = context.getSharedPreferences("agenthub-antigravity-state-v1", android.content.Context.MODE_PRIVATE)
+        val root = JSONObject()
+            .put("version", 1)
+            .put("selectedClientAgents", JSONObject(selectedClientAgents.toMap()))
+            .put("workspaces", JSONObject(antigravityWorkspaces.mapValues { JSONObject(it.value.wire) }))
+        prefs.edit().putString("state", root.toString()).apply()
+    }
+    private fun restoreAntigravityState(
+        agentsOut: MutableMap<String, String>,
+        workspacesOut: MutableMap<String, MobileWorkspace>,
+    ) {
+        val context = uploadContext ?: return
+        val raw = context.getSharedPreferences("agenthub-antigravity-state-v1", android.content.Context.MODE_PRIVATE)
+            .getString("state", null) ?: return
+        runCatching {
+            val root = JSONObject(raw)
+            root.optJSONObject("selectedClientAgents")?.let { v ->
+                v.keys().forEach { hostId -> agentsOut[hostId] = v.getString(hostId) }
+            }
+            root.optJSONObject("workspaces")?.let { v ->
+                v.keys().forEach { hostId ->
+                    workspacesOut[hostId] = HostReadCodec.workspace(v.getJSONObject(hostId).toString())
+                }
+            }
+        }
+    }
     private fun persistMetadata() {
         if (storage == null || !localReady) return
         storage.rejectInspectionMutation()
         metadataEnqueueRevision++
         storage.enqueue("metadata",metadataSnapshot()) {storageFailure()}
+        persistAntigravityState()
     }
     private fun metadataSnapshot(): String {
-        val json = JSONObject().put("version", 1).put("appearance", appearance).put("language",language).put("demo", demo).put("selected", selectedClient.id)
+        val json = JSONObject().put("version", 1).put("appearance", appearance).put("language",language).put("demo", demo).put("selected", rawSelectedClient.id)
             .put("clients", JSONArray(realClients.map(::encodeClient)))
             .put("drafts", JSONObject(drafts.toMap())).put("selectedThreads", JSONObject(selectedThreads.toMap()))
             .put("draftVersions",JSONObject(draftVersions.toMap())).put("attachmentImportGenerations",JSONObject(attachmentImportGenerations.toMap())).put("newProjects",JSONObject(newProjects.toMap()))
@@ -3693,6 +3842,9 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                     val selectedThreads=this@MobileSession.selectedThreads.toMutableMap().apply { clear() }
                     val expandedProjects=this@MobileSession.expandedProjects.toMutableMap().apply { clear() }
                     val sidebarStates=this@MobileSession.sidebarStates.toMutableMap().apply { clear() }
+                    val antigravityAgents=this@MobileSession.selectedClientAgents.toMutableMap().apply { clear() }
+                    val antigravityWorkspaces=this@MobileSession.antigravityWorkspaces.toMutableMap().apply { clear() }
+                    restoreAntigravityState(antigravityAgents, antigravityWorkspaces)
                     val workspaces=this@MobileSession.workspaces.toMutableMap().apply { clear() }
                     val historyPaging=mutableMapOf<String,NativeHistoryPagingCheckpoint>()
                     val historyViewports=mutableMapOf<String,NativeHistoryViewportBookmark>()
@@ -3756,7 +3908,9 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                         this@MobileSession.historyViewports.apply { clear();putAll(historyViewports) }
                         durableHistoryViewports.apply { clear();putAll(historyViewports) }
                         restoredPagingKeys.clear()
-                        this@MobileSession.selectedClient=selectedClient
+                        this@MobileSession.selectedClientAgents.apply { clear();putAll(antigravityAgents) }
+                        this@MobileSession.antigravityWorkspaces.apply { clear();putAll(antigravityWorkspaces) }
+                        this@MobileSession.rawSelectedClient=selectedClient
                     }
                     publish
                 }
@@ -3774,7 +3928,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                         val stamped=original.map {if(!it.isDemo&&it.migrationEasyWork==null&&it.scope!=null&&it.readerId.isNullOrEmpty())it.copy(readerId=UUID.randomUUID().toString()) else it}
                         if(stamped!=original) {
                             realClients.clear();realClients.addAll(stamped)
-                            stamped.firstOrNull {it.id==selectedClient.id}?.let {selectedClient=it}
+                            stamped.firstOrNull {it.id==rawSelectedClient.id}?.let {rawSelectedClient=it}
                             val metadata=metadataSnapshot()
                             withContext(Dispatchers.IO){storage.write("metadata",metadata);check(storage.read("metadata")==metadata)}
                         }
@@ -3818,11 +3972,17 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         recentProjectIDs.clear()
         aiSharing.clearAcceptance();aiSharingRequest=null
         readingRecoveryEpoch.incrementAndGet();protectedReadingKeys.clear();readingCheckpointVersions.clear();desktopSuggestionReader.clear();suggestionReadAhead.cancel();suggestionSurfaceOwner=null;suggestionSurfaceInteractive=false;suggestionNeedsFreshHistory=false;suggestionUndo=null;textRevisions.clear();handledSuggestions.clear();clientNavigationRevision++;tasks.coroutineContext.cancelChildren(); pagedSelections.clear(); historyPaging.clear(); historyViewports.clear(); durableHistoryViewports.clear(); restoredPagingKeys.clear(); historyCacheReads.clear(); realClients.clear(); selectedThreads.clear(); drafts.clear(); histories.clear(); historyPages.clear(); runs.clear(); workspaces.clear(); loadingTargets.clear(); manualWorkspaceLanes.clear(); workspaceRequests.clear(); workspaceApplied.clear(); historyTargets.clear(); expandedProjects.clear(); sidebarStates.clear(); revisions.clear()
-        selectedClient = DemoMobileData.clients.first(); selectionRevision++; visibleMessageLimit = ReadingPolicy.initialMessageLimit().toInt(); revealedEarlier = false
+        selectedClientAgents.clear(); antigravityWorkspaces.clear(); rawSelectedClient = DemoMobileData.clients.first(); selectionRevision++; visibleMessageLimit = ReadingPolicy.initialMessageLimit().toInt(); revealedEarlier = false
         // Existing native fixtures own Chinese app copy; language tests explicitly override it.
         demo = false; appearance = "system";language="zh-Hans"; restoring = false; localRecoveryRequired=false;localRecoveryAllowsAttachmentStaging=false; error = null
         providers=if(acceptanceEasyWorkPorts==null)registry(reader,commandProvider)else
-            AgentRegistry(checkNotNull(reader),checkNotNull(commandProvider)).apply {register("easywork",acceptanceEasyWorkPorts.first,acceptanceEasyWorkPorts.second)}
+            AgentRegistry(checkNotNull(reader),checkNotNull(commandProvider)).apply {
+                register("easywork",acceptanceEasyWorkPorts.first,acceptanceEasyWorkPorts.second)
+                if(reader is AntigravityReadTransport && commandProvider is AntigravityWriteTransport) {
+                    val antigravity=AntigravityAgentClient(reader,commandProvider)
+                    register("antigravity",antigravity,antigravity)
+                }
+            }
         reads=providers
         queueActionOwners.clear();replyRecordQueryOwners.clear();replyRecordQueryErrors.clear();busyOwners.clear(); busyCommands.clear(); freshWorkspaces.clear(); freshHistories.clear();attachmentPreparation.reset();attachmentImportGenerations.clear(); draftVersions.clear(); draftFiles.clear(); generation.clear(); generationPreferences.clear(); dismissedReceiptFailures.clear(); modelErrors.clear(); preferredModes.clear(); newProjects.clear(); operations.clear(); preparingCreationMessages.clear(); creationMessageCache=null; pendingCreationWait=null; busyTargets.clear(); stoppingTargets.clear(); answeringTargets.clear(); modelsByClient.clear(); foreground=true
         commands=providers; execution=storage?.let { NativeCodexFlow(it,reads,commands).apply { confirmedReplyReads=::confirmedReplyReads } }; eventJob=null;eventReadOwner=null;historyRecoveryJob=null;networkRecoveryJob=null;networkReadPath=null

@@ -66,7 +66,7 @@ import androidx.compose.foundation.text.KeyboardOptions
         BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compactConnectionKeyboard=page=="add"&&(maxHeight<480.dp||WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current)>0)
         Column(Modifier.fillMaxWidth().fillMaxHeight(if(compactConnectionKeyboard)1f else .9f).testTag("sheet-$page")) {
-            val title=t.tr(when(page) { "antigravity"->"Antigravity"; "file-transfers"->"文件互传"; "migration"->"安全迁移"; "chat-notifications"->"通知"; "voice"->"语音输入"; "ai-sharing", "ai-sharing-settings"->"AI 数据共享"; "settings"->"设置"; "language"->"语言"; "clients"->"客户端"; "add"->if(editing==null) "添加客户端" else "编辑客户端"; "add-project"->"添加项目"; "projects"->"选择项目"; "generation"->"模型、推理与权限"; "reply-records"->"发送记录"; "chat-search"->"在聊天中查找"; "archived-chats"->"已归档对话"; "workspace-archive"->"批量归档对话"; "external-attachments"->"来自其他应用的附件"; else->"外观" })
+            val title=t.tr(when(page) { "antigravity"->"Antigravity 协调消息与回执"; "file-transfers"->"文件互传"; "migration"->"安全迁移"; "chat-notifications"->"通知"; "voice"->"语音输入"; "ai-sharing", "ai-sharing-settings"->"AI 数据共享"; "settings"->"设置"; "language"->"语言"; "clients"->"客户端"; "add"->if(editing==null) "添加客户端" else "编辑客户端"; "add-project"->"添加项目"; "projects"->"选择项目"; "generation"->"模型、推理与权限"; "reply-records"->"发送记录"; "chat-search"->"在聊天中查找"; "archived-chats"->"已归档对话"; "workspace-archive"->"批量归档对话"; "external-attachments"->"来自其他应用的附件"; else->"外观" })
             val back=page in listOf("antigravity","appearance","language","ai-sharing-settings","voice","chat-notifications","migration")
             val action=t.tr(if(page=="external-attachments") "稍后添加" else if(page=="ai-sharing" || page=="projects" || page=="add" && editing==null) "取消" else "完成")
             val titleStyle=LocalTextStyle.current.copy(fontSize=17.sp,lineHeight=24.sp,fontWeight=FontWeight.SemiBold)
@@ -132,8 +132,8 @@ import androidx.compose.foundation.text.KeyboardOptions
         GroupCard {
             SettingsRow(t.tr("客户端"),t.tr("%@ 个",session.clients.size),"settings-clients",icon="laptop") { navigate("clients") }
             SettingsRow(t.tr("添加客户端"),"","settings-add-client",icon="plus") { navigate("add") }
-            if (!session.selectedClient.isDemo && session.workspace?.capabilities?.contains("antigravity:desktop:v1") == true) {
-                SettingsRow("Antigravity", "", "settings-antigravity-desktop", icon="laptop") { navigate("antigravity") }
+            if (!session.selectedClient.isDemo && session.supportsAntigravity(session.selectedClient)) {
+                SettingsRow(t.tr("Antigravity 协调消息与回执"), "", "settings-antigravity-desktop", icon="laptop") { navigate("antigravity") }
             }
         }
         GroupTitle(t.tr("外观"))
@@ -239,30 +239,82 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
                     temporary -> androidx.compose.ui.graphics.Color(0xFF007AFF)
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
-                Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f).heightIn(min=48.dp).testTag("client-${client.id}").clickable { session.select(client); close() },verticalAlignment=Alignment.CenterVertically) { ProductIcon("laptop"); Column(Modifier.weight(1f).padding(horizontal=12.dp)) { Text(client.name,fontSize=16.sp); ClientUsageSummary(session,client)
-                        if (expirySummary != null) {
-                            Text(
-                                expirySummary,
-                                Modifier.testTag("client-auth-expiry-${client.id}"),
-                                fontSize = 11.sp,
-                                fontWeight = if (expired || expiringSoon) FontWeight.SemiBold else FontWeight.Normal,
-                                color = expiryColor,
-                            )
+                val isSelectedHost = session.hasClient && session.selectedClient.id == client.id
+                val antigravitySupported = session.supportsAntigravity(client)
+                if (!client.isAntigravityOnly) {
+                    val running = session.runningConversationCount(client, "codex")
+                    val unread = session.unreadConversationCount(client, "codex")
+                    val runningDescription = clientRunningDescription(client, running)
+                    Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Row(Modifier.weight(1f).heightIn(min=48.dp).testTag("client-${client.id}").clickable { session.openCodexClient(client); close() },verticalAlignment=Alignment.CenterVertically) { ProductIcon("laptop"); Column(Modifier.weight(1f).padding(horizontal=12.dp)) { Text(client.name,fontSize=16.sp); ClientUsageSummary(session,client)
+                            if (expirySummary != null) {
+                                Text(
+                                    expirySummary,
+                                    Modifier.testTag("client-auth-expiry-${client.id}"),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (expired || expiringSoon) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = expiryColor,
+                                )
+                            }
+                            Text(clientRunningText(client,running),Modifier.testTag("client-running-${client.id}").semantics {
+                                contentDescription=runningDescription
+                            },fontSize=11.sp,color=if(expired) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,style=LocalTextStyle.current.copy(fontFeatureSettings="tnum"))
+                            Text(productText("未读 %@",unread.toString()),Modifier.testTag("client-unread-${client.id}"),fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,style=LocalTextStyle.current.copy(fontFeatureSettings="tnum")) }; if(client.isConnecting) CircularProgressIndicator(Modifier.size(16.dp),strokeWidth=2.dp); if(isSelectedHost && !session.isAntigravityActive) ProductIcon("check",Modifier.size(16.dp)) }
+                        if(!client.isDemo) Column(horizontalAlignment = Alignment.End) {
+                            if (expired) {
+                                TextButton(onClick={ edit(client) },modifier=Modifier.testTag("reauthorize-client-${client.id}")) { Text(productText("重新授权"), color = androidx.compose.ui.graphics.Color(0xFFFF9500)) }
+                            }
+                            TextButton(onClick={ edit(client) },modifier=Modifier.testTag("edit-client-${client.id}")) { Text(productText("编辑")) }
+                            TextButton(onClick={ removing=client },modifier=Modifier.testTag("remove-client-${client.id}")) { Text(productText("移除"),color=MaterialTheme.colorScheme.error) }
                         }
-                        val running=session.runningConversationCount(client)
-                        val unread=session.unreadConversationCount(client)
-                        val runningDescription=clientRunningDescription(client,running)
-                        Text(clientRunningText(client,running),Modifier.testTag("client-running-${client.id}").semantics {
-                            contentDescription=runningDescription
-                        },fontSize=11.sp,color=if(expired) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,style=LocalTextStyle.current.copy(fontFeatureSettings="tnum"))
-                        Text(productText("未读 %@",unread?.toString() ?: "—"),Modifier.testTag("client-unread-${client.id}"),fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,style=LocalTextStyle.current.copy(fontFeatureSettings="tnum")) }; if(client.isConnecting) CircularProgressIndicator(Modifier.size(16.dp),strokeWidth=2.dp); if(session.hasClient && session.selectedClient.id==client.id) ProductIcon("check",Modifier.size(16.dp)) }
-                    if(!client.isDemo) Column(horizontalAlignment = Alignment.End) {
-                        if (expired) {
-                            TextButton(onClick={ edit(client) },modifier=Modifier.testTag("reauthorize-client-${client.id}")) { Text(productText("重新授权"), color = androidx.compose.ui.graphics.Color(0xFFFF9500)) }
+                    }
+                }
+                if (antigravitySupported) {
+                    val agyRunning = session.runningConversationCount(client, "antigravity")
+                    val agyUnread = session.unreadConversationCount(client, "antigravity")
+                    Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Row(
+                            Modifier.weight(1f).heightIn(min=48.dp).testTag("client-antigravity-${client.id}").clickable {
+                                if (session.openAntigravityClient(client)) close()
+                            },
+                            verticalAlignment=Alignment.CenterVertically,
+                        ) {
+                            ProductIcon("bolt")
+                            Column(Modifier.weight(1f).padding(horizontal=12.dp)) {
+                                Text(if (client.isAntigravityOnly) client.name else "Antigravity · ${client.name}", fontSize=16.sp)
+                                if (client.isAntigravityOnly && expirySummary != null) {
+                                    Text(
+                                        expirySummary,
+                                        Modifier.testTag("client-auth-expiry-${client.id}"),
+                                        fontSize = 11.sp,
+                                        fontWeight = if (expired || expiringSoon) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = expiryColor,
+                                    )
+                                }
+                                Text(
+                                    productText("%@ · 进行中 %@", productText("Antigravity"), agyRunning?.toString() ?: "—"),
+                                    Modifier.testTag("client-antigravity-running-${client.id}"),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                                )
+                                Text(
+                                    productText("未读 %@", agyUnread.toString()),
+                                    Modifier.testTag("client-antigravity-unread-${client.id}"),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                                )
+                            }
+                            if (isSelectedHost && session.isAntigravityActive) ProductIcon("check", Modifier.size(16.dp))
                         }
-                        TextButton(onClick={ edit(client) },modifier=Modifier.testTag("edit-client-${client.id}")) { Text(productText("编辑")) }
-                        TextButton(onClick={ removing=client },modifier=Modifier.testTag("remove-client-${client.id}")) { Text(productText("移除"),color=MaterialTheme.colorScheme.error) }
+                        if (client.isAntigravityOnly && !client.isDemo) Column(horizontalAlignment = Alignment.End) {
+                            if (expired) {
+                                TextButton(onClick={ edit(client) },modifier=Modifier.testTag("reauthorize-client-${client.id}")) { Text(productText("重新授权"), color = androidx.compose.ui.graphics.Color(0xFFFF9500)) }
+                            }
+                            TextButton(onClick={ edit(client) },modifier=Modifier.testTag("edit-client-${client.id}")) { Text(productText("编辑")) }
+                            TextButton(onClick={ removing=client },modifier=Modifier.testTag("remove-client-${client.id}")) { Text(productText("移除"),color=MaterialTheme.colorScheme.error) }
+                        }
                     }
                 }
             }
@@ -337,11 +389,11 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
         smartPasteNotice = "已自动填充电脑端分享信息"
     }
     fun connectQR(value: String) { connecting=true; session.connectionBusy=true;error=null; tasks.launch { try { session.connectCodexQR(value,name); saved() } catch(cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch(failure: Exception) { error=failure.message ?: "连接失败" } finally { connecting=false;session.connectionBusy=false } } }
-    fun connectDiscovered(host: DiscoveredCodexHost) {
+    fun connectDiscovered(host: DiscoveredCodexHost, openAntigravity: Boolean = false) {
         focus.clearFocus();keyboard?.hide()
         connecting=true;session.connectionBusy=true;error=null;failedKnownHost=null
         tasks.launch { try {
-            if(host.known) session.connectKnownCodex(host) else session.connectCodexDiscovered(host,hostKey)
+            if(host.known) session.connectKnownCodex(host, openAntigravity) else session.connectCodexDiscovered(host, hostKey, openAntigravity = openAntigravity)
             hostKey="";authorizationHost=null;saved()
         } catch(cancel: kotlinx.coroutines.CancellationException) { throw cancel }
         catch(failure: CodexHostKeyRequired) { authorizationHost=host;hostKey="";error=null }
@@ -377,13 +429,20 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
             GroupCard {
                 if(discovery?.needsPermission==true) TextButton(onClick={ localPermission.launch(CodexHostDiscovery.LOCAL_PERMISSION) },modifier=Modifier.fillMaxWidth().testTag("allow-local-network")) { Text(productText("允许发现局域网与 VPN 电脑")) }
                 val known=session.clients.filter { !it.isDemo&&it.scope?.agentId=="codex" }
-                val rows=known.map { client -> val found=discovery?.hosts?.firstOrNull { it.id==client.id }; DiscoveredCodexHost(client.id,client.name,found?.endpoint ?: client.endpoint.orEmpty(),true,found?.reachable==true,found?.networkKind,found?.target,found?.fingerprint) } + discovery?.hosts.orEmpty().filter { found -> known.none { it.id==found.id } }
+                val rows=known.map { client -> val found=discovery?.hosts?.firstOrNull { it.id==client.id }; DiscoveredCodexHost(client.id,client.name,found?.endpoint ?: client.endpoint.orEmpty(),true,found?.reachable==true,found?.networkKind,found?.target,found?.fingerprint,found?.advertisesAntigravity==true || session.supportsAntigravity(client)) } + discovery?.hosts.orEmpty().filter { found -> known.none { it.id==found.id } }
                 rows.forEach { host ->
                     val client=known.firstOrNull { it.id==host.id }
                     val network=if(host.networkKind=="vpn") "VPN · " else ""
                     val detail=if(client?.online==true) network+productText("已连接") else if(client!=null && !host.reachable) productText("未连接 · %@",clientConnectionText(client)) else network+productText("未连接 · 点选连接")
-                    DiscoveredComputerRow(host.name,detail,"codex-discovered-${host.id}",client?.online==true,!connecting) {
-                        authorizationHost=null;hostKey="";connectDiscovered(host)
+                    if (client?.isAntigravityOnly != true) {
+                        DiscoveredComputerRow(host.name,detail,"codex-discovered-${host.id}",client?.online==true && !(session.isAntigravityActive && session.selectedClient.id==host.id),!connecting) {
+                            authorizationHost=null;hostKey="";connectDiscovered(host, openAntigravity=false)
+                        }
+                    }
+                    if (host.advertisesAntigravity || client?.isAntigravityOnly == true) {
+                        DiscoveredComputerRow("${host.name} · Antigravity",detail,"antigravity-discovered-${host.id}",client?.online==true && session.isAntigravityActive && session.selectedClient.id==host.id,!connecting) {
+                            authorizationHost=null;hostKey="";connectDiscovered(host, openAntigravity=true)
+                        }
                     }
                 }
                 if(rows.isEmpty()) Text(productText(discovery?.detail ?: "正在查找同一网络的电脑…"),Modifier.padding(16.dp),fontSize=15.sp,color=colors.onSurfaceVariant)

@@ -12,6 +12,45 @@ import {
 } from './peer-registry.js';
 
 const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const CODEX_SEND_MODES = ['auto', 'next-turn', 'queue', 'steer'] as const;
+const CODEX_PERMISSION_MODES = ['read-only', 'guardian-approvals', 'full-access'] as const;
+const CODEX_EFFORTS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+] as const;
+
+type CodexSendMode = (typeof CODEX_SEND_MODES)[number];
+type CodexPermissionMode = (typeof CODEX_PERMISSION_MODES)[number];
+
+function validateSendMode(mode?: string): CodexSendMode {
+  const resolved = mode ?? 'auto';
+  if (!CODEX_SEND_MODES.includes(resolved as CodexSendMode)) {
+    throw Object.assign(new Error('INVALID_SEND_MODE'), { code: 'INVALID_SEND_MODE' });
+  }
+  return resolved as CodexSendMode;
+}
+
+function validatePermissionMode(permissionMode?: string): CodexPermissionMode | undefined {
+  if (permissionMode === undefined) return undefined;
+  if (!CODEX_PERMISSION_MODES.includes(permissionMode as CodexPermissionMode)) {
+    throw Object.assign(new Error('INVALID_PERMISSION_MODE'), { code: 'INVALID_PERMISSION_MODE' });
+  }
+  return permissionMode as CodexPermissionMode;
+}
+
+function validateEffort(effort?: string): string | undefined {
+  if (effort === undefined) return undefined;
+  if (!CODEX_EFFORTS.includes(effort as (typeof CODEX_EFFORTS)[number])) {
+    throw Object.assign(new Error('INVALID_EFFORT'), { code: 'INVALID_EFFORT' });
+  }
+  return effort;
+}
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_CODEX_MESSAGE_BYTES = 8 * 1024;
 const MAX_ANTIGRAVITY_MESSAGE_CHARS = 4_000;
@@ -1048,7 +1087,26 @@ export async function sendPeerCodexMessage(
   if (!UUID_PATTERN.test(operationId)) {
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
   }
-  const mode = options.mode ?? 'auto';
+  const mode = validateSendMode(options.mode);
+  const explicitPermissionMode = validatePermissionMode(options.permissionMode);
+  const explicitEffort = validateEffort(options.effort);
+  const expectedTurnId = options.expectedTurnId?.trim();
+  if (mode === 'steer') {
+    if (!expectedTurnId) {
+      throw Object.assign(new Error('EXPECTED_TURN_ID_REQUIRED'), {
+        code: 'EXPECTED_TURN_ID_REQUIRED',
+      });
+    }
+    if (explicitEffort !== undefined || explicitPermissionMode !== undefined) {
+      throw Object.assign(new Error('STEER_CANNOT_CHANGE_GENERATION_SETTINGS'), {
+        code: 'STEER_CANNOT_CHANGE_GENERATION_SETTINGS',
+      });
+    }
+  } else if (options.expectedTurnId !== undefined) {
+    throw Object.assign(new Error('EXPECTED_TURN_ONLY_FOR_IMMEDIATE_INPUT'), {
+      code: 'EXPECTED_TURN_ONLY_FOR_IMMEDIATE_INPUT',
+    });
+  }
   const normalizedText = validateMessageText(options.text, 'codex');
   const textSha = sha256Hex(normalizedText);
   const peer = registry.resolvePeer(selector);
@@ -1062,11 +1120,25 @@ export async function sendPeerCodexMessage(
       hostId: string;
       threadId: string;
       textSha256: string;
+      requestedMode?: string;
+      permissionMode?: string;
+      effort?: string;
+      expectedTurnId?: string;
     };
     if (
       saved.hostId !== peer.target.hostId ||
       saved.threadId !== options.threadId ||
-      saved.textSha256 !== textSha
+      saved.textSha256 !== textSha ||
+      (saved.requestedMode !== undefined && saved.requestedMode !== mode) ||
+      (explicitPermissionMode !== undefined &&
+        saved.permissionMode !== undefined &&
+        saved.permissionMode !== explicitPermissionMode) ||
+      (explicitEffort !== undefined &&
+        saved.effort !== undefined &&
+        saved.effort !== explicitEffort) ||
+      (expectedTurnId !== undefined &&
+        saved.expectedTurnId !== undefined &&
+        saved.expectedTurnId !== expectedTurnId)
     ) {
       throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
     }
@@ -1101,6 +1173,12 @@ export async function sendPeerCodexMessage(
     resolvedMode = mode;
   }
 
+  // Unattended cross-host collaboration defaults to full-access for next-turn
+  // and queue (including auto->queue), preserving explicit low permissions and
+  // never injecting generation settings into steer.
+  const effectivePermissionMode =
+    resolvedMode === 'steer' ? undefined : (explicitPermissionMode ?? 'full-access');
+
   writeAtomicPrivateFile(
     ledgerPath,
     JSON.stringify(
@@ -1111,7 +1189,11 @@ export async function sendPeerCodexMessage(
         hostId: peer.target.hostId,
         threadId: options.threadId,
         textSha256: textSha,
+        requestedMode: mode,
         mode: resolvedMode,
+        ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
+        ...(resolvedMode !== 'steer' && explicitEffort ? { effort: explicitEffort } : {}),
+        ...(resolvedMode === 'steer' && expectedTurnId ? { expectedTurnId } : {}),
         createdAt: new Date().toISOString(),
       },
       null,
@@ -1126,15 +1208,9 @@ export async function sendPeerCodexMessage(
     text: normalizedText,
     attachmentIds: [],
     mode: resolvedMode,
-    ...(resolvedMode === 'steer' && options.expectedTurnId
-      ? { expectedTurnId: options.expectedTurnId }
-      : {}),
-    ...(options.effort ? { effort: options.effort } : {}),
-    ...(options.permissionMode
-      ? { permissionMode: options.permissionMode }
-      : resolvedMode === 'next-turn'
-        ? { permissionMode: 'full-access' }
-        : {}),
+    ...(resolvedMode === 'steer' && expectedTurnId ? { expectedTurnId } : {}),
+    ...(resolvedMode !== 'steer' && explicitEffort ? { effort: explicitEffort } : {}),
+    ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
   };
 
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
@@ -1178,6 +1254,8 @@ export async function createPeerCodexThread(
   if (!UUID_PATTERN.test(operationId)) {
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
   }
+  const explicitPermissionMode = validatePermissionMode(options.permissionMode);
+  const explicitEffort = validateEffort(options.effort);
   const normalizedText = validateMessageText(options.text, 'codex');
   const textSha = sha256Hex(normalizedText);
   const projectId = options.projectId?.trim() ? options.projectId.trim() : null;
@@ -1192,11 +1270,19 @@ export async function createPeerCodexThread(
       hostId: string;
       projectId: string | null;
       textSha256: string;
+      permissionMode?: string;
+      effort?: string;
     };
     if (
       saved.hostId !== peer.target.hostId ||
       saved.projectId !== projectId ||
-      saved.textSha256 !== textSha
+      saved.textSha256 !== textSha ||
+      (explicitPermissionMode !== undefined &&
+        saved.permissionMode !== undefined &&
+        saved.permissionMode !== explicitPermissionMode) ||
+      (explicitEffort !== undefined &&
+        saved.effort !== undefined &&
+        saved.effort !== explicitEffort)
     ) {
       throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
     }
@@ -1212,6 +1298,7 @@ export async function createPeerCodexThread(
   }
 
   checkCoordinationHeader(normalizedText);
+  const effectivePermissionMode = explicitPermissionMode ?? 'full-access';
   writeAtomicPrivateFile(
     ledgerPath,
     JSON.stringify(
@@ -1222,6 +1309,8 @@ export async function createPeerCodexThread(
         hostId: peer.target.hostId,
         projectId,
         textSha256: textSha,
+        permissionMode: effectivePermissionMode,
+        ...(explicitEffort ? { effort: explicitEffort } : {}),
         createdAt: new Date().toISOString(),
       },
       null,
@@ -1235,8 +1324,8 @@ export async function createPeerCodexThread(
     projectId,
     text: normalizedText,
     attachments: [],
-    permissionMode: options.permissionMode ?? 'full-access',
-    ...(options.effort ? { effort: options.effort } : {}),
+    permissionMode: effectivePermissionMode,
+    ...(explicitEffort ? { effort: explicitEffort } : {}),
   };
 
   const prepared = await executeAuthenticatedPeerRequest(registry, peer, {

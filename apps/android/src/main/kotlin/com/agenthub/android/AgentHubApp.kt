@@ -135,7 +135,7 @@ import com.agenthub.core.*
                     if(inbox?.receiving==true)Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=6.dp).testTag("external-attachment-receiving"),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(14.dp),strokeWidth=1.5.dp);Text(productText("正在导入附件…"),fontSize=12.sp,color=colors.onSurfaceVariant)
                     }
-                    ChatHeader(session, openSidebar={ session.coverPanelNotices();session.chatNotifications?.navigationWillChange();focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide(); sidebar=true }, openClients={ openSheet("clients") }, newChat=openNewChat, settings={ openSheet("settings") },generation={ openSheet("generation") },search={ openSheet("chat-search") },archived={ openSheet("archived-chats") },replyRecords={ openSheet("reply-records") },composerFocused=composerFocused,dismissKeyboard={ focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide() })
+                    ChatHeader(session, openSidebar={ session.coverPanelNotices();session.chatNotifications?.navigationWillChange();focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide(); sidebar=true }, openClients={ openSheet("clients") }, newChat=openNewChat, settings={ openSheet("settings") },generation={ openSheet("generation") },search={ openSheet("chat-search") },archived={ openSheet("archived-chats") },replyRecords={ openSheet("reply-records") },openAntigravity={ openSheet("antigravity") },composerFocused=composerFocused,dismissKeyboard={ focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide() })
                     NativeChatNotificationOpenStatus(session.chatNotifications)
                     if (session.restoring) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) }
                     else if (!session.hasClient) Onboarding { openSheet("add") }
@@ -149,14 +149,14 @@ import com.agenthub.core.*
                                 TextButton(onClick=session::retryPhoneReading,modifier=Modifier.testTag("phone-reading-retry")) { Text(productText("重试")) }
                             }
                         }
-                        if ((session.selectedThread.isEmpty() || session.isNewChatDraft) && session.pendingCreationMessage==null && session.messages.isEmpty()) NewChatDestination(session,openNewChat,Modifier.weight(1f))
+                        if ((session.selectedThread.isEmpty() || session.isNewChatDraft) && session.pendingCreationMessage==null && session.messages.isEmpty()) NewChatDestination(session,openNewChat,Modifier.weight(1f),openAntigravity={ openSheet("antigravity") })
                         else NativeSubagentHistoryHost(session) {ChatMessages(session,dark,Modifier.weight(1f),inlineToolApprovals)}
                         val bottomScroll=rememberScrollState()
                         LaunchedEffect(session.targetKey) { bottomScroll.scrollTo(0) }
                         // Keep natural control heights when the IME leaves a short
                         // viewport; every control can then be scrolled into view.
                         Column(Modifier.fillMaxWidth().verticalScroll(bottomScroll).testTag("bottom-controls")) {
-                            if (!session.selectedClient.isDemo && !session.canCompose) Text(productText(if(session.selectedClient.migrationEasyWork!=null) NativeMigrationEasyWorkGate.STATUS else if(session.currentChat?.archived==true) { if(session.supportsChatManagement) "对话已归档，仅支持查看，可在对话选项中恢复。" else "对话已归档，仅支持查看，可在电脑端恢复。" } else if(session.selectedClient.mode in listOf("history", "history-only")) "历史连接仅支持查看，草稿保存在手机。" else "等待电脑确认连接与控制权，草稿保存在手机。"),Modifier.padding(horizontal=16.dp,vertical=4.dp).testTag("readonly-notice"),fontSize=12.sp,color=colors.onSurfaceVariant)
+                            if (!session.selectedClient.isDemo && !session.canCompose) Text(productText(if(session.selectedClient.migrationEasyWork!=null) NativeMigrationEasyWorkGate.STATUS else if(session.isAntigravityActive && session.selectedThread.isEmpty()) "请在左侧选择已有 Antigravity 会话，或打开协调消息创建新会话。" else if(session.currentChat?.archived==true) { if(session.supportsChatManagement) "对话已归档，仅支持查看，可在对话选项中恢复。" else "对话已归档，仅支持查看，可在电脑端恢复。" } else if(session.selectedClient.mode in listOf("history", "history-only")) "历史连接仅支持查看，草稿保存在手机。" else "等待电脑确认连接与控制权，草稿保存在手机。"),Modifier.padding(horizontal=16.dp,vertical=4.dp).testTag("readonly-notice"),fontSize=12.sp,color=colors.onSurfaceVariant)
                             if(!session.selectedClient.isDemo) { ExecutionPanels(session,executionMaxHeight,autoPresentQuestions=effectiveSheet==null && !sidebar && session.error==null,inlineToolApprovals=inlineToolApprovals,noticeVisibility=noticeBinding); GenerationControls(session,compactLayout=inlineToolApprovals) { openSheet("generation") } }
                             QueuedCommands(session,interactive=!sidebar && effectiveSheet==null && session.error==null)
                             StorageIdentityNotice(session)
@@ -233,7 +233,7 @@ import com.agenthub.core.*
     }
         .clip(shape).background(fill).border(MobileDesign.floatingStrokeWidth.dp,colors.onSurface.copy(alpha=MobileDesign.floatingStrokeAlpha),shape)
 }
-@Composable private fun ChatHeader(session: MobileSession,openSidebar: () -> Unit,openClients: () -> Unit,newChat: () -> Unit,settings: () -> Unit,generation: () -> Unit,search: ()->Unit,archived: ()->Unit,replyRecords: ()->Unit,composerFocused: Boolean,dismissKeyboard: () -> Unit) {
+@Composable private fun ChatHeader(session: MobileSession,openSidebar: () -> Unit,openClients: () -> Unit,newChat: () -> Unit,settings: () -> Unit,generation: () -> Unit,search: ()->Unit,archived: ()->Unit,replyRecords: ()->Unit,openAntigravity: ()->Unit,composerFocused: Boolean,dismissKeyboard: () -> Unit) {
     val colors=MaterialTheme.colorScheme
     val t=currentProductText()
     var menu by remember { mutableStateOf(false) }
@@ -249,7 +249,8 @@ import com.agenthub.core.*
             Column(Modifier.weight(1f,false),verticalArrangement=Arrangement.spacedBy(1.dp)) {
                 Text(if(session.hasClient) session.selectedClient.name else productText("添加电脑"),fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
                 val project=session.draftProject ?: session.projects.firstOrNull { p -> session.threads.firstOrNull { it.id==session.selectedThread }?.belongs(p)==true }
-                if(project!=null) Text(project.name,fontSize=10.sp,color=colors.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+                if(session.isAntigravityActive) Text(if(project!=null) "Antigravity · ${project.name}" else "Antigravity",fontSize=10.sp,color=colors.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+                else if(project!=null) Text(project.name,fontSize=10.sp,color=colors.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
             }
             ProductIcon("down",Modifier.size(12.dp),colors.onSurfaceVariant)
         }
@@ -293,6 +294,9 @@ import com.agenthub.core.*
                     onClick={ menu=false;replyRecords() },modifier=Modifier.testTag("reply-delivery-records"))
                 session.detachedCreations.forEach { record ->
                     DropdownMenuItem(text={ Text(productText("查询记录 · ")+when(record.phase) { "confirmed"->productText("已确认"); "rejected"->productText("未提交"); else->productText("待确认") }) },enabled=session.transferStatus==null,onClick={ menu=false; session.queryOperation(record) },modifier=Modifier.testTag("query-detached-${record.id}"))
+                }
+                if(session.hasClient && session.supportsAntigravity(session.selectedClient)) {
+                    DropdownMenuItem(text={ Text(productText("Antigravity 协调消息与回执")) },onClick={ menu=false; openAntigravity() },modifier=Modifier.testTag("antigravity-coordination-entry"))
                 }
                 DropdownMenuItem(text={ Text(productText("设置")) },onClick={ menu=false; settings() },modifier=Modifier.testTag("open-settings"))
             }
@@ -441,7 +445,7 @@ import com.agenthub.core.*
     NativeUploadJobs(session.uploadJobs,session.selectedClient,setOf("attachment","creation-attachment"))
     NativeDocumentRecoveryNotice(session,interactive)
     if(interactive && session.canUseVoice && session.voice?.active==false)TextButton(onClick={session.beginVoice(recoverSavedFile=true)},modifier=Modifier.heightIn(min=48.dp).testTag("voice-restore-saved")) {Text(productText("恢复原录音"))}
-    if(interactive&&attachmentPanel==null&&attachmentAction==null&&preview==null&&actions==null&&attachmentFlowIdle()&&session.canCompose) {
+    if(interactive&&session.supportsChatAttachments&&attachmentPanel==null&&attachmentAction==null&&preview==null&&actions==null&&attachmentFlowIdle()&&session.canCompose) {
         session.recentPhotos?.let { library -> NativeRecentPhotoHintView(session,library) { open -> recentPreview=open;onAttachmentPreview(open) } }
     }
     if(session.attachments.isNotEmpty()) DraftAttachmentStrip(session,interactive)
@@ -469,8 +473,8 @@ import com.agenthub.core.*
         }
       }
       Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-        if(!ghost)attachments()
-        Box(Modifier.weight(1f)) {
+        if(!ghost && session.supportsChatAttachments)attachments()
+        Box(Modifier.weight(1f).padding(start=if(!ghost && !session.supportsChatAttachments) 14.dp else 0.dp)) {
         if(ghost) Text(suggestion!!.text,color=colors.onSurfaceVariant,fontSize=16.sp,lineHeight=22.sp,maxLines=2,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(horizontal=14.dp,vertical=10.dp).testTag("suggestion-text"))
         key(editor) {
         NativeComposerVoiceInput(editor,inputNavigation,interactive && session.canUseVoice && session.voice?.active==false,
@@ -490,7 +494,7 @@ import com.agenthub.core.*
             }.testTag("message-input"),enabled=interactive,maxLines=6,minLines=if(ghost)2 else 1,
             textStyle=TextStyle(color=colors.onSurface,fontSize=16.sp,lineHeight=22.sp),decorationBox={ inner ->
                 Box {
-                    if(!ghost&&session.text.isEmpty())Text(productText(if(focused)"发送消息" else "输入消息，长按语音输入"),color=colors.onSurfaceVariant.copy(alpha=.6f),fontSize=16.sp)
+                    if(!ghost&&session.text.isEmpty())Text(productText(if(!focused && session.canUseVoice)"输入消息，长按语音输入" else "发送消息"),color=colors.onSurfaceVariant.copy(alpha=.6f),fontSize=16.sp)
                     inner()
                 }
             })
@@ -501,7 +505,7 @@ import com.agenthub.core.*
       }
       key(suggestionOwner,presentedAction?.handledKey,currentTextDraft.revision) {
       if(ghost) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-        attachments()
+        if(session.supportsChatAttachments)attachments()
         TextButton(onClick={ presentedAction?.let { adopt(it,"fill") } },enabled=interactive&&session.nextSuggestionScope!=null,modifier=Modifier.testTag("suggestion-adopt")) { Text(productText("采用")) }
         TextButton(onClick=::details,enabled=interactive&&session.nextSuggestionScope!=null,modifier=Modifier.testTag("suggestion-details")) { Text(productText("全文"),fontSize=12.sp,color=colors.onSurfaceVariant) }
         Spacer(Modifier.weight(1f));controls()
@@ -678,7 +682,12 @@ import com.agenthub.core.*
     val colors=MaterialTheme.colorScheme
     if(message.role=="user") Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
         UserMessageBubble(message,targetKey,dark) { AttachmentNames(message) }
-    } else Column(Modifier.fillMaxWidth().testTag("message-${message.id}")) {
+    } else Column(Modifier.fillMaxWidth().testTag("message-${message.id}"),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+        if(message.kind=="systemMessage") {
+            Surface(shape=RoundedCornerShape(8.dp),color=colors.onSurface.copy(alpha=.08f),modifier=Modifier.testTag("system-message-badge-${message.id}")) {
+                Text(productText("系统消息"),modifier=Modifier.padding(horizontal=8.dp,vertical=2.dp),fontSize=11.sp,fontWeight=FontWeight.Medium,color=colors.onSurfaceVariant)
+            }
+        }
         if(message.kind=="turnFailure") Column(Modifier.testTag("task-failure-history-${message.id}"),verticalArrangement=Arrangement.spacedBy(4.dp)) {
             Text(productText("任务失败记录"),fontSize=12.sp,color=colors.onSurfaceVariant)
             SelectionContainer { Text(message.text,fontSize=12.sp,color=colors.onSurfaceVariant) }

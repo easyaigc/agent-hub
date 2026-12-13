@@ -2042,6 +2042,11 @@ struct RootView: View {
               }
             }
           }
+          if let client = store.client, store.supportsAntigravity(client) {
+            Button(L10n.tr("Antigravity 协调消息与回执"), systemImage: "antenna.radiowaves.left.and.right") {
+              store.openAntigravityCoordinationSheet()
+            }.accessibilityIdentifier("antigravity-coordination-entry")
+          }
           Button(L10n.tr("设置"), systemImage: "gearshape") { store.sheet = .settings }
         } label: {
           Image(systemName: "ellipsis").easyWorkCompactMenuSymbol(store.client?.agentConnection?.target.agentId=="easywork").frame(width: 44, height: 44)
@@ -2094,7 +2099,10 @@ struct RootView: View {
           }
           VStack(alignment: .leading, spacing: 1) {
             Text(store.client?.displayName ?? L10n.tr("添加电脑")).font(.caption).lineLimit(1)
-            if let project = store.project {
+            if store.isAntigravityActive {
+              Text(store.project.map { "Antigravity · " + $0.name } ?? "Antigravity")
+                .font(.caption2).foregroundStyle(Palette.secondary).lineLimit(1)
+            } else if let project = store.project {
               Text(project.name).font(.caption2).foregroundStyle(Palette.secondary)
                 .lineLimit(1)
             }
@@ -2104,7 +2112,9 @@ struct RootView: View {
           .floatingSurface()
       }.buttonStyle(.plain).accessibilityIdentifier("client-switch")
         .accessibilityLabel(
-          L10n.tr("切换客户端，\(store.client?.displayName ?? L10n.tr("未连接"))，\(store.project?.name ?? L10n.tr("无项目"))"))
+          store.isAntigravityActive
+            ? L10n.tr("切换客户端，Antigravity，\(store.client?.displayName ?? L10n.tr("未连接"))，\(store.project?.name ?? L10n.tr("无项目"))")
+            : L10n.tr("切换客户端，\(store.client?.displayName ?? L10n.tr("未连接"))，\(store.project?.name ?? L10n.tr("无项目"))"))
         .accessibilityValue(store.modeLabel + L10n.tr("，手机共\(notifications.unreadCount)个未读对话"))
   }
 
@@ -2702,7 +2712,7 @@ struct RootView: View {
             Text(store.search.isEmpty ? L10n.tr("还没有项目或对话") : L10n.tr("没有找到相关内容"))
               .font(.subheadline).foregroundStyle(Palette.secondary).padding(.vertical, 24)
           }
-          if let workspace = store.client.flatMap({ store.saved.workspaces[$0.id] }),
+          if let workspace = store.client.flatMap({ store.currentWorkspace(for: $0) }),
             workspace.nextProjectCursor != nil || workspace.nextThreadCursor != nil
           {
             Button(L10n.tr("加载更多")) { Task { await store.refresh(loadMore: true, includeHistory: false, userInitiated: true) } }
@@ -2763,7 +2773,7 @@ struct RootView: View {
       .accessibilityAction(.escape, closeSidebar)
   }
 
-  private var sidebarClientKey: String { store.client?.id ?? "none" }
+  private var sidebarClientKey: String { store.sidebarScopeKey }
   @MainActor private func refreshSidebar() async {
     let request = UUID()
     sidebarRefreshRequest = request
@@ -2825,12 +2835,12 @@ struct RootView: View {
     SharedMobileRules.sidebarExpanded(preference: !collapsedPinnedSections.contains(sidebarClientKey), searching: !store.search.isEmpty)
   }
   private var pinnedThreadIds: [String] {
-    store.client.flatMap { store.saved.workspaces[$0.id]?.pinnedThreadIds } ?? []
+    store.client.flatMap { store.currentWorkspace(for: $0)?.pinnedThreadIds } ?? []
   }
   private var sidebarOrder: SidebarDisplayOrder {
     SharedMobileRules.sidebarOrder(hostId: store.client?.id ?? "", threads: store.threads,
       projects: store.projects, pinnedThreadIds: pinnedThreadIds,
-      sidebar: store.client.flatMap { store.saved.workspaces[$0.id]?.sidebar })
+      sidebar: store.client.flatMap { store.currentWorkspace(for: $0)?.sidebar })
   }
   // Mapping only: mobile-core has already selected and ordered valid IDs.
   private func orderedThreads(_ ids: [String]) -> [Conversation] {
@@ -2864,12 +2874,12 @@ struct RootView: View {
   }
   private func sidebarProject(_ project: Project, order: SidebarDisplayOrder) -> some View {
     let expanded = SharedMobileRules.sidebarExpanded(
-      preference: store.saved.expanded[project.hostId]?.contains(project.id) == true,
+      preference: store.saved.expanded[sidebarClientKey]?.contains(project.id) == true,
       searching: !store.search.isEmpty)
     let children = expanded ? projectThreads(project, order: order).filter {
       matches($0.title) || matches(project.name)
     } : []
-    let listKey = project.hostId + ":" + project.id
+    let listKey = sidebarClientKey + ":" + project.id
     let showAll = expandedProjectLists.contains(listKey)
     let rows = Group {
       HStack(spacing: 0) {
@@ -3163,6 +3173,12 @@ struct MessageView: View, Equatable {
           }
         }
       } else {
+        if message.kind == "systemMessage" {
+          Label(L10n.tr("系统消息"), systemImage: "info.circle")
+            .font(.caption2)
+            .foregroundStyle(Palette.secondary)
+            .accessibilityIdentifier("system-message-badge-\(message.id)")
+        }
         if message.status == "inProgress" {
           Text(verbatim: message.text).textSelection(.enabled).lineSpacing(4)
         } else {
@@ -5482,7 +5498,7 @@ private struct ComposerView: View,Equatable {
 
   private func composer(_ presentation: SuggestionPresentation) -> some View {
     VStack(spacing: 6) {
-      if !voice.isActive && !store.drawerOpen && store.sheet == nil && !attachmentModalPresented {
+      if store.supportsChatAttachments && !voice.isActive && !store.drawerOpen && store.sheet == nil && !attachmentModalPresented {
         RecentAttachmentHint(store: store, library: attachmentPhotos)
           .padding(.horizontal, -12)
       }
@@ -5546,7 +5562,7 @@ private struct ComposerView: View,Equatable {
         }
         #endif
       HStack(alignment: .bottom, spacing: 0) {
-        if !presentation.showsGhost { attachmentMenu }
+        if store.supportsChatAttachments && !presentation.showsGhost { attachmentMenu }
         ZStack(alignment: .topLeading) {
           if presentation.showsGhost, let suggestion = presentation.available {
             Text(suggestion.text).font(.body).foregroundStyle(Palette.secondary).lineLimit(2)
@@ -5579,7 +5595,7 @@ private struct ComposerView: View,Equatable {
       }
       if presentation.showsGhost {
         HStack(spacing: 0) {
-          attachmentMenu
+          if store.supportsChatAttachments { attachmentMenu }
           Button {
             guard let action = presentation.action else { return }
             applySuggestion(action, mode: .fill)
@@ -6000,7 +6016,7 @@ private struct ArchivedChatsView: View {
             }
           }.accessibilityIdentifier("archived-chat-" + thread.id)
         }
-        if let workspace = store.client.flatMap({ store.saved.workspaces[$0.id] }),
+        if let workspace = store.client.flatMap({ store.currentWorkspace(for: $0) }),
           workspace.nextProjectCursor != nil || workspace.nextThreadCursor != nil {
           Button(L10n.tr("加载更多")) { Task { await store.refresh(loadMore: true, includeHistory: false, userInitiated: true) } }
             .disabled(store.loading).accessibilityIdentifier("archived-load-more")

@@ -1,12 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
-  copyFileSync,
   existsSync,
   fsyncSync,
   lstatSync,
-  mkdirSync,
-  openSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -224,11 +221,34 @@ function ensureSafeSubdir(root: string, segments: readonly string[]): string {
         throw new RuntimeError(409, '附件目录类型异常或包含符号链接');
       }
     } else {
-      mkdirSync(cursor, { mode: 0o700 });
-      protectWindowsStateDirectory(cursor);
+      // Use makePrivateDirectorySync so Windows creates the directory with
+      // Current User owner & private DACL (never Administrators-owned mkdirSync).
+      makePrivateDirectorySync(cursor);
     }
   }
   return realpathSync(cursor);
+}
+
+function writePrivateAtomicFromBytes(destPath: string, bytes: Buffer): void {
+  const pending = destPath + '.' + randomUUID();
+  const fd = openPrivateFileSync(pending, 'wx', 0o600);
+  try {
+    writeFileSync(fd, bytes);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    protectWindowsStateFile(pending);
+    renameSync(pending, destPath);
+  } catch (error) {
+    try {
+      unlinkSync(pending);
+    } catch {
+      /* ignore cleanup */
+    }
+    throw error;
+  }
 }
 
 function sha256File(filePath: string): { sizeBytes: number; sha256: string } {
@@ -335,35 +355,23 @@ export class AntigravityAttachments {
     }
 
     const displayName = sanitizeDisplayFilename(input.name);
-    const verified = sha256File(input.sourcePath);
-    if (verified.sizeBytes !== input.sizeBytes || verified.sha256 !== input.sha256.toLowerCase()) {
+    const st = lstatSync(input.sourcePath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      throw new RuntimeError(409, '附件源文件不是常规文件');
+    }
+    const sourceBytes = readFileSync(input.sourcePath);
+    const verifiedSha = createHash('sha256').update(sourceBytes).digest('hex');
+    if (sourceBytes.length !== input.sizeBytes || verifiedSha !== input.sha256.toLowerCase()) {
       throw new RuntimeError(409, '上传附件摘要或长度校验失败');
     }
+    const verified = { sizeBytes: sourceBytes.length, sha256: verifiedSha };
 
     const dir = this.recordDir(id);
     makePrivateDirectorySync(dir);
     protectWindowsStateDirectory(dir);
     const storageName = id + safeExtension(displayName);
     const stagedPath = join(dir, storageName);
-    const pending = stagedPath + '.' + randomUUID();
-    copyFileSync(input.sourcePath, pending);
-    try {
-      const fd = openSync(pending, 'r+');
-      try {
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      protectWindowsStateFile(pending);
-      renameSync(pending, stagedPath);
-    } catch (error) {
-      try {
-        unlinkSync(pending);
-      } catch {
-        /* ignore cleanup */
-      }
-      throw error;
-    }
+    writePrivateAtomicFromBytes(stagedPath, sourceBytes);
 
     const record: StoredAntigravityAttachment = {
       id,
@@ -499,23 +507,14 @@ export class AntigravityAttachments {
       assertNoSymlinkPath(this.binding.dataRoot, dest);
 
       if (!existsSync(dest)) {
-        const temp = dest + '.' + randomUUID();
-        copyFileSync(record.stagedPath, temp);
-        try {
-          const check = sha256File(temp);
-          if (check.sha256 !== record.sha256) {
-            throw new RuntimeError(409, '附件发布校验失败');
-          }
-          protectWindowsStateFile(temp);
-          renameSync(temp, dest);
-        } catch (error) {
-          try {
-            unlinkSync(temp);
-          } catch {
-            /* ignore cleanup */
-          }
-          throw error;
+        const stagedBytes = readFileSync(record.stagedPath);
+        if (
+          stagedBytes.length !== record.sizeBytes ||
+          createHash('sha256').update(stagedBytes).digest('hex') !== record.sha256
+        ) {
+          throw new RuntimeError(409, '暂存附件完整性校验失败，已停止发送');
         }
+        writePrivateAtomicFromBytes(dest, stagedBytes);
       } else {
         const existingDest = sha256File(dest);
         if (existingDest.sha256 !== record.sha256) {

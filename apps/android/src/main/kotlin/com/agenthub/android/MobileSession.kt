@@ -123,7 +123,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val currentStorage=storage ?: return false
         return bindVoicePreferencesIfMissing { NativeEncryptedVoicePreferenceStore(currentStorage) }
     }
-    val canUseVoice get()=canCompose && (!isAntigravityActive || "voice:target-bound:v1" in capabilities) && foreground && !selectedClient.isDemo && transferStatus==null && !importing && questionVoice?.active!=true
+    val canUseVoice get()=canCompose && (!isAntigravityActive || "voice:target-bound:v1" in workspaceFor()?.capabilities.orEmpty()) && foreground && !selectedClient.isDemo && transferStatus==null && !importing && questionVoice?.active!=true
     fun beginVoice(recoverSavedFile: Boolean=false) {
         val controller=voice ?: return
         if(!canUseVoice || controller.active) return
@@ -817,7 +817,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     }
     val activeAgentId: String get() = activeAgentId(rawSelectedClient)
     val isAntigravityActive: Boolean get() = !rawSelectedClient.isDemo && activeAgentId == "antigravity"
-    val supportsChatAttachments: Boolean get() = !isAntigravityActive || "attachments:reference:v1" in capabilities || "files:upload" in capabilities
+    val supportsChatAttachments: Boolean get() = !isAntigravityActive || workspaceFor()?.capabilities.orEmpty().let { "attachments:reference:v1" in it || "files:upload" in it }
     fun supportsAntigravity(client: MobileClient): Boolean {
         if (client.isDemo || client.agentConnection != null || client.migrationEasyWork != null) return false
         if (client.isAntigravityOnly) return true
@@ -1498,7 +1498,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val captured=context ?: return;val flow=execution ?: return
         val normalizedTitle=if(action=="rename") ChatManagementRules.normalizedTitle(title.orEmpty()) else null
         if(!managementCurrent(captured)||!managementAllowed(captured.thread)||action !in listOf("pin","unpin","archive","unarchive","delete","rename")||
-            (action=="rename" && (normalizedTitle==null || "threads:rename" !in capabilities)) ||
+            (action=="rename" && (normalizedTitle==null || "threads:rename" !in workspaceFor()?.capabilities.orEmpty())) ||
             action in listOf("pin","unpin")&&currentChat?.archived==true)return
         val id=UUID.randomUUID().toString();chatActionBusy[captured.key]=id
         tasks.launch {

@@ -56,6 +56,11 @@ class ChatManagementRulesTest {
         assertFalse(ChatManagementRules.validIntent(request().replace("thread-test-01","short")))
         val rename=request("rename").dropLast(1)+""","title":"new name"}"""
         assertFalse(ChatManagementRules.validIntent(rename))
+        val agyRename=rename.replace("\"codex\"","\"antigravity\"")
+        assertTrue(ChatManagementRules.validIntent(agyRename))
+        assertTrue(ChatManagementRules.outcomeMatches(agyRename,agyRename.dropLast(1)+""","phase":"confirmed","error":null}"""))
+        assertFalse(ChatManagementRules.validIntent(agyRename.replace("new name","   ")))
+        assertFalse(ChatManagementRules.validIntent(agyRename.replaceFirst("host-test-01","other-host")))
     }
     @Test fun unknownAndTerminalReceiptsCannotBecomeAnotherActionOrRegress() {
         assertTrue(ChatManagementRules.pending("uncertain"))

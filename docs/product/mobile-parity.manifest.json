@@ -27037,6 +27037,22 @@
         "apps/ios/Sources/SessionStore.swift": "4ca17367a7c5bc36080ff685a294ca589c1b3b92f7caad110a15264f676ae997",
         "apps/ios/Tests/AntigravitySharedChatUITests.swift": "30b83ca744ebc8f798cf6dc98c002034306e13ac4cd02d40915177fec6464a13"
       }
+    },
+    {
+      "id": "antigravity-cross-platform-fixes-20261213",
+      "baseCommit": "4896077ea0b83622abab84d7072f75a9da3ed6fb",
+      "features": ["F10", "F12", "F15", "F31", "F59"],
+      "summary": "Fix Antigravity Sidecar mid-turn SYSTEM_MESSAGE 409 deadlock, Windows private attachment owner/ACL handling, macOS upgrade binding preservation, Android Antigravity attachment download, capability-driven attachment/voice toggles, and KMP/Android Antigravity chat rename support.",
+      "files": {
+        "apps/android/src/main/kotlin/com/agenthub/android/CodexResources.kt": "b5fc9659e9a3eb72cb982f8244bc7ce3de0b049039512a88bb17e2c13774528f",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "d7d3b184e936a33100556a1bf44edbfb94e9273d2ec394b021083ba48d4ccc24",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeChatActions.kt": "d821310b828352a0eab3ef591ceb2a23c790c287a8ba2184bf72bf340b67f5d9",
+        "apps/host-agent/src/antigravity/attachments.ts": "f034c3e3aa18dec3d2afab7e50163af3d149938bbbb38552c714968c69551ce5",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "7395a82693b4396b4a364e2ad3fa6616cd6cf3557c4cd6bcaa05c1ff7b772387",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/ChatManagementRules.kt": "cccc1be951fda3f2cbbc3f82cadef5ee2e417e7dad5e7ad4f23008effc4e13a8",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/ChatManagementRulesTest.kt": "6afbadc16036ae1b794613e2bdc9ffb76f12ea7faca2b31f4ef05f7277de5978",
+        "scripts/desktop-service.mjs": "4a54c86cbc80bade62263bd6cc791b2cddc245f99f6f3134157df725a5973cfc"
+      }
     }
   ]
 }

@@ -5,22 +5,35 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 
 data class ChatActionRequest(val hostId: String,val target: com.agenthub.core.TargetScope,val threadId: String,
-    val operationId: String,val action: String) {
+    val operationId: String,val action: String,val title: String? = null) {
     fun body()=JSONObject().put("hostId",hostId).put("target",CodexCommandCodec.target(target)).put("threadId",threadId)
-        .put("clientOperationId",operationId).put("action",action)
+        .put("clientOperationId",operationId).put("action",action).apply { title?.let { put("title",it) } }
 }
 data class ChatActionReceipt(val request: ChatActionRequest,val phase: String,val error: String?) {
     fun body()=request.body().put("phase",phase).put("error",error ?: JSONObject.NULL)
 }
 object ChatActionCodec {
     fun request(value: JSONObject): ChatActionRequest {
-        CodexCommandCodec.validate(value,"chatActionRequest")
-        val target=HostReadCodec.target(value.getJSONObject("target"))!!
+        val targetObj=value.getJSONObject("target")
+        val agentId=targetObj.optString("agentId")
+        if(agentId=="antigravity") {
+            require(ChatManagementRules.validIntent(value.toString())) { "Antigravity 聊天操作请求无效" }
+        } else {
+            CodexCommandCodec.validate(value,"chatActionRequest")
+        }
+        val target=HostReadCodec.target(targetObj)!!
         require(target.hostId==value.getString("hostId")) { "聊天操作电脑目标不匹配" }
-        return ChatActionRequest(value.getString("hostId"),target,value.getString("threadId"),value.getString("clientOperationId"),value.getString("action"))
+        return ChatActionRequest(value.getString("hostId"),target,value.getString("threadId"),
+            value.getString("clientOperationId"),value.getString("action"),value.optional("title"))
     }
     fun receipt(value: JSONObject): ChatActionReceipt {
-        CodexCommandCodec.validate(value,"chatActionReceipt")
+        val targetObj=value.getJSONObject("target")
+        val agentId=targetObj.optString("agentId")
+        if(agentId=="antigravity") {
+            require(ChatManagementRules.validOutcome(value.toString())) { "Antigravity 聊天操作回执无效" }
+        } else {
+            CodexCommandCodec.validate(value,"chatActionReceipt")
+        }
         val body=JSONObject(value.toString()).apply { remove("phase");remove("error") }
         return ChatActionReceipt(request(body),value.getString("phase"),value.optional("error"))
     }

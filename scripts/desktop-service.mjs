@@ -120,6 +120,24 @@ if (action === 'stop') {
       previousArguments = saved.ProgramArguments;
       previousWorkingDirectory = saved.WorkingDirectory;
     }
+    if (existsSync(loginPlist)) {
+      assertPrivateFile(loginPlist);
+      const loginSaved = JSON.parse(
+        execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', loginPlist], {
+          encoding: 'utf8',
+        }),
+      );
+      const loginEnv = loginSaved.EnvironmentVariables ?? {};
+      if (!previous.HOST_ANTIGRAVITY_BINDING_FILE && loginEnv.HOST_ANTIGRAVITY_BINDING_FILE) {
+        previous.HOST_ANTIGRAVITY_BINDING_FILE = loginEnv.HOST_ANTIGRAVITY_BINDING_FILE;
+      }
+      if (!previousArguments && loginSaved.ProgramArguments) {
+        previousArguments = loginSaved.ProgramArguments;
+      }
+      if (!previousWorkingDirectory && loginSaved.WorkingDirectory) {
+        previousWorkingDirectory = loginSaved.WorkingDirectory;
+      }
+    }
     const environment = {
       ...previous,
       HOME: homedir(),
@@ -165,6 +183,7 @@ if (action === 'stop') {
       'CODEX_DESKTOP_TRACE_RETENTION',
       'CODEX_DESKTOP_NATIVE_SUGGESTIONS_CONFIG',
       'CODEX_SHARED_SERVER_URL',
+      'HOST_ANTIGRAVITY_BINDING_FILE',
     ]) {
       if (process.env[key] !== undefined) environment[key] = process.env[key];
     }

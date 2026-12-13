@@ -587,12 +587,126 @@ test('Batch 0 sidecar safety: failed CreateConversation does NOT fall back to CL
       'CLI new-conversation must NOT be invoked after CreateConversation failed',
     );
 
-    // 2) Verify opCross did NOT misattribute the second turn's PLANNER_RESPONSE!
+    // 2) Verify opCross settled cleanly without attributing the second turn's PLANNER_RESPONSE!
+    assert.equal(existsSync(join(crossDir, 'completion.json')), true);
+    const crossCompletion = JSON.parse(readFileSync(join(crossDir, 'completion.json'), 'utf8'));
+    assert.equal(crossCompletion.outcome, 'interrupted');
     assert.equal(
-      existsSync(join(crossDir, 'completion.json')),
-      false,
+      crossCompletion.reply,
+      '',
       'Must NOT attribute a later turn reply to an earlier operation',
     );
+  } finally {
+    sidecar?.kill('SIGKILL');
+    mockLs?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: mid-turn internal runtime <SYSTEM_MESSAGE> does NOT truncate Antigravity reply attribution or cause HTTP 409 deadlock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-midturn-sys-'));
+  let mockLs;
+  let sidecar;
+  try {
+    const bridgeDir = join(dir, 'bridge');
+    const dataRoot = join(dir, 'antigravity');
+    const convId = randomUUID();
+    const opId = randomUUID();
+    const logsDir = join(dataRoot, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+
+    // Simulate a real turn where a background task notification injects an internal
+    // runtime SYSTEM_MESSAGE before the final PLANNER_RESPONSE text.
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          content: `Windows callback\n\n[Agent Hub operation ${opId}]`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          content: '',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'SYSTEM_MESSAGE',
+          source: 'SYSTEM',
+          status: 'DONE',
+          content:
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user. Task canceled.',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          content: 'Final reply after mid-turn system notice',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    mockLs = createServer((req, res) => {
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            conversations: [
+              {
+                id: convId,
+                state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-13T00:50:00Z' },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: convId, state: { runState: 'RUN_STATE_IDLE' } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+    const port = mockLs.address().port;
+
+    const bindingFile = join(dir, 'binding.json');
+    writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+
+    const opDir = join(bridgeDir, 'operations', opId);
+    mkdirSync(join(opDir, 'claim'), { recursive: true, mode: 0o700 });
+    putObject(join(opDir, 'command.json'), {
+      operationId: opId,
+      action: 'send',
+      conversationId: convId,
+      text: 'Windows callback',
+      acceptedAt: new Date().toISOString(),
+    });
+
+    sidecar = spawn(
+      process.execPath,
+      [resolve('apps/host-agent/dist/antigravity/sidecar-entry.js'), bindingFile],
+      {
+        env: {
+          ...process.env,
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+        },
+        stdio: 'ignore',
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 1500));
+    const completion = JSON.parse(readFileSync(join(opDir, 'completion.json'), 'utf8'));
+    assert.equal(completion.outcome, 'completed');
+    assert.equal(completion.reply, 'Final reply after mid-turn system notice');
   } finally {
     sidecar?.kill('SIGKILL');
     mockLs?.close();

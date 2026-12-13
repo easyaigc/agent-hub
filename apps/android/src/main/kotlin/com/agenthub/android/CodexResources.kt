@@ -16,49 +16,49 @@ import kotlin.coroutines.coroutineContext
 /** Codex wire claims and platform file I/O; target identity and contract schema remain shared. */
 internal object CodexResources {
     private fun invalid(): Nothing=throw CodexCommandError("文件不属于当前电脑和对话",appOwnedCopy=true)
-    fun validate(client: MobileClient,file: MobileFile): MobileFile {
+    fun validate(client: MobileClient,file: MobileFile,expectedAgentId: String = "codex"): MobileFile {
         fun basename(value: String)=value.isNotEmpty()&&value !in listOf(".","..")&&value.none { it=='/'||it=='\\'||it=='\u0000' }
-        if(client.scope?.agentId!="codex"||file.hostId!=client.id||file.threadId.isEmpty()||!basename(file.id)||!basename(file.name)||
+        if(client.scope?.agentId!=expectedAgentId||file.hostId!=client.id||file.threadId.isEmpty()||!basename(file.id)||!basename(file.name)||
             file.mediaType.isEmpty()||file.sizeBytes<0||!file.sha256.matches(Regex("[a-f0-9]{64}")))invalid()
         return file
     }
-    private fun file(client: MobileClient,thread: String,value: JSONObject): MobileFile {
+    private fun file(client: MobileClient,thread: String,value: JSONObject,expectedAgentId: String = "codex"): MobileFile {
         try {
             val v=CodexCommandCodec.validate(value,"attachment")
             return validate(client,MobileFile(v.getString("id"),v.getString("name"),v.getString("mediaType"),v.getLong("sizeBytes"),
                 v.getString("hostId"),v.getString("threadId"),v.getString("sha256"),
-                v.resourceIdentityOrNull())).also { if(it.threadId!=thread)invalid() }
+                v.resourceIdentityOrNull()),expectedAgentId).also { if(it.threadId!=thread)invalid() }
         } catch(error: CodexCommandError) { throw error }
           catch(_: Exception) { invalid() }
     }
-    private fun claims(client: MobileClient,thread: String,value: JSONObject) {
+    private fun claims(client: MobileClient,thread: String,value: JSONObject,expectedAgentId: String = "codex") {
         val target=CodexCommandCodec.validate(value.getJSONObject("readTarget"),"target")
-        if(client.scope?.agentId!="codex"||value.opt("hostId")!=client.id||value.opt("threadId")!=thread||
+        if(client.scope?.agentId!=expectedAgentId||value.opt("hostId")!=client.id||value.opt("threadId")!=thread||
             !sameScope(HostReadCodec.target(target),client.scope))invalid()
     }
-    fun fromMessage(client: MobileClient,thread: String,message: String,reference: String,value: JSONObject): MobileFile {
+    fun fromMessage(client: MobileClient,thread: String,message: String,reference: String,value: JSONObject,expectedAgentId: String = "codex"): MobileFile {
         try {
-            claims(client,thread,value)
+            claims(client,thread,value,expectedAgentId)
             if(value.opt("messageId")!=message||value.opt("reference")!=reference)invalid()
-            return file(client,thread,value.getJSONObject("attachment"))
+            return file(client,thread,value.getJSONObject("attachment"),expectedAgentId)
         } catch(error: CodexCommandError) { throw error }
           catch(_: Exception) { invalid() }
     }
-    fun fromDocument(client: MobileClient,source: MobileFile,reference: String,sourceSha256: String,value: JSONObject): MobileFile {
-        validate(client,source)
+    fun fromDocument(client: MobileClient,source: MobileFile,reference: String,sourceSha256: String,value: JSONObject,expectedAgentId: String = "codex"): MobileFile {
+        validate(client,source,expectedAgentId)
         if(source.sha256!=sourceSha256)invalid()
         try {
-            claims(client,source.threadId,value)
+            claims(client,source.threadId,value,expectedAgentId)
             if(value.opt("sourceAttachmentId")!=source.id||value.opt("reference")!=reference)invalid()
-            return file(client,source.threadId,value.getJSONObject("attachment"))
+            return file(client,source.threadId,value.getJSONObject("attachment"),expectedAgentId)
         } catch(error: CodexCommandError) { throw error }
           catch(_: Exception) { invalid() }
     }
-    fun current(client: MobileClient,original: MobileFile,value: JSONObject): MobileFile {
+    fun current(client: MobileClient,original: MobileFile,value: JSONObject,expectedAgentId: String = "codex"): MobileFile {
         try {
-            claims(client,original.threadId,value)
+            claims(client,original.threadId,value,expectedAgentId)
             if(value.opt("sourceAttachmentId")!=original.id)invalid()
-            return file(client,original.threadId,value.getJSONObject("attachment")).also {
+            return file(client,original.threadId,value.getJSONObject("attachment"),expectedAgentId).also {
                 if(it.name!=original.name||it.mediaType!=original.mediaType)invalid()
             }
         } catch(error: CodexCommandError) { throw error }
@@ -81,14 +81,14 @@ internal object CodexResources {
         resolve: suspend ()->MobileFile?,fetch: suspend (MobileFile,File)->File): File =
         downloadSnapshot(client,original,cache,null,resolve,fetch).local
     suspend fun downloadSnapshot(client: MobileClient,original: MobileFile,cache: File,progress: ResourceDownloadProgressHandler?,
-        resolve: suspend ()->MobileFile?,fetch: suspend (MobileFile,File)->File): ResourceDownloadSnapshot {
-        validate(client,original)
+        resolve: suspend ()->MobileFile?,fetch: suspend (MobileFile,File)->File,expectedAgentId: String = "codex"): ResourceDownloadSnapshot {
+        validate(client,original,expectedAgentId)
         for(attempt in 0..1) {
             coroutineContext.ensureActive()
             // A stale cached copy cannot hide a changed/removed current source.
             progress?.invoke(ResourceDownloadProgress(ResourceDownloadPhase.Preparing))
             val current=resolve() ?: original
-            validate(client,current)
+            validate(client,current,expectedAgentId)
             val scope=hash(RuntimeIdentity.readingKey(client.scope!!,current.threadId).toByteArray(Charsets.UTF_8))
             val directory=File(cache,"codex-"+scope+"/"+hash(current.id.toByteArray(Charsets.UTF_8))+"/"+current.sha256)
             // Display names can exceed a filesystem component's byte limit.

@@ -465,28 +465,48 @@ async function reconcileActiveOperations() {
       });
       if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
 
-      // Bound reply attribution strictly before the next USER_INPUT / SYSTEM_MESSAGE turn
-      // so a later turn's response can never be misattributed to this operation.
+      // Bound reply attribution strictly before the next real USER_INPUT or Agent Hub
+      // operation turn so a later turn's response can never be misattributed to this
+      // operation, while internal runtime <SYSTEM_MESSAGE> notifications (e.g. background
+      // task completion/cancellation notices injected mid-turn) do NOT truncate the turn.
       const nextTurnOffset = steps
         .slice(boundary + 1)
-        .findIndex((step) => step.type === 'USER_INPUT' || step.type === 'SYSTEM_MESSAGE');
-      const turnEnd = nextTurnOffset >= 0 ? boundary + 1 + nextTurnOffset : steps.length;
-      const result = steps
-        .slice(boundary + 1, turnEnd)
-        .findLast(
+        .findIndex(
           (step) =>
-            step.type === 'PLANNER_RESPONSE' &&
-            step.source === 'MODEL' &&
-            step.status === 'DONE' &&
-            typeof step.content === 'string',
+            step.type === 'USER_INPUT' ||
+            (step.type === 'SYSTEM_MESSAGE' &&
+              typeof step.content === 'string' &&
+              step.content.includes('[Agent Hub operation ')),
         );
+      const turnEnd = nextTurnOffset >= 0 ? boundary + 1 + nextTurnOffset : steps.length;
+      const turnSteps = steps.slice(boundary + 1, turnEnd);
+      const result = turnSteps.findLast(
+        (step) =>
+          step.type === 'PLANNER_RESPONSE' &&
+          step.source === 'MODEL' &&
+          step.status === 'DONE' &&
+          typeof step.content === 'string' &&
+          step.content.trim().length > 0,
+      );
       const reply = typeof result?.content === 'string' ? result.content.slice(0, 100_000) : '';
-      if (reply && !readObject(join(directory, 'completion.json'))) {
-        putObject(join(directory, 'completion.json'), {
-          outcome: 'completed',
-          reply,
-          finishedAt: new Date().toISOString(),
-        });
+      if (!readObject(join(directory, 'completion.json'))) {
+        if (reply) {
+          putObject(join(directory, 'completion.json'), {
+            outcome: 'completed',
+            reply,
+            finishedAt: new Date().toISOString(),
+          });
+        } else if (nextTurnOffset >= 0) {
+          // A subsequent turn has already started while this turn produced no text reply
+          // (e.g. tool-only or interrupted turn). Settle cleanly so the conversation never
+          // stays permanently locked with HTTP 409.
+          const hadPlanner = turnSteps.some((step) => step.type === 'PLANNER_RESPONSE');
+          putObject(join(directory, 'completion.json'), {
+            outcome: hadPlanner ? 'completed' : 'interrupted',
+            reply: '',
+            finishedAt: new Date().toISOString(),
+          });
+        }
       }
     }
   } finally {

@@ -16,8 +16,11 @@ object ChatManagementRules {
         require(DomainContract.validate(json,"chatManagementIntent")==null)
         val row=Json.parseToJsonElement(json).jsonObject
         val target=row.getValue("target").jsonObject
-        if(target.getValue("agentId").jsonPrimitive.content!="easywork") {
+        val agentId=target.getValue("agentId").jsonPrimitive.content
+        if(agentId=="codex") {
             require(CodexHttpContract.validate(json,"chatActionRequest")==null)
+            require(target.getValue("hostId")==row.getValue("hostId"))
+        } else if(agentId=="antigravity") {
             require(target.getValue("hostId")==row.getValue("hostId"))
         }
         fun identifier(value: JsonElement)=value.jsonPrimitive.content.let { text->
@@ -34,7 +37,7 @@ object ChatManagementRules {
     fun validOutcome(json: String): Boolean = runCatching {
         require(DomainContract.validate(json,"chatManagementOutcome")==null)
         val row=Json.parseToJsonElement(json).jsonObject
-        if(row.getValue("target").jsonObject.getValue("agentId").jsonPrimitive.content!="easywork")
+        if(row.getValue("target").jsonObject.getValue("agentId").jsonPrimitive.content=="codex")
             require(CodexHttpContract.validate(json,"chatActionReceipt")==null)
         validIntent(JsonObject(row.filterKeys { it!="phase"&&it!="error" }).toString())
     }.getOrDefault(false)

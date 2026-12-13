@@ -534,7 +534,7 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
         }
     }
 }
-@Composable private fun ProjectChoiceRow(project: MobileProject,recent: Boolean,enabled: Boolean,choose: ()->Unit) {
+@Composable internal fun ProjectChoiceRow(project: MobileProject,recent: Boolean,enabled: Boolean,choose: ()->Unit) {
     val colors=MaterialTheme.colorScheme
     TextButton(onClick=choose,enabled=enabled,
         colors=ButtonDefaults.textButtonColors(contentColor=colors.onSurface),
@@ -550,7 +550,11 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)) {
             Text(project.name,fontSize=17.sp,fontWeight=FontWeight.Normal)
-            project.roots.forEach { root -> Text(root,fontSize=12.sp,maxLines=2,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis,color=LocalContentColor.current.copy(alpha=.7f)) }
+            project.roots.forEachIndexed { index,root ->
+                Text(root,fontSize=12.sp,lineHeight=16.sp,softWrap=true,maxLines=Int.MAX_VALUE,
+                    color=LocalContentColor.current.copy(alpha=.7f),
+                    modifier=Modifier.testTag(if(recent)"choose-recent-project-root-${project.id}-$index" else "choose-project-root-${project.id}-$index"))
+            }
         }
     }
 }

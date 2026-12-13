@@ -2563,3 +2563,7 @@ API36 独立原生模拟器的最新候选取得关键红绿 4 项、受影响�
 1. 冷启动与重开：`session.restoring` 期间展示品牌启动恢复页，本地资料就绪后进入 `product-surface`，退后台再回前台重开保持就绪。
 2. 浅色与深色模式：渲染 `80dp`（`18dp` 圆角）品牌 Logo、`Agent Hub` 标题与本地化「正在恢复本地数据…」提示，并补齐深色模式系统启动窗口背景（`values-night/styles.xml`）。
 3. 后台暂停与减少动态效果：真实 Activity 退后台（`ON_STOP`）立即暂停呼吸动画、回前台（`ON_RESUME`）恢复；切换真实系统设置 `settings put global animator_duration_scale 0` 立即关闭呼吸动效并隐藏装饰加载转圈，恢复 `1.0` 后同步恢复。
+
+### Android 项目选择页完整路径换行（F15）
+
+在固定隔离验收包（`com.easyai.agenthub.android.acceptance`）与 API 36 模拟器上执行 `ProjectPickerFullPathAcceptanceTest`：在 `280dp` 窄屏与 `1.6x` 大字体及浅色/深色模式下，渲染两个同名但仅尾部目录不同的超长路径项目（含「最近使用」与项目列表），通过真实 `TextLayoutResult` 核对 `hasVisualOverflow == false`、`lineCount >= 3` 且完整路径无省略，点击各条目准确选中对应项目 ID。

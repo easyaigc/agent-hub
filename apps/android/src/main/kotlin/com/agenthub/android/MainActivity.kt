@@ -16,6 +16,9 @@ open class MainActivity : ComponentActivity() {
         // A finished Activity is not a process shutdown. Keep the existing
         // runtime so reopening cannot start another reader of the same mailbox.
         private var processRuntime: Retained? = null
+        // Main-thread lifecycle callbacks can overlap when Android replaces the task.
+        // Weak keys keep this index from extending an Activity's lifetime.
+        private val startedActivities = java.util.WeakHashMap<MainActivity, Unit>()
     }
     private data class Ingress(val intent: android.content.Intent,val id: String)
     private data class Retained(val session: MobileSession,val migration: NativeMigrationController,val ingress: java.util.ArrayDeque<Ingress>,val nativeRuntime: Boolean=true)
@@ -23,7 +26,7 @@ open class MainActivity : ComponentActivity() {
     private var deferredIngress=java.util.ArrayDeque<Ingress>()
     internal lateinit var migration: NativeMigrationController;private set
     private var startupReady=false
-    private var started=false
+    private val started get() = this in startedActivities
     private val migrationLifecycle=object:NativeMigrationLifecycle {
         override val ready get()=nativeRuntime&&session.migrationReady
         override val canImport get()=nativeRuntime&&session.migrationCanImport
@@ -126,8 +129,8 @@ open class MainActivity : ComponentActivity() {
     private fun configureDiscovery(value: MobileSession,storage: NativeSessionStorage) {
         if(!discoveryEnabled()){check(value.discovery==null&&value.easyWorkDiscovery==null);return}
         if(!NativeChatNotificationColdStart.bound(value)) {
-            value.discovery=CodexHostDiscovery(runtimeContext(),value,storage)
-            value.easyWorkDiscovery=EasyWorkDiscovery(runtimeContext(),value,storage)
+            if (value.discovery == null) value.discovery = CodexHostDiscovery(runtimeContext(), value, storage)
+            if (value.easyWorkDiscovery == null) value.easyWorkDiscovery = EasyWorkDiscovery(runtimeContext(), value, storage)
         }
     }
     protected class InitialSession(val session: MobileSession,val needsRestore: Boolean=true,val nativeRuntime: Boolean=true)
@@ -234,8 +237,25 @@ open class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("agentHubExternalOperationId",externalOperationId);super.onSaveInstanceState(outState)
     }
-    override fun onStart() {super.onStart();started=true;if(startupReady)startRuntime()}
-    override fun onStop() {started=false;if(!startupReady){super.onStop();return}; if(::readNetworkMonitor.isInitialized)readNetworkMonitor.stop();session.discovery?.stop();session.easyWorkDiscovery?.stop(); if(!isChangingConfigurations)session.leaveForeground(); super.onStop() }
+    override fun onStart() {
+        super.onStart()
+        startedActivities[this] = Unit
+        if (startupReady) startRuntime()
+    }
+    override fun onStop() {
+        startedActivities.remove(this)
+        if (startupReady) {
+            // The network monitor belongs to this Activity. Discovery and foreground
+            // work belong to the session, which a replacement may already be using.
+            if (::readNetworkMonitor.isInitialized) readNetworkMonitor.stop()
+            if (startedActivities.keys.none { it.startupReady && it.session === session }) {
+                session.discovery?.stop()
+                session.easyWorkDiscovery?.stop()
+                if (!isChangingConfigurations) session.leaveForeground()
+            }
+        }
+        super.onStop()
+    }
     @Deprecated("Native retained state until the repository-backed ViewModel is introduced")
     override fun onRetainCustomNonConfigurationInstance(): Any? = if(NativeNaturalLaunch.canRetain(this,startupReady))Retained(session,migration,deferredIngress,nativeRuntime)else null
     override fun onDestroy(){NativeNaturalLaunch.destroyed(this);if(startupReady)migration.detach(migrationLifecycle);super.onDestroy()}

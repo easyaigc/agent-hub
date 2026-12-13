@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
@@ -72,7 +72,24 @@ export async function installAndroidApkIfNeeded({
     if (paths.length === 0) return null;
     assert.equal(paths.length, 1, 'This full-APK examiner does not replace split installations');
     assert(paths[0].startsWith('package:/data/app/') && paths[0].endsWith('/base.apk'));
-    return sha((await call('exec-out', 'cat', paths[0].slice('package:'.length))).stdout);
+    // The installed APK can exceed execFile's output limit. Hash the original
+    // bytes incrementally and never treat a failed read as an installation mismatch.
+    const remotePath = paths[0].slice('package:'.length);
+    assert.match(remotePath, /^\/data\/app\/[a-zA-Z0-9._~+=/-]+\/base\.apk$/);
+    return new Promise((resolveHash, reject) => {
+      const hash = createHash('sha256');
+      const child = spawn(adb, ['-s', serial, 'shell', '-T', 'cat', remotePath], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 60_000,
+      });
+      child.stdout.on('data', (chunk) => hash.update(chunk));
+      child.stdout.on('error', reject);
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        if (code !== 0 || signal) reject(new Error('Cannot read installed Android APK'));
+        else resolveHash(hash.digest('hex'));
+      });
+    });
   };
   if ((await installed()) === expected)
     return { packageName, sha256: expected, installed: false, reusedMatching: true };

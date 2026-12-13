@@ -27091,6 +27091,17 @@
         "apps/ios/Sources/SessionStore.swift": "7df3cddc6675549b61d5c4750eba0b1b14a64b8e91eca691e6b5771685ff1452",
         "apps/ios/Tests/AntigravitySharedChatUITests.swift": "e11ded209190a1f2889fd57a3b953e7e4bf202c41040d0354d22a8956902bdbf"
       }
+    },
+    {
+      "id": "android-retained-activity-handoff-20261213",
+      "baseCommit": "60c80b590ac1d3372ee6e001e2bf3f63ea1696ea",
+      "features": ["F05", "F10", "F49", "F64", "F70"],
+      "summary": "Android 交接同一会话时，旧页面停止不再中断新页面的前台操作和设备发现。固定验收包流式校验已安装 APK，避免大包读取失败。",
+      "files": {
+        "apps/android/src/main/kotlin/com/agenthub/android/MainActivity.kt": "ecd20026df21070e963b698838f65053b87fadff4318db6f0d7af2c044e63697",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/RetainedActivityLifecycleTest.kt": "c51043ceb686664c5d57460423255a115f545d03c47fca2f335cfa0180ebf32b",
+        "scripts/mobile/android-install-if-needed.mjs": "ccc77abde83bddf292635e90c7529dd0ea61d52119073664aa86b2c39d86521a"
+      }
     }
   ]
 }

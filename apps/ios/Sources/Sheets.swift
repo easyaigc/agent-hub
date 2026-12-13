@@ -309,6 +309,7 @@ struct AddClientView: View {
     @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
     @ObservedObject var store: SessionStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var codexDiscovery = CodexHostDiscovery.shared
     @ObservedObject private var vpnDiscovery = VPNHostDiscovery.shared
     @ObservedObject private var officeDiscovery = OfficeHostDiscovery.shared
@@ -317,6 +318,10 @@ struct AddClientView: View {
     @State private var method: Method = .discovery
     private var busy: Bool { store.clientConnectionInProgress }
     private var busyBinding: Binding<Bool> { $store.clientConnectionInProgress }
+    private var discoveryLifecycleActive: Bool {
+        let showsDiscovery = (clientToEdit == nil || clientToEdit?.agentConnection?.target.agentId == "easywork") && method == .discovery
+        return showsDiscovery && scenePhase == .active
+    }
     @State private var connectionLinkPresentation: UUID?
     @State private var pairingLink = ""
     @State private var scanning = false
@@ -380,9 +385,24 @@ struct AddClientView: View {
             }
         }
         .onDisappear {
+            officeDiscovery.deactivate()
+            easyWorkDiscovery.stop()
             if store.sheet != .addClient, let connectionLinkPresentation {
                 store.finishConnectionLink(presentation: connectionLinkPresentation)
             }
+        }
+        .task(id: discoveryLifecycleActive) {
+            if discoveryLifecycleActive {
+                officeDiscovery.activate(store)
+                easyWorkDiscovery.start()
+                await scanClients()
+            } else {
+                officeDiscovery.deactivate()
+                easyWorkDiscovery.stop()
+            }
+        }
+        .onChange(of: store.saved.clients.map { $0.authenticatedDiscoveryNetworks }) { _, _ in
+            if discoveryLifecycleActive { officeDiscovery.updateScopes(store) }
         }
         .sheet(isPresented: $scanning) {
             ClientQRScanner { text in
@@ -436,11 +456,6 @@ struct AddClientView: View {
             }
             OfficeDiscoverySection(store: store)
                 .disabled(busy)
-                .task {
-                    easyWorkDiscovery.start()
-                    await scanClients()
-                }
-                .onDisappear { easyWorkDiscovery.stop() }
         case .qr:
             qrConnection
         case .manual:
@@ -1756,7 +1771,6 @@ struct NativeSuggestionButton: UIViewRepresentable {
 /// Shared discovery configuration for Codex and EasyWork. Saving grants only a
 /// bounded read of the specified subnet; each computer keeps its own pairing.
 struct OfficeDiscoverySection: View {
-    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var store: SessionStore
     @ObservedObject private var discovery = OfficeHostDiscovery.shared
     var body: some View {
@@ -1784,12 +1798,6 @@ struct OfficeDiscoverySection: View {
             }
         } header: { Text(L10n.tr("自动查找网络中的电脑")) } footer: {
             Text(L10n.tr("网络范围由当前局域网和已授权电脑自动提供，无需填写地址。查找可随时停止，已有记录和授权不会改变。"))
-        }
-        .task { discovery.activate(store) }
-        .onDisappear { discovery.deactivate() }
-        .onChange(of: store.saved.clients.map { $0.authenticatedDiscoveryNetworks }) { _, _ in discovery.updateScopes(store) }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { discovery.activate(store) } else { discovery.deactivate() }
         }
     }
 }

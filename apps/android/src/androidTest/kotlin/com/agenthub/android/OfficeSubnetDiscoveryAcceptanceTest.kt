@@ -186,8 +186,8 @@ class OfficeSubnetDiscoveryAcceptanceTest {
 
     @Test
     fun officeDiscoveryUiPriorityScanSpoofGuardStopBarrierAndRetry() {
-        val session = ui.activity.session
-        ui.waitUntil(30_000) { !session.restoring }
+        val session = MobileSession()
+        ui.runOnIdle { session.resetAcceptance() }
 
         // 1. Empty state when no local LAN and no learned networks
         val emptyDiscovery = OfficeHostDiscovery(localNetworksProvider = { emptyList() })

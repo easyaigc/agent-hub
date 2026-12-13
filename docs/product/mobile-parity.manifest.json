@@ -27184,6 +27184,16 @@
         "apps/android/src/main/kotlin/com/agenthub/android/NativeSheets.kt": "bf34dba397b78425dfe0b200ef315148af4cc34c047310bc778dfd7e6c1de009",
         "apps/android/src/main/kotlin/com/agenthub/android/OfficeSubnetDiscovery.kt": "ebecf9233128b17946e696444d953743a953e73ef65e15d1878cf548a1d9ca75"
       }
+    },
+    {
+      "id": "mobile-f06-f77-physical-device-fixes-20261213",
+      "baseCommit": "9374fb5f3b7fc9cd8910cea43753fb5e56dae9cb",
+      "features": ["F06", "F77"],
+      "summary": "Fix iOS ClientFormView/OfficeDiscoverySection lazy-Form premature scan cancellation discovered on physical iPhone 15 Pro Max and isolate MobileSession() in Android OfficeSubnetDiscoveryAcceptanceTest discovered on physical Xiaomi Android 13; record physical F77 Android hardware decoding and dual-platform F06 office Wi-Fi auto-learning/cold-restart/in-place upgrade acceptance evidence.",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/OfficeSubnetDiscoveryAcceptanceTest.kt": "db7b994aebca234cbfd8a4821bfd87001c4053bc9a9617c84b3e221462de4646",
+        "apps/ios/Sources/Sheets.swift": "5263fc41f9089cc067ee9196d56751ee6cbb832a210c635798bdb63cec8307ef"
+      }
     }
   ]
 }

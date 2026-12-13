@@ -2579,3 +2579,17 @@ API36 独立原生模拟器的最新候选取得关键红绿 4 项、受影响�
 1. 严格 RFC1918 范围与掩码解析：支持真实 CIDR 掩码、`/31` 与 `/32`、重叠网段包含去重，并拒绝公网、CGNAT、环回、链路本地及跨网段 CIDR，同时保留旧 Host 局域网地址的本机掩码回退推断。
 2. 超过 64 KiB 的已鉴权网络清单与兼容持久化：验证 `GET /v1/discovery/networks` 返回 2,048 条有效 RFC1918 项（> 64 KiB）时通过契约校验并成功解码，旧版 Host 返回 404 时保留既有学习结果且不撤销连接，不含 `discoveryNetworks` 字段的旧版连接 JSON 与新版持久化往返兼容。
 3. 自动发现 UI、优先探测、伪造防护与停止屏障：在无已学范围时展示空态引导；存在已学办公室范围时优先探测已学地址、同时发现 Codex（8796）与 EasyWork（4319）并拦截指纹不匹配的伪造主机；手动「停止查找」立即保留已找到结果与进度、迟到响应被屏障拦截不污染界面，点击「重新查找」正常开启新一轮。真实双端办公室/VPN跨网发现及原安装升级后恢复仍保留为真机待补验项。
+
+### Android 真机视频硬件解码（F77）与办公室自动发现（F06）
+
+在真实物理设备 **小米 M2007J1SC（Android 13）** 上使用固定隔离验收包 `com.easyai.agenthub.android.acceptance`（基线 `9374fb5f`，APK SHA-256 `5071cd140524a8dd9469e7fa70abeef1f3d221b8f6f0c187532fb6ec5cf798a5`）执行真机实测：
+
+1. **F77 真机硬件视频解码（3/3 全部通过）**：连接生产 `AttachmentReads` 与 3,589,016 字节 H.264/AAC MP4，高通硬件解码器 `OMX.qcom.video.decoder.avc` 真实渲染 57 帧且两帧 `TextureView` 像素对比确认画面推进；播放至 `00:01/00:12` 时仅拉取 1,048,576 字节（整文件下载 0 次），暂停并拖动至 75% 从 2,621,440 续读（最大偏移 3,407,872 字节），全屏往返保持同一 `readId`，8 次分段共 2,016,152 字节；关闭后发 1 次 `DELETE` 且 800ms 内零后续读取；旧 Host 无分段能力时自动回退完整下载 1 次并硬解渲染 35 帧。
+2. **F06 真机办公室 Wi-Fi 自动学习、冷重开与覆盖升级**：从无 `OfficeHostDiscovery` 的旧版 `.acceptance` 执行 `adb install -r` 覆盖升级，保留 UID `10249`、首次安装时间与 4 条既有非演示记录；重连原已配对 64G Host 后从空列表经真实 `GET /v1/discovery/networks` 自动学到 `192.168.8.0/24`，启动前及收尾 `vault` 与 `metadata` 读回一致；冷重开后保留已学网段与授权，手停于 `4/508` 保留已发现行，重新查找跑完 `508/508`（约 246 秒）发现 4 台真实 Codex 主机（含 64G、24G、Windows）。同步修复 `OfficeSubnetDiscoveryAcceptanceTest` 未用独立内存 `MobileSession()` 导致的既有真机数据污染（15/15 回归通过）。跨第二网段/VPN 路由及真机 EasyWork（:4319）现场主机未部署，继续按边界标注待补验。
+
+### iOS 真机办公室自动发现缺陷修复与覆盖升级（F06）
+
+在真实物理设备 **iPhone 15 Pro Max（Wi-Fi CoreDevice）** 上使用隔离验收包 `com.easyai.agenthub.officediscovery.acceptance`（不触碰正式版 `com.easyai.agenthub`）实测并修复一处真实生产缺陷：
+
+1. **缺陷根因与修复**：原 `OfficeDiscoverySection` 将 `officeDiscovery.activate/deactivate` 与 `easyWorkDiscovery.start/stop` 挂在 SwiftUI `Form` 懒加载 `Section` 上，导致首台主机入列把底部进度区挤出屏幕时触发 `.onDisappear` 误杀扫描。已将生命周期统一上移至外层 `ClientFormView` 页面容器（随页面展示、连接方式切换及 `scenePhase` 启停）。
+2. **真机全链路与覆盖升级通过**：修复后在真实办公室 Wi-Fi（`192.168.8.0/24`）上实测通过：首次自动发现全部 4 台电脑并命中 `https://192.168.8.148:8796` → 临时授权码连接自动学习 `/v1/discovery/networks` → 冷重开免重输自动恢复在线 → 重进自动查找走已学地址优先队列于 `7/508` 秒中 → 点击「停止查找」冻结于 `已停止 9/508` 并保留已发现行 → 点击「重新查找」于 `4/508` 重启；随后执行不卸载覆盖重装（`devicectl device install app`），冷启动后原配对连接免重输在线且于 `8/508` 优先队列重新发现目标主机。收尾已即时撤销临时授权码并卸载隔离验收包与运行器，读回确认正式版完好。原用户正式版就地升级、跨第二网段/VPN 路由及真机 EasyWork 现场组合仍按边界标注待补验。

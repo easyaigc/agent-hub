@@ -255,6 +255,7 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
                     "v1/antigravity/subagents/history",
                     "v1/antigravity/events",
                     "v1/antigravity/models",
+                    "v1/discovery/networks",
                     "host",
                 ),
             )
@@ -283,7 +284,7 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
                 connection.connectTimeout = if(path == "host") descriptorBudget.millis else if(path=="v1/threads/next-turn-suggestion")8_000 else 10_000
                 connection.readTimeout = if(path == "host") descriptorBudget.millis else if(path=="v1/threads/next-turn-suggestion")8_000 else 35_000
                 connection.useCaches = false; connection.requestMethod = "GET"
-                token(client.id).takeIf { it.isNotEmpty() }?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
+                if(path != "host") token(client.id).takeIf { it.isNotEmpty() }?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
                 connection.setRequestProperty("Accept", "application/json")
                 connection.setRequestProperty("X-Agent-Hub-Approvals", "mcp-v1")
                 val status = connection.responseCode
@@ -362,8 +363,20 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
         val descriptor = CodexDescriptor.decode(wire)
         require(descriptor.target.hostId == client.id && sameScope(descriptor.target, client.scope)) { "电脑运行时身份不匹配" }
         client.codexDirect?.let { require(descriptor.fingerprint == it.fingerprint) { "已配对电脑证书发生变化，请重新配对" } }
-        descriptor.copy(systemEndpoints = connectionRoutes(client, descriptor.target), advertisesAntigravity = advertisesAntigravity)
+        descriptor.copy(
+            systemEndpoints = connectionRoutes(client, descriptor.target),
+            advertisesAntigravity = advertisesAntigravity,
+            discoveryNetworks = discoveryNetworks(client, descriptor.target),
+        )
     }
+    suspend fun discoveryNetworks(client: MobileClient, target: com.agenthub.core.TargetScope): List<HostDiscoveryNetwork>? = try {
+        if(token(client.id).isEmpty()) null else {
+            val wire = readResponse(client, "v1/discovery/networks", mapOf("hostId" to client.id)) { input, active ->
+                NativeWireReader.read(input, 4 * 1024 * 1024, active)
+            }
+            AuthenticatedHostDiscoveryNetworks.decode(wire, target)
+        }
+    } catch(cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch(_: Exception) { null }
     suspend fun connectionRoutes(client: MobileClient, target: com.agenthub.core.TargetScope): List<String> = try {
         if(token(client.id).isEmpty()) emptyList() else {
             val wire = read(client, "v1/connection-routes", mapOf("hostId" to client.id))

@@ -270,7 +270,9 @@ internal object CodexDiscoveryAPI {
         require(workspace.mode == "desktop-runtime" && sameScope(workspace.scope, target)) { "电脑运行时身份不匹配，未保存连接" }
         val routes = NativeHostReads { token }.connectionRoutes(client, target)
         checkpoint()
-        return CodexPrivateAuthorization(descriptor.copy(systemEndpoints = routes), token, workspace)
+        val learnedNetworks = NativeHostReads { token }.discoveryNetworks(client, target)
+        checkpoint()
+        return CodexPrivateAuthorization(descriptor.copy(systemEndpoints = routes, discoveryNetworks = learnedNetworks), token, workspace)
     }
 }
 

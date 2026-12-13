@@ -166,6 +166,32 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
                 }
             }
         }
+        if(method=="自动发现") {
+            OfficeDiscoverySection(
+                session = session,
+                onSelectEasyWork = { host ->
+                    val requestedName = name.trim().takeIf { it.isNotEmpty() && it != "EasyWork" } ?: host.name
+                    val discovered = DiscoveredEasyWorkHost(
+                        id = host.knownClientId ?: host.deviceId,
+                        name = host.name,
+                        endpoint = host.endpoint,
+                        deviceId = host.deviceId,
+                        known = host.knownClientId != null,
+                        networkKind = "lan",
+                        requiresPairing = host.knownClientId == null,
+                    )
+                    if (host.knownClientId != null) {
+                        perform(EasyWorkConnectionInput("saved", "", "", host.knownClientId)) {
+                            session.connectSavedEasyWork(host.knownClientId)
+                        }
+                    } else {
+                        perform(EasyWorkConnectionInput("discovered", requestedName, host.endpoint, host.deviceId)) {
+                            session.connectDiscoveredEasyWork(discovered, requestedName)
+                        }
+                    }
+                },
+            )
+        }
         if(busy&&pairingStatus==null)Text(productText("正在连接…"),Modifier.padding(16.dp).testTag("easywork-connecting"),color=colors.onSurfaceVariant)
         Spacer(Modifier.height(24.dp))
     }

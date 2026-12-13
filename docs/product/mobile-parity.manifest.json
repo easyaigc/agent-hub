@@ -27167,6 +27167,23 @@
         "apps/android/src/androidTest/kotlin/com/agenthub/android/ToolDetailWrappingAcceptanceTest.kt": "f46b467254b8d0788f2b3c73f01cd0dccf92b665b6b2fa2ee859d091d543441d",
         "apps/android/src/main/kotlin/com/agenthub/android/ToolContent.kt": "723f9b761b1d6d071d259e5cbd8b6dad5564cfda88b47c73e273a14c95529130"
       }
+    },
+    {
+      "id": "android-f06-office-subnet-discovery-20261213",
+      "baseCommit": "43f6ebc0cfffc9d2b3fc5cb12f713879ab62ac50",
+      "features": ["F06"],
+      "summary": "Implement Android F06 trusted office subnet auto-learning, backward-compatible persistence, and automatic Codex/EasyWork discovery (local RFC1918 LAN interfaces + authenticated GET /v1/discovery/networks with >64 KiB body support, 404 preservation, priority learned-address probing, multi-subnet round-robin, spoof fingerprint guard, stop/preserve/late-response barrier) and verify 32/32 discovery & acceptance tests on API 36 emulator.",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/OfficeSubnetDiscoveryAcceptanceTest.kt": "4aef5e5a50f96c00c4ffb17937b7cc014310db77238f37025145f112a18e885c",
+        "apps/android/src/main/kotlin/com/agenthub/android/CodexDiscovery.kt": "263b62cd9aeb908c5f8ab21c5003ccda6853832a738ec23d6a08a4cb7ccf7fde",
+        "apps/android/src/main/kotlin/com/agenthub/android/CodexPrivateConnection.kt": "25eee28ffc7ff510b3048ef7f7a78bfe44016df26743ffe732a5900485f2e6e6",
+        "apps/android/src/main/kotlin/com/agenthub/android/EasyWorkConnectionPage.kt": "70919a3197a6cb54e80f26b265a66175ea96d586b7a02dd73a6ec11fd0d6c192",
+        "apps/android/src/main/kotlin/com/agenthub/android/HostReads.kt": "85cf716627ed18f812541567b04694f14a3431964682846a0675f77ad4605770",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "3acd67b853507e84f4da91b73a0c141850b8a27ded7a2420d831167e405ec0b1",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeMigrationMetadata.kt": "ba2ebf515e1f9439e9b3281e1dd77102c1da5c493caa7f1eb31d0e1b9f8ca644",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeSheets.kt": "bf34dba397b78425dfe0b200ef315148af4cc34c047310bc778dfd7e6c1de009",
+        "apps/android/src/main/kotlin/com/agenthub/android/OfficeSubnetDiscovery.kt": "ebecf9233128b17946e696444d953743a953e73ef65e15d1878cf548a1d9ca75"
+      }
     }
   ]
 }

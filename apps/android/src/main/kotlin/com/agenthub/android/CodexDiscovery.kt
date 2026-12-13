@@ -28,13 +28,14 @@ import java.util.UUID
 import javax.net.ssl.*
 
 data class CodexRoute(val endpoint: String, val networkKind: String = "unknown")
-data class PairedCodexConnection(val target: TargetScope, val fingerprint: String, val routes: List<CodexRoute>, val systemEndpoints: List<String> = emptyList()) {
-    override fun equals(other: Any?) = other is PairedCodexConnection && sameScope(target, other.target) && fingerprint == other.fingerprint && routes == other.routes && systemEndpoints == other.systemEndpoints
-    override fun hashCode() = com.agenthub.core.MobileRules.cacheKey("", target, "", "").hashCode() * 31 + fingerprint.hashCode() * 17 + routes.hashCode() + systemEndpoints.hashCode()
+data class PairedCodexConnection(val target: TargetScope, val fingerprint: String, val routes: List<CodexRoute>, val systemEndpoints: List<String> = emptyList(), val discoveryNetworks: List<HostDiscoveryNetwork> = emptyList()) {
+    override fun equals(other: Any?) = other is PairedCodexConnection && sameScope(target, other.target) && fingerprint == other.fingerprint && routes == other.routes && systemEndpoints == other.systemEndpoints && discoveryNetworks == other.discoveryNetworks
+    override fun hashCode() = com.agenthub.core.MobileRules.cacheKey("", target, "", "").hashCode() * 31 + fingerprint.hashCode() * 17 + routes.hashCode() + systemEndpoints.hashCode() + discoveryNetworks.hashCode()
 }
 data class CodexDescriptor(val name: String, val target: TargetScope, val fingerprint: String,
     val routes: List<CodexRoute>, val token: String? = null, val connectionMode: String? = null,
-    val systemEndpoints: List<String> = emptyList(), val advertisesAntigravity: Boolean = false) {
+    val systemEndpoints: List<String> = emptyList(), val advertisesAntigravity: Boolean = false,
+    val discoveryNetworks: List<HostDiscoveryNetwork>? = null) {
     companion object {
         fun parsePairing(text: String): CodexDescriptor {
             require(text.length <= 24_000) { "连接二维码内容过大" }
@@ -296,6 +297,6 @@ class CodexHostDiscovery internal constructor(context: Context, private val sess
     }
 }
 
-internal fun encodeCodexDirect(value: PairedCodexConnection) = JSONObject().put("target", encodeTarget(value.target)).put("fingerprint", value.fingerprint).put("routes", JSONArray(value.routes.map { JSONObject().put("endpoint", it.endpoint).put("networkKind", it.networkKind) })).put("systemEndpoints", JSONArray(value.systemEndpoints))
-internal fun decodeCodexDirect(json: JSONObject) = PairedCodexConnection(HostReadCodec.target(json.getJSONObject("target"))!!, json.getString("fingerprint"), json.getJSONArray("routes").objects().map { CodexRoute(CodexEndpoints.local(it.getString("endpoint")), it.getString("networkKind")) }, json.optJSONArray("systemEndpoints")?.strings().orEmpty()).also { require(it.fingerprint.matches(Regex("[a-f0-9]{64}")) && it.routes.size in 1..32 && it.systemEndpoints.size <= 4 && it.systemEndpoints.all { endpoint -> CodexRouteRules.systemEndpoint(endpoint) == endpoint }) }
+internal fun encodeCodexDirect(value: PairedCodexConnection) = JSONObject().put("target", encodeTarget(value.target)).put("fingerprint", value.fingerprint).put("routes", JSONArray(value.routes.map { JSONObject().put("endpoint", it.endpoint).put("networkKind", it.networkKind) })).put("systemEndpoints", JSONArray(value.systemEndpoints)).apply { if (value.discoveryNetworks.isNotEmpty()) put("discoveryNetworks", AuthenticatedHostDiscoveryNetworks.encodeArray(value.discoveryNetworks)) }
+internal fun decodeCodexDirect(json: JSONObject) = PairedCodexConnection(HostReadCodec.target(json.getJSONObject("target"))!!, json.getString("fingerprint"), json.getJSONArray("routes").objects().map { CodexRoute(CodexEndpoints.local(it.getString("endpoint")), it.getString("networkKind")) }, json.optJSONArray("systemEndpoints")?.strings().orEmpty(), AuthenticatedHostDiscoveryNetworks.decodeArray(json.optJSONArray("discoveryNetworks"))).also { require(it.fingerprint.matches(Regex("[a-f0-9]{64}")) && it.routes.size in 1..32 && it.systemEndpoints.size <= 4 && it.systemEndpoints.all { endpoint -> CodexRouteRules.systemEndpoint(endpoint) == endpoint }) }
 internal fun encodeTarget(s: TargetScope) = JSONObject().put("agentId", s.agentId).put("hostId", s.hostId).put("workspaceId", s.workspaceId).put("runtimeId", s.runtimeId).apply { if (s.accountAuthority != null) put("account", JSONObject().put("authority", s.accountAuthority).put("subject", s.accountSubject)) }

@@ -2571,3 +2571,11 @@ API36 独立原生模拟器的最新候选取得关键红绿 4 项、受影响�
 ### Android 结构化工具详情换行与原文复制（F20）
 
 在固定隔离验收包（`com.easyai.agenthub.android.acceptance`）与 API 36 模拟器上执行 `ToolDetailWrappingAcceptanceTest`（2/2 全部通过）：在 `280dp` 窄屏与 `1.4x` 大字体及浅色/深色模式下，非命令工具的结构化 JSON（`{` / `[` 开头）完整自动换行（`lineCount >= 3`、`hasVisualOverflow == false`）且不重排原文，点击复制按钮后剪贴板内容与原字符串逐字节一致；命令输出（含 JSON 文本）与代码 diff 保持原有横向滚动（不自动折行）。
+
+### Android 办公室可信网络自动学习与自动发现（F06）
+
+在固定隔离验收包（`com.easyai.agenthub.android.acceptance`）与 API 36 模拟器上执行 `OfficeSubnetDiscoveryAcceptanceTest`、`MobileSavedRouteDiscoveryTest` 与 `MobileDiscoveryReadTest`（共 32/32 全部通过）：
+
+1. 严格 RFC1918 范围与掩码解析：支持真实 CIDR 掩码、`/31` 与 `/32`、重叠网段包含去重，并拒绝公网、CGNAT、环回、链路本地及跨网段 CIDR，同时保留旧 Host 局域网地址的本机掩码回退推断。
+2. 超过 64 KiB 的已鉴权网络清单与兼容持久化：验证 `GET /v1/discovery/networks` 返回 2,048 条有效 RFC1918 项（> 64 KiB）时通过契约校验并成功解码，旧版 Host 返回 404 时保留既有学习结果且不撤销连接，不含 `discoveryNetworks` 字段的旧版连接 JSON 与新版持久化往返兼容。
+3. 自动发现 UI、优先探测、伪造防护与停止屏障：在无已学范围时展示空态引导；存在已学办公室范围时优先探测已学地址、同时发现 Codex（8796）与 EasyWork（4319）并拦截指纹不匹配的伪造主机；手动「停止查找」立即保留已找到结果与进度、迟到响应被屏障拦截不污染界面，点击「重新查找」正常开启新一轮。真实双端办公室/VPN跨网发现及原安装升级后恢复仍保留为真机待补验项。

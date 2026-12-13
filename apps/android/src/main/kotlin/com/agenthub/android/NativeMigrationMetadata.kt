@@ -26,12 +26,21 @@ internal object NativeMigrationMetadata {
         for(name in listOf("scope","codexDirect","agentConnection","storageIdentity","migrationEasyWork"))if(row.has(name))require(row.get(name)==JSONObject.NULL||row.get(name)is JSONObject)
         CodexCommandCodec.validate(row.getJSONObject("scope"),"target")
         row.optJSONObject("codexDirect")?.let {direct->
-            val mandatoryDirect=setOf("target","fingerprint","routes");val allowedDirect=mandatoryDirect+"systemEndpoints"
+            val mandatoryDirect=setOf("target","fingerprint","routes");val allowedDirect=mandatoryDirect+setOf("systemEndpoints","discoveryNetworks")
             require(direct.keys().asSequence().toSet().containsAll(mandatoryDirect)&&direct.keys().asSequence().all{it in allowedDirect})
             CodexCommandCodec.validate(direct.getJSONObject("target"),"target");text(direct.get("fingerprint"),64,true)
             val routes=direct.get("routes") as JSONArray;require(routes.length() in 1..32)
             for(index in 0 until routes.length()) {val route=routes.get(index) as JSONObject;require(route.keys().asSequence().toSet()==setOf("endpoint","networkKind"));text(route.get("endpoint"),8192,true);text(route.get("networkKind"),64,true)}
             if(direct.has("systemEndpoints"))strings(direct.get("systemEndpoints")).also{require(it.size<=4)}
+            if(direct.has("discoveryNetworks")) {
+                val nets=direct.get("discoveryNetworks") as JSONArray
+                for(i in 0 until nets.length()) {
+                    val item=nets.get(i) as JSONObject
+                    require(item.keys().asSequence().toSet()==setOf("address","cidr"))
+                    val addr=text(item.get("address"),64,true);val cidr=text(item.get("cidr"),64,true)
+                    require(HostDiscoveryNetwork(addr,cidr).scope!=null)
+                }
+            }
         }
         row.optJSONObject("storageIdentity")?.let {identity->
             require(identity.keys().asSequence().toSet()==setOf("version","legacyTarget","keys","selections")&&identity.get("version")==1)

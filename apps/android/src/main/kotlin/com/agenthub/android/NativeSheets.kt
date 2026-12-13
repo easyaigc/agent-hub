@@ -449,6 +449,14 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
                 TextButton(onClick={ discovery?.scan() },enabled=!connecting,modifier=Modifier.fillMaxWidth().testTag("codex-discovery-rescan")) { Text(productText("重新查找")) }
             }
             Text(productText("自动查找同一网络的电脑；需要密钥的电脑会在首次连接时要求输入 Host Key。"),Modifier.padding(16.dp),fontSize=14.sp,color=colors.onSurfaceVariant)
+            OfficeDiscoverySection(
+                session = session,
+                onSelectCodex = { host ->
+                    authorizationHost = null
+                    hostKey = ""
+                    connectDiscovered(host, openAntigravity = false)
+                },
+            )
             if(connecting) Row(Modifier.padding(16.dp).testTag("codex-discovery-connecting"),verticalAlignment=Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp));Text(productText("连接中…"),Modifier.padding(start=8.dp)) }
             error?.let { Text(it,Modifier.padding(16.dp).testTag("client-form-error"),color=colors.error,fontSize=14.sp) }
             failedKnownHost?.let { host -> TextButton(onClick={ authorizationHost=host.copy(known=false);hostKey="";failedKnownHost=null;error=null },enabled=!connecting,modifier=Modifier.testTag("codex-reauthorize")) { Text(productText("使用 Host Key 重新授权")) } }

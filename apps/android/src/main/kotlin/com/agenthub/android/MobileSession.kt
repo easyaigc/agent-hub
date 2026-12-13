@@ -2311,6 +2311,30 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         connectionSuccesses[key]=(connectionSuccesses[key] ?: 0)+1
         val latest=realClients.firstOrNull { NativeReadingDirectory.sameConnection(it,client) } ?: return
         if(latest.connectionPhase!=ConnectionPhase.CONNECTING)replaceClient(latest.copy(connectionPhase=ConnectionPhase.CONNECTING))
+        learnDiscoveryNetworksIfNeeded(latest)
+    }
+    private val learnedDiscoveryNetworkKeys = mutableSetOf<String>()
+    private fun learnDiscoveryNetworksIfNeeded(client: MobileClient) {
+        val store = storage ?: return
+        val direct = client.codexDirect ?: return
+        val scope = client.scope ?: return
+        val endpoint = client.endpoint?.takeIf { it.startsWith("https://") } ?: return
+        if (client.isDemo || scope.agentId != "codex" || !localReady || !foreground) return
+        val learnKey = "${client.id}|$endpoint|${direct.fingerprint}"
+        if (!learnedDiscoveryNetworkKeys.add(learnKey)) return
+        tasks.launch {
+            val learned = runCatching {
+                val token = withContext(Dispatchers.IO) { store.token(client.id) }
+                if (token.isBlank()) null else NativeHostReads { token }.discoveryNetworks(client, scope)
+            }.getOrNull() ?: return@launch
+            val current = realClients.firstOrNull { it.id == client.id } ?: return@launch
+            val currentDirect = current.codexDirect ?: return@launch
+            if (!sameScope(current.scope, scope) || current.endpoint != endpoint || currentDirect.fingerprint != direct.fingerprint) return@launch
+            if (currentDirect.discoveryNetworks == learned) return@launch
+            val updated = current.copy(codexDirect = currentDirect.copy(discoveryNetworks = learned))
+            try { CodexConnectionVault(store).updateClient(updated) } catch (_: Exception) { return@launch }
+            replaceClient(updated); persistMetadata()
+        }
     }
     private fun recordConnectionFailure(client: MobileClient,failure: Exception,source: String,successAtStart: Long? = null,displayError: Boolean=true) {
         val transient=(failure as? HostReadError)?.transient==true
@@ -3698,7 +3722,8 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val client = MobileClient(id=host.id, name=resolvedName, scope=target, endpoint=routes.first().endpoint,
             online=true, mode="desktop-runtime", isDemo=false, readerId=prior?.readerId ?: UUID.randomUUID().toString(), requiresReadTarget=true,
             codexDirect=PairedCodexConnection(target, authorized.descriptor.fingerprint, (routes + prior?.codexDirect?.routes.orEmpty()).distinctBy { it.endpoint }.take(32),
-                com.agenthub.core.CodexRouteRules.mergeSystemEndpoints(prior?.codexDirect?.systemEndpoints.orEmpty(), authorized.descriptor.systemEndpoints, prior?.endpoint?.takeIf { address -> prior.codexDirect?.routes?.none { it.endpoint == address } != false })),
+                com.agenthub.core.CodexRouteRules.mergeSystemEndpoints(prior?.codexDirect?.systemEndpoints.orEmpty(), authorized.descriptor.systemEndpoints, prior?.endpoint?.takeIf { address -> prior.codexDirect?.routes?.none { it.endpoint == address } != false }),
+                authorized.descriptor.discoveryNetworks ?: prior?.codexDirect?.discoveryNetworks.orEmpty()),
             storageIdentity=prior?.storageIdentity, authorization = authorized.workspace.authorization, authorizationExpired = false)
         // No suspension between the final generation check, atomic credential/client publication and UI commit.
         invalidatePanelNoticeCredential(host.id);chatNotifications?.connectionsWillChange()
@@ -3746,8 +3771,11 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                 checkpoint()
                 val supplied = NativeHostReads { offer.token!! }.connectionRoutes(client, offer.target)
                 checkpoint()
+                val learnedNetworks = NativeHostReads { offer.token!! }.discoveryNetworks(client, offer.target)
+                checkpoint()
                 client = client.copy(codexDirect = direct.copy(routes = (merged + prior?.codexDirect?.routes.orEmpty()).distinctBy { it.endpoint }.take(32), systemEndpoints =
-                    com.agenthub.core.CodexRouteRules.mergeSystemEndpoints(prior?.codexDirect?.systemEndpoints.orEmpty(), supplied, prior?.endpoint?.takeIf { address -> prior.codexDirect?.routes?.none { it.endpoint == address } != false })))
+                    com.agenthub.core.CodexRouteRules.mergeSystemEndpoints(prior?.codexDirect?.systemEndpoints.orEmpty(), supplied, prior?.endpoint?.takeIf { address -> prior.codexDirect?.routes?.none { it.endpoint == address } != false }),
+                    discoveryNetworks = learnedNetworks ?: prior?.codexDirect?.discoveryNetworks.orEmpty()))
                 require(snapshot.mode == "desktop-runtime" && sameScope(snapshot.scope, offer.target)) { "电脑运行时身份不匹配" }
                 require((revisions[client.id] ?: 0) == revision) { "连接已改变，请重试" }
                 invalidatePanelNoticeCredential(client.id);chatNotifications?.connectionsWillChange()
@@ -3771,7 +3799,8 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val legacy = current.endpoint?.takeIf { address -> current.codexDirect?.routes?.none { it.endpoint == address } != false }
         val systems = com.agenthub.core.CodexRouteRules.mergeSystemEndpoints(current.codexDirect?.systemEndpoints.orEmpty(), descriptor.systemEndpoints, legacy)
         val directRoutes = ((if (endpoint in systems) emptyList() else listOf(preferred)) + descriptor.routes + current.codexDirect?.routes.orEmpty()).distinctBy { it.endpoint }.take(32)
-        val direct = PairedCodexConnection(descriptor.target, descriptor.fingerprint, directRoutes, systems)
+        val learned = descriptor.discoveryNetworks ?: current.codexDirect?.discoveryNetworks.orEmpty()
+        val direct = PairedCodexConnection(descriptor.target, descriptor.fingerprint, directRoutes, systems, learned)
         val changed=endpoint != current.endpoint || direct != current.codexDirect
         val transportChanged=endpoint != current.endpoint
         val updated=current.copy(endpoint=endpoint,codexDirect=direct)
@@ -4093,10 +4122,11 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         reads=providers
         queueActionOwners.clear();replyRecordQueryOwners.clear();replyRecordQueryErrors.clear();busyOwners.clear(); busyCommands.clear(); freshWorkspaces.clear(); freshHistories.clear();attachmentPreparation.reset();attachmentImportGenerations.clear(); draftVersions.clear(); draftFiles.clear(); generation.clear(); generationPreferences.clear(); dismissedReceiptFailures.clear(); modelErrors.clear(); preferredModes.clear(); newProjects.clear(); operations.clear(); preparingCreationMessages.clear(); creationMessageCache=null; pendingCreationWait=null; busyTargets.clear(); stoppingTargets.clear(); answeringTargets.clear(); modelsByClient.clear(); foreground=true
         commands=providers; execution=storage?.let { NativeCodexFlow(it,reads,commands).apply { confirmedReplyReads=::confirmedReplyReads } }; eventJob=null;eventReadOwner=null;historyRecoveryJob=null;networkRecoveryJob=null;networkReadPath=null
-        observingOperations.clear();connectionSuccesses.clear();connectionReadFailures.clear();conversationSyncIssues.clear();conversationSnapshotRevisions.clear();usefulConversationProgress.clear();historyRecoveryIdentity=null;readyHistorySelection=null;loadedHistorySelections.clear()
+        observingOperations.clear();connectionSuccesses.clear();learnedDiscoveryNetworkKeys.clear();connectionReadFailures.clear();conversationSyncIssues.clear();conversationSnapshotRevisions.clear();usefulConversationProgress.clear();historyRecoveryIdentity=null;readyHistorySelection=null;loadedHistorySelections.clear()
         forkNavigation.clear();forkOptions.clear();forkOptionErrors.clear();forkOptionsLoading.clear();forkRequests.clear();presentationTargetKey=targetKey
     }
     internal fun installAcceptanceHistory(messages: List<MobileMessage>, cursor: String? = null) { histories[targetKey] = messages; visibleMessageLimit = ReadingPolicy.initialMessageLimit().toInt(); revealedEarlier = false;presentationTargetKey=targetKey }
+    internal fun installAcceptanceClient(client: MobileClient) { realClients.removeAll { it.id == client.id }; realClients.add(client) }
 }
 
 internal fun encodeClient(client: MobileClient) = JSONObject().put("id", client.id).put("name", client.name).put("endpoint", client.endpoint).put("requiresReadTarget", client.requiresReadTarget).put("codexDirect", client.codexDirect?.let(::encodeCodexDirect)).put("agentConnection",client.agentConnection?.json()).put("migrationEasyWork",client.migrationEasyWork?.json())

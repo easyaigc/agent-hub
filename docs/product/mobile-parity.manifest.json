@@ -27157,6 +27157,16 @@
         "apps/android/src/androidTest/kotlin/com/agenthub/android/ProjectPickerFullPathAcceptanceTest.kt": "ba3c395b6079747a2289b3a12513800b52f46d150c0234b75374269a76ee116e",
         "apps/android/src/main/kotlin/com/agenthub/android/NativeSheets.kt": "7731badbd543af9ec114e8ec3bac79f72585e86f65ceca25fd50b1b43fc12dc1"
       }
+    },
+    {
+      "id": "android-f20-tool-detail-wrap-20261213",
+      "baseCommit": "b30e1e478d0d0d53ce5cea607be6b2e984842668",
+      "features": ["F20"],
+      "summary": "Soft-wrap structured JSON tool details on Android (non-commandExecution details starting with { or [) inside SelectionContainer without reserializing or mutating copied verbatim text, keeping commandExecution and diffs horizontally scrollable, verified on API 36 emulator under 280dp narrow viewport + 1.4x font in light/dark themes.",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/ToolDetailWrappingAcceptanceTest.kt": "f46b467254b8d0788f2b3c73f01cd0dccf92b665b6b2fa2ee859d091d543441d",
+        "apps/android/src/main/kotlin/com/agenthub/android/ToolContent.kt": "723f9b761b1d6d071d259e5cbd8b6dad5564cfda88b47c73e273a14c95529130"
+      }
     }
   ]
 }

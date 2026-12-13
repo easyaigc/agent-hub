@@ -3,6 +3,7 @@ package com.agenthub.android
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -22,6 +23,12 @@ import com.agenthub.core.*
 
 // Match iOS grouping without changing the persisted/provider role.
 internal fun MobileMessage.timelineMessage() = TimelineMessage(id,role,text,kind,status,runId,replyPhase,replyMessageId)
+
+internal fun shouldWrapToolDetail(kind: String?,detail: String?): Boolean {
+    if(kind=="commandExecution" || detail.isNullOrBlank()) return false
+    val first=detail.firstOrNull { !it.isWhitespace() } ?: return false
+    return first=='{' || first=='['
+}
 
 @Composable private fun currentToolText(): ToolPresentationText {
     val t=currentProductText()
@@ -68,8 +75,18 @@ internal fun MobileMessage.timelineMessage() = TimelineMessage(id,role,text,kind
                 IconAction("copy",productText(if(message.kind=="commandExecution") "复制命令" else "复制工具详情"),"tool-copy-${message.id}") { clipboard.setText(AnnotatedString(if(message.kind=="commandExecution") message.text else message.detail.orEmpty())) }
             }
             if(message.detail.isNullOrEmpty()) Text(productText(if(message.status=="inProgress") "等待工具输出…" else "暂无详细输出"),fontSize=12.sp,color=colors.onSurfaceVariant)
-            else Box(Modifier.heightIn(max=180.dp).verticalScroll(rememberScrollState()).testTag(if(message.kind=="fileChange") "tool-${message.id}-code" else "tool-output-${message.id}")) {
-                Text(message.detail,Modifier.horizontalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace,fontSize=15.sp,softWrap=false,color=colors.onSurfaceVariant.copy(alpha=.75f))
+            else {
+                val wrapStructured=shouldWrapToolDetail(message.kind,message.detail)
+                Box(Modifier.fillMaxWidth().heightIn(max=180.dp).verticalScroll(rememberScrollState()).testTag(if(message.kind=="fileChange") "tool-${message.id}-code" else "tool-output-${message.id}")) {
+                    SelectionContainer {
+                        if(wrapStructured) {
+                            // Soft-wrap original structured output without reserializing or changing copied text.
+                            Text(message.detail,Modifier.fillMaxWidth().testTag("tool-output-content-${message.id}"),fontFamily=FontFamily.Monospace,fontSize=15.sp,softWrap=true,color=colors.onSurfaceVariant.copy(alpha=.75f))
+                        } else {
+                            Text(message.detail,Modifier.horizontalScroll(rememberScrollState()).testTag("tool-output-content-${message.id}"),fontFamily=FontFamily.Monospace,fontSize=15.sp,softWrap=false,color=colors.onSurfaceVariant.copy(alpha=.75f))
+                        }
+                    }
+                }
             }
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End,verticalAlignment=Alignment.CenterVertically) { if(message.status=="inProgress") CircularProgressIndicator(Modifier.size(12.dp),strokeWidth=1.dp) else ProductIcon(if(message.status=="completed") "check" else if(message.status=="failed") "close" else "stop",Modifier.size(14.dp),colors.onSurfaceVariant); Spacer(Modifier.width(4.dp)); Text(status,fontSize=15.sp,color=colors.onSurfaceVariant) }
         }

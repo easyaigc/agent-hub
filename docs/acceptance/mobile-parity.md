@@ -2567,3 +2567,7 @@ API36 独立原生模拟器的最新候选取得关键红绿 4 项、受影响�
 ### Android 项目选择页完整路径换行（F15）
 
 在固定隔离验收包（`com.easyai.agenthub.android.acceptance`）与 API 36 模拟器上执行 `ProjectPickerFullPathAcceptanceTest`：在 `280dp` 窄屏与 `1.6x` 大字体及浅色/深色模式下，渲染两个同名但仅尾部目录不同的超长路径项目（含「最近使用」与项目列表），通过真实 `TextLayoutResult` 核对 `hasVisualOverflow == false`、`lineCount >= 3` 且完整路径无省略，点击各条目准确选中对应项目 ID。
+
+### Android 结构化工具详情换行与原文复制（F20）
+
+在固定隔离验收包（`com.easyai.agenthub.android.acceptance`）与 API 36 模拟器上执行 `ToolDetailWrappingAcceptanceTest`（2/2 全部通过）：在 `280dp` 窄屏与 `1.4x` 大字体及浅色/深色模式下，非命令工具的结构化 JSON（`{` / `[` 开头）完整自动换行（`lineCount >= 3`、`hasVisualOverflow == false`）且不重排原文，点击复制按钮后剪贴板内容与原字符串逐字节一致；命令输出（含 JSON 文本）与代码 diff 保持原有横向滚动（不自动折行）。

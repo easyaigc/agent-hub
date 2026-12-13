@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, readdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { dirname, resolve } from 'node:path';
@@ -36,12 +37,16 @@ export async function installAndroidApkIfNeeded({
     ].includes(packageName),
   );
   // The selected package must describe the actual APK before any install can
-  // replace data. This repository targets SDK 37 with Build Tools 37.0.0.
-  const aapt = resolve(
-    dirname(adb),
-    '../build-tools/37.0.0',
-    process.platform === 'win32' ? 'aapt.exe' : 'aapt',
-  );
+  // replace data. Prefer Build Tools 37.0.0, falling back to the highest installed build-tools aapt.
+  const aaptBin = process.platform === 'win32' ? 'aapt.exe' : 'aapt';
+  const buildToolsRoot = resolve(dirname(adb), '../build-tools');
+  const preferredAapt = resolve(buildToolsRoot, '37.0.0', aaptBin);
+  const aapt = existsSync(preferredAapt)
+    ? preferredAapt
+    : (readdirSync(buildToolsRoot)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        .map((v) => resolve(buildToolsRoot, v, aaptBin))
+        .find((candidate) => existsSync(candidate)) ?? preferredAapt);
   const metadata = await run(aapt, ['dump', 'badging', apk], {
     timeout: 30_000,
     encoding: 'utf8',

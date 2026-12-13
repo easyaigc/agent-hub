@@ -27102,6 +27102,23 @@
         "apps/android/src/androidTest/kotlin/com/agenthub/android/RetainedActivityLifecycleTest.kt": "c51043ceb686664c5d57460423255a115f545d03c47fca2f335cfa0180ebf32b",
         "scripts/mobile/android-install-if-needed.mjs": "ccc77abde83bddf292635e90c7529dd0ea61d52119073664aa86b2c39d86521a"
       }
+    },
+    {
+      "id": "android-f76-dev-service-preview-20261213",
+      "baseCommit": "fb35f48ecb9544d7c733817a943db9018d89cabc",
+      "features": ["F76"],
+      "summary": "Implement Android F76 dev service preview (chat menu and localhost link entry, loopback TCP-over-WSS gateway keeping Host credentials out of WebView, origin-locked isolated WebView with back/forward/reload, Codex and EasyWork direct support, LIFE01 background pause, unconfirmed close protection, same-ID retry close and resume) and verify on API 36 emulator against production DevPreviews engine.",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/DevServicePreviewAcceptanceTest.kt": "1f8de088cea1df56718ad4d5b1f30b1344e5cd956c4812214193f71a1e1f6516",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/DevServicePreviewUnitTest.kt": "e64a950027fe569084164cf0744a7b8b9212de0a242a1a5dfc83f6f6d7c395e4",
+        "apps/android/src/main/kotlin/com/agenthub/android/AgentHubApp.kt": "551e19c68a316a867ca7f3f45f6890fd081faa8ce5bafacfe25319f320b9f1d1",
+        "apps/android/src/main/kotlin/com/agenthub/android/DevServicePreview.kt": "e1e06fd73f79e8db690cf8992a50701c18f3ad6a2103b0f2361155b6774dfae0",
+        "apps/android/src/main/kotlin/com/agenthub/android/EasyWorkSession.kt": "aa26f464ee0706dcc86842e4de99eb0ae426f77eaa9e7fdfb75fb8e460418a42",
+        "apps/android/src/main/kotlin/com/agenthub/android/MessageLinks.kt": "9f58129acdef4651fc720bd0fa1eb74131c454b72e93fc91cbcf9dd8bf628938",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "5fc646348241e93de9bc281c546466737c8313dc9017fa4d3e84d5a38338cf9f",
+        "scripts/mobile/android-dev-preview-acceptance.mjs": "421af45f7b6b4924fd3c851f461522cd0f7877879c37142b26e891463d347bee",
+        "scripts/mobile/android-install-if-needed.mjs": "08f1c9433f6dc2751bbde7802b2ca66d7bb84fc11a7b08b83886ccdb89cdbafa"
+      }
     }
   ]
 }

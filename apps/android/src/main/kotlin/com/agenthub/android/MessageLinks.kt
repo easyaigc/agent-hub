@@ -42,13 +42,14 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
     var failure by remember(owner) { mutableStateOf<MessageLinkFailure?>(null) }
     var loading by remember(owner) { mutableStateOf<String?>(null) }
     var downloadProgress by remember(owner) { mutableStateOf<ResourceDownloadProgress?>(null) }
+    var devPreview by remember(owner) { mutableStateOf<DevPreviewSource?>(null) }
     // A background version update must not destroy an already opened immutable preview.
     var preview by remember(presentation) { mutableStateOf<MessageResourcePreview?>(null) }
     // IME/inset changes and background history layout may recycle the source row.
     // Keep the opened snapshot's row composed until its window closes; this
     // grants no new target authority and is released on owner removal/disposal.
     val pinnable=LocalPinnableContainer.current
-    val holdsSource=preview!=null||loading!=null||failure!=null
+    val holdsSource=preview!=null||loading!=null||failure!=null||devPreview!=null
     DisposableEffect(pinnable,holdsSource) {
         val pinned=if(holdsSource)pinnable?.pin()else null
         onDispose { pinned?.release() }
@@ -63,7 +64,15 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
                 when(destination.kind) {
                     "web" -> CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context,Uri.parse(reference))
                     "external" -> context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(reference)).addCategory(Intent.CATEGORY_BROWSABLE))
-                    "computerWeb" -> failure=MessageLinkFailure("此网址指向电脑的本机地址，手机无法直接访问。请使用手机可连接的局域网或 VPN 网址。")
+                    "computerWeb" -> {
+                        val thread = requestOwner.resourceThread
+                        val captured = if (thread != null) session.captureDevServiceSource(reference)?.copy(threadId = thread) else null
+                        if (captured != null) {
+                            devPreview = captured
+                        } else {
+                            failure = MessageLinkFailure("此网址指向电脑的本机地址，手机无法直接访问。请使用手机可连接的局域网或 VPN 网址。")
+                        }
+                    }
                     "attachment","computerFile" -> {
                         loading=anchor;downloadProgress=ResourceDownloadProgress()
                         val progressOwner=Any();read.progressOwner=progressOwner
@@ -120,6 +129,9 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
     val openLink: (String,String)->Unit=remember(openResource) { { reference,anchor->openResource(reference,anchor,MessageResourceAction.Preview) } }
     CompositionLocalProvider(LocalNativeMessageMediaSnapshots provides mediaSnapshots,LocalMessageLinkOpen provides openLink,LocalMessageResourceOpen provides openResource,
         LocalOpeningMessageAnchor provides loading,LocalMessageDownloadProgress provides downloadProgress,content=content)
+    devPreview?.let { target ->
+        DevServiceEntryDialog(session = session, source = target, onDismiss = { devPreview = null })
+    }
     failure?.let { error->
         val text=if(!error.appOwned) error.text else if(error.status!=null)productText("电脑请求失败（%@）",error.status) else productText(error.text)
         AlertDialog(onDismissRequest={ failure=null },modifier=Modifier.testTag("message-link-error"),

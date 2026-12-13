@@ -1488,6 +1488,15 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     private val antigravityArchiveDirectory = AntigravityArchiveDirectory()
     private val chatActionBusy=mutableStateMapOf<String,String>()
     val supportsChatManagement get()=!selectedClient.isDemo&&"threads:manage" in workspace?.capabilities.orEmpty()
+    val supportsDevPreview get()=!selectedClient.isDemo&&"preview:http:v1" in workspace?.capabilities.orEmpty()&&
+        selectedClient.scope?.agentId in setOf("codex","easywork")
+    internal fun captureDevServiceSource(initialUrl: String = "http://localhost:5173"): DevPreviewSource? {
+        val thread = currentChat ?: return null
+        if (!supportsDevPreview || selectedClient.scope == null) return null
+        return DevPreviewSource(selectedClient, thread.id, initialUrl)
+    }
+    internal suspend fun easyWorkChannelForDevPreview(client: MobileClient): EasyWorkRemoteSession =
+        (easyWorkSessions ?: throw CodexCommandError("未取得电脑运行目标，请重新连接。", appOwnedCopy = true)).session(client)
     internal val supportsChatRename get()=supportsChatManagement && isAntigravityActive &&
         "threads:rename" in workspace?.capabilities.orEmpty()
     internal val supportsChatDelete get()=supportsChatManagement && !isAntigravityActive

@@ -2535,3 +2535,13 @@ API36 独立原生模拟器的最新候选取得关键红绿 4 项、受影响�
 在同一台小米 Android 13 上原地更新固定验收包，沿用原有签名。通过隔离存储领取本机 Host 的单设备临时授权，冷启动后按原证书恢复连接。在新建的 Antigravity 空会话里重开页面，核对重命名入口、空白和超长标题拦截、取消和确认，以及删除入口隐藏。电脑端独立读回新标题、一次用户输入和一次指定回复。阅读位置冷启动后与最新位置一致，其他读者保持独立。打开并刷新子 Agent 保存的历史，再核对置顶、取消、归档、延迟刷新和恢复。切换至 Codex 后旧目标不可操作，切回后恢复原草稿和附件。
 
 小米系统文件选择器在照片访问已允许时从“下载”选取 60 字节的合成文本，重开后用原生客户端上传并下载附件，核对传电脑页面目标和实际收件。三处字节和 SHA-256 一致。拒绝照片访问后的选文件路径仅在模拟器验证。点击语音按钮，核对独立听写说明、撤回许可后重新提示及电脑原生听写不可用时的本地听写提示。未请求麦克风或提交音频。测试结束归档该会话并撤销临时连接授权。
+
+### Android 开发服务预览（F76）
+
+在固定隔离验收包（`com.easyai.agenthub.android.acceptance`）与 API 36 模拟器上，连接由生产 `@codex-manage/dev-preview` 引擎驱动的 Host 端点及真实本地 HTTP + JSON API + WebSocket 开发服务。通过 `scripts/mobile/android-dev-preview-acceptance.mjs` 执行 `DevServicePreviewAcceptanceTest#devServicePreviewEndToEnd`，实测验证：
+
+1. 聊天菜单「开发服务」入口输入纯端口捷径进入预览，真实 `WebView` 经本机回环 TCP-over-WSS 网关加载页面、执行 `POST /api/ping` 并完成 WebSocket 双向消息回执；核验页面 JS 与上游请求均无 Host 凭据及 `__agent_hub_preview` 凭据泄漏。
+2. 工具栏「重新加载网页」触发真实隧道重载；关闭后 Host 租约清零且本机开发服务继续运行。
+3. 聊天消息内 `http://localhost:<port>/subpage?step=2` 链接打开预填地址的入口页并进入同源隔离预览；页面尝试跳转外链时由 `WebViewClient` 拦截并提示「此链接需要单独打开或配置服务地址。」。
+4. 触发真实 Activity 退后台（`ON_STOP`）并注入一次 `DELETE /v1/dev-previews` 503 失败：回前台后进入「预览已暂停」并提示「上次预览状态未确认」，「继续预览」保持禁用、仅展示「重试关闭」；重试关闭复用同一原租约 ID 成功释放后解锁「继续预览」，恢复时以新租约 ID 打开原路径 `/subpage?step=2`；最终关闭释放全部租约。
+5. 同包回归 `DevServicePreviewUnitTest` 与 `MobileMessageLinkTest`（9/9 全部通过），确认旧 Host 无 `preview:http:v1` 能力时仍保留原有本机网址提示。

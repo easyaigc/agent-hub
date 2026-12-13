@@ -254,6 +254,17 @@ class EasyWorkRemoteSession(val connection: AgentConnection,private val credenti
         }
         next.second
     }
+    internal suspend fun devPreviewCandidate(): AgentCandidate {
+        connect()
+        val candidate = activeCandidate
+        if (candidate == null || candidate.transportId != "lan-wss" ||
+            !candidate.endpoint.startsWith("https://", ignoreCase = true) ||
+            candidate.peerFingerprint?.matches(Regex("[a-fA-F0-9]{64}")) != true
+        ) {
+            throw CodexCommandError("开发服务预览需要局域网或 VPN 直连，请切换连接方式。", appOwnedCopy = true)
+        }
+        return candidate
+    }
     /** Wire method whitelist is internal to this adapter; native UI uses named domain operations. */
     suspend fun request(method: String,params: JSONObject=JSONObject(),id: String=UUID.randomUUID().toString()): JSONObject =
         withContext(migrationContext){checkNotNull(requestOwned(method,params,id,false))}
@@ -373,7 +384,7 @@ class EasyWorkRemoteSession(val connection: AgentConnection,private val credenti
     }
     companion object {
         private val READ_METHODS=setOf("usage/read","runtime/context","runtime/summary","project/list","thread/list","thread/search","thread/read","thread/history","thread/suggestion/read","thread/sync","thread/subscribe","thread/unsubscribe","model/list","queue/list","queue/status","filesystem/access-status","filesystem/roots","filesystem/list-directories","filesystem/list-entries","voice/readiness","voice/status","resource/read","resource/download","resource/transfer-list","resource/upload-status","command/status","thread/open-status","notification/status","notification/events")
-        private val WRITE_METHODS=setOf("voice/prepare","voice/upload","filesystem/request-access","project/create","thread/create","turn/start","turn/cancel","turn/steer","queue/cancel","queue/execute","plan/action","approval/respond","serverRequest/resolve","resource/resolve","resource/resolve-document-link","resource/upload","resource/upload-chunk","resource/upload-complete","resource/download-complete","resource/transfer-cancel","thread/open","notification/register","notification/preferences","notification/unregister")
+        private val WRITE_METHODS=setOf("voice/prepare","voice/upload","filesystem/request-access","project/create","thread/create","turn/start","turn/cancel","turn/steer","queue/cancel","queue/execute","plan/action","approval/respond","serverRequest/resolve","resource/resolve","resource/resolve-document-link","resource/upload","resource/upload-chunk","resource/upload-complete","resource/download-complete","resource/transfer-cancel","thread/open","notification/register","notification/preferences","notification/unregister","dev/preview/create","dev/preview/close")
     }
 }
 class EasyWorkRejection(message: String,val code: String?=null): Exception(message)

@@ -71,6 +71,7 @@ import com.agenthub.core.*
         var editing by remember { mutableStateOf<MobileClient?>(null) }
         var composerFocused by remember { mutableStateOf(false) }
         var attachmentPreview by remember { mutableStateOf(false) }
+        var devServiceTarget by remember { mutableStateOf<DevPreviewSource?>(null) }
         val effectiveSheet=if(session.migrationController?.presented==true)"migration"else if(session.aiSharingRequest!=null) "ai-sharing" else sheet
         val noticePresentation=session.capturePanelNoticePresentation()
         val noticeBinding=session.panelNoticeBinding
@@ -110,9 +111,9 @@ import com.agenthub.core.*
         val inboxSurface=remember(inbox) { java.util.UUID.randomUUID().toString() }
         DisposableEffect(inbox,inboxSurface) { inbox?.claimSurface(inboxSurface);onDispose { inbox?.releaseSurface(inboxSurface) } }
         val mainWindowFocused=androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
-        LaunchedEffect(inbox?.wantsPresentation,inbox?.presentation?.id,mainWindowFocused,sidebar,effectiveSheet,session.error,session.voice?.active,attachmentPreview,session.importing) {
+        LaunchedEffect(inbox?.wantsPresentation,inbox?.presentation?.id,mainWindowFocused,sidebar,effectiveSheet,session.error,session.voice?.active,attachmentPreview,devServiceTarget,session.importing) {
             if(sheet=="external-attachments"&&inbox?.presentation==null)sheet=null
-            if(inbox!=null&&mainWindowFocused&&!sidebar&&effectiveSheet==null&&session.error==null&&session.voice?.active!=true&&!attachmentPreview&&!session.importing&&(inbox.presentation!=null||inbox.presentIfWanted(inboxSurface)))openSheet("external-attachments")
+            if(inbox!=null&&mainWindowFocused&&!sidebar&&effectiveSheet==null&&session.error==null&&session.voice?.active!=true&&!attachmentPreview&&devServiceTarget==null&&!session.importing&&(inbox.presentation!=null||inbox.presentIfWanted(inboxSurface)))openSheet("external-attachments")
         }
         LaunchedEffect(session.incomingEasyWorkLink) { if(session.incomingEasyWorkLink!=null) { editing=null;openSheet("add") } }
         BackHandler(sidebar && sheet == null && session.error == null) { session.coverPanelNotices();session.chatNotifications?.navigationWillChange();sidebar=false; focus.clearFocus() }
@@ -135,7 +136,7 @@ import com.agenthub.core.*
                     if(inbox?.receiving==true)Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=6.dp).testTag("external-attachment-receiving"),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(14.dp),strokeWidth=1.5.dp);Text(productText("正在导入附件…"),fontSize=12.sp,color=colors.onSurfaceVariant)
                     }
-                    ChatHeader(session, openSidebar={ session.coverPanelNotices();session.chatNotifications?.navigationWillChange();focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide(); sidebar=true }, openClients={ openSheet("clients") }, newChat=openNewChat, settings={ openSheet("settings") },generation={ openSheet("generation") },search={ openSheet("chat-search") },archived={ openSheet("archived-chats") },replyRecords={ openSheet("reply-records") },openAntigravity={ openSheet("antigravity") },composerFocused=composerFocused,dismissKeyboard={ focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide() })
+                    ChatHeader(session, openSidebar={ session.coverPanelNotices();session.chatNotifications?.navigationWillChange();focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide(); sidebar=true }, openClients={ openSheet("clients") }, newChat=openNewChat, settings={ openSheet("settings") },generation={ openSheet("generation") },search={ openSheet("chat-search") },archived={ openSheet("archived-chats") },replyRecords={ openSheet("reply-records") },openAntigravity={ openSheet("antigravity") },openDevService={ session.captureDevServiceSource()?.let { session.coverPanelNotices();devServiceTarget=it } },composerFocused=composerFocused,dismissKeyboard={ focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide() })
                     NativeChatNotificationOpenStatus(session.chatNotifications)
                     if (session.restoring) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) }
                     else if (!session.hasClient) Onboarding { openSheet("add") }
@@ -168,7 +169,7 @@ import com.agenthub.core.*
                 val interactiveDrawer=sidebar || drag!=null
                 val closingDrawer=!interactiveDrawer && offset > -widthPx+.5f
                 val panelUncovered=!interactiveDrawer && !closingDrawer && effectiveSheet==null && session.error==null &&
-                    !attachmentPreview && session.voice?.active!=true && session.incomingEasyWorkLink==null && !session.importing && inbox?.presentation==null
+                    !attachmentPreview && devServiceTarget==null && session.voice?.active!=true && session.incomingEasyWorkLink==null && !session.importing && inbox?.presentation==null
                 SideEffect {
                     session.setPhoneReadingSurface(mainWindowFocused && panelUncovered)
                     session.presentPanelNotices(noticePresentation,panelUncovered)
@@ -195,6 +196,9 @@ import com.agenthub.core.*
                     Sidebar(session,close={ sidebar=false; focus.clearFocus(); keyboard?.hide();nativeKeyboard.hide() },clients={ openSheet("clients") },newChat=openNewChat,settings={ openSheet("settings") },addProject={ openSheet("add-project") },fileTransfers={session.openComputerFiles(computerFilesContext);openSheet("file-transfers")},active=sidebar&&effectiveSheet==null&&session.error==null)
                 }
                 if (effectiveSheet != null) CompositionLocalProvider(LocalExternalAttachmentSurface provides inboxSurface) { NativeSheetHost(effectiveSheet, session, editing, close={ session.coverPanelNotices();session.chatNotifications?.navigationWillChange();if(effectiveSheet=="migration"){session.migrationController?.close();sheet=null;editing=null} else if(effectiveSheet=="ai-sharing") session.dismissAISharing() else if(effectiveSheet=="external-attachments") { if(inbox?.dismiss(inboxSurface)!=false) { sheet=null;editing=null } } else { session.dismissIncomingLink(session.incomingEasyWorkLink?.presentation);sheet=null; editing=null } }, navigate={ page -> session.coverPanelNotices();session.chatNotifications?.navigationWillChange();if(effectiveSheet=="migration")session.migrationController?.close();if(page!="add")session.dismissIncomingLink(session.incomingEasyWorkLink?.presentation);editing=null; sheet=page }, edit={ client -> session.coverPanelNotices();session.chatNotifications?.navigationWillChange();editing=client; sheet="add" }) }
+                devServiceTarget?.let { target ->
+                    DevServiceEntryDialog(session = session, source = target, onDismiss = { devServiceTarget = null })
+                }
                 session.error?.let { failure ->
                     androidx.compose.ui.window.Dialog(onDismissRequest={ session.error=null },properties=androidx.compose.ui.window.DialogProperties(dismissOnClickOutside=false)) {
                         Surface(shape=RoundedCornerShape(28.dp),color=colors.surface,modifier=Modifier.widthIn(max=320.dp)) {
@@ -233,7 +237,7 @@ import com.agenthub.core.*
     }
         .clip(shape).background(fill).border(MobileDesign.floatingStrokeWidth.dp,colors.onSurface.copy(alpha=MobileDesign.floatingStrokeAlpha),shape)
 }
-@Composable private fun ChatHeader(session: MobileSession,openSidebar: () -> Unit,openClients: () -> Unit,newChat: () -> Unit,settings: () -> Unit,generation: () -> Unit,search: ()->Unit,archived: ()->Unit,replyRecords: ()->Unit,openAntigravity: ()->Unit,composerFocused: Boolean,dismissKeyboard: () -> Unit) {
+@Composable private fun ChatHeader(session: MobileSession,openSidebar: () -> Unit,openClients: () -> Unit,newChat: () -> Unit,settings: () -> Unit,generation: () -> Unit,search: ()->Unit,archived: ()->Unit,replyRecords: ()->Unit,openAntigravity: ()->Unit,openDevService: ()->Unit,composerFocused: Boolean,dismissKeyboard: () -> Unit) {
     val colors=MaterialTheme.colorScheme
     val t=currentProductText()
     var menu by remember { mutableStateOf(false) }
@@ -263,6 +267,9 @@ import com.agenthub.core.*
                 IconAction("more",productText("对话选项"),"chat-menu") { menu=true }
             }
             DropdownMenu(expanded=menu,onDismissRequest={ menu=false }) {
+                if(session.supportsDevPreview && session.currentChat!=null) {
+                    DropdownMenuItem(text={ Text(productText("开发服务")) },onClick={ menu=false;dismissKeyboard();openDevService() },modifier=Modifier.testTag("dev-services-entry"))
+                }
                 DesktopOpenMenuItem(session) { menu=false;dismissKeyboard() }
                 session.currentChat?.let { thread ->
                     Text(session.chatLifecycleStatus(thread,t),Modifier.padding(horizontal=16.dp,vertical=8.dp).widthIn(max=300.dp).testTag("chat-lifecycle-status"),fontSize=12.sp,color=colors.onSurfaceVariant)

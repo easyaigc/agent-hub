@@ -27119,6 +27119,22 @@
         "scripts/mobile/android-dev-preview-acceptance.mjs": "421af45f7b6b4924fd3c851f461522cd0f7877879c37142b26e891463d347bee",
         "scripts/mobile/android-install-if-needed.mjs": "08f1c9433f6dc2751bbde7802b2ca66d7bb84fc11a7b08b83886ccdb89cdbafa"
       }
+    },
+    {
+      "id": "android-f77-video-streaming-20261213",
+      "baseCommit": "b682156fa0950ef2047386d88b3b6d78c9f50a31",
+      "features": ["F77"],
+      "summary": "Implement Android F77 progressive range-v1 video streaming (Codex HTTP Range and EasyWork resource/read + resource/download + resource/read-cancel, 4 MiB in-memory LRU and bounded private partial disk cache, MediaPlayer + MediaDataSource + TextureView inline/fullscreen player, pause/seek/fullscreen/exit-cancel, and complete-download fallback for legacy hosts) with API 36 emulator acceptance against production AttachmentReads.",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/NativeVideoPlaybackAcceptanceTest.kt": "33b04dfe32e2877d6c4fad4a5978bde1fe76099555c0e4c3fa2a973a2b1e6c66",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/NativeVideoPlaybackUnitTest.kt": "be398e2afd1f55f27def418041ce75e22b25ac4ad202c1417a6a05b2282b658b",
+        "apps/android/src/main/kotlin/com/agenthub/android/EasyWorkSession.kt": "a59b67f787205cc07b21f920669e27abcbb3bdc36c836f63f9f75c1729b82c96",
+        "apps/android/src/main/kotlin/com/agenthub/android/MessageLinks.kt": "5eeeda5a22ceb4708289f7eca4427a0d5d8ebfdd525ac70ec79ab8deada1b473",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "c57535f9521cc2903f24ff8ebe120573a5f7203803eec597193233699de81a16",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeResourcePreview.kt": "554d00b30f328a588e6bbaad4d2c39632183661789706cd33dd9b8631b7df9c4",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeVideoPlayback.kt": "51160123142756a953cf1cde54d558a8dbf806bbeab5cc21f38613321a7960ba",
+        "scripts/mobile/android-video-streaming-acceptance.mjs": "cdd89fdf87799d45983a5ef7ea24f1d4cd6aa589cb16c4685cdeee9217590f62"
+      }
     }
   ]
 }

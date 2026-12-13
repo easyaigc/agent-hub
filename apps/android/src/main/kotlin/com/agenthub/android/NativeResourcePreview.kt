@@ -77,6 +77,9 @@ internal typealias NativeDocumentResourceResolver = suspend (MobileSession.Prepa
 /** Native read-only preview. Unsupported/large formats retain explicit system open/share. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun NativeResourcePreview(resource: MobileSession.PreparedMessageResource,close: ()->Unit,current: ()->Boolean,retry: (() -> Unit)?=null,refreshing: Boolean=false,resolveDocument: NativeDocumentResourceResolver?=null,documentDepth: Int=0) {
+    if(MediaPlaybackFormat.accepts(resource.name,resource.mediaType)) {
+        key(resource) { NativeVideoPlayerDialog(localFile=resource,current=current,onDismiss=close) };return
+    }
     if(HtmlPreviewPolicy.accepts(resource.name,resource.mediaType)) {
         key(resource) { NativeHtmlFilePreview(resource,current,close) };return
     }

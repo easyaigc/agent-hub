@@ -3158,6 +3158,22 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         return result.copy(initialAnchor=android.net.Uri.parse(reference).fragment,initialReference=reference,
             readingIdentity=source.readingIdentity?.let { PreviewReadingIdentity.child(it,reference) })
     }
+    internal suspend fun resolveMessageFileOnly(owner: MessageLinkContext,reference: String): Pair<MobileClient,MobileFile> {
+        if(!messageLinkCurrent(owner))throw CodexCommandError("文件不属于当前电脑和对话",appOwnedCopy=true)
+        val client=selectedClient;val thread=owner.resourceThread?:selectedThread
+        val destination=MessageLinkDestination.resolve(reference)
+        val file=when(destination.kind) {
+            "attachment" -> owner.message.attachments.firstOrNull { candidate->
+                MessageLinkDestination.sameAttachmentId(candidate.id,destination.attachmentId)
+            } ?: throw CodexCommandError("此文件尚未由电脑提供，请刷新对话后重试。",appOwnedCopy=true)
+            "computerFile" -> commands.resolveMessageFile(client,thread,if(owner.subagentCurrent!=null)owner.message.replyMessageId?:owner.message.id else owner.message.id,reference)
+            else -> throw CodexCommandError("手机暂不支持此类链接，可复制后在对应应用中打开。",appOwnedCopy=true)
+        }
+        if(!messageLinkCurrent(owner)||file.hostId!=client.id||file.threadId!=thread)throw CodexCommandError("文件不属于当前电脑和对话",appOwnedCopy=true)
+        return client to file
+    }
+    internal suspend fun downloadVideoForShare(owner: MessageLinkContext,client: MobileClient,file: MobileFile,cache: java.io.File): PreparedMessageResource =
+        downloadMessageResource(owner,client,file,cache,null)
     internal suspend fun prepareMessageResource(owner: MessageLinkContext,reference: String,cache: java.io.File,
         progress: ResourceDownloadProgressHandler?=null): PreparedMessageResource {
         if(!messageLinkCurrent(owner))throw CodexCommandError("文件不属于当前电脑和对话",appOwnedCopy=true)

@@ -2545,3 +2545,13 @@ API36 独立原生模拟器的最新候选取得关键红绿 4 项、受影响�
 3. 聊天消息内 `http://localhost:<port>/subpage?step=2` 链接打开预填地址的入口页并进入同源隔离预览；页面尝试跳转外链时由 `WebViewClient` 拦截并提示「此链接需要单独打开或配置服务地址。」。
 4. 触发真实 Activity 退后台（`ON_STOP`）并注入一次 `DELETE /v1/dev-previews` 503 失败：回前台后进入「预览已暂停」并提示「上次预览状态未确认」，「继续预览」保持禁用、仅展示「重试关闭」；重试关闭复用同一原租约 ID 成功释放后解锁「继续预览」，恢复时以新租约 ID 打开原路径 `/subpage?step=2`；最终关闭释放全部租约。
 5. 同包回归 `DevServicePreviewUnitTest` 与 `MobileMessageLinkTest`（9/9 全部通过），确认旧 Host 无 `preview:http:v1` 能力时仍保留原有本机网址提示。
+
+### Android 在线播放电脑视频（F77）
+
+在固定隔离验收包（`com.easyai.agenthub.android.acceptance`）与 API 36 模拟器上，生成 12 秒 3,585,642 字节（3.42 MiB）`faststart` H.264/AAC 合成 MP4，分别连接由生产 `AttachmentReads`（`attachments:range-read:v1`）驱动的 Host 端点与无分段能力的旧版 Host 端点。通过 `scripts/mobile/android-video-streaming-acceptance.mjs` 执行 `NativeVideoPlaybackUnitTest` 与 `NativeVideoPlaybackAcceptanceTest#streamingRangePlaybackSeekFullscreenCancelAndLegacyFallback`（3/3 全部通过）：
+
+1. 分段流式播放：首帧就绪并开始推进时，Host 仅提供部分分段字节（1,835,008 < 3,585,642 字节，整文件下载次数为 0），证明边加载边播放而非先完整下载。
+2. 暂停与拖动：暂停后拖动进度条至约 75% 处，Host 观测到高偏移 `Range` 读取（`maxRangeStart=3,145,728`）。
+3. 全屏切换：进入并退出全屏保持同一 `MediaPlayer` 会话与同一 `readId`（`distinctReadIds=1`），无重复准备。
+4. 退出停止加载：关闭播放器后立即触发 `DELETE /v1/attachments/resolve` 取消（`cancelRequests=1`），随后窗口内无新增 `Range` 请求。
+5. 旧版回退：连接不含 `attachments:range-read:v1` 能力的 Host，自动回退完整校验下载并在同一原生播放器内播放及关闭。真实 Android 设备的硬件视频解码仍保留为待补验项。

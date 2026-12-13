@@ -43,13 +43,14 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
     var loading by remember(owner) { mutableStateOf<String?>(null) }
     var downloadProgress by remember(owner) { mutableStateOf<ResourceDownloadProgress?>(null) }
     var devPreview by remember(owner) { mutableStateOf<DevPreviewSource?>(null) }
+    var videoPreview by remember(presentation) { mutableStateOf<VideoPlaybackSource?>(null) }
     // A background version update must not destroy an already opened immutable preview.
     var preview by remember(presentation) { mutableStateOf<MessageResourcePreview?>(null) }
     // IME/inset changes and background history layout may recycle the source row.
     // Keep the opened snapshot's row composed until its window closes; this
     // grants no new target authority and is released on owner removal/disposal.
     val pinnable=LocalPinnableContainer.current
-    val holdsSource=preview!=null||loading!=null||failure!=null||devPreview!=null
+    val holdsSource=preview!=null||videoPreview!=null||loading!=null||failure!=null||devPreview!=null
     DisposableEffect(pinnable,holdsSource) {
         val pinned=if(holdsSource)pinnable?.pin()else null
         onDispose { pinned?.release() }
@@ -78,6 +79,14 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
                         val progressOwner=Any();read.progressOwner=progressOwner
                         read.value=tasks.launch(Dispatchers.Main.immediate) {
                             try {
+                                if(action==MessageResourceAction.Preview) {
+                                    val (resolvedClient,resolvedFile)=session.resolveMessageFileOnly(requestOwner,reference)
+                                    if(isActive&&read.active&&session.messageLinkCurrent(requestOwner)&&loading==anchor&&
+                                        MediaPlaybackFormat.accepts(resolvedFile.name,resolvedFile.mediaType)) {
+                                        videoPreview=VideoPlaybackSource(requestOwner,resolvedClient,resolvedFile,reference)
+                                        return@launch
+                                    }
+                                }
                                 val result=session.prepareMessageResource(requestOwner,reference,File(context.cacheDir,"resources")) { value ->
                                     tasks.launch(Dispatchers.Main.immediate) {
                                         if(read.progressOwner===progressOwner&&read.active&&session.messageLinkCurrent(requestOwner)&&loading==anchor)downloadProgress=value
@@ -129,6 +138,17 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
     val openLink: (String,String)->Unit=remember(openResource) { { reference,anchor->openResource(reference,anchor,MessageResourceAction.Preview) } }
     CompositionLocalProvider(LocalNativeMessageMediaSnapshots provides mediaSnapshots,LocalMessageLinkOpen provides openLink,LocalMessageResourceOpen provides openResource,
         LocalOpeningMessageAnchor provides loading,LocalMessageDownloadProgress provides downloadProgress,content=content)
+    videoPreview?.let { opened -> key(opened) {
+        NativeVideoPlayerDialog(
+            session = session,
+            source = opened,
+            current = {
+                val now = session.resolveMessageResourceOwner(opened.owner)
+                read.active && videoPreview === opened && now != null && resourcePresentation(now) == presentation
+            },
+            onDismiss = { if (videoPreview === opened) videoPreview = null },
+        )
+    } }
     devPreview?.let { target ->
         DevServiceEntryDialog(session = session, source = target, onDismiss = { devPreview = null })
     }

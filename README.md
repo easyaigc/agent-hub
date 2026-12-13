@@ -32,6 +32,15 @@ iOS 与 Android 的功能和验收进度见[双端功能清单](docs/plans/andro
 
 详细步骤见 [跨 Host Agent 协调 Skill](skills/cross-host-agent-coordination/SKILL.md)、[EasyWork 接入说明](docs/integrations/easywork-ewdap-1/README.md)、[Antigravity 接入说明](docs/integrations/antigravity-desktop-v1.md)和[网络配置](skills/cross-host-agent-coordination/references/network.md)。
 
+### 公网远程连接（手机 Tailscale 自定义服务器，国内免代理）
+
+在手机的 **Tailscale App** 中添加自定义服务器 `https://headscale.51easyai.com`。请勿将这个地址填入 Agent Hub 的 Host 地址栏。
+
+- **Android**：右上角头像 → Accounts → 右上角 ⋮ → Use an alternate server → 填入 `https://headscale.51easyai.com` → Add account。
+- **iOS**：右上角菜单 → Use an alternate server → 填入 `https://headscale.51easyai.com`。
+
+在电脑端的 Tailscale 中也使用同一服务器地址登录。两端完成必要的设备审批、加入同一私有网络并开启连接后，手机就可以通过 5G 公网访问已配对的电脑。Tailscale 会优先建立加密直连，网络条件不允许直连时会通过中继传输加密数据。
+
 ## 核心特点
 
 - **多客户端一键切换**：在不同电脑的 Codex、EasyWork 和 Antigravity 之间切换。Codex 和 EasyWork 的项目、对话和草稿按客户端独立保存。
@@ -157,6 +166,12 @@ skills/               电脑接入 Skill
 - [开发指南](docs/development.md) · [架构设计](docs/architecture.md) · [领域协议](docs/protocol.md)
 - [双端功能清单](docs/product/mobile-parity.md) · [界面规格](docs/design/mobile-parity.md) · [验收规范](docs/acceptance/mobile-parity.md)
 - [Android 开发计划](docs/plans/android-native.md) · [共享核心决策](docs/adr/0002-native-mobile-shared-core.md)
+
+## 沟通交流群
+
+安装、配置 Agent Hub 或通过公网连接电脑时遇到问题？欢迎开发者用微信扫描下方二维码，添加 EasyAI 官方微信，备注 **Agent Hub**，我们会邀请你加入开源技术交流群。
+
+<img src="docs/assets/wechat-community-qr.png" alt="EasyAI 官方微信二维码（扫码备注 Agent Hub 进交流群）" width="240" />
 
 ## EasyWork 企业服务
 

@@ -2404,4 +2404,6 @@
     <string name="product_0a55901546db599f197ef79c" formatted="false">"未发现的 Antigravity 对话"</string>
     <string name="product_fb053229892d5bbcce5d9af3" formatted="false">"此 Host 暂不支持历史同步，请在协调页绑定会话发送。"</string>
     <string name="product_be0bdc7004a88c27b25c82d3" formatted="false">"当前仅展示兼容模式，发普通对话请回到共享聊天页。"</string>
+    <string name="product_e62969182c8f0dd4b24ea1c6" formatted="false">"Antigravity 语音转写"</string>
+    <string name="product_846230e8581c8d4f4bdc6639" formatted="false">"仅在这台电脑支持 Antigravity 原生听写时，手机才会将录音发送至该电脑，由 Antigravity 转写。不会使用 Codex 的登录账号。转写结果只填入输入框，由你确认后发送。若服务不可用，可改用手机本地听写。"</string>
 </resources>

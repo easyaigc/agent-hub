@@ -27053,6 +27053,44 @@
         "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/ChatManagementRulesTest.kt": "6afbadc16036ae1b794613e2bdc9ffb76f12ea7faca2b31f4ef05f7277de5978",
         "scripts/desktop-service.mjs": "4a54c86cbc80bade62263bd6cc791b2cddc245f99f6f3134157df725a5973cfc"
       }
+    },
+    {
+      "id": "android-antigravity-acceptance-fixes-20261213",
+      "baseCommit": "bb20fcb8ea52789034cfdd71119883a7a02ce6b6",
+      "features": ["F10", "F12", "F20", "F49", "F50", "F59", "F64", "F70"],
+      "summary": "Bind Android Antigravity visible reads, acknowledgements and subagent transcripts to their original targets. Add scoped rename, hide unsupported deletion, preserve confirmed archive changes through directory refresh, enable file transfer and explain the separate dictation permission.",
+      "files": {
+        "apps/android/localization/native-copy.json": "a3474331123739dcd9828c6b48ba49feed026c2bed0d43109bf8310608e0c536",
+        "apps/android/src/androidTest/assets/localization-catalog.json": "d14be10df043023ee5a6c342d20d88a18b72c67a3da69e26e6164418d5ca116f",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/AntigravityAndroidBoundaryTest.kt": "aa3ce7e74581c9eeea9fc95cf0924961a18790f89f1115faff90aa6e85b46f0c",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/NativeSubagentHistoryBoundaryTest.kt": "8cfb3d63100709cef7fc46dd31ab9f27e332444c4c05d35081a008db953515c1",
+        "apps/android/src/main/kotlin/com/agenthub/android/AISharingViews.kt": "e32a2dfabb1db6fbe65ef8c261cdb8419d0ae1444829073dc8fc0092b02bdace",
+        "apps/android/src/main/kotlin/com/agenthub/android/AgentHubApp.kt": "b65bad7bdbd83ca955d0e05899a5ee19f297875976f38c3b4ad775dc0dccb66a",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "6f3ff531761543332ffc6ad9301b472f877393fdc48425f1bbedbfe53d375214",
+        "apps/android/src/main/kotlin/com/agenthub/android/HostReads.kt": "ba19ae278da3181cd5a543ba1667908e1b7a06915d20708ad12280db6c04543e",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "d34b4d040f641afe67be39347c962611a97f6cb16e2de20f68a4f02d74776e83",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeChatActions.kt": "4cba3f92e742bdea425e628986a2a9dd208261caf1be3b1528f9b46d9c3aae4a",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeOperationJournal.kt": "c8287b512790c0ceac6283dbbdff2bc3efd8d488276fea0acb0693e318e5b2ab",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativePhoneReadingStore.kt": "b9feab93d1b4b1cfa12b1f713690d3959e4649e05068ed5310d704ae02f45e62",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeReadingLedger.kt": "a5c43a7586ddd7880014647bf0c1f0ef75e44741614ba08d926634a0c102d93f",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeSubagentHistory.kt": "9bfcb2c631105a4adae2a588eeb67cc72d94504456ba12fc707df510426778c8",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeThreadReadingWire.kt": "475f22ae8ecb05b86be01285898506a301f1528c8cb5c743940f48ce387ce56f",
+        "apps/android/src/main/kotlin/com/agenthub/android/SharingProductText.kt": "417b7d45244111179bf4cee5b6164d14f098344feaab399097ec2091a35a95cf",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "81d2aca74ff76adbfd6ddfa3c938c07daf39de2254828fb6f8a068aab5025a5f",
+        "apps/android/src/main/res/values/product_strings.xml": "f80fe5433be221e9bbba6efe08467037593e98b20ee1dd4b2733e6778c70f1b7"
+      }
+    },
+    {
+      "id": "ios-antigravity-acceptance-fixes-20261213",
+      "baseCommit": "bb20fcb8ea52789034cfdd71119883a7a02ce6b6",
+      "features": ["F10", "F12", "F15", "F20", "F31"],
+      "summary": "Scope newly created Antigravity threads and capability checks to the Antigravity workspace in SessionStore, hide unsupported destructive remote delete in RootView for Antigravity, normalize subagents:history to subagents:history:read:v1, and expand iOS simulator and physical iPhone 15 Pro Max full-feature UI acceptance.",
+      "files": {
+        "apps/ios/Sources/AntigravityAgentClient.swift": "8831a4e8387aac9063ea0c931526fb0277f4838dca05c59a7a872d2adb7e297e",
+        "apps/ios/Sources/RootView.swift": "b41e0151c33a1d94eeb01818633208c10924dd5da327a9749cceaad17c6d72f8",
+        "apps/ios/Sources/SessionStore.swift": "7df3cddc6675549b61d5c4750eba0b1b14a64b8e91eca691e6b5771685ff1452",
+        "apps/ios/Tests/AntigravitySharedChatUITests.swift": "e11ded209190a1f2889fd57a3b953e7e4bf202c41040d0354d22a8956902bdbf"
+      }
     }
   ]
 }

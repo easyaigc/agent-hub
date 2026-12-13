@@ -109,6 +109,9 @@ struct AntigravityAgentClient: AgentClient {
     if result.contains("antigravity:history:v1") {
       appendUnique("events")
     }
+    if result.contains("subagents:history") {
+      appendUnique("subagents:history:read:v1")
+    }
     return result
   }
 

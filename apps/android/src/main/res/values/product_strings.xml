@@ -2404,4 +2404,6 @@
     <string name="product_0a55901546db599f197ef79c" formatted="false">"Unmapped Antigravity conversations"</string>
     <string name="product_fb053229892d5bbcce5d9af3" formatted="false">"This Host does not support history sync yet. Bind a conversation on the coordination page to send."</string>
     <string name="product_be0bdc7004a88c27b25c82d3" formatted="false">"Compatibility &amp; coordination mode only. Return to shared chat for normal messages."</string>
+    <string name="product_e62969182c8f0dd4b24ea1c6" formatted="false">"Antigravity dictation"</string>
+    <string name="product_846230e8581c8d4f4bdc6639" formatted="false">"Your phone sends audio to this computer for transcription only if Antigravity supports native dictation. It does not use your Codex account. Review the text in the input field before sending. If the service is unavailable, use on-device dictation."</string>
 </resources>

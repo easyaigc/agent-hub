@@ -769,6 +769,17 @@ private var userRequestedWorkspaceGeneration: UUID?
     }
   }
 
+  private func insertThreadIntoWorkspace(_ thread: Conversation, for host: Client, agentId explicitAgentId: String? = nil) {
+    let agent = explicitAgentId ?? activeAgentId(for: host)
+    if agent == "antigravity" {
+      if !(saved.antigravityWorkspaces?[host.id]?.threads.contains(where: { $0.id == thread.id }) ?? false) {
+        saved.antigravityWorkspaces?[host.id]?.threads.insert(thread, at: 0)
+      }
+    } else if !(saved.workspaces[host.id]?.threads.contains(where: { $0.id == thread.id }) ?? false) {
+      saved.workspaces[host.id]?.threads.insert(thread, at: 0)
+    }
+  }
+
   func selectionScopeKey(for host: Client, agentId explicitAgentId: String? = nil) -> String {
     let agent = explicitAgentId ?? activeAgentId(for: host)
     return agent == "antigravity" ? "antigravity:" + host.id : host.id
@@ -2245,7 +2256,7 @@ private var userRequestedWorkspaceGeneration: UUID?
   // Real connection/navigation lifetime, including A→B→A; unrelated history refreshes do not advance it.
   var subagentHistoryReadContext: String { clientGeneration.uuidString + ":" + historyGeneration.uuidString }
   var supportsParentLineageHistory: Bool {
-    supportsSubagentHistory && (client.map { saved.workspaces[$0.id]?.capabilities?.contains("subagents:history:parent-lineage:v1") == true } ?? false)
+    supportsSubagentHistory && (client.map { currentWorkspace(for: $0)?.capabilities?.contains("subagents:history:parent-lineage:v1") == true } ?? false)
   }
   var supportsSubagentHistory: Bool {
     #if DEBUG && targetEnvironment(simulator)
@@ -5101,11 +5112,7 @@ private var userRequestedWorkspaceGeneration: UUID?
           // the first model input, select a chat, or replace a newer draft.
           if firstCreation != nil, replySendFlights[oldKey] != sendFlight { return }
           threadId = thread.id
-          if !(saved.workspaces[host.id]?.threads.contains(where: { $0.id == thread.id })
-            ?? false)
-          {
-            saved.workspaces[host.id]?.threads.insert(thread, at: 0)
-          }
+          insertThreadIntoWorkspace(thread, for: host)
           key = cacheKey(host, threadId: thread.id)
           drafts.values[key] = drafts.values[oldKey] ?? content
           if let firstCreation {
@@ -6182,7 +6189,7 @@ private var userRequestedWorkspaceGeneration: UUID?
     return (saved.workspaceManagement ?? []).filter { $0.hostId == host.id && $0.target == target }.reversed()
   }
   func canManageWorkspace(_ action: WorkspaceManagementAction) -> Bool {
-    client?.isDemo == true || (client.map { workspaceReady($0) } == true && saved.workspaces[client?.id ?? ""]?.capabilities?.contains(action.capability) == true)
+    client?.isDemo == true || (client.map { workspaceReady($0) && currentWorkspace(for: $0)?.capabilities?.contains(action.capability) == true } == true)
   }
   private func workspaceArchivePendingIds(excluding operationId: String? = nil) -> Set<String> {
     Set(workspaceManagementOperations.filter { $0.action == .archiveThreads && $0.id != operationId }.flatMap {

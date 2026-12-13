@@ -227,6 +227,7 @@ class NativeOperationJournal private constructor(private val backing: ()->Native
         }
     }
     private fun validateIntent(value: JSONObject,definition: String) {
+        if(definition=="chatActionRequest") { ChatActionCodec.request(value);return }
         if(definition=="workspaceManagementRequest") { WorkspaceArchiveCodec.request(value);return }
         if(definition!="native-project-intent-v1") { CodexCommandCodec.validate(value,definition);return }
         require(value.keys().asSequence().toSet()==setOf("version","hostId","clientOperationId","name","directory")&&value.getInt("version")==1)

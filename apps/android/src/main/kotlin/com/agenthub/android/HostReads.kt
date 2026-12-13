@@ -458,6 +458,8 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
         request: MobileSubagentHistoryRequest,
         target: TargetScope,
     ): MobileSubagentHistory {
+        require(target.agentId=="antigravity" && target.hostId==client.id && request.association==null)
+        require(client.scope==null || sameScope(client.scope,target))
         val query = buildMap {
             put("hostId", client.id)
             put("threadId", request.parentThreadId)
@@ -468,32 +470,7 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
         }
         val wire = read(client, "v1/antigravity/subagents/history", query)
         return withContext(Dispatchers.Default) {
-            val value = JSONObject(wire)
-            val readTarget = checkNotNull(HostReadCodec.target(value.getJSONObject("readTarget")))
-            require(
-                value.getInt("version") == 1 &&
-                    value.getString("hostId") == client.id &&
-                    sameScope(readTarget, target) &&
-                    value.getString("parentThreadId") == request.parentThreadId &&
-                    value.getString("messageId") == request.messageId,
-            ) { "Antigravity 子 Agent 历史目标不匹配" }
-            val children = value.getJSONArray("children").objects().map {
-                MobileSubagentChild(it.getString("id"), it.getString("title"), it.getString("status"))
-            }
-            val childId = value.getString("childId")
-            val messages = value.optJSONArray("messages")?.objects()?.map(HostReadCodec::message).orEmpty()
-            MobileSubagentHistory(
-                hostId = client.id,
-                target = readTarget,
-                parentThreadId = request.parentThreadId,
-                messageId = request.messageId,
-                children = children,
-                childId = childId,
-                source = value.optional("source") ?: "antigravity-transcript",
-                messages = messages,
-                nextCursor = value.optional("nextCursor"),
-                association = value.optional("association") ?: "typed-tool",
-            )
+            NativeSubagentHistoryWire.decodeAntigravity(wire, client, target, request)
         }
     }
     override suspend fun antigravityModels(client: MobileClient, target: TargetScope): List<CodexModel> {

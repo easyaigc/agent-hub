@@ -54,7 +54,9 @@ import androidx.compose.ui.unit.sp
             }
             FormTitle(productText("第三方 AI 如何处理内容"))
             FormCard {
-                Explanation(if(request.scope.model=="codex-dictation") productText("录音结束后，原录音文件将发送至这台电脑，再使用 Codex 桌面当前 ChatGPT 账户提交给 OpenAI 的语音转写服务。手机只录音，返回的文字填入输入框，由你确认后发送。")
+                Explanation(if(request.scope.model=="antigravity-dictation")
+                    productText("仅在这台电脑支持 Antigravity 原生听写时，手机才会将录音发送至该电脑，由 Antigravity 转写。不会使用 Codex 的登录账号。转写结果只填入输入框，由你确认后发送。若服务不可用，可改用手机本地听写。")
+                    else if(request.scope.model=="codex-dictation") productText("录音结束后，原录音文件将发送至这台电脑，再使用 Codex 桌面当前 ChatGPT 账户提交给 OpenAI 的语音转写服务。手机只录音，返回的文字填入输入框，由你确认后发送。")
                     else productText("你的文字、图片、文件、问题回答及相关对话上下文将发送至这台电脑，并由电脑端实际配置的第三方 AI 服务处理，用于生成回复、分析附件和执行任务。"))
                 Separator()
                 Explanation(productText("模型名称不一定代表服务商；请在电脑端确认实际服务商、数据保留、训练用途和处理地区。切换电脑或模型后需要重新允许。选择跟随电脑时，你允许使用该电脑的当前 AI 配置。"))

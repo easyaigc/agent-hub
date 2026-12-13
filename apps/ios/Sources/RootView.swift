@@ -1990,8 +1990,10 @@ struct RootView: View {
                 Button(conversation.archived == true ? L10n.tr("恢复对话") : L10n.tr("归档"), systemImage: "archivebox") {
                   store.manageChat(conversation.archived == true ? .unarchive : .archive, thread: conversation)
                 }.disabled(!store.canManageChat(conversation)).accessibilityIdentifier("chat-archive")
-                Button(L10n.tr("删除"), systemImage: "trash", role: .destructive) { deleteChatTarget = conversation }
-                  .disabled(!store.canManageChat(conversation)).accessibilityIdentifier("chat-delete")
+                if !store.isAntigravityActive {
+                  Button(L10n.tr("删除"), systemImage: "trash", role: .destructive) { deleteChatTarget = conversation }
+                    .disabled(!store.canManageChat(conversation)).accessibilityIdentifier("chat-delete")
+                }
               }
             }
           }

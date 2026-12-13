@@ -8,10 +8,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { antigravityDesktop } from '../apps/host-agent/dist/antigravity/routes.js';
 import {
+  chatActionPath,
+  chatActionRecords,
   commands,
   localBinding,
   putObject,
   receipt,
+  threadCreations,
 } from '../apps/host-agent/dist/antigravity/bridge.js';
 import { startDirectDiscovery } from '../apps/host-agent/dist/direct-discovery.js';
 import { prepareIsolatedIOSRunner } from './mobile/isolated-ios-runner.mjs';
@@ -96,6 +99,8 @@ const codexTarget = {
 
 const recorded = {
   antigravityPosts: [],
+  chatActions: [],
+  createdThreads: [],
   requests: [],
 };
 
@@ -135,15 +140,28 @@ const conversationsState = [
   },
 ];
 
+const emptyProjectId = randomUUID();
+
 function syncConversationsSnapshot() {
   writePrivateJson(join(bridgeDir, 'conversations.json'), {
     updatedAt: Date.now(),
+    projectCompleteness: 'full',
     conversations: conversationsState,
     projects: [
       {
         id: projectId,
         name: 'codex-manage',
         path: '/Users/easyai02/projects/codex-manage',
+        roots: ['/Users/easyai02/projects/codex-manage'],
+      },
+      {
+        id: emptyProjectId,
+        name: 'docs-empty-project',
+        path: '/Users/easyai02/projects/docs-empty-project',
+        roots: [
+          '/Users/easyai02/projects/docs-empty-project',
+          '/Users/easyai02/projects/docs-extra',
+        ],
       },
     ],
   });
@@ -161,6 +179,17 @@ const alphaSteps = [
   },
   {
     step_index: 2,
+    type: 'TOOL_CALL',
+    tool_name: 'update_steps',
+    arguments: JSON.stringify({
+      steps: [
+        { title: 'Verify Antigravity Plan', status: 'done' },
+        { title: 'Check Live Reply', status: 'in_progress' },
+      ],
+    }),
+  },
+  {
+    step_index: 3,
     type: 'PLANNER_RESPONSE',
     source: 'MODEL',
     thinking: 'Inspecting alpha state',
@@ -171,6 +200,10 @@ const betaSteps = [
   { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Existing beta prompt' },
   { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', content: 'Existing beta reply' },
 ];
+const stepsByConv = new Map([
+  [convAlpha, alphaSteps],
+  [convBeta, betaSteps],
+]);
 
 writeJsonl(
   join(dataRoot, 'brain', convAlpha, '.system_generated', 'logs', 'transcript.jsonl'),
@@ -183,9 +216,82 @@ writeJsonl(
 
 const binding = localBinding(bindingFile);
 const processedOps = new Set();
+const processedCreations = new Set();
+const processedActions = new Set();
 
-// Simulated live Antigravity sidecar fulfilling accepted commands asynchronously
+// Simulated live Antigravity sidecar fulfilling accepted commands, thread creations, and chat actions
 const sidecarTimer = setInterval(() => {
+  for (const req of threadCreations(binding)) {
+    if (processedCreations.has(req.clientOperationId)) continue;
+    processedCreations.add(req.clientOperationId);
+    const createdId = randomUUID();
+    const nowIso = new Date().toISOString();
+    mkdirSync(join(dataRoot, 'brain', createdId, '.system_generated', 'logs'), {
+      recursive: true,
+    });
+    const createdSteps = [];
+    stepsByConv.set(createdId, createdSteps);
+    writeJsonl(
+      join(dataRoot, 'brain', createdId, '.system_generated', 'logs', 'transcript.jsonl'),
+      createdSteps,
+    );
+    const newConv = {
+      id: createdId,
+      title: 'Antigravity Created',
+      summary: '',
+      projectId: req.projectId,
+      runState: 'RUN_STATE_IDLE',
+      createTime: nowIso,
+      updateTime: nowIso,
+    };
+    conversationsState.unshift(newConv);
+    syncConversationsSnapshot();
+    const threadObj = {
+      id: createdId,
+      hostId,
+      ...(req.projectId ? { projectId: req.projectId } : {}),
+      title: 'Antigravity Created',
+      state: 'idle',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    recorded.createdThreads.push({
+      clientOperationId: req.clientOperationId,
+      projectId: req.projectId,
+      threadId: createdId,
+    });
+    putObject(join(bridgeDir, 'thread-creations', req.clientOperationId, 'result.json'), {
+      phase: 'confirmed',
+      conversation: threadObj,
+      error: null,
+    });
+  }
+
+  for (const act of chatActionRecords(binding)) {
+    if (processedActions.has(act.clientOperationId)) continue;
+    processedActions.add(act.clientOperationId);
+    const conv = conversationsState.find((c) => c.id === act.threadId);
+    if (conv) {
+      if (act.action === 'pin') conv.pinned = true;
+      else if (act.action === 'unpin') conv.pinned = false;
+      else if (act.action === 'archive') conv.archived = true;
+      else if (act.action === 'unarchive') conv.archived = false;
+      else if (act.action === 'rename' && act.title) conv.title = act.title;
+      conv.updateTime = new Date().toISOString();
+      syncConversationsSnapshot();
+    }
+    recorded.chatActions.push({
+      clientOperationId: act.clientOperationId,
+      threadId: act.threadId,
+      action: act.action,
+      title: act.title ?? null,
+    });
+    putObject(join(chatActionPath(binding, act.clientOperationId), 'result.json'), {
+      phase: 'confirmed',
+      error: null,
+    });
+  }
+
   for (const cmd of commands(binding)) {
     const rec = receipt(binding, cmd);
     if (rec.completion || processedOps.has(cmd.operationId)) continue;
@@ -198,7 +304,11 @@ const sidecarTimer = setInterval(() => {
       conv.updateTime = new Date().toISOString();
       syncConversationsSnapshot();
     }
-    const targetSteps = cmd.conversationId === convBeta ? betaSteps : alphaSteps;
+    let targetSteps = stepsByConv.get(cmd.conversationId);
+    if (!targetSteps) {
+      targetSteps = [];
+      stepsByConv.set(cmd.conversationId, targetSteps);
+    }
     targetSteps.push({
       step_index: targetSteps.length,
       type: cmd.asUser === false ? 'SYSTEM_MESSAGE' : 'USER_INPUT',
@@ -213,7 +323,9 @@ const sidecarTimer = setInterval(() => {
       const reply =
         cmd.conversationId === convBeta
           ? 'Antigravity beta live reply'
-          : 'Antigravity alpha live reply';
+          : cmd.conversationId === convAlpha
+            ? 'Antigravity alpha live reply'
+            : 'Antigravity created live reply';
       targetSteps.push({
         step_index: targetSteps.length,
         type: 'PLANNER_RESPONSE',
@@ -264,6 +376,7 @@ const hostServer = createServer(async (req, res) => {
         convAlpha,
         convBeta,
         projectId,
+        emptyProjectId,
         codexThreadId,
         evidenceUrl: `http://127.0.0.1:${port}/evidence`,
       }),
@@ -659,6 +772,7 @@ try {
       convAlpha,
       convBeta,
       projectId,
+      emptyProjectId,
       codexThreadId,
     };
     const xc = JSON.parse(runCmd('plutil', ['-convert', 'json', '-o', '-', runner.template]));
@@ -732,6 +846,45 @@ try {
     assert.equal(matchedPost.target?.agentId, 'antigravity');
     assert.equal(matchedPost.action, 'send');
     assert.equal(matchedPost.asUser, true);
+    assert.ok(
+      recorded.chatActions.some((a) => a.threadId === convBeta && a.action === 'pin'),
+      'Expected Host to record Antigravity pin action from physical iPhone',
+    );
+    assert.ok(
+      recorded.chatActions.some(
+        (a) =>
+          a.threadId === convBeta &&
+          a.action === 'rename' &&
+          typeof a.title === 'string' &&
+          a.title.toLowerCase().includes('renamed'),
+      ),
+      `Expected Host to record Antigravity rename action from physical iPhone; got ${JSON.stringify(recorded.chatActions)}`,
+    );
+    assert.ok(
+      recorded.createdThreads.some((t) => t.projectId === projectId),
+      'Expected Host to record Antigravity empty thread creation from physical iPhone',
+    );
+    const createdThread = recorded.createdThreads.find((t) => t.projectId === projectId);
+    assert.ok(
+      recorded.chatActions.some(
+        (a) => a.threadId === createdThread.threadId && a.action === 'archive',
+      ),
+      'Expected Host to record Antigravity archive action from physical iPhone',
+    );
+    assert.ok(
+      recorded.requests.some((r) => r.path === '/v1/antigravity/models'),
+      'Expected Host to record /v1/antigravity/models request',
+    );
+    assert.ok(
+      recorded.requests.some((r) => r.path === '/v1/antigravity/search-history'),
+      'Expected Host to record /v1/antigravity/search-history request',
+    );
+    assert.ok(
+      recorded.requests.some(
+        (r) => r.path === '/v1/voice/readiness' && r.query.includes('target='),
+      ),
+      'Expected Host to record target-bound /v1/voice/readiness request',
+    );
 
     console.log('Antigravity shared chat PHYSICAL iPhone acceptance PASSED:', {
       device: verifiedDevice,
@@ -740,6 +893,8 @@ try {
       transport: 'pinned-LAN-HTTPS',
       lanEndpoint,
       antigravityPosts: recorded.antigravityPosts,
+      chatActions: recorded.chatActions,
+      createdThreads: recorded.createdThreads,
     });
   } else {
     const fixtureUrl = `http://127.0.0.1:${port}/fixture`;
@@ -783,10 +938,51 @@ try {
     assert.equal(matchedPost.target?.agentId, 'antigravity');
     assert.equal(matchedPost.action, 'send');
     assert.equal(matchedPost.asUser, true);
+    assert.ok(
+      recorded.chatActions.some((a) => a.threadId === convBeta && a.action === 'pin'),
+      'Expected Host to record Antigravity pin action',
+    );
+    assert.ok(
+      recorded.chatActions.some(
+        (a) =>
+          a.threadId === convBeta &&
+          a.action === 'rename' &&
+          typeof a.title === 'string' &&
+          a.title.toLowerCase().includes('renamed'),
+      ),
+      `Expected Host to record Antigravity rename action; got ${JSON.stringify(recorded.chatActions)}`,
+    );
+    assert.ok(
+      recorded.createdThreads.some((t) => t.projectId === projectId),
+      'Expected Host to record Antigravity empty thread creation',
+    );
+    const createdThread = recorded.createdThreads.find((t) => t.projectId === projectId);
+    assert.ok(
+      recorded.chatActions.some(
+        (a) => a.threadId === createdThread.threadId && a.action === 'archive',
+      ),
+      'Expected Host to record Antigravity archive action',
+    );
+    assert.ok(
+      recorded.requests.some((r) => r.path === '/v1/antigravity/models'),
+      'Expected Host to record /v1/antigravity/models request',
+    );
+    assert.ok(
+      recorded.requests.some((r) => r.path === '/v1/antigravity/search-history'),
+      'Expected Host to record /v1/antigravity/search-history request',
+    );
+    assert.ok(
+      recorded.requests.some(
+        (r) => r.path === '/v1/voice/readiness' && r.query.includes('target='),
+      ),
+      'Expected Host to record target-bound /v1/voice/readiness request',
+    );
     console.log('Antigravity shared chat native iOS acceptance PASSED:', {
       simId,
       resultBundle,
       antigravityPosts: recorded.antigravityPosts,
+      chatActions: recorded.chatActions,
+      createdThreads: recorded.createdThreads,
     });
   }
 } finally {

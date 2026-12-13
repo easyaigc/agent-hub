@@ -21,6 +21,19 @@ final class AntigravitySharedChatUITests: XCTestCase {
     add(attachment)
   }
 
+  @MainActor private func openChatMenuItem(_ app: XCUIApplication, id: String, label: String, timeout: TimeInterval = 12) -> XCUIElement {
+    let menu = app.buttons["chat-menu"]
+    XCTAssertTrue(menu.waitForExistence(timeout: 10))
+    menu.tap()
+    let predicate = NSPredicate(format: "identifier == %@ OR label == %@", id, label)
+    let item = app.buttons.matching(predicate).firstMatch
+    if !item.waitForExistence(timeout: 5) {
+      menu.tap()
+    }
+    XCTAssertTrue(item.waitForExistence(timeout: timeout), "Missing chat menu item \(id)/\(label). Hierarchy:\n\(app.debugDescription)")
+    return item
+  }
+
   @MainActor private func allowLocalNetworkPermission() {
     #if !targetEnvironment(simulator)
     let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
@@ -60,6 +73,7 @@ final class AntigravitySharedChatUITests: XCTestCase {
     let convAlpha = try XCTUnwrap(fixture["convAlpha"])
     let convBeta = try XCTUnwrap(fixture["convBeta"])
     let projectId = try XCTUnwrap(fixture["projectId"])
+    let emptyProjectId = fixture["emptyProjectId"]
     let codexThreadId = try XCTUnwrap(fixture["codexThreadId"])
     let pairingUri = fixture["pairingUri"]
     let endpoint = fixture["endpoint"]
@@ -106,7 +120,11 @@ final class AntigravitySharedChatUITests: XCTestCase {
       qrButton.tap()
 
       let qrField = app.textFields["client-qr-description"]
-      XCTAssertTrue(qrField.waitForExistence(timeout: 15))
+      if !qrField.waitForExistence(timeout: 6) {
+        methodButton.tap()
+        if qrButton.waitForExistence(timeout: 6) { qrButton.tap() }
+      }
+      XCTAssertTrue(qrField.waitForExistence(timeout: 15), "Missing client-qr-description. Hierarchy:\n\(app.debugDescription)")
       qrField.tap()
       qrField.typeText(pairingUri)
       if app.buttons["完成输入"].isHittable { app.buttons["完成输入"].tap() }
@@ -167,12 +185,16 @@ final class AntigravitySharedChatUITests: XCTestCase {
     XCTAssertTrue(app.buttons["添加图片或文件"].exists, "Attachment menu must be available when Antigravity supports controlled attachments")
     screenshot(app, "01-antigravity-shared-chat-entered")
 
-    // 3. Open sidebar, verify codex-manage project and two conversations, tap Alpha conversation
+    // 3. Open sidebar, verify real projects (codex-manage + empty project) and two conversations, tap Alpha conversation
     XCTAssertTrue(app.buttons["open-sidebar"].waitForExistence(timeout: 10))
     app.buttons["open-sidebar"].tap()
 
     let projectRow = app.buttons["project-\(projectId)"]
     XCTAssertTrue(projectRow.waitForExistence(timeout: 20))
+    if let emptyProjectId, !emptyProjectId.isEmpty {
+      let emptyProjectRow = app.buttons["project-\(emptyProjectId)"]
+      XCTAssertTrue(emptyProjectRow.waitForExistence(timeout: 10), "Empty Antigravity project must appear in sidebar catalog")
+    }
     let alphaRow = app.buttons["thread-\(convAlpha)"].exists ? app.buttons["thread-\(convAlpha)"] : app.buttons["recent-thread-\(convAlpha)"]
     if !alphaRow.exists {
       projectRow.tap()
@@ -188,6 +210,23 @@ final class AntigravitySharedChatUITests: XCTestCase {
     XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Existing alpha reply")).firstMatch.waitForExistence(timeout: 20))
     XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Existing alpha sys notice")).firstMatch.waitForExistence(timeout: 15))
     screenshot(app, "03-antigravity-alpha-history")
+
+    // 3b. Verify in-chat history search (/v1/antigravity/search-history)
+    openChatMenuItem(app, id: "chat-search", label: "在聊天中查找").tap()
+    let searchField = app.descendants(matching: .any).matching(identifier: "chat-search-query").firstMatch
+    XCTAssertTrue(searchField.waitForExistence(timeout: 10))
+    searchField.tap()
+    searchField.typeText("Existing alpha")
+    XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Existing alpha prompt")).firstMatch.waitForExistence(timeout: 15))
+    app.buttons["chat-search-close"].tap()
+
+    // 3c. Verify Antigravity models list (/v1/antigravity/models)
+    openChatMenuItem(app, id: "模型、推理与权限", label: "模型、推理与权限").tap()
+    let modelPicker = app.descendants(matching: .any).matching(identifier: "model-picker").firstMatch
+    XCTAssertTrue(modelPicker.waitForExistence(timeout: 15))
+    let genDone = app.buttons["generation-done"]
+    XCTAssertTrue(genDone.waitForExistence(timeout: 10))
+    genDone.tap()
 
     // 4. Switch to Beta conversation, read history, send plain text with standard semantics
     app.buttons["open-sidebar"].tap()
@@ -242,11 +281,58 @@ final class AntigravitySharedChatUITests: XCTestCase {
       XCTAssertEqual(matchedPost?["asUser"] as? Bool, true)
     }
 
+    // 4b. Verify chat management on Beta: delete is hidden, pin and rename work end-to-end
+    let pinButton = openChatMenuItem(app, id: "chat-pin", label: "置顶")
+    XCTAssertFalse(app.buttons["chat-delete"].exists || app.buttons["删除"].exists, "Destructive remote delete must stay hidden for Antigravity")
+    XCTAssertEqual(
+      XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: pinButton)], timeout: 15),
+      .completed)
+    pinButton.tap()
+    sleep(1)
+
+    openChatMenuItem(app, id: "chat-rename", label: "重命名").tap()
+    let renameField = app.descendants(matching: .any).matching(identifier: "chat-rename-title").firstMatch
+    XCTAssertTrue(renameField.waitForExistence(timeout: 10))
+    replace(renameField, with: "Beta Renamed")
+    let renameSave = app.buttons["chat-rename-save"]
+    XCTAssertTrue(renameSave.waitForExistence(timeout: 10))
+    renameSave.tap()
+    let renameClosed = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "exists == false"),
+      object: renameField)
+    XCTAssertEqual(XCTWaiter.wait(for: [renameClosed], timeout: 20), .completed)
+
+    // 4c. Verify empty thread creation + first message send + archive
+    app.buttons["open-sidebar"].tap()
+    let newChatButton = app.buttons["sidebar-new"]
+    XCTAssertTrue(newChatButton.waitForExistence(timeout: 10))
+    newChatButton.tap()
+    let chooseProject = app.buttons["choose-project-\(projectId)"].exists
+      ? app.buttons["choose-project-\(projectId)"]
+      : app.buttons["choose-recent-project-\(projectId)"]
+    XCTAssertTrue(chooseProject.waitForExistence(timeout: 15))
+    chooseProject.tap()
+
+    let newInput = app.descendants(matching: .any).matching(identifier: "composer-input").firstMatch
+    XCTAssertTrue(newInput.waitForExistence(timeout: 15))
+    newInput.tap()
+    newInput.typeText("Hello created Antigravity")
+    let newSend = app.buttons["send-message"]
+    XCTAssertEqual(
+      XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: newSend)], timeout: 15),
+      .completed)
+    newSend.tap()
+    let createdReply = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Antigravity created live reply")).firstMatch
+    if !createdReply.waitForExistence(timeout: 30) {
+      XCTFail("Missing created thread live reply. Hierarchy:\n\(app.debugDescription)")
+    }
+
+    // Archive the newly created conversation
+    openChatMenuItem(app, id: "chat-archive", label: "归档").tap()
+    sleep(1)
+
     // 5. Verify coordination sheet fallback entry from chat menu still works
-    app.buttons["chat-menu"].tap()
-    let coordEntry = app.buttons["antigravity-coordination-entry"]
-    XCTAssertTrue(coordEntry.waitForExistence(timeout: 10))
-    coordEntry.tap()
+    openChatMenuItem(app, id: "antigravity-coordination-entry", label: "Antigravity 协调消息与回执").tap()
     XCTAssertTrue(app.buttons["antigravity-send"].waitForExistence(timeout: 20))
     screenshot(app, "05-antigravity-coordination-fallback")
     app.buttons["antigravity-switch-client"].tap()

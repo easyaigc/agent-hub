@@ -237,9 +237,10 @@ import com.agenthub.core.*
     val colors=MaterialTheme.colorScheme
     val t=currentProductText()
     var menu by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<ChatManagementContext?>(null) }
     var deleteTarget by remember { mutableStateOf<ChatManagementContext?>(null) }
     var endWaiting by remember { mutableStateOf<SavedOperation?>(null) }
-    LaunchedEffect(session.targetKey) { menu=false;deleteTarget=null;endWaiting=null }
+    LaunchedEffect(session.targetKey) { menu=false;renameTarget=null;deleteTarget=null;endWaiting=null }
     Row(Modifier.fillMaxWidth().padding(horizontal=MobileDesign.headerHorizontalInset.dp).padding(top=MobileDesign.headerTopInset.dp,bottom=MobileDesign.headerBottomInset.dp).testTag("chat-header"),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
         Box(Modifier.floatingProduct()) { IconAction("menu",productText("打开侧栏"),"open-sidebar",onClick=openSidebar) }
         Box(Modifier.weight(1f),contentAlignment=Alignment.Center) {
@@ -266,6 +267,9 @@ import com.agenthub.core.*
                 session.currentChat?.let { thread ->
                     Text(session.chatLifecycleStatus(thread,t),Modifier.padding(horizontal=16.dp,vertical=8.dp).widthIn(max=300.dp).testTag("chat-lifecycle-status"),fontSize=12.sp,color=colors.onSurfaceVariant)
                     if(session.supportsChatManagement) {
+                        if(session.supportsChatRename) DropdownMenuItem(text={ Text(productText("重命名")) },
+                            enabled=session.canManageChat(thread),modifier=Modifier.testTag("chat-rename"),
+                            onClick={ menu=false;dismissKeyboard();renameTarget=session.captureChatManagement() })
                         DropdownMenuItem(text={ Text(productText(if(session.currentChatPinned)"取消置顶" else "置顶")) },enabled=session.canManageChat(thread)&&thread.archived!=true,
                             leadingIcon={ ProductIcon(if(session.currentChatPinned)"unpin" else "pin",Modifier.testTag("chat-pin-icon"),if(session.canManageChat(thread)&&thread.archived!=true)colors.onSurface else colors.onSurface.copy(alpha=.38f)) },
                             onClick={ menu=false;session.manageChat(if(session.currentChatPinned)"unpin" else "pin") },modifier=Modifier.testTag("chat-pin"))
@@ -275,7 +279,7 @@ import com.agenthub.core.*
                         DropdownMenuItem(text={ Text(productText(if(thread.archived==true)"恢复对话" else "归档")) },enabled=session.canManageChat(thread),
                             leadingIcon={ ProductIcon("archive",Modifier.testTag("chat-archive-icon"),if(session.canManageChat(thread))colors.onSurface else colors.onSurface.copy(alpha=.38f)) },
                             onClick={ menu=false;session.manageChat(if(thread.archived==true)"unarchive" else "archive") },modifier=Modifier.testTag("chat-archive"))
-                        DropdownMenuItem(text={ Text(productText("删除"),color=if(session.canManageChat(thread))colors.error else Color.Unspecified) },enabled=session.canManageChat(thread),
+                        if(session.supportsChatDelete) DropdownMenuItem(text={ Text(productText("删除"),color=if(session.canManageChat(thread))colors.error else Color.Unspecified) },enabled=session.canManageChat(thread),
                             leadingIcon={ ProductIcon("trash",Modifier.testTag("chat-delete-icon"),if(session.canManageChat(thread))colors.error else colors.onSurface.copy(alpha=.38f)) },
                             onClick={ menu=false;dismissKeyboard();deleteTarget=session.captureChatManagement() },modifier=Modifier.testTag("chat-delete"))
                     }
@@ -302,7 +306,22 @@ import com.agenthub.core.*
             }
         }
     }
-    deleteTarget?.let { context ->
+    renameTarget?.let { context ->
+        var title by remember(context) { mutableStateOf(context.thread.title) }
+        val normalized=antigravityChatTitle(title)
+        val current=session.renameCurrent(context)
+        LaunchedEffect(current) { if(!current) renameTarget=null }
+        AlertDialog(onDismissRequest={ renameTarget=null },title={ Text(productText("重命名")) },
+            text={ OutlinedTextField(value=title,onValueChange={ title=it },singleLine=true,
+                label={ Text(productText("对话名称")) },isError=normalized==null,
+                supportingText={ Text("${title.trim().length} / 120") },
+                modifier=Modifier.fillMaxWidth().testTag("chat-rename-title")) },
+            confirmButton={ TextButton(enabled=current && normalized!=null && normalized!=context.thread.title,
+                onClick={ renameTarget=null;session.manageChat("rename",context,normalized) },
+                modifier=Modifier.testTag("chat-rename-confirm")) { Text(productText("保存")) } },
+            dismissButton={ TextButton(onClick={ renameTarget=null },modifier=Modifier.testTag("chat-rename-cancel")) { Text(productText("取消")) } })
+    }
+    deleteTarget?.takeIf { session.supportsChatDelete }?.let { context ->
         AlertDialog(onDismissRequest={ deleteTarget=null },title={ Text(productText("删除此对话？")) },text={
             Column { Text(context.thread.title);Text(session.chatLifecycleStatus(session.currentChat?.takeIf { it.id==context.thread.id } ?: context.thread,t));
                 Text(productText("将同步删除电脑端的原始聊天及其子对话，无法恢复。仅想保留历史时请选择归档。")) }

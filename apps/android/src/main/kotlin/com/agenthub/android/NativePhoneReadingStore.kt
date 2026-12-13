@@ -7,7 +7,8 @@ import kotlinx.coroutines.*
 internal data class NativeLegacyReading(val target: TargetScope,val threadId: String,val messageId: String,val contentVersion: String,
     val sourceUnread: Boolean)
 internal data class NativeVisiblePhoneReading(val client: MobileClient,val key: String,val threadId: String,
-    val selection: Long,val connectionRevision: Long,val retry: Long,val position: ThreadReadPosition,val body: NativeReadingBody)
+    val selection: Long,val connectionRevision: Long,val retry: Long,val position: ThreadReadPosition,val body: NativeReadingBody,
+    val projection: ReadContentProjection? = null)
 
 /** Session-owned background writer/projection. Notification integration consumes this same ledger instance. */
 internal class NativePhoneReadingStore(storage: NativeSessionStorage?,private val tasks: CoroutineScope,
@@ -179,7 +180,7 @@ internal class NativePhoneReadingStore(storage: NativeSessionStorage?,private va
     fun visible(content: NativeVisiblePhoneReading,readerId: String): Job? {
         val ledger=ledger ?: return null;val target=content.client.scope ?: return null
         lifecycle.presentBody(target,content.threadId,content.position)
-        val lease=lifecycle.visible(target,content.threadId,content.body.messageId,content.body.text,content.body.status,true) ?: return null
+        val lease=lifecycle.visible(target,content.threadId,content.body.messageId,content.body.text,content.body.status,true,content.projection) ?: return null
         val threadId=content.threadId;val epoch=generation
         return tasks.launch {
             try {

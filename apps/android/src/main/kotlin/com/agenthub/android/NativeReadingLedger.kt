@@ -221,11 +221,7 @@ class NativeReadingLedger(private val storage: NativeSessionStorage) {
     }
     /** The named Host read response acknowledges only the captured position; it never clears a newer reply. */
     fun acknowledge(original: NativePendingRead, response: JSONObject): NativeUnreadSnapshot {
-        require(response.keys().asSequence().toSet() == setOf("hostId","threadId","target","readerId","read"))
-        val target = HostReadCodec.target(CodexCommandCodec.validate(response.getJSONObject("target"),"target"))
-        require(RuntimeIdentity.matches(target,original.target) && readingString(response,"hostId")==original.target.hostId &&
-            readingString(response,"threadId")==original.threadId && readingString(response,"readerId")==original.readerId &&
-            ThreadReadPosition.decode(response.getJSONObject("read"))==original.position)
+        NativeThreadReadingWire.acknowledgement(original, response)
         return transaction { ledger ->
             ledger.rows[ThreadReadingIdentity.key(original.target,original.threadId)]?.let { row ->
                 if(row.read==original.position && row.pendingReader==original.readerId)row.pendingReader=null

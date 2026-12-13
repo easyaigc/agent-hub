@@ -22,6 +22,23 @@ class NativeSubagentHistoryBoundaryTest {
     private fun rejected(block: ()->Unit) {
         var failed=false;try {block()}catch(_: Exception) {failed=true};assertTrue("Invalid page/request must be rejected",failed)
     }
+    @Test fun antigravityTranscriptIsBoundToTheRequestedChildAndNeverLive() {
+        val agy=TargetScope("antigravity",null,null,"host","workspace","desktop-runtime")
+        val request=MobileSubagentHistoryRequest("parent","activity","a","8")
+        fun page()=wire(source="antigravity-transcript").put("readTarget",CodexCommandCodec.target(agy))
+        fun read(value: JSONObject)=NativeSubagentHistoryWire.decodeAntigravity(value.toString(),client.copy(scope=agy),agy,request)
+        assertEquals("saved-history",read(page()).source)
+        rejected { read(page().put("threadId","b")) }
+        rejected { read(page().put("childId","b").put("threadId","b")) }
+        rejected { read(page().put("readTarget",CodexCommandCodec.target(target))) }
+        rejected { read(page().put("association","parent-thread-lineage")) }
+        rejected { read(page().put("source","desktop-runtime")) }
+        rejected { read(page().put("nextCursor","8")) }
+        rejected { read(page().apply { getJSONArray("messages").put(getJSONArray("messages").get(0)) }) }
+        val caps=AntigravityAgentClient.normalizedCapabilities(listOf("subagents:history"),"machine-v2")
+        assertTrue("subagents:history:read:v1" in caps)
+        assertFalse("subagents:history:read:v1" in AntigravityAgentClient.normalizedCapabilities(emptyList(),null))
+    }
     @Test fun onlyTheNamedHistoryRouteIsAdmitted() {
         val url=NativeHostReads.url("https://example.invalid","v1/subagents/history",
             mapOf("hostId" to "host","threadId" to "parent","messageId" to "activity","childId" to "a","cursor" to "opaque +&"))

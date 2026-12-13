@@ -20,31 +20,46 @@ data class MobileSubagentHistory(val hostId: String,val target: TargetScope,val 
     val messageId: String,val children: List<MobileSubagentChild>,val childId: String,val source: String,
     val messages: List<MobileMessage>,val nextCursor: String?,val association: String="typed-tool")
 
-/** Only the existing, authenticated Codex GET response. No owner/control state is published. */
+/** Read-only Host transcripts. No owner/control state is published. */
 internal object NativeSubagentHistoryWire {
     fun decode(wire: String,client: MobileClient,request: MobileSubagentHistoryRequest): MobileSubagentHistory {
         val expected=checkNotNull(client.scope)
         require(expected.agentId=="codex" && expected.hostId==client.id && client.agentConnection==null)
+        return decodePage(wire,client,expected,request)
+    }
+    fun decodeAntigravity(wire: String,client: MobileClient,expected: TargetScope,request: MobileSubagentHistoryRequest): MobileSubagentHistory {
+        require(expected.agentId=="antigravity" && expected.hostId==client.id && request.association==null)
+        require(client.scope==null || sameScope(client.scope,expected))
+        return decodePage(wire,client,expected,request)
+    }
+    private fun decodePage(wire: String,client: MobileClient,expected: TargetScope,request: MobileSubagentHistoryRequest): MobileSubagentHistory {
+        val antigravity=expected.agentId=="antigravity"
         val value=JSONObject(wire)
         val lineage=request.association=="parent-thread-lineage"
         require(value.get("version") is Number && value.getDouble("version")== (if(lineage)2.0 else 1.0))
         val association=value.optional("association")?:"typed-tool"
         require(association==(if(lineage)"parent-thread-lineage" else "typed-tool"))
         val target=checkNotNull(HostReadCodec.target(value.getJSONObject("readTarget")))
-        require(target.agentId=="codex" && sameScope(target,expected) && value.getString("hostId")==client.id)
+        require(target.agentId==expected.agentId && sameScope(target,expected) && value.getString("hostId")==client.id)
         require(value.getString("parentThreadId")==request.parentThreadId && value.getString("messageId")==request.messageId)
         val childRows=value.getJSONArray("children");require(childRows.length() in 1..32)
         val children=childRows.objects().map {
             MobileSubagentChild(it.getString("id"),it.getString("title"),it.getString("status"))
         }
-        require(children.size in 1..32 && children.all {it.id.length in 1..512} && children.map {it.id}.distinct().size==children.size)
+        require(children.size in 1..32 && children.all {it.id.isNotBlank() && it.id.length<=512} && children.map {it.id}.distinct().size==children.size)
         val child=value.getString("childId")
         require(value.getString("threadId")==child && children.any {it.id==child} && (request.childId==null || child==request.childId))
-        val source=value.getString("source");require(source in setOf("saved-history","desktop-runtime") && (!lineage || source=="saved-history"))
-        val messageRows=value.getJSONArray("messages");require(messageRows.length()<=80)
+        val source=if (antigravity) {
+            require(value.getString("source")=="antigravity-transcript")
+            "saved-history"
+        } else value.getString("source").also {
+            require(it in setOf("saved-history","desktop-runtime") && (!lineage || it=="saved-history"))
+        }
+        val messageRows=value.getJSONArray("messages")
+        require(messageRows.length() <= if (antigravity) 200 else 80)
         val rows=messageRows.objects()
         val messages=rows.map {
-            require(CodexHttpContract.validate(it.toString(),"message")==null)
+            if (!antigravity) require(CodexHttpContract.validate(it.toString(),"message")==null)
             HostReadCodec.message(it)
         }
         require(messages.map {it.id}.distinct().size==messages.size)

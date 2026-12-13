@@ -7,6 +7,43 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+// The Antigravity Host terminates each UTF-8 length-prefixed field with NUL.
+internal fun antigravityReadProjection(message: MobileMessage): ReadContentProjection {
+    val status = message.status ?: "completed"
+    val source = listOf(message.id, message.text, status).joinToString("") {
+        "${it.encodeToByteArray().size}:$it\u0000"
+    }
+    return ReadContentProjection(readingSHA(source), ThreadReadPosition.contentVersion(message.id, message.text, status))
+}
+
+/** The Sidecar can serve its previous active list briefly after a confirmed action.
+ * Keep the local lifecycle flag through that window, never the old message or read state.
+ * A later active row is authoritative, including restoration from another device. */
+internal class AntigravityArchiveDirectory(private val now: () -> Long = System::nanoTime) {
+    private val confirmations = mutableMapOf<String, Long>()
+
+    fun confirmed(request: ChatActionRequest) {
+        if (request.action !in setOf("archive", "unarchive")) return
+        confirmations[ThreadReadingIdentity.key(request.target, request.threadId)] = now()
+    }
+
+    fun merge(previous: MobileWorkspace, incoming: MobileWorkspace): MobileWorkspace {
+        val target = incoming.scope ?: return incoming
+        if (target.agentId != "antigravity" || !sameScope(previous.scope, target)) return incoming
+        val time = now()
+        confirmations.entries.removeAll { time - it.value >= 3_000_000_000L }
+        val rows = incoming.threads.associateByTo(linkedMapOf()) { it.id }
+        for (old in previous.threads) {
+            val listed = rows[old.id]
+            val recent = confirmations.isNotEmpty() && ThreadReadingIdentity.key(target, old.id) in confirmations
+            // The active-only directory omits archived rows. Retain their Restore entry.
+            if (listed == null && (old.archived == true || recent)) rows[old.id] = old
+            else if (listed != null && recent) rows[old.id] = listed.copy(archived = old.archived)
+        }
+        return incoming.copy(threads = rows.values.toList())
+    }
+}
+
 enum class AntigravityDesktopMode(val wire: String) {
     BOUND("bound-v1"),
     MACHINE("machine-v2");
@@ -453,6 +490,7 @@ class AntigravityAgentClient(
                 if (cap !in result) result.add(cap)
             }
             for (cap in capabilities) appendUnique(cap)
+            if ("subagents:history" in result) appendUnique("subagents:history:read:v1")
             appendUnique("antigravity:desktop:v1")
             if (connectionMode == AntigravityDesktopMode.MACHINE.wire || "antigravity:desktop:v2" in result) {
                 appendUnique("antigravity:desktop:v2")
@@ -508,7 +546,7 @@ class AntigravityAgentClient(
                 projectById[item.id] = project
                 projects.add(project)
             }
-            for (item in directory.activeConversations) {
+            for (item in directory.conversations.distinctBy { it.id }) {
                 val projectId = item.projectId?.takeIf { it.isNotEmpty() && it != "outside-of-project" }
                 if (projectId != null && projectId !in projectById) {
                     val fallback = MobileProject(
@@ -920,17 +958,13 @@ class AntigravityAgentClient(
 
     override suspend fun voiceReadiness(client: MobileClient): VoiceReadiness {
         val (snapshot, caps) = resolvedSnapshot(client)
-        if ("voice:target-bound:v1" !in caps) {
-            return VoiceReadiness(client.id, false, "当前电脑连接程序暂不支持 Antigravity 电脑端转写，请使用手机本地听写。", 12 * 1024 * 1024, 300_000)
-        }
+        val unavailable = VoiceReadiness(client.id, false, "当前电脑连接程序暂不支持 Antigravity 电脑端转写，请使用手机本地听写。", 12 * 1024 * 1024, 300_000)
+        if ("voice:target-bound:v1" !in caps) return unavailable
         return try {
-            writes.antigravityVoiceReadiness(client, snapshot.target)
+            val ready = writes.antigravityVoiceReadiness(client, snapshot.target)
+            if (!ready.available && ready.reason.isNullOrBlank()) ready.copy(reason = unavailable.reason) else ready
         } catch (error: CodexCommandError) {
-            if (error.status in setOf(400, 404)) {
-                VoiceReadiness(client.id, false, "当前电脑连接程序暂不支持 Antigravity 电脑端转写，请使用手机本地听写。", 12 * 1024 * 1024, 300_000)
-            } else {
-                throw error
-            }
+            if (error.status in setOf(400, 404)) unavailable else throw error
         }
     }
 

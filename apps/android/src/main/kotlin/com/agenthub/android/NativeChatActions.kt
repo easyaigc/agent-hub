@@ -4,6 +4,10 @@ import com.agenthub.core.ChatManagementRules
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 
+// Host /v1/antigravity/actions accepts at most 120 UTF-16 units after trimming.
+internal fun antigravityChatTitle(input: String): String? =
+    ChatManagementRules.normalizedTitle(input)?.takeIf { it.length<=120 && !it.contains('\n') && !it.contains('\r') }
+
 data class ChatActionRequest(val hostId: String,val target: com.agenthub.core.TargetScope,val threadId: String,
     val operationId: String,val action: String,val title: String? = null) {
     fun body()=JSONObject().put("hostId",hostId).put("target",CodexCommandCodec.target(target)).put("threadId",threadId)

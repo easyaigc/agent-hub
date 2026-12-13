@@ -2403,7 +2403,9 @@
     "切换客户端，Antigravity，%@ · %@，%@": "Switch client, Antigravity, %@ · %@, %@",
     "未发现的 Antigravity 对话": "Unmapped Antigravity conversations",
     "此 Host 暂不支持历史同步，请在协调页绑定会话发送。": "This Host does not support history sync yet. Bind a conversation on the coordination page to send.",
-    "当前仅展示兼容模式，发普通对话请回到共享聊天页。": "Compatibility & coordination mode only. Return to shared chat for normal messages."
+    "当前仅展示兼容模式，发普通对话请回到共享聊天页。": "Compatibility & coordination mode only. Return to shared chat for normal messages.",
+    "Antigravity 语音转写": "Antigravity dictation",
+    "仅在这台电脑支持 Antigravity 原生听写时，手机才会将录音发送至该电脑，由 Antigravity 转写。不会使用 Codex 的登录账号。转写结果只填入输入框，由你确认后发送。若服务不可用，可改用手机本地听写。": "Your phone sends audio to this computer for transcription only if Antigravity supports native dictation. It does not use your Codex account. Review the text in the input field before sending. If the service is unavailable, use on-device dictation."
   },
   "zh-Hans": {
     "在电脑上打开": "在电脑上打开",
@@ -4809,6 +4811,8 @@
     "切换客户端，Antigravity，%@ · %@，%@": "切换客户端，Antigravity，%@ · %@，%@",
     "未发现的 Antigravity 对话": "未发现的 Antigravity 对话",
     "此 Host 暂不支持历史同步，请在协调页绑定会话发送。": "此 Host 暂不支持历史同步，请在协调页绑定会话发送。",
-    "当前仅展示兼容模式，发普通对话请回到共享聊天页。": "当前仅展示兼容模式，发普通对话请回到共享聊天页。"
+    "当前仅展示兼容模式，发普通对话请回到共享聊天页。": "当前仅展示兼容模式，发普通对话请回到共享聊天页。",
+    "Antigravity 语音转写": "Antigravity 语音转写",
+    "仅在这台电脑支持 Antigravity 原生听写时，手机才会将录音发送至该电脑，由 Antigravity 转写。不会使用 Codex 的登录账号。转写结果只填入输入框，由你确认后发送。若服务不可用，可改用手机本地听写。": "仅在这台电脑支持 Antigravity 原生听写时，手机才会将录音发送至该电脑，由 Antigravity 转写。不会使用 Codex 的登录账号。转写结果只填入输入框，由你确认后发送。若服务不可用，可改用手机本地听写。"
   }
 }

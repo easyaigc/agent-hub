@@ -18,12 +18,20 @@ internal object NativeThreadReadingWire {
         ThreadReadPosition.decode(value.getJSONObject("position"))
     }
     fun acknowledgement(original: NativePendingRead,value: JSONObject): JSONObject {
-        require(value.keys().asSequence().toSet()==setOf("hostId","threadId","target","readerId","read"))
+        // Antigravity can return its full projection alongside the original five-field receipt.
+        // Validate both representations before passing the canonical receipt to the ledger.
+        val receipt = if (original.target.agentId == "antigravity" && value.has("readState")) {
+            val projection = ThreadReadState.decode(value.getJSONObject("readState"))
+            require(projection.readerId == original.readerId && projection.read == original.position)
+            require(projection.latest == original.position || projection.latest.revision > original.position.revision)
+            JSONObject(value.toString()).apply { remove("readState") }
+        } else value
+        require(receipt.keys().asSequence().toSet()==setOf("hostId","threadId","target","readerId","read"))
         val target=HostReadCodec.target(CodexCommandCodec.validate(value.getJSONObject("target"),"target"))
         require(RuntimeIdentity.matches(target,original.target) && readingString(value,"hostId")==original.target.hostId &&
             readingString(value,"threadId")==original.threadId && readingString(value,"readerId")==original.readerId &&
             ThreadReadPosition.decode(value.getJSONObject("read"))==original.position)
-        return value
+        return receipt
     }
 }
 

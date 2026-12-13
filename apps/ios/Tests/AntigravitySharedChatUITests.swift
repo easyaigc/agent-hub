@@ -72,6 +72,7 @@ final class AntigravitySharedChatUITests: XCTestCase {
     let hostId = try XCTUnwrap(fixture["hostId"])
     let convAlpha = try XCTUnwrap(fixture["convAlpha"])
     let convBeta = try XCTUnwrap(fixture["convBeta"])
+    let convGamma = fixture["convGamma"]
     let projectId = try XCTUnwrap(fixture["projectId"])
     let emptyProjectId = fixture["emptyProjectId"]
     let codexThreadId = try XCTUnwrap(fixture["codexThreadId"])
@@ -330,6 +331,74 @@ final class AntigravitySharedChatUITests: XCTestCase {
     // Archive the newly created conversation
     openChatMenuItem(app, id: "chat-archive", label: "归档").tap()
     sleep(1)
+
+    // 4d. Verify running Antigravity conversation: queue, cancel, promote (hook steer), and soft-stop
+    if let convGamma, !convGamma.isEmpty {
+      app.buttons["open-sidebar"].tap()
+      let gammaRow = app.buttons["thread-\(convGamma)"].exists
+        ? app.buttons["thread-\(convGamma)"]
+        : app.buttons["recent-thread-\(convGamma)"]
+      XCTAssertTrue(gammaRow.waitForExistence(timeout: 15), "Missing convGamma row in sidebar")
+      gammaRow.tap()
+
+      XCTAssertTrue(
+        app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long running desktop task")).firstMatch.waitForExistence(timeout: 20),
+        "Missing convGamma initial task text",
+      )
+      let stopButton = app.buttons["stop-turn"]
+      XCTAssertTrue(stopButton.waitForExistence(timeout: 15), "Stop button must be visible when Antigravity hook stop capability is advertised")
+      XCTAssertTrue(stopButton.isEnabled, "Stop button must be enabled on running Antigravity turn")
+
+      // Queue item 1 (will be cancelled)
+      let gammaInput = app.descendants(matching: .any).matching(identifier: "composer-input").firstMatch
+      XCTAssertTrue(gammaInput.waitForExistence(timeout: 10))
+      gammaInput.tap()
+      gammaInput.typeText("Queue cancel item")
+      let queueSend1 = app.buttons["send-message"]
+      XCTAssertEqual(
+        XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: queueSend1)], timeout: 15),
+        .completed)
+      queueSend1.tap()
+
+      let cancelItemText = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Queue cancel item")).firstMatch
+      XCTAssertTrue(cancelItemText.waitForExistence(timeout: 15), "First queued item must appear in queued panel")
+
+      // Queue item 2 (will be promoted via execute-queued)
+      gammaInput.tap()
+      gammaInput.typeText("Queue promote item")
+      let queueSend2 = app.buttons["send-message"]
+      XCTAssertEqual(
+        XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: queueSend2)], timeout: 15),
+        .completed)
+      queueSend2.tap()
+
+      let promoteItemText = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Queue promote item")).firstMatch
+      XCTAssertTrue(promoteItemText.waitForExistence(timeout: 15), "Second queued item must appear in queued panel")
+      screenshot(app, "04d-antigravity-queued-items")
+
+      // Cancel first queued item
+      let cancelFirstBtn = app.buttons.matching(NSPredicate(format: "label == %@", "取消第 1 条排队指令")).firstMatch
+      XCTAssertTrue(cancelFirstBtn.waitForExistence(timeout: 10), "Missing cancel button for queued item 1")
+      cancelFirstBtn.tap()
+      let cancelGone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: cancelItemText)
+      XCTAssertEqual(XCTWaiter.wait(for: [cancelGone], timeout: 15), .completed, "Cancelled queued item must disappear")
+
+      // Promote remaining queued item (now #1) via 立即追加
+      let executeBtn = app.buttons.matching(NSPredicate(format: "label == %@", "立即执行第 1 条排队指令")).firstMatch
+      XCTAssertTrue(executeBtn.waitForExistence(timeout: 10), "Missing execute button for remaining queued item")
+      executeBtn.tap()
+
+      let promotedReply = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Antigravity promoted steer reply")).firstMatch
+      XCTAssertTrue(promotedReply.waitForExistence(timeout: 20), "Promoted queue item must trigger PreInvocation steer reply")
+      screenshot(app, "04e-antigravity-promoted-steer")
+
+      // Tap Stop button to terminate running turn via PostInvocation/Stop hook
+      XCTAssertTrue(stopButton.waitForExistence(timeout: 15))
+      stopButton.tap()
+      let stopNotice = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已从手机端请求停止当前任务")).firstMatch
+      XCTAssertTrue(stopNotice.waitForExistence(timeout: 20), "Soft-stop must render clean stop notice and return turn to idle")
+      screenshot(app, "04f-antigravity-soft-stopped")
+    }
 
     // 5. Verify coordination sheet fallback entry from chat menu still works
     openChatMenuItem(app, id: "antigravity-coordination-entry", label: "Antigravity 协调消息与回执").tap()

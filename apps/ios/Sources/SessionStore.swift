@@ -2517,8 +2517,9 @@ private var userRequestedWorkspaceGeneration: UUID?
       text: content.text, attachmentCount: Int32(content.attachments.count))
   }
   var canStop: Bool {
-    !isAntigravityActive && SessionPolicies.shared.stop(running: isRunning, writable: isWritable,
-      online: client?.online == true, stopping: stoppingKeys.contains(targetKey))
+    (!isAntigravityActive || SessionPolicies.shared.supports(access: accessPolicy, capability: "stop"))
+      && SessionPolicies.shared.stop(running: isRunning, writable: isWritable,
+        online: client?.online == true, stopping: stoppingKeys.contains(targetKey))
   }
   var canRunAgain: Bool {
     guard SessionPolicies.shared.recoveryPrerequisites(threadSelected: selectedThreadId != nil,
@@ -5999,11 +6000,12 @@ private var userRequestedWorkspaceGeneration: UUID?
       persist()
       return
     }
+    let boundHost = readingClient(host)
     stoppingKeys.insert(key)
     Task {
       defer { stoppingKeys.remove(key) }
       do {
-        let result: CommandResult = try await AgentClients.resolve(host).stop(host, threadId: threadId, turnId: turnId)
+        let result: CommandResult = try await AgentClients.resolve(boundHost).stop(boundHost, threadId: threadId, turnId: turnId)
         guard result.ok else { throw HostServiceError.message(L10n.tr("停止未确认，请刷新任务状态。")) }
         if targetKey == key { await loadHistory(threadId: threadId) }
       } catch { if targetKey == key { self.presentError(error) } }

@@ -119,6 +119,7 @@ class AntigravitySharedChatAcceptanceTest {
         val legacyHostId = requireNotNull(a.getString("antigravityLegacyHostId"))
         val convAlpha = requireNotNull(a.getString("antigravityConvAlpha"))
         val convBeta = requireNotNull(a.getString("antigravityConvBeta"))
+        val convGamma = a.getString("antigravityConvGamma")
         val legacyConv = requireNotNull(a.getString("antigravityLegacyConv"))
         val projectAlpha = requireNotNull(a.getString("antigravityProjectAlpha"))
         val projectBeta = requireNotNull(a.getString("antigravityProjectBeta"))
@@ -261,6 +262,61 @@ class AntigravitySharedChatAcceptanceTest {
         assertTrue("/v1/antigravity/conversations must be requested", "/v1/antigravity/conversations" in paths)
         assertTrue("/v1/antigravity/history must be requested", "/v1/antigravity/history" in paths)
         assertTrue("/v1/antigravity/events must be requested", "/v1/antigravity/events" in paths)
+
+        // 7b. Verify running Antigravity conversation: queue, cancel, promote (hook steer), and soft-stop
+        if (!convGamma.isNullOrBlank()) {
+            ui.onNodeWithTag("open-sidebar").performClick()
+            if (!hasTag("project-thread-$projectBeta-$convGamma")) {
+                ui.onNodeWithTag("project-$projectBeta").performClick()
+            }
+            waitForTag("project-thread-$projectBeta-$convGamma")
+            ui.onNodeWithTag("project-thread-$projectBeta-$convGamma").performClick()
+            waitForText("Long running desktop task")
+            ui.waitUntil(15_000) { session.running && session.canStop }
+            waitForTag("stop-turn")
+
+            // Queue item 1 (will be cancelled)
+            ui.onNodeWithTag("message-input").performTextReplacement("Queue cancel item")
+            ui.waitUntil(10_000) { session.decision.action == "send" && session.decision.enabled }
+            ui.onNodeWithTag("send-message").performClick()
+            waitForText("Queue cancel item")
+            ui.waitUntil(10_000) { session.queuedReplies.size == 1 }
+            val q1Id = session.queuedReplies.first().operationId
+
+            // Queue item 2 (will be promoted)
+            ui.onNodeWithTag("message-input").performTextReplacement("Queue promote item")
+            ui.waitUntil(10_000) { session.decision.action == "send" && session.decision.enabled }
+            ui.onNodeWithTag("send-message").performClick()
+            waitForText("Queue promote item")
+            ui.waitUntil(10_000) { session.queuedReplies.size == 2 }
+            val q2Id = session.queuedReplies.last().operationId
+
+            // Cancel q1
+            waitForTag("cancel-queued-$q1Id")
+            ui.waitUntil(10_000) {
+                session.error == null && session.queuedReplies.firstOrNull()?.let { session.canCancelQueue(it, session.targetKey) } == true
+            }
+            ui.onNodeWithTag("cancel-queued-$q1Id").performClick()
+            ui.waitUntil(15_000) { session.queuedReplies.size == 1 && session.queuedReplies.first().operationId == q2Id }
+
+            // Promote q2 via execute-queued
+            waitForTag("execute-queued-$q2Id")
+            ui.waitUntil(10_000) {
+                session.error == null && session.queuedReplies.firstOrNull()?.let {
+                    session.canExecuteQueue(it, session.targetKey, session.runtime?.turnId)
+                } == true
+            }
+            ui.onNodeWithTag("execute-queued-$q2Id").performClick()
+            waitForText("Antigravity promoted steer reply", timeoutMs = 20_000L)
+            ui.waitUntil(10_000) { session.queuedReplies.isEmpty() }
+
+            // Tap stop-turn -> soft stop
+            waitForTag("stop-turn")
+            ui.waitUntil(10_000) { session.error == null && session.canStop }
+            ui.onNodeWithTag("stop-turn").performClick()
+            waitForText("已从手机端请求停止当前任务", timeoutMs = 20_000L)
+            ui.waitUntil(15_000) { !session.running }
+        }
 
         // 8. Switch back to Codex & verify workspace, sidebar, composer attachments, and draft isolation
         ui.onNodeWithTag("client-selector").performClick()

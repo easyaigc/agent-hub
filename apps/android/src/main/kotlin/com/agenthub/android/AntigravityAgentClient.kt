@@ -166,6 +166,11 @@ data class AntigravityDesktopReceipt(
     val state: String,
     val conversationId: String?,
     val reply: String?,
+    val queueSource: String? = null,
+    val queuePresent: Boolean? = null,
+    val canExecuteNow: Boolean? = null,
+    val text: String? = null,
+    val attachmentIds: List<String> = emptyList(),
 ) {
     companion object {
         fun decode(value: JSONObject, expectedConversationId: String? = null): AntigravityDesktopReceipt {
@@ -184,6 +189,11 @@ data class AntigravityDesktopReceipt(
                 state = value.getString("state"),
                 conversationId = convId,
                 reply = reply,
+                queueSource = value.optional("queueSource"),
+                queuePresent = value.booleanOrNull("queuePresent"),
+                canExecuteNow = value.booleanOrNull("canExecuteNow"),
+                text = value.optional("text"),
+                attachmentIds = value.optJSONArray("attachmentIds")?.strings().orEmpty(),
             )
         }
     }
@@ -249,6 +259,7 @@ data class AntigravityDesktopHistorySnapshot(
     val activeTurnId: String?,
     val lastObservedModel: String?,
     val plan: JSONArray?,
+    val receipts: JSONArray?,
     val runState: String,
     val readState: JSONObject?,
 ) {
@@ -277,6 +288,7 @@ data class AntigravityDesktopHistorySnapshot(
                 activeTurnId = value.optional("activeTurnId"),
                 lastObservedModel = value.optional("lastObservedModel"),
                 plan = value.optJSONArray("plan"),
+                receipts = value.optJSONArray("receipts"),
                 runState = value.optional("runState") ?: "RUN_STATE_IDLE",
                 readState = value.optJSONObject("readState"),
             )
@@ -331,6 +343,8 @@ data class AntigravityDesktopSend(
     val text: String,
     val asUser: Boolean? = null,
     val model: String? = null,
+    val deliveryMode: String? = null,
+    val expectedTurnId: String? = null,
     val attachmentIds: List<String> = emptyList(),
     val strictV3: Boolean = false,
 ) {
@@ -348,6 +362,8 @@ data class AntigravityDesktopSend(
                 values.put("action", "send")
                 if (asUser != null) values.put("asUser", asUser)
                 model?.trim()?.takeIf { it.isNotEmpty() }?.let { values.put("model", it) }
+                deliveryMode?.trim()?.takeIf { it.isNotEmpty() }?.let { values.put("mode", it) }
+                expectedTurnId?.trim()?.takeIf { it.isNotEmpty() }?.let { values.put("expectedTurnId", it) }
                 if (attachmentIds.isNotEmpty()) values.put("attachmentIds", JSONArray(attachmentIds))
             }
         }
@@ -407,6 +423,15 @@ interface AntigravityWriteTransport {
     suspend fun antigravityUploadComputerFile(client: MobileClient, target: TargetScope, source: ComputerFileUpload, progress: (Long) -> Unit): ComputerFileReceipt
     suspend fun antigravityUploadCapability(client: MobileClient, target: TargetScope, manifest: NativeUploadManifest): NativeUploadCapability?
     suspend fun antigravityUploadRequest(client: MobileClient, target: TargetScope, manifest: NativeUploadManifest, action: NativeUploadAction, offset: Long = 0, bytes: ByteArray? = null): NativeUploadReceipt
+    suspend fun antigravityStop(client: MobileClient, target: TargetScope, threadId: String, turnId: String) {
+        throw CodexCommandError("Antigravity 暂不支持从手机端中断正在执行的回复", appOwnedCopy = true)
+    }
+    suspend fun antigravityCancelQueue(client: MobileClient, target: TargetScope, threadId: String, operationId: String) {
+        throw CodexCommandError("Antigravity 暂不支持队列管理", appOwnedCopy = true)
+    }
+    suspend fun antigravityExecuteQueue(client: MobileClient, target: TargetScope, threadId: String, operationId: String, expectedTurnId: String?) {
+        throw CodexCommandError("此客户端未开放立即执行队列", appOwnedCopy = true)
+    }
 }
 
 private class AntigravityClientState {
@@ -480,7 +505,7 @@ class AntigravityAgentClient(
 
         fun mapReceiptState(raw: String): String = when (raw) {
             "accepted", "running" -> "submitted"
-            "completed", "interrupted", "failed", "cancelled", "submitting", "uncertain" -> raw
+            "queued", "completed", "interrupted", "failed", "cancelled", "submitting", "uncertain" -> raw
             else -> "uncertain"
         }
 
@@ -500,6 +525,16 @@ class AntigravityAgentClient(
             }
             if ("antigravity:history:v1" in result) {
                 appendUnique("events")
+            }
+            if ("antigravity:queue:v1" in result) {
+                appendUnique("queue")
+            }
+            if ("antigravity:steer:v1" in result) {
+                appendUnique("steer")
+                appendUnique("queue:execute")
+            }
+            if ("antigravity:stop:v1" in result) {
+                appendUnique("stop")
             }
             appendUnique("commands:target-bound:v1")
             return result
@@ -660,15 +695,14 @@ class AntigravityAgentClient(
             val remote = reads.antigravityHistory(client, threadId, cursor, readerId = client.readerId)
             val seq = state.currentSequence(client.id, threadId)
             val runtimeState = mapRunState(remote.runState)
-            val canControl: Any = if (remote.turnInProgress) false else JSONObject.NULL
             val runtimeJson = JSONObject()
                 .put("state", runtimeState)
                 .put("turnId", remote.activeTurnId ?: JSONObject.NULL)
                 .put("plan", remote.plan ?: JSONArray())
                 .put("error", JSONObject.NULL)
                 .put("approvals", JSONArray())
-                .put("receipts", JSONArray())
-                .put("canControl", canControl)
+                .put("receipts", remote.receipts ?: JSONArray())
+                .put("canControl", JSONObject.NULL)
                 .apply {
                     remote.lastObservedModel?.let { model ->
                         put("generationSettings", JSONObject().put("model", model))
@@ -856,6 +890,11 @@ class AntigravityAgentClient(
             throw CodexCommandError("当前电脑连接程序暂不支持 Antigravity 受控附件引用，请升级 Host。", appOwnedCopy = true)
         }
         val useStrictV3 = "antigravity:write:v3" in caps
+        val sendMode = if (snapshot.mode == AntigravityDesktopMode.MACHINE && intent.mode in setOf("next-turn", "queue", "steer")) {
+            intent.mode
+        } else {
+            null
+        }
         val operation = AntigravityDesktopSend(
             operationId = intent.operationId.lowercase(),
             target = snapshot.target,
@@ -863,7 +902,9 @@ class AntigravityAgentClient(
             conversationId = intent.threadId,
             text = intent.text,
             asUser = if (snapshot.mode == AntigravityDesktopMode.MACHINE) true else null,
-            model = intent.settings.model,
+            model = if (intent.mode != "steer") intent.settings.model else null,
+            deliveryMode = sendMode,
+            expectedTurnId = if (snapshot.mode == AntigravityDesktopMode.MACHINE) intent.expectedTurnId else null,
             attachmentIds = intent.attachmentIds,
             strictV3 = useStrictV3,
         )
@@ -876,8 +917,11 @@ class AntigravityAgentClient(
             turnId = if (receipt.state == "running") receipt.operationId else null,
             error = null,
             supersededByTurnId = null,
-            text = intent.text,
-            attachmentIds = intent.attachmentIds,
+            text = receipt.text ?: intent.text,
+            attachmentIds = receipt.attachmentIds.ifEmpty { intent.attachmentIds },
+            queueSource = receipt.queueSource,
+            queuePresent = receipt.queuePresent,
+            canExecuteNow = receipt.canExecuteNow,
         )
     }
 
@@ -907,8 +951,11 @@ class AntigravityAgentClient(
             turnId = if (op.state == "running") op.operationId else null,
             error = null,
             supersededByTurnId = null,
-            text = null,
-            attachmentIds = emptyList(),
+            text = op.text,
+            attachmentIds = op.attachmentIds,
+            queueSource = op.queueSource,
+            queuePresent = op.queuePresent,
+            canExecuteNow = op.canExecuteNow,
         )
     }
 
@@ -1040,11 +1087,27 @@ class AntigravityAgentClient(
     }
 
     override suspend fun stop(client: MobileClient, threadId: String, turnId: String) {
-        throw CodexCommandError("Antigravity 暂不支持从手机端中断正在执行的回复", appOwnedCopy = true)
+        val (snapshot, caps) = resolvedSnapshot(client)
+        if ("stop" !in caps) {
+            throw CodexCommandError("Antigravity 暂不支持从手机端中断正在执行的回复", appOwnedCopy = true)
+        }
+        writes.antigravityStop(client.copy(scope = snapshot.target), snapshot.target, threadId, turnId)
     }
 
     override suspend fun cancelQueue(client: MobileClient, threadId: String, operationId: String) {
-        throw CodexCommandError("Antigravity 暂不支持队列管理", appOwnedCopy = true)
+        val (snapshot, caps) = resolvedSnapshot(client)
+        if ("queue" !in caps) {
+            throw CodexCommandError("Antigravity 暂不支持队列管理", appOwnedCopy = true)
+        }
+        writes.antigravityCancelQueue(client.copy(scope = snapshot.target), snapshot.target, threadId, operationId)
+    }
+
+    override suspend fun executeQueue(client: MobileClient, threadId: String, operationId: String, expectedTurnId: String?) {
+        val (snapshot, caps) = resolvedSnapshot(client)
+        if ("queue:execute" !in caps) {
+            throw CodexCommandError("此客户端未开放立即执行队列", appOwnedCopy = true)
+        }
+        writes.antigravityExecuteQueue(client.copy(scope = snapshot.target), snapshot.target, threadId, operationId, expectedTurnId)
     }
 
     override suspend fun answer(

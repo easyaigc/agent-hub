@@ -1,12 +1,16 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   chatActionPath,
   chatActionRecords,
+  clearStopRequest,
   commands,
+  compareDispatchPriority,
+  ensureAntigravityHookConfigured,
   localBinding,
   observation,
   operationPath,
@@ -14,6 +18,7 @@ import {
   putObject,
   readConversationsSnapshot,
   readObject,
+  readStopRequest,
   readTranscriptSteps,
   receipt,
   resolvedCommandConversationId,
@@ -60,6 +65,12 @@ function launcher() {
 }
 const api = launcher();
 const startedAt = Date.now();
+if (binding.mode === 'machine-v2' && process.env.ANTIGRAVITY_DISABLE_AUTO_HOOK !== '1') {
+  const hookScript = join(dirname(fileURLToPath(import.meta.url)), 'hook-entry.js');
+  if (existsSync(hookScript)) {
+    ensureAntigravityHookConfigured(binding, hookScript, config);
+  }
+}
 
 async function callConversationService<T>(
   method: string,
@@ -323,19 +334,28 @@ async function dispatchOne(pending: ReturnType<typeof commands>[number]) {
     }
     if (!readyToSend) return;
   } else if (action === 'send' && hasConversationService && pending.conversationId) {
+    const stopReq = readStopRequest(binding, pending.conversationId);
+    if (stopReq && !stopReq.consumed) return;
     const conv = await callConversationService<RawConversation>('GetConversation', {
       conversationId: pending.conversationId,
     });
     // Only dispatch on explicitly confirmed RUN_STATE_IDLE; never submit during
     // RUNNING, CANCELLING, UNKNOWN, or failed status lookup.
     if (conv?.state?.runState !== 'RUN_STATE_IDLE') return;
+    if (stopReq) clearStopRequest(binding, pending.conversationId);
   }
 
   inFlightConversations.add(lockKey);
   try {
     const directory = operationPath(binding, pending.operationId);
-    // mkdir is the durable one-way fence. A process death after claim never enables replay.
-    mkdirSync(join(directory, 'claim'), { mode: 0o700 });
+    // mkdir is the durable one-way fence shared with hook-entry and queue cancellation.
+    // A process death or concurrent cancel/hook claim never enables replay.
+    try {
+      mkdirSync(join(directory, 'claim'), { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+      throw error;
+    }
     let ok = false;
     let createdConversationId: string | undefined;
 
@@ -410,15 +430,17 @@ async function dispatch() {
   if (scanningQueue) return;
   scanningQueue = true;
   try {
-    const accepted = commands(binding).filter((command) => {
-      const rec = receipt(binding, command);
-      return !rec.completion && rec.state === 'accepted';
-    });
-    if (accepted.length === 0) return;
+    const pendingList = commands(binding)
+      .filter((command) => {
+        const rec = receipt(binding, command);
+        return !rec.completion && (rec.state === 'accepted' || rec.state === 'queued');
+      })
+      .sort((a, b) => compareDispatchPriority(binding, a, b));
+    if (pendingList.length === 0) return;
 
     const seenConversations = new Set<string>();
-    const candidates: typeof accepted = [];
-    for (const command of accepted) {
+    const candidates: typeof pendingList = [];
+    for (const command of pendingList) {
       const action = command.action ?? (command.conversationId ? 'send' : 'create');
       if (action === 'send' && command.conversationId) {
         if (seenConversations.has(command.conversationId)) continue;
@@ -464,6 +486,10 @@ async function reconcileActiveOperations() {
         conversationId: convId,
       });
       if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
+      const staleStop = readStopRequest(binding, convId);
+      if (staleStop && (staleStop.consumed || Date.now() - staleStop.requestedAt > 5_000)) {
+        clearStopRequest(binding, convId);
+      }
 
       // Bound reply attribution strictly before the next real USER_INPUT or Agent Hub
       // operation turn so a later turn's response can never be misattributed to this
@@ -494,6 +520,12 @@ async function reconcileActiveOperations() {
           putObject(join(directory, 'completion.json'), {
             outcome: 'completed',
             reply,
+            finishedAt: new Date().toISOString(),
+          });
+        } else if (turnSteps.some((step) => step.type === 'ERROR_MESSAGE')) {
+          putObject(join(directory, 'completion.json'), {
+            outcome: 'interrupted',
+            reply: '',
             finishedAt: new Date().toISOString(),
           });
         } else if (nextTurnOffset >= 0) {

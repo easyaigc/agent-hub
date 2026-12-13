@@ -84,7 +84,7 @@ struct AntigravityAgentClient: AgentClient {
     switch raw {
     case "accepted", "running":
       return "submitted"
-    case "completed", "interrupted", "failed", "cancelled", "submitting", "uncertain":
+    case "queued", "completed", "interrupted", "failed", "cancelled", "submitting", "uncertain":
       return raw
     default:
       return "uncertain"
@@ -108,6 +108,16 @@ struct AntigravityAgentClient: AgentClient {
     }
     if result.contains("antigravity:history:v1") {
       appendUnique("events")
+    }
+    if result.contains("antigravity:queue:v1") {
+      appendUnique("queue")
+    }
+    if result.contains("antigravity:steer:v1") {
+      appendUnique("steer")
+      appendUnique("queue:execute")
+    }
+    if result.contains("antigravity:stop:v1") {
+      appendUnique("stop")
     }
     if result.contains("subagents:history") {
       appendUnique("subagents:history:read:v1")
@@ -236,8 +246,8 @@ struct AntigravityAgentClient: AgentClient {
         plan: remote.plan ?? [],
         error: nil,
         approvals: [],
-        receipts: [],
-        canControl: remote.turnInProgress ? false : nil,
+        receipts: remote.receipts ?? [],
+        canControl: nil,
         generationSettings: remote.lastObservedModel.map {
           GenerationOptions(model: $0, effort: nil, permissionMode: nil)
         })
@@ -373,6 +383,9 @@ struct AntigravityAgentClient: AgentClient {
     if !reply.attachmentIds.isEmpty && !caps.contains("attachments:reference:v1") {
       throw HostServiceError.message(L10n.tr("当前电脑连接程序暂不支持 Antigravity 聊天附件引用，请更新电脑端后重试。"))
     }
+    let sendMode: String? = snapshot.connectionMode == .machine
+      && (reply.mode == "queue" || reply.mode == "steer" || reply.mode == "next-turn")
+      ? reply.mode : nil
     let operation = AntigravityDesktopSend(
       operationId: reply.clientMessageId.lowercased(),
       target: snapshot.target,
@@ -380,7 +393,9 @@ struct AntigravityAgentClient: AgentClient {
       conversationId: reply.threadId,
       text: reply.text,
       asUser: snapshot.connectionMode == .machine ? true : nil,
-      model: snapshot.connectionMode == .machine ? reply.model : nil,
+      model: snapshot.connectionMode == .machine && reply.mode != "steer" ? reply.model : nil,
+      deliveryMode: sendMode,
+      expectedTurnId: snapshot.connectionMode == .machine ? reply.expectedTurnId : nil,
       attachmentIds: reply.attachmentIds,
       strictV3: snapshot.connectionMode == .machine && caps.contains("antigravity:write:v3"))
     let receipt: AntigravityDesktopReceipt = try await HostService.post(
@@ -391,7 +406,12 @@ struct AntigravityAgentClient: AgentClient {
       threadId: receipt.conversationId ?? reply.threadId,
       state: Self.mapReceiptState(receipt.state),
       turnId: receipt.state == "running" ? receipt.operationId : nil,
-      error: nil)
+      error: nil,
+      text: receipt.text ?? reply.text,
+      attachmentIds: receipt.attachmentIds ?? reply.attachmentIds,
+      queueSource: receipt.queueSource,
+      queuePresent: receipt.queuePresent,
+      canExecuteNow: receipt.canExecuteNow)
   }
 
   func receipt(_ client: Client, id: String, threadId: String) async throws -> DeliveryReceipt {
@@ -415,7 +435,12 @@ struct AntigravityAgentClient: AgentClient {
       threadId: op.conversationId ?? threadId,
       state: Self.mapReceiptState(op.state),
       turnId: op.state == "running" ? op.operationId : nil,
-      error: nil)
+      error: nil,
+      text: op.text,
+      attachmentIds: op.attachmentIds,
+      queueSource: op.queueSource,
+      queuePresent: op.queuePresent,
+      canExecuteNow: op.canExecuteNow)
   }
 
   func createThread(_ client: Client, projectId: String?, operationId: String) async throws
@@ -554,7 +579,48 @@ struct AntigravityAgentClient: AgentClient {
   }
 
   func stop(_ client: Client, threadId: String, turnId: String) async throws -> CommandResult {
-    throw HostServiceError.message(L10n.tr("Antigravity 暂不支持从手机端中断正在执行的回复"))
+    let (_, snapshot, caps) = try await resolvedTarget(client)
+    guard caps.contains("stop") else {
+      throw HostServiceError.message(L10n.tr("Antigravity 暂不支持从手机端中断正在执行的回复"))
+    }
+    let targetObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot.target))
+    return try await HostService.post(client, "v1/antigravity/stop", [
+      "target": targetObj,
+      "threadId": threadId,
+      "turnId": turnId,
+    ])
+  }
+
+  func cancelQueue(_ client: Client, threadId: String, messageId: String) async throws -> CommandResult {
+    let (_, snapshot, caps) = try await resolvedTarget(client)
+    guard caps.contains("queue") else {
+      throw HostServiceError.unavailable
+    }
+    let targetObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot.target))
+    return try await HostService.post(client, "v1/antigravity/queue/cancel", [
+      "target": targetObj,
+      "threadId": threadId,
+      "clientMessageId": messageId.lowercased(),
+    ])
+  }
+
+  func executeQueue(
+    _ client: Client, threadId: String, messageId: String, expectedTurnId: String?
+  ) async throws -> CommandResult {
+    let (_, snapshot, caps) = try await resolvedTarget(client)
+    guard caps.contains("queue:execute") else {
+      throw HostServiceError.message(L10n.tr("此客户端未开放立即执行队列"))
+    }
+    let targetObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot.target))
+    var body: [String: Any] = [
+      "target": targetObj,
+      "threadId": threadId,
+      "clientMessageId": messageId.lowercased(),
+    ]
+    if let expectedTurnId, !expectedTurnId.isEmpty {
+      body["expectedTurnId"] = expectedTurnId
+    }
+    return try await HostService.post(client, "v1/antigravity/queue/execute", body)
   }
 
   func approve(
@@ -970,6 +1036,7 @@ struct AntigravityDesktopHistorySnapshot: Decodable {
   let activeTurnId: String?
   let lastObservedModel: String?
   let plan: [PlanStep]?
+  let receipts: [DeliveryReceipt]?
   let runState: String
   let readState: ThreadReadState?
 }

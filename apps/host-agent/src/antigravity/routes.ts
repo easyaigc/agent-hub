@@ -17,17 +17,23 @@ import {
   ANTIGRAVITY_HISTORY_CAPABILITY,
   ANTIGRAVITY_MODELS,
   ANTIGRAVITY_PROJECTS_CAPABILITY,
+  ANTIGRAVITY_QUEUE_CAPABILITY,
+  ANTIGRAVITY_STEER_CAPABILITY,
+  ANTIGRAVITY_STOP_CAPABILITY,
   ANTIGRAVITY_STRICT_WRITE_CAPABILITY,
   ANTIGRAVITY_V2_CAPABILITY,
   antigravityChatActionNames,
   BridgeError,
   buildAntigravitySidebar,
+  cancelQueuedCommand,
   chatActionRecords,
   commands,
   findConversationMessageById,
+  isAntigravityHookConfigured,
   localBinding,
   observation,
   operationPath,
+  promoteQueuedCommand,
   putObject,
   readChatActionReceipt,
   readConversationHistory,
@@ -36,11 +42,13 @@ import {
   readSubagentConversationHistory,
   readThreadCreationResult,
   receipt,
+  requestStop,
   sidecarReady,
   threadCreations,
   transcriptSignature,
   uuid,
   type AntigravityChatActionName,
+  type AntigravityDeliveryMode,
 } from './bridge.js';
 import { AntigravityAttachments, formatAttachmentReferenceBlock } from './attachments.js';
 import { AntigravityReadStateStore } from './read-state.js';
@@ -94,6 +102,7 @@ export function antigravityDesktop(
       const current = receipt(binding, command);
       if (!current.completion) continue;
       const completed = current.completion;
+      if (completed.outcome === 'cancelled') continue;
       const file = join(operationPath(binding, command.operationId), 'notification.json');
       if (readObject(file)) continue;
       const convId = current.conversationId ?? binding.conversationId ?? 'machine-v2';
@@ -139,29 +148,34 @@ export function antigravityDesktop(
   }, 1500);
   timer.unref();
 
-  const capabilities = [
-    ANTIGRAVITY_CAPABILITY,
-    ...(binding.mode === 'machine-v2'
-      ? [
-          ANTIGRAVITY_V2_CAPABILITY,
-          ANTIGRAVITY_PROJECTS_CAPABILITY,
-          ANTIGRAVITY_STRICT_WRITE_CAPABILITY,
-          ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
-          'threads:create',
-          'threads:create:projectless',
-          'threads:manage',
-          'threads:rename',
-          'threads:read-state',
-          'generation-settings',
-        ]
-      : []),
-    ANTIGRAVITY_HISTORY_CAPABILITY,
-    'subagents:history',
-    'files:upload',
-    UPLOAD_CAPABILITY,
-    'voice:target-bound:v1',
-    'notifications',
-  ];
+  const currentCapabilities = () => {
+    const hookReady = isAntigravityHookConfigured(binding);
+    return [
+      ANTIGRAVITY_CAPABILITY,
+      ...(binding.mode === 'machine-v2'
+        ? [
+            ANTIGRAVITY_V2_CAPABILITY,
+            ANTIGRAVITY_PROJECTS_CAPABILITY,
+            ANTIGRAVITY_STRICT_WRITE_CAPABILITY,
+            ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
+            ANTIGRAVITY_QUEUE_CAPABILITY,
+            ...(hookReady ? [ANTIGRAVITY_STEER_CAPABILITY, ANTIGRAVITY_STOP_CAPABILITY] : []),
+            'threads:create',
+            'threads:create:projectless',
+            'threads:manage',
+            'threads:rename',
+            'threads:read-state',
+            'generation-settings',
+          ]
+        : []),
+      ANTIGRAVITY_HISTORY_CAPABILITY,
+      'subagents:history',
+      'files:upload',
+      UPLOAD_CAPABILITY,
+      'voice:target-bound:v1',
+      'notifications',
+    ];
+  };
   const targetKey = machineRuntimeTargetKey(target);
   const attachments = new AntigravityAttachments(parent.hostId, targetKey, binding);
   const readStateStore = new AntigravityReadStateStore(binding, targetKey);
@@ -186,7 +200,9 @@ export function antigravityDesktop(
     binding,
     attachments,
     ready: () => sidecarReady(binding),
-    capabilities,
+    get capabilities() {
+      return currentCapabilities();
+    },
     close: () => clearInterval(timer),
     async respond(
       request: IncomingMessage,
@@ -194,6 +210,146 @@ export function antigravityDesktop(
       body: (request: IncomingMessage, limit: number) => Promise<Buffer>,
       signal?: AbortSignal,
     ) {
+      if (url.pathname === '/v1/antigravity/stop') {
+        if (request.method !== 'POST') {
+          throw new BridgeError(405, 'Unsupported Antigravity stop method');
+        }
+        let bodyData: Record<string, unknown>;
+        try {
+          bodyData = JSON.parse((await body(request, 16_384)).toString('utf8')) as Record<
+            string,
+            unknown
+          >;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          throw new BridgeError(400, 'Invalid Antigravity stop JSON');
+        }
+        const allowed = new Set(['hostId', 'target', 'threadId', 'conversationId', 'turnId']);
+        const convId =
+          typeof bodyData.threadId === 'string'
+            ? bodyData.threadId
+            : typeof bodyData.conversationId === 'string'
+              ? bodyData.conversationId
+              : '';
+        if (
+          !bodyData ||
+          Object.keys(bodyData).some((k) => !allowed.has(k)) ||
+          bodyData.hostId !== parent.hostId ||
+          !uuid(convId) ||
+          typeof bodyData.turnId !== 'string' ||
+          !bodyData.turnId.trim() ||
+          bodyData.turnId.length > 160
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity stop request');
+        }
+        verifyOptionalTarget(bodyData.target);
+        return requestStop(binding, convId, bodyData.turnId.trim());
+      }
+
+      if (url.pathname === '/v1/antigravity/queue/cancel') {
+        if (request.method !== 'POST') {
+          throw new BridgeError(405, 'Unsupported Antigravity queue cancel method');
+        }
+        let bodyData: Record<string, unknown>;
+        try {
+          bodyData = JSON.parse((await body(request, 16_384)).toString('utf8')) as Record<
+            string,
+            unknown
+          >;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          throw new BridgeError(400, 'Invalid Antigravity queue cancel JSON');
+        }
+        const allowed = new Set([
+          'hostId',
+          'target',
+          'threadId',
+          'conversationId',
+          'clientMessageId',
+          'operationId',
+        ]);
+        const convId =
+          typeof bodyData.threadId === 'string'
+            ? bodyData.threadId
+            : typeof bodyData.conversationId === 'string'
+              ? bodyData.conversationId
+              : '';
+        const opId =
+          typeof bodyData.clientMessageId === 'string'
+            ? bodyData.clientMessageId.toLowerCase()
+            : typeof bodyData.operationId === 'string'
+              ? bodyData.operationId.toLowerCase()
+              : '';
+        if (
+          !bodyData ||
+          Object.keys(bodyData).some((k) => !allowed.has(k)) ||
+          bodyData.hostId !== parent.hostId ||
+          !uuid(convId) ||
+          !uuid(opId)
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity queue cancel request');
+        }
+        verifyOptionalTarget(bodyData.target);
+        return cancelQueuedCommand(binding, convId, opId);
+      }
+
+      if (url.pathname === '/v1/antigravity/queue/execute') {
+        if (request.method !== 'POST') {
+          throw new BridgeError(405, 'Unsupported Antigravity queue execute method');
+        }
+        let bodyData: Record<string, unknown>;
+        try {
+          bodyData = JSON.parse((await body(request, 16_384)).toString('utf8')) as Record<
+            string,
+            unknown
+          >;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          throw new BridgeError(400, 'Invalid Antigravity queue execute JSON');
+        }
+        const allowed = new Set([
+          'hostId',
+          'target',
+          'threadId',
+          'conversationId',
+          'clientMessageId',
+          'operationId',
+          'expectedTurnId',
+        ]);
+        const convId =
+          typeof bodyData.threadId === 'string'
+            ? bodyData.threadId
+            : typeof bodyData.conversationId === 'string'
+              ? bodyData.conversationId
+              : '';
+        const opId =
+          typeof bodyData.clientMessageId === 'string'
+            ? bodyData.clientMessageId.toLowerCase()
+            : typeof bodyData.operationId === 'string'
+              ? bodyData.operationId.toLowerCase()
+              : '';
+        if (
+          !bodyData ||
+          Object.keys(bodyData).some((k) => !allowed.has(k)) ||
+          bodyData.hostId !== parent.hostId ||
+          !uuid(convId) ||
+          !uuid(opId) ||
+          (bodyData.expectedTurnId !== undefined &&
+            (typeof bodyData.expectedTurnId !== 'string' ||
+              !bodyData.expectedTurnId.trim() ||
+              bodyData.expectedTurnId.length > 160))
+        ) {
+          throw new BridgeError(400, 'Invalid Antigravity queue execute request');
+        }
+        verifyOptionalTarget(bodyData.target);
+        return promoteQueuedCommand(
+          binding,
+          convId,
+          opId,
+          typeof bodyData.expectedTurnId === 'string' ? bodyData.expectedTurnId.trim() : undefined,
+        );
+      }
+
       if (url.pathname === '/v1/antigravity/models') {
         if (request.method !== 'GET') {
           throw new BridgeError(405, 'Unsupported Antigravity models method');
@@ -704,6 +860,7 @@ export function antigravityDesktop(
           conversationId,
           cursorParam ?? undefined,
           limit,
+          parent.hostId,
         );
         return {
           version: 1,
@@ -880,6 +1037,7 @@ export function antigravityDesktop(
           conversationId,
           cursorParam ?? undefined,
           limit,
+          parent.hostId,
         );
         const readState =
           cursorParam === null
@@ -981,7 +1139,7 @@ export function antigravityDesktop(
         return {
           version: 1,
           mode: binding.mode,
-          capabilities,
+          capabilities: currentCapabilities(),
           target,
           ...(binding.conversationId
             ? { conversationId: binding.conversationId }
@@ -1039,6 +1197,8 @@ export function antigravityDesktop(
           'model',
           'projectId',
           'asUser',
+          'mode',
+          'expectedTurnId',
           'attachmentIds',
           'operationId',
           'text',
@@ -1115,6 +1275,27 @@ export function antigravityDesktop(
         if (action === 'send' && asUser === true && title !== undefined) {
           throw new BridgeError(400, 'title cannot be combined with asUser send');
         }
+        let mode: AntigravityDeliveryMode | undefined;
+        if (data.mode !== undefined) {
+          if (data.mode !== 'next-turn' && data.mode !== 'queue' && data.mode !== 'steer') {
+            throw new BridgeError(400, 'Invalid Antigravity delivery mode');
+          }
+          if (action !== 'send' && data.mode !== 'next-turn') {
+            throw new BridgeError(400, 'queue and steer modes require send action');
+          }
+          mode = data.mode;
+        }
+        let expectedTurnId: string | undefined;
+        if (data.expectedTurnId !== undefined) {
+          if (
+            typeof data.expectedTurnId !== 'string' ||
+            !data.expectedTurnId.trim() ||
+            data.expectedTurnId.length > 160
+          ) {
+            throw new BridgeError(400, 'Invalid expectedTurnId');
+          }
+          expectedTurnId = data.expectedTurnId.trim();
+        }
         let attachmentIds: string[] | undefined;
         let publishedAttachments:
           ReturnType<AntigravityAttachments['publicAttachmentsForIds']> | undefined;
@@ -1153,6 +1334,8 @@ export function antigravityDesktop(
           ...(model ? { model } : {}),
           ...(projectId ? { projectId } : {}),
           ...(asUser !== undefined ? { asUser } : {}),
+          ...(mode ? { mode } : {}),
+          ...(expectedTurnId ? { expectedTurnId } : {}),
           ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
           ...(publishedAttachments && publishedAttachments.length > 0
             ? { attachments: publishedAttachments }

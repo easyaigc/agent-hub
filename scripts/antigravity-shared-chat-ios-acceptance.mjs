@@ -11,8 +11,11 @@ import {
   chatActionPath,
   chatActionRecords,
   commands,
+  ensureAntigravityHookConfigured,
   localBinding,
   putObject,
+  readPromoteRecord,
+  readStopRequest,
   receipt,
   threadCreations,
 } from '../apps/host-agent/dist/antigravity/bridge.js';
@@ -86,6 +89,7 @@ const hostId = '25d82f80-4d26-4e37-a71a-30aa3f5bd8bf';
 const projectId = '290f2c50-2271-4a04-9c06-b73b2850d627';
 const convAlpha = 'aaaaaaaa-1111-4111-8111-111111111111';
 const convBeta = 'bbbbbbbb-2222-4222-8222-222222222222';
+const convGamma = 'cccccccc-3333-4333-8333-333333333333';
 const codexProjectId = '01a11523-9e46-78a3-b6ff-4ed0229efe3b';
 const codexThreadId = '01a265ca-96c6-7f40-af76-0b3383a9abeb';
 const authToken = 'isolated-dev-token-antigravity-shared';
@@ -101,15 +105,26 @@ const recorded = {
   antigravityPosts: [],
   chatActions: [],
   createdThreads: [],
+  queueCancels: [],
+  queueExecutes: [],
+  stops: [],
   requests: [],
 };
 
+const projectConfigRoot = join(root, 'config', 'projects');
 mkdirSync(join(dataRoot, 'brain', convAlpha, '.system_generated', 'logs'), { recursive: true });
 mkdirSync(join(dataRoot, 'brain', convBeta, '.system_generated', 'logs'), { recursive: true });
+mkdirSync(join(dataRoot, 'brain', convGamma, '.system_generated', 'logs'), { recursive: true });
+mkdirSync(projectConfigRoot, { recursive: true });
 mkdirSync(bridgeDir, { recursive: true });
 mkdirSync(resolve('.local'), { recursive: true });
 
-writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+writePrivateJson(bindingFile, {
+  mode: 'machine-v2',
+  directory: bridgeDir,
+  dataRoot,
+  projectConfigRoot,
+});
 function writeHeartbeat() {
   writePrivateJson(join(bridgeDir, 'heartbeat.json'), {
     mode: 'machine-v2',
@@ -129,6 +144,14 @@ const conversationsState = [
     projectId,
     runState: 'RUN_STATE_IDLE',
     updateTime: '2026-12-12T00:01:00Z',
+  },
+  {
+    id: convGamma,
+    title: 'Antigravity Running Queue',
+    summary: 'Gamma running session for queue/steer/stop',
+    projectId,
+    runState: 'RUN_STATE_RUNNING',
+    updateTime: '2026-12-12T00:00:45Z',
   },
   {
     id: convAlpha,
@@ -200,9 +223,19 @@ const betaSteps = [
   { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Existing beta prompt' },
   { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', content: 'Existing beta reply' },
 ];
+const gammaSteps = [
+  {
+    step_index: 0,
+    type: 'USER_INPUT',
+    source: 'USER_EXPLICIT',
+    content: '<USER_REQUEST>\nLong running desktop task\n</USER_REQUEST>',
+  },
+  { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', content: '' },
+];
 const stepsByConv = new Map([
   [convAlpha, alphaSteps],
   [convBeta, betaSteps],
+  [convGamma, gammaSteps],
 ]);
 
 writeJsonl(
@@ -213,8 +246,14 @@ writeJsonl(
   join(dataRoot, 'brain', convBeta, '.system_generated', 'logs', 'transcript.jsonl'),
   betaSteps,
 );
+writeJsonl(
+  join(dataRoot, 'brain', convGamma, '.system_generated', 'logs', 'transcript.jsonl'),
+  gammaSteps,
+);
 
 const binding = localBinding(bindingFile);
+const hookEntry = resolve('apps/host-agent/dist/antigravity/hook-entry.js');
+ensureAntigravityHookConfigured(binding, hookEntry, bindingFile);
 const processedOps = new Set();
 const processedCreations = new Set();
 const processedActions = new Set();
@@ -292,13 +331,108 @@ const sidecarTimer = setInterval(() => {
     });
   }
 
+  // Simulate official PreInvocation/PostInvocation/Stop hook processing on convGamma
+  const gammaConv = conversationsState.find((c) => c.id === convGamma);
+  if (gammaConv?.runState === 'RUN_STATE_RUNNING') {
+    const stopReq = readStopRequest(binding, convGamma);
+    if (stopReq && !stopReq.consumed) {
+      const postOutRaw = execFileSync(process.execPath, [hookEntry, bindingFile], {
+        input: JSON.stringify({
+          conversationId: convGamma,
+          hookEventName: 'PostInvocation',
+          invocationNum: 1,
+        }),
+        encoding: 'utf8',
+      });
+      const postOut = JSON.parse(postOutRaw);
+      if (postOut.terminationBehavior === 'terminate') {
+        const gSteps = stepsByConv.get(convGamma);
+        if (postOut.injectSteps?.[0]?.systemMessage?.systemMessage) {
+          gSteps.push({
+            step_index: gSteps.length,
+            type: 'SYSTEM_MESSAGE',
+            source: 'SYSTEM_SDK',
+            content: postOut.injectSteps[0].systemMessage.systemMessage,
+          });
+        }
+        gSteps.push({
+          step_index: gSteps.length,
+          type: 'ERROR_MESSAGE',
+          source: 'SYSTEM_SDK',
+          status: 'DONE',
+          content: '',
+        });
+        writeJsonl(
+          join(dataRoot, 'brain', convGamma, '.system_generated', 'logs', 'transcript.jsonl'),
+          gSteps,
+        );
+        execFileSync(process.execPath, [hookEntry, bindingFile], {
+          input: JSON.stringify({
+            conversationId: convGamma,
+            hookEventName: 'Stop',
+            fullyIdle: true,
+            terminationReason: 'TERMINAL_CUSTOM_HOOK',
+          }),
+          encoding: 'utf8',
+        });
+        gammaConv.runState = 'RUN_STATE_IDLE';
+        gammaConv.updateTime = new Date().toISOString();
+        syncConversationsSnapshot();
+      }
+    } else {
+      const hasSteerOrPromote = commands(binding).some((cmd) => {
+        if (cmd.conversationId !== convGamma) return false;
+        const r = receipt(binding, cmd);
+        if (r.completion || r.state === 'running' || r.state === 'submitting') return false;
+        return cmd.mode === 'steer' || Boolean(readPromoteRecord(binding, cmd.operationId));
+      });
+      if (hasSteerOrPromote) {
+        const preOutRaw = execFileSync(process.execPath, [hookEntry, bindingFile], {
+          input: JSON.stringify({
+            conversationId: convGamma,
+            hookEventName: 'PreInvocation',
+            invocationNum: 1,
+          }),
+          encoding: 'utf8',
+        });
+        const preOut = JSON.parse(preOutRaw);
+        const injectedMsg = preOut.injectSteps?.[0]?.userMessage;
+        if (typeof injectedMsg === 'string' && injectedMsg.length > 0) {
+          const gSteps = stepsByConv.get(convGamma);
+          gSteps.push({
+            step_index: gSteps.length,
+            type: 'USER_INPUT',
+            source: 'SYSTEM_SDK',
+            content: `<USER_REQUEST>\n${injectedMsg}\n</USER_REQUEST>`,
+          });
+          gSteps.push({
+            step_index: gSteps.length,
+            type: 'PLANNER_RESPONSE',
+            source: 'MODEL',
+            status: 'DONE',
+            content: 'Antigravity promoted steer reply',
+          });
+          writeJsonl(
+            join(dataRoot, 'brain', convGamma, '.system_generated', 'logs', 'transcript.jsonl'),
+            gSteps,
+          );
+          gammaConv.updateTime = new Date().toISOString();
+          syncConversationsSnapshot();
+        }
+      }
+    }
+  }
+
   for (const cmd of commands(binding)) {
     const rec = receipt(binding, cmd);
     if (rec.completion || processedOps.has(cmd.operationId)) continue;
+    // Leave queued/steer items on running conversations to queue/hook handlers
+    const conv = conversationsState.find((c) => c.id === cmd.conversationId);
+    if (conv?.runState === 'RUN_STATE_RUNNING') continue;
+    if (rec.state === 'queued' && conv?.runState !== 'RUN_STATE_IDLE') continue;
     processedOps.add(cmd.operationId);
     const opDir = join(bridgeDir, 'operations', cmd.operationId);
     putObject(join(opDir, 'started.json'), { at: Date.now() });
-    const conv = conversationsState.find((c) => c.id === cmd.conversationId);
     if (conv) {
       conv.runState = 'RUN_STATE_RUNNING';
       conv.updateTime = new Date().toISOString();
@@ -375,6 +509,7 @@ const hostServer = createServer(async (req, res) => {
         hostId,
         convAlpha,
         convBeta,
+        convGamma,
         projectId,
         emptyProjectId,
         codexThreadId,
@@ -407,11 +542,19 @@ const hostServer = createServer(async (req, res) => {
     res.on('close', () => ac.abort());
     const bufferedBody = async (incoming, limit) => {
       const buf = await readBody(incoming, limit);
-      if (incoming.method === 'POST' && url.pathname === '/v1/antigravity') {
+      if (incoming.method === 'POST') {
         try {
           const parsed = JSON.parse(buf.toString('utf8'));
-          recorded.antigravityPosts.push(parsed);
-          console.log('[acceptance-host] POST /v1/antigravity body:', JSON.stringify(parsed));
+          if (url.pathname === '/v1/antigravity') {
+            recorded.antigravityPosts.push(parsed);
+            console.log('[acceptance-host] POST /v1/antigravity body:', JSON.stringify(parsed));
+          } else if (url.pathname === '/v1/antigravity/queue/cancel') {
+            recorded.queueCancels.push(parsed);
+          } else if (url.pathname === '/v1/antigravity/queue/execute') {
+            recorded.queueExecutes.push(parsed);
+          } else if (url.pathname === '/v1/antigravity/stop') {
+            recorded.stops.push(parsed);
+          }
         } catch {
           /* ignore */
         }
@@ -977,10 +1120,29 @@ try {
       ),
       'Expected Host to record target-bound /v1/voice/readiness request',
     );
+    assert.ok(
+      recorded.antigravityPosts.some((p) => p.conversationId === convGamma && p.mode === 'queue'),
+      `Expected Host to record Antigravity queued submission on convGamma; got ${JSON.stringify(recorded.antigravityPosts)}`,
+    );
+    assert.ok(
+      recorded.queueCancels.some((c) => c.threadId === convGamma),
+      `Expected Host to record /v1/antigravity/queue/cancel on convGamma; got ${JSON.stringify(recorded.queueCancels)}`,
+    );
+    assert.ok(
+      recorded.queueExecutes.some((e) => e.threadId === convGamma),
+      `Expected Host to record /v1/antigravity/queue/execute on convGamma; got ${JSON.stringify(recorded.queueExecutes)}`,
+    );
+    assert.ok(
+      recorded.stops.some((s) => s.threadId === convGamma),
+      `Expected Host to record /v1/antigravity/stop on convGamma; got ${JSON.stringify(recorded.stops)}`,
+    );
     console.log('Antigravity shared chat native iOS acceptance PASSED:', {
       simId,
       resultBundle,
       antigravityPosts: recorded.antigravityPosts,
+      queueCancels: recorded.queueCancels,
+      queueExecutes: recorded.queueExecutes,
+      stops: recorded.stops,
       chatActions: recorded.chatActions,
       createdThreads: recorded.createdThreads,
     });

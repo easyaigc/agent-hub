@@ -81,6 +81,7 @@ const projectAlpha = 'proj-alpha';
 const projectBeta = 'proj-beta';
 const convAlpha = randomUUID();
 const convBeta = randomUUID();
+const convGamma = randomUUID();
 const legacyConv = randomUUID();
 const codexThreadId = randomUUID();
 
@@ -102,6 +103,15 @@ const conversations = [
     runState: 'RUN_STATE_IDLE',
     archived: false,
     updateTime: new Date(Date.now() - 10_000).toISOString(),
+  },
+  {
+    id: convGamma,
+    title: 'Gamma Running Queue',
+    summary: 'Running queue steer stop task',
+    projectId: projectBeta,
+    runState: 'RUN_STATE_RUNNING',
+    archived: false,
+    updateTime: new Date(Date.now() - 5_000).toISOString(),
   },
 ];
 
@@ -150,14 +160,29 @@ const histories = {
       files: [],
     },
   ],
+  [convGamma]: [
+    {
+      id: 'gamma-u-0',
+      role: 'user',
+      kind: 'userMessage',
+      text: 'Long running desktop task',
+      status: 'completed',
+      files: [],
+    },
+  ],
 };
 
-const versions = { [convAlpha]: 1, [convBeta]: 1 };
+const versions = { [convAlpha]: 1, [convBeta]: 1, [convGamma]: 1 };
+const activeTurns = { [convGamma]: `agy-turn-${convGamma.slice(0, 8)}-0` };
+const queuedByConv = { [convGamma]: [] };
 const waiters = new Set();
 const operations = [];
 const recorded = {
   paths: [],
   antigravityPosts: [],
+  queueCancels: [],
+  queueExecutes: [],
+  stops: [],
   legacyHistory404Count: 0,
 };
 
@@ -218,6 +243,9 @@ const hostServer = createServer(async (req, res) => {
           'antigravity:desktop:v1',
           'antigravity:desktop:v2',
           'antigravity:history:v1',
+          'antigravity:queue:v1',
+          'antigravity:steer:v1',
+          'antigravity:stop:v1',
         ],
         readTarget: codexTarget,
         agentConnectionState: { runtimeConnected: true },
@@ -322,6 +350,9 @@ const hostServer = createServer(async (req, res) => {
           'antigravity:desktop:v1',
           'antigravity:desktop:v2',
           'antigravity:history:v1',
+          'antigravity:queue:v1',
+          'antigravity:steer:v1',
+          'antigravity:stop:v1',
         ],
         target: agyTarget,
         conversationId: null,
@@ -360,6 +391,19 @@ const hostServer = createServer(async (req, res) => {
     const convId = url.searchParams.get('conversationId') ?? '';
     const conv = conversations.find((c) => c.id === convId);
     const messages = histories[convId] ?? [];
+    const receipts = (queuedByConv[convId] ?? []).map((item) => ({
+      hostId,
+      threadId: convId,
+      clientMessageId: item.operationId,
+      state: 'queued',
+      turnId: null,
+      error: null,
+      text: item.text,
+      attachmentIds: [],
+      queueSource: 'antigravity-sidecar',
+      queuePresent: true,
+      canExecuteNow: true,
+    }));
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
       JSON.stringify({
@@ -370,7 +414,8 @@ const hostServer = createServer(async (req, res) => {
         messages,
         nextCursor: null,
         turnInProgress: conv?.runState === 'RUN_STATE_RUNNING',
-        activeTurnId: null,
+        activeTurnId: conv?.runState === 'RUN_STATE_RUNNING' ? (activeTurns[convId] ?? null) : null,
+        receipts,
         runState: conv?.runState ?? 'RUN_STATE_IDLE',
       }),
     );
@@ -430,12 +475,119 @@ const hostServer = createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'POST' && url.pathname === '/v1/antigravity/queue/cancel') {
+    const body = JSON.parse((await readBody(req)).toString('utf8'));
+    recorded.queueCancels.push(body);
+    const convId = body.threadId;
+    const opId = String(body.clientMessageId ?? '').toLowerCase();
+    queuedByConv[convId] = (queuedByConv[convId] ?? []).filter((q) => q.operationId !== opId);
+    const opRec = operations.find((o) => o.operationId.toLowerCase() === opId);
+    if (opRec) {
+      opRec.state = 'cancelled';
+      opRec.queuePresent = false;
+      opRec.canExecuteNow = false;
+    }
+    versions[convId] = (versions[convId] ?? 1) + 1;
+    notifyWaiters(convId);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/v1/antigravity/queue/execute') {
+    const body = JSON.parse((await readBody(req)).toString('utf8'));
+    recorded.queueExecutes.push(body);
+    const convId = body.threadId;
+    const opId = String(body.clientMessageId ?? '').toLowerCase();
+    const list = queuedByConv[convId] ?? [];
+    const targetItem = list.find((q) => q.operationId === opId);
+    queuedByConv[convId] = list.filter((q) => q.operationId !== opId);
+    const opRec = operations.find((o) => o.operationId.toLowerCase() === opId);
+    if (opRec) {
+      opRec.state = 'running';
+      opRec.queuePresent = false;
+      opRec.canExecuteNow = false;
+    }
+    const msgList = histories[convId] ?? (histories[convId] = []);
+    if (targetItem) {
+      msgList.push({
+        id: `agy-user-${opId}`,
+        role: 'user',
+        kind: 'userMessage',
+        text: targetItem.text,
+        status: 'completed',
+        files: [],
+      });
+    }
+    msgList.push({
+      id: `agy-steer-reply-${opId}`,
+      role: 'assistant',
+      kind: 'agentMessage',
+      text: 'Antigravity promoted steer reply',
+      status: 'completed',
+      files: [],
+    });
+    activeTurns[convId] = opId;
+    versions[convId] = (versions[convId] ?? 1) + 1;
+    notifyWaiters(convId);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/v1/antigravity/stop') {
+    const body = JSON.parse((await readBody(req)).toString('utf8'));
+    recorded.stops.push(body);
+    const convId = body.threadId;
+    const conv = conversations.find((c) => c.id === convId);
+    if (conv) conv.runState = 'RUN_STATE_IDLE';
+    const msgList = histories[convId] ?? (histories[convId] = []);
+    msgList.push({
+      id: `agy-stop-${Date.now()}`,
+      role: 'assistant',
+      kind: 'systemMessage',
+      text: '已从手机端请求停止当前任务',
+      status: 'completed',
+      files: [],
+    });
+    versions[convId] = (versions[convId] ?? 1) + 1;
+    notifyWaiters(convId);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, pending: true }));
+    return;
+  }
+
   if (req.method === 'POST' && url.pathname === '/v1/antigravity') {
     const raw = (await readBody(req)).toString('utf8');
     const body = JSON.parse(raw);
     recorded.antigravityPosts.push(body);
     const convId = body.conversationId;
-    const opId = body.operationId;
+    const opId = String(body.operationId).toLowerCase();
+    if (body.mode === 'queue') {
+      const list = queuedByConv[convId] ?? (queuedByConv[convId] = []);
+      if (!list.some((q) => q.operationId === opId)) {
+        list.push({ operationId: opId, text: body.text });
+      }
+      const queuedRec = {
+        operationId: opId,
+        conversationId: convId,
+        state: 'queued',
+        queueSource: 'antigravity-sidecar',
+        queuePresent: true,
+        canExecuteNow: true,
+        text: body.text,
+        attachmentIds: [],
+        completion: null,
+      };
+      if (!operations.some((o) => o.operationId.toLowerCase() === opId)) {
+        operations.unshift(queuedRec);
+      }
+      versions[convId] = (versions[convId] ?? 1) + 1;
+      notifyWaiters(convId);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(queuedRec));
+      return;
+    }
     const opRecord = {
       operationId: opId,
       conversationId: convId,
@@ -609,6 +761,9 @@ try {
     'antigravityConvBeta',
     convBeta,
     '-e',
+    'antigravityConvGamma',
+    convGamma,
+    '-e',
     'antigravityLegacyConv',
     legacyConv,
     '-e',
@@ -638,11 +793,27 @@ try {
   const code = await new Promise((resolveCode) => child.on('close', resolveCode));
   assert.equal(code, 0, `am instrument exited with ${code}`);
   assert(output.includes('OK (1 test)'), 'Expected AndroidJUnitRunner OK (1 test)');
-  assert.equal(recorded.antigravityPosts.length, 2);
+  assert(recorded.antigravityPosts.length >= 4);
   assert.equal(recorded.antigravityPosts[0].asUser, true);
   assert.equal('asUser' in recorded.antigravityPosts[1], false);
+  assert(
+    recorded.antigravityPosts.some((p) => p.conversationId === convGamma && p.mode === 'queue'),
+    'Expected queued post on convGamma',
+  );
+  assert(
+    recorded.queueCancels.some((c) => c.threadId === convGamma),
+    'Expected /v1/antigravity/queue/cancel on convGamma',
+  );
+  assert(
+    recorded.queueExecutes.some((e) => e.threadId === convGamma),
+    'Expected /v1/antigravity/queue/execute on convGamma',
+  );
+  assert(
+    recorded.stops.some((s) => s.threadId === convGamma),
+    'Expected /v1/antigravity/stop on convGamma',
+  );
   assert(recorded.legacyHistory404Count >= 1, 'Expected legacy 404 history fallback to run');
-  console.log('\nPASS: Android Antigravity shared chat acceptance verified.');
+  console.log('\nPASS: Android Antigravity shared chat + queue/steer/stop acceptance verified.');
 } finally {
   if (port1) {
     try {

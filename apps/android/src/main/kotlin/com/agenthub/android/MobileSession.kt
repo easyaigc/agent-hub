@@ -1957,7 +1957,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     private val timelineCache=NativeTimelineCache()
     val timeline get() = timelineCache.project(targetKey,messages,visibleMessageLimit,historyPages[targetKey]?.turnId,
         running||runtimeState=="paused",chatSearchJump?.message?.id)
-    val canStop get() = !isAntigravityActive && SessionPolicies.stop(running,isWritable,access.online,submission.stopping)
+    val canStop get() = (!isAntigravityActive || SessionPolicies.supports(access,"stop")) && SessionPolicies.stop(running,isWritable,access.online,submission.stopping)
     val canRunAgain get() = !isAntigravityActive && SessionPolicies.recoveryPrerequisites(selectedThread.isNotEmpty(),running,runtimeState,runtime!=null) &&
         messages.any { it.role=="user" } && submitAllowed(MobileRules.runAgainText(false),0)
     private val controlTaskUserMessageId get()=messages.lastOrNull { it.role=="user" }?.id
@@ -1980,7 +1980,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     }
     val decision: ComposerDecision get() {
         val input = ComposerInput(submission.stopping,running,submission.sending,creationWorkPending,text,attachments.size,
-            submitAllowed(text,attachments.size),!isAntigravityActive && SessionPolicies.stop(running,isWritable,access.online,submission.stopping),
+            submitAllowed(text,attachments.size),(!isAntigravityActive || SessionPolicies.supports(access,"stop")) && SessionPolicies.stop(running,isWritable,access.online,submission.stopping),
             !isAntigravityActive && (selectedClient.isDemo && demo && !running || SessionPolicies.recoveryPrerequisites(selectedThread.isNotEmpty(),running,runtimeState,runtime!=null)) &&
                 messages.any { it.role=="user" } && submitAllowed(MobileRules.runAgainText(false),0),runtimeState,runtime?.receipts?.lastOrNull()?.state,emptyList())
         return MobileRules.composer(if (MobileRules.needsRecoveryHistory(input)) input.withMessages(messages.map { ComposerMessage(it.role, it.status) }) else input)

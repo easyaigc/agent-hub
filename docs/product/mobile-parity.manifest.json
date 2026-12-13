@@ -27194,6 +27194,30 @@
         "apps/android/src/androidTest/kotlin/com/agenthub/android/OfficeSubnetDiscoveryAcceptanceTest.kt": "db7b994aebca234cbfd8a4821bfd87001c4053bc9a9617c84b3e221462de4646",
         "apps/ios/Sources/Sheets.swift": "5263fc41f9089cc067ee9196d56751ee6cbb832a210c635798bdb63cec8307ef"
       }
+    },
+    {
+      "id": "antigravity-queue-steer-stop-20261213",
+      "baseCommit": "d332c5c6f5e5d66fcea92bcbbeb13bd4f2975989",
+      "features": ["F10", "F37", "F39"],
+      "summary": "Implement Antigravity durable FIFO queueing (antigravity:queue:v1 with queueSource=antigravity-sidecar and atomic claim fence), official PreInvocation hook mid-turn steer/queue promotion (antigravity:steer:v1), and official PreInvocation/PostInvocation/Stop hook soft-stop (antigravity:stop:v1) across Host, Sidecar, iOS, and Android with capability gating, Codex scope isolation, real Antigravity 2.39.0 E2E acceptance, and iOS/Android native UI acceptance.",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/AntigravitySharedChatAcceptanceTest.kt": "05905203096965eaef87b1e2ca2ed78462a4d114644fd6cf522a9dfefaca3cfc",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "2cb3e809b515dd307395ea9b9a9702ffb36ebd34b9ecabebbea4f90727280db8",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "0ed15ed86f364646361b3e0720a452a8fc3af5839592b5b7c08349e76fdb45f3",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeCodexCommands.kt": "6696bc791474c7dabdb8dd0375a8f4d2813449c6b46fc5b5701c2ef9c60d5f1a",
+        "apps/host-agent/src/antigravity/bridge.ts": "b7e5d1805484499550e848fd227bba16afd304457b539d0451c31593e4292dbb",
+        "apps/host-agent/src/antigravity/hook-entry.ts": "205410552726fa605cbea1c735f6391283a892f1ce4b5cb696f7be7cec94e8bb",
+        "apps/host-agent/src/antigravity/routes.ts": "980a5a5ddcf2ae4f67dc297a5d48473e86f25be0af7e238d3dcfefc87c5103a2",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "eef2dbcded0629a624763ec49e83d0d03368f1ad724d4a41eee74d3ccb49b278",
+        "apps/host-agent/src/operation-scope.ts": "18efaf85c9f1df7ed445b3750eddaa2cfc9d60c74013a089be289d499d31ba13",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "44e22aa06bd2c2990da95dde0bb8d74a34a1143202342a40bb7de415e8b2dc89",
+        "apps/ios/Sources/HostService.swift": "4f2de44918465c6b3bb748c45cac972294150dc7c789d8f1d3d681d4d0771d5d",
+        "apps/ios/Sources/SessionStore.swift": "23b371608173214dfb7f4989554d34a4e0b170157dc8289ea2e733c93f277141",
+        "apps/ios/Tests/AntigravitySharedChatUITests.swift": "cb1537e3eac8b9c81264fba893c2296b8850eb15476017da47e9cf1842205413",
+        "scripts/antigravity-queue-steer-stop.test.mjs": "1ba7dc00afc73e280f4de0ba2b8868513eab726c637cfb0db5960a8abda4157a",
+        "scripts/antigravity-shared-chat-ios-acceptance.mjs": "09c71aa118122273615cc6d099f4be9faac35037354e76aa81f043a80b49c28f",
+        "scripts/mobile/antigravity-shared-chat-android-acceptance.mjs": "91f811c52a667693ee6dc1695aa843bb936d5fe627d3b5e899c68bf118b66d40"
+      }
     }
   ]
 }

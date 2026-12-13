@@ -40,6 +40,11 @@ export const ANTIGRAVITY_HISTORY_CAPABILITY = 'antigravity:history:v1';
 export const ANTIGRAVITY_PROJECTS_CAPABILITY = 'antigravity:projects:v1';
 export const ANTIGRAVITY_STRICT_WRITE_CAPABILITY = 'antigravity:write:v3';
 export const ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY = 'attachments:reference:v1';
+export const ANTIGRAVITY_QUEUE_CAPABILITY = 'antigravity:queue:v1';
+export const ANTIGRAVITY_STEER_CAPABILITY = 'antigravity:steer:v1';
+export const ANTIGRAVITY_STOP_CAPABILITY = 'antigravity:stop:v1';
+export const ANTIGRAVITY_QUEUE_SOURCE = 'antigravity-sidecar' as const;
+export const ANTIGRAVITY_HOOK_NAME = 'agent-hub-antigravity';
 
 export const ANTIGRAVITY_MODELS = [
   {
@@ -131,6 +136,8 @@ export interface CommandAttachmentSummary {
   sha256: string;
 }
 
+export type AntigravityDeliveryMode = 'next-turn' | 'queue' | 'steer';
+
 export interface Command {
   operationId: string;
   action?: 'send' | 'create';
@@ -143,8 +150,26 @@ export interface Command {
   attachmentIds?: string[];
   attachments?: CommandAttachmentSummary[];
   attachmentBlock?: string;
+  mode?: AntigravityDeliveryMode;
+  expectedTurnId?: string;
+  queueSeq?: number;
   text: string;
   acceptedAt: string;
+}
+
+export interface AntigravityPromoteRecord {
+  promotedAt: string;
+  priority: number;
+  expectedTurnId?: string;
+}
+
+export interface AntigravityStopRequest {
+  conversationId: string;
+  turnId: string;
+  requestedAt: number;
+  expiresAt: number;
+  consumed: boolean;
+  consumedAt?: number;
 }
 
 export interface Observation {
@@ -153,7 +178,7 @@ export interface Observation {
 }
 
 export interface Completion {
-  outcome: 'completed' | 'failed' | 'interrupted';
+  outcome: 'completed' | 'failed' | 'interrupted' | 'cancelled';
   reply: string;
   finishedAt: string;
 }
@@ -188,7 +213,7 @@ export interface ConversationsSnapshot {
 }
 
 export type ReceiptState =
-  'accepted' | 'submitting' | 'running' | 'uncertain' | Completion['outcome'];
+  'accepted' | 'queued' | 'submitting' | 'running' | 'uncertain' | Completion['outcome'];
 
 export class BridgeError extends Error {
   constructor(
@@ -257,7 +282,7 @@ export function localBinding(configPath: string): Binding {
   if (!lstatSync(join(directory, 'operations')).isDirectory())
     throw new Error('Invalid Antigravity operations directory');
   protectWindowsStateDirectory(join(directory, 'operations'));
-  for (const sub of ['thread-creations', 'chat-actions']) {
+  for (const sub of ['thread-creations', 'chat-actions', 'stop-requests']) {
     makePrivateDirectorySync(join(directory, sub));
     if (!lstatSync(join(directory, sub)).isDirectory())
       throw new Error(`Invalid Antigravity ${sub} directory`);
@@ -296,8 +321,187 @@ export function putObject(file: string, value: unknown) {
   }
 }
 
+export function hooksConfigPath(binding: Binding): string | undefined {
+  const root = binding.projectConfigRoot ?? defaultProjectConfigRoot(binding.dataRoot);
+  if (!root) return undefined;
+  return join(dirname(root), 'hooks.json');
+}
+
+function hookHandlerValid(entry: unknown): boolean {
+  if (!Array.isArray(entry)) return false;
+  return entry.some(
+    (item) =>
+      item &&
+      typeof item === 'object' &&
+      typeof (item as { command?: unknown }).command === 'string' &&
+      ((item as { command: string }).command.includes('hook-entry.js') ||
+        (item as { command: string }).command.includes('hook-entry.mjs')),
+  );
+}
+
+export function isAntigravityHookConfigured(binding: Binding): boolean {
+  if (binding.mode !== 'machine-v2') return false;
+  const file = hooksConfigPath(binding);
+  if (!file || !existsSync(file)) return false;
+  try {
+    const raw = readObject<Record<string, unknown>>(file);
+    if (!raw || typeof raw !== 'object') return false;
+    const ours = raw[ANTIGRAVITY_HOOK_NAME] as
+      | {
+          enabled?: boolean;
+          PreInvocation?: unknown;
+          PostInvocation?: unknown;
+          Stop?: unknown;
+        }
+      | undefined;
+    if (!ours || typeof ours !== 'object' || ours.enabled === false) return false;
+    return hookHandlerValid(ours.PreInvocation) && hookHandlerValid(ours.Stop);
+  } catch {
+    return false;
+  }
+}
+
+export function ensureAntigravityHookConfigured(
+  binding: Binding,
+  hookEntryPath: string,
+  configPath: string,
+): boolean {
+  if (binding.mode !== 'machine-v2') return false;
+  const file = hooksConfigPath(binding);
+  if (!file) return false;
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const existing = existsSync(file) ? (readObject<Record<string, unknown>>(file) ?? {}) : {};
+    const command = `"${process.execPath}" "${resolve(hookEntryPath)}" "${resolve(configPath)}"`;
+    const desired = {
+      enabled: true,
+      PreInvocation: [{ type: 'command', command, timeout: 5 }],
+      PostInvocation: [{ type: 'command', command, timeout: 5 }],
+      Stop: [{ type: 'command', command, timeout: 5 }],
+    };
+    const current = existing[ANTIGRAVITY_HOOK_NAME];
+    if (JSON.stringify(current) === JSON.stringify(desired)) return true;
+    const merged: Record<string, unknown> = {
+      ...existing,
+      [ANTIGRAVITY_HOOK_NAME]: desired,
+    };
+    putObject(file, merged);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const operationPath = (binding: Binding, id: string) =>
   join(binding.directory, 'operations', id);
+
+export const stopRequestPath = (binding: Binding, conversationId: string) => {
+  if (!uuid(conversationId)) throw new BridgeError(400, 'Invalid conversationId');
+  return join(binding.directory, 'stop-requests', `${conversationId}.json`);
+};
+
+export function readStopRequest(
+  binding: Binding,
+  conversationId: string,
+): AntigravityStopRequest | undefined {
+  if (!uuid(conversationId)) return undefined;
+  const file = stopRequestPath(binding, conversationId);
+  const record = readObject<AntigravityStopRequest>(file);
+  if (!record || record.conversationId !== conversationId) return undefined;
+  if (Date.now() > record.expiresAt) {
+    try {
+      unlinkSync(file);
+    } catch {
+      // Ignore concurrent cleanup.
+    }
+    return undefined;
+  }
+  return record;
+}
+
+export function clearStopRequest(binding: Binding, conversationId: string): void {
+  if (!uuid(conversationId)) return;
+  const file = stopRequestPath(binding, conversationId);
+  try {
+    if (existsSync(file)) unlinkSync(file);
+  } catch {
+    // Ignore concurrent cleanup.
+  }
+}
+
+export function consumeStopRequest(
+  binding: Binding,
+  conversationId: string,
+): AntigravityStopRequest | undefined {
+  const existing = readStopRequest(binding, conversationId);
+  if (!existing || existing.consumed) return undefined;
+  const updated: AntigravityStopRequest = {
+    ...existing,
+    consumed: true,
+    consumedAt: Date.now(),
+  };
+  putObject(stopRequestPath(binding, conversationId), updated);
+  return updated;
+}
+
+export function requestStop(
+  binding: Binding,
+  conversationId: string,
+  turnId: string,
+): { ok: true; pending: boolean } {
+  if (binding.mode !== 'machine-v2') {
+    throw new BridgeError(409, 'Antigravity 固定会话模式不支持远程停止');
+  }
+  if (!uuid(conversationId)) {
+    throw new BridgeError(400, 'Invalid conversationId');
+  }
+  if (!turnId || typeof turnId !== 'string' || turnId.length > 160) {
+    throw new BridgeError(400, 'Invalid turnId');
+  }
+  if (!sidecarReady(binding)) {
+    throw new BridgeError(409, 'Antigravity sidecar is not ready');
+  }
+  if (!isAntigravityHookConfigured(binding)) {
+    throw new BridgeError(409, 'Antigravity 官方停止钩子尚未就绪');
+  }
+  const existing = readStopRequest(binding, conversationId);
+  if (existing && existing.turnId === turnId) {
+    return { ok: true, pending: !existing.consumed };
+  }
+  const history = readConversationHistory(binding, conversationId, undefined, 1);
+  if (!history.turnInProgress) {
+    if (existing && existing.consumed) {
+      return { ok: true, pending: false };
+    }
+    throw new BridgeError(409, '当前任务已结束，无需停止');
+  }
+  if (history.activeTurnId && history.activeTurnId !== turnId) {
+    throw new BridgeError(409, '当前运行任务已变化，请刷新后再试');
+  }
+  const now = Date.now();
+  const record: AntigravityStopRequest = {
+    conversationId,
+    turnId,
+    requestedAt: now,
+    expiresAt: now + 5 * 60_000,
+    consumed: false,
+  };
+  putObject(stopRequestPath(binding, conversationId), record);
+  return { ok: true, pending: true };
+}
+
+export function readPromoteRecord(
+  binding: Binding,
+  operationId: string,
+): AntigravityPromoteRecord | undefined {
+  return readObject<AntigravityPromoteRecord>(
+    join(operationPath(binding, operationId), 'promote.json'),
+  );
+}
+
+export function isCommandCancelled(binding: Binding, operationId: string): boolean {
+  return existsSync(join(operationPath(binding, operationId), 'cancelled.json'));
+}
 
 export function commands(binding: Binding): Command[] {
   return readdirSync(join(binding.directory, 'operations'), { withFileTypes: true })
@@ -308,7 +512,158 @@ export function commands(binding: Binding): Command[] {
       if (binding.mode === 'bound-v1' && data.conversationId !== binding.conversationId) return [];
       return [data];
     })
-    .sort((a, b) => a.acceptedAt.localeCompare(b.acceptedAt));
+    .sort((a, b) => {
+      const seqA = typeof a.queueSeq === 'number' ? a.queueSeq : Number.MAX_SAFE_INTEGER;
+      const seqB = typeof b.queueSeq === 'number' ? b.queueSeq : Number.MAX_SAFE_INTEGER;
+      if (seqA !== seqB) return seqA - seqB;
+      return a.acceptedAt.localeCompare(b.acceptedAt) || a.operationId.localeCompare(b.operationId);
+    });
+}
+
+export function compareDispatchPriority(binding: Binding, a: Command, b: Command): number {
+  const rank = (cmd: Command): number => {
+    if (cmd.mode === 'steer') return 0;
+    if (readPromoteRecord(binding, cmd.operationId)) return 1;
+    if (cmd.mode === 'next-turn' || cmd.mode === undefined) return 2;
+    return 3;
+  };
+  const ra = rank(a);
+  const rb = rank(b);
+  if (ra !== rb) return ra - rb;
+  if (ra === 1) {
+    const pa = readPromoteRecord(binding, a.operationId)?.priority ?? Number.MAX_SAFE_INTEGER;
+    const pb = readPromoteRecord(binding, b.operationId)?.priority ?? Number.MAX_SAFE_INTEGER;
+    if (pa !== pb) return pa - pb;
+  }
+  const seqA = typeof a.queueSeq === 'number' ? a.queueSeq : Number.MAX_SAFE_INTEGER;
+  const seqB = typeof b.queueSeq === 'number' ? b.queueSeq : Number.MAX_SAFE_INTEGER;
+  if (seqA !== seqB) return seqA - seqB;
+  return a.acceptedAt.localeCompare(b.acceptedAt) || a.operationId.localeCompare(b.operationId);
+}
+
+export function claimNextHookInjection(
+  binding: Binding,
+  conversationId: string,
+): Command | undefined {
+  if (!uuid(conversationId)) return undefined;
+  const candidates = commands(binding)
+    .filter((cmd) => {
+      if ((cmd.action ?? (cmd.conversationId ? 'send' : 'create')) !== 'send') return false;
+      if (cmd.conversationId !== conversationId) return false;
+      const dir = operationPath(binding, cmd.operationId);
+      if (existsSync(join(dir, 'claim')) || existsSync(join(dir, 'completion.json'))) return false;
+      return cmd.mode === 'steer' || Boolean(readPromoteRecord(binding, cmd.operationId));
+    })
+    .sort((a, b) => compareDispatchPriority(binding, a, b));
+
+  for (const cmd of candidates) {
+    const dir = operationPath(binding, cmd.operationId);
+    try {
+      mkdirSync(join(dir, 'claim'), { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw error;
+    }
+    const via = cmd.mode === 'steer' ? 'hook-steer' : 'hook-promote';
+    putObject(join(dir, 'dispatch.json'), {
+      ok: true,
+      conversationId,
+      via,
+    });
+    putObject(join(dir, 'started.json'), { at: Date.now() });
+    return cmd;
+  }
+  return undefined;
+}
+
+export function cancelQueuedCommand(binding: Binding, conversationId: string, operationId: string) {
+  if (binding.mode !== 'machine-v2') {
+    throw new BridgeError(409, 'Antigravity 固定会话模式不支持队列取消');
+  }
+  if (!uuid(conversationId) || !uuid(operationId)) {
+    throw new BridgeError(400, 'Invalid conversationId or clientMessageId');
+  }
+  const dir = operationPath(binding, operationId);
+  const command = readObject<Command>(join(dir, 'command.json'));
+  if (!command || resolvedCommandConversationId(binding, command) !== conversationId) {
+    throw new BridgeError(404, '未找到对应的排队指令');
+  }
+  if (isCommandCancelled(binding, operationId)) {
+    return { ok: true, receipt: receipt(binding, command) };
+  }
+  if (existsSync(join(dir, 'completion.json'))) {
+    throw new BridgeError(409, '该指令已结束，无法取消');
+  }
+  try {
+    mkdirSync(join(dir, 'claim'), { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      if (isCommandCancelled(binding, operationId)) {
+        return { ok: true, receipt: receipt(binding, command) };
+      }
+      throw new BridgeError(409, '该排队指令已开始执行，无法取消');
+    }
+    throw error;
+  }
+  const now = new Date().toISOString();
+  putObject(join(dir, 'cancelled.json'), { cancelledAt: now });
+  putObject(join(dir, 'completion.json'), {
+    outcome: 'cancelled',
+    reply: '',
+    finishedAt: now,
+  });
+  return { ok: true, receipt: receipt(binding, command) };
+}
+
+export function promoteQueuedCommand(
+  binding: Binding,
+  conversationId: string,
+  operationId: string,
+  expectedTurnId?: string,
+) {
+  if (binding.mode !== 'machine-v2') {
+    throw new BridgeError(409, 'Antigravity 固定会话模式不支持立即执行队列');
+  }
+  if (!uuid(conversationId) || !uuid(operationId)) {
+    throw new BridgeError(400, 'Invalid conversationId or clientMessageId');
+  }
+  if (!sidecarReady(binding)) {
+    throw new BridgeError(409, 'Antigravity sidecar is not ready');
+  }
+  if (!isAntigravityHookConfigured(binding)) {
+    throw new BridgeError(409, 'Antigravity 官方插队钩子尚未就绪');
+  }
+  const dir = operationPath(binding, operationId);
+  const command = readObject<Command>(join(dir, 'command.json'));
+  if (!command || resolvedCommandConversationId(binding, command) !== conversationId) {
+    throw new BridgeError(404, '未找到对应的排队指令');
+  }
+  if (isCommandCancelled(binding, operationId)) {
+    throw new BridgeError(409, '该排队指令已取消');
+  }
+  if (existsSync(join(dir, 'claim')) || existsSync(join(dir, 'completion.json'))) {
+    const existingPromote = readPromoteRecord(binding, operationId);
+    if (existingPromote) {
+      return { ok: true, receipt: receipt(binding, command) };
+    }
+    throw new BridgeError(409, '该排队指令已开始执行或结束');
+  }
+  if (expectedTurnId !== undefined) {
+    const history = readConversationHistory(binding, conversationId, undefined, 1);
+    if (history.turnInProgress && history.activeTurnId && history.activeTurnId !== expectedTurnId) {
+      throw new BridgeError(409, '当前运行任务已变化，请刷新后再试');
+    }
+  }
+  const existing = readPromoteRecord(binding, operationId);
+  if (!existing) {
+    const record: AntigravityPromoteRecord = {
+      promotedAt: new Date().toISOString(),
+      priority: Date.now(),
+      ...(expectedTurnId ? { expectedTurnId } : {}),
+    };
+    putObject(join(dir, 'promote.json'), record);
+  }
+  return { ok: true, receipt: receipt(binding, command) };
 }
 
 export function resolvedCommandConversationId(
@@ -327,6 +682,7 @@ export function resolvedCommandConversationId(
 export function receipt(binding: Binding, command: Command) {
   const directory = operationPath(binding, command.operationId);
   const completion = readObject<Completion>(join(directory, 'completion.json'));
+  const cancelled = isCommandCancelled(binding, command.operationId);
   const started = readObject<{ at: number }>(join(directory, 'started.json'));
   const result = readObject<{ ok: boolean; conversationId?: string }>(
     join(directory, 'dispatch.json'),
@@ -334,22 +690,39 @@ export function receipt(binding: Binding, command: Command) {
   const resolvedConv = resolvedCommandConversationId(binding, command) ?? result?.conversationId;
   const claim = join(directory, 'claim');
   const claimed = existsSync(claim);
-  const observationExpired = claimed && Date.now() - statSync(claim).mtimeMs > 120_000;
-  const state: ReceiptState =
-    completion?.outcome ??
-    (started
-      ? 'running'
-      : result?.ok === false || observationExpired || (claimed && !sidecarReady(binding))
-        ? 'uncertain'
-        : claimed
-          ? 'submitting'
-          : 'accepted');
+  const observationExpired =
+    claimed && !cancelled && Date.now() - statSync(claim).mtimeMs > 120_000;
+  const isQueuedCommand = !claimed && !completion && !cancelled && command.mode === 'queue';
+  const state: ReceiptState = cancelled
+    ? 'cancelled'
+    : (completion?.outcome ??
+      (started
+        ? 'running'
+        : result?.ok === false || observationExpired || (claimed && !sidecarReady(binding))
+          ? 'uncertain'
+          : claimed
+            ? 'submitting'
+            : isQueuedCommand
+              ? 'queued'
+              : 'accepted'));
+  const queueFields =
+    command.mode === 'queue'
+      ? {
+          queueSource: ANTIGRAVITY_QUEUE_SOURCE,
+          queuePresent: isQueuedCommand,
+          canExecuteNow: isQueuedCommand && isAntigravityHookConfigured(binding),
+          text: command.text,
+          attachmentIds: command.attachmentIds ?? [],
+        }
+      : {};
   return {
     operationId: command.operationId,
     action: command.action ?? (command.conversationId ? 'send' : 'create'),
     ...(resolvedConv ? { conversationId: resolvedConv } : {}),
+    ...(command.mode ? { mode: command.mode } : {}),
     acceptedAt: command.acceptedAt,
     state,
+    ...queueFields,
     ...(completion ? { completion } : {}),
   };
 }
@@ -628,6 +1001,28 @@ export interface AntigravitySubagentChildRef {
   status: string;
 }
 
+export interface AntigravityHistoryReceipt {
+  hostId: string;
+  threadId: string;
+  clientMessageId: string;
+  state:
+    | 'queued'
+    | 'submitting'
+    | 'submitted'
+    | 'completed'
+    | 'interrupted'
+    | 'failed'
+    | 'cancelled'
+    | 'uncertain';
+  turnId: string | null;
+  error: string | null;
+  text: string;
+  attachmentIds: string[];
+  queueSource?: typeof ANTIGRAVITY_QUEUE_SOURCE;
+  queuePresent?: boolean;
+  canExecuteNow?: boolean;
+}
+
 export interface AntigravityConversationHistory {
   conversationId: string;
   messages: AntigravityChatMessage[];
@@ -636,6 +1031,7 @@ export interface AntigravityConversationHistory {
   activeTurnId?: string;
   lastObservedModel?: string;
   plan?: AntigravityPlanStep[];
+  receipts: AntigravityHistoryReceipt[];
   runState: AntigravityConversationSummary['runState'];
 }
 
@@ -701,12 +1097,23 @@ function extractChildConversationIds(text: string | undefined, parentId: string)
 }
 
 const operationTagRegex = /\r?\n\r?\n\[Agent Hub operation ([a-f0-9-]{36})\]\s*$/;
+const userRequestEnvelopeRegex = /^\s*<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/;
+const stopNoticeMarker = '[Agent Hub] The user explicitly stopped the previous turn.';
+
+function unwrapUserRequestEnvelope(raw: string): string {
+  const match = userRequestEnvelopeRegex.exec(raw);
+  return match?.[1] !== undefined ? match[1] : raw;
+}
 
 function stripOperationTag(raw: string): { text: string; operationId?: string } {
-  const match = operationTagRegex.exec(raw);
-  if (!match) return { text: raw.trimEnd() };
+  if (raw.includes(stopNoticeMarker)) {
+    return { text: '已从手机端请求停止当前任务' };
+  }
+  const unwrapped = unwrapUserRequestEnvelope(raw);
+  const match = operationTagRegex.exec(unwrapped);
+  if (!match) return { text: unwrapped.trimEnd() };
   return {
-    text: raw.slice(0, match.index).trimEnd(),
+    text: unwrapped.slice(0, match.index).trimEnd(),
     ...(match[1] ? { operationId: match[1] } : {}),
   };
 }
@@ -783,9 +1190,15 @@ export function transcriptSignature(binding: Binding, conversationId: string): s
       const rec = receipt(binding, cmd);
       return rec.conversationId === conversationId && !rec.completion;
     })
-    .map((cmd) => `${cmd.operationId}:${receipt(binding, cmd).state}`)
+    .map((cmd) => {
+      const rec = receipt(binding, cmd);
+      const promo = readPromoteRecord(binding, cmd.operationId);
+      return `${cmd.operationId}:${rec.state}${promo ? `:p${promo.priority}` : ''}`;
+    })
     .join(',');
-  return `${fileSig}|${conv?.runState ?? 'UNKNOWN'}|${conv?.updateTime ?? ''}|${activeOps}`;
+  const stopReq = readStopRequest(binding, conversationId);
+  const stopSig = stopReq ? `${stopReq.turnId}:${stopReq.consumed ? '1' : '0'}` : '';
+  return `${fileSig}|${conv?.runState ?? 'UNKNOWN'}|${conv?.updateTime ?? ''}|${activeOps}|${stopSig}`;
 }
 
 function projectTranscriptMessages(
@@ -796,6 +1209,7 @@ function projectTranscriptMessages(
   messages: AntigravityChatMessage[];
   plan: AntigravityPlanStep[];
   activeCommand?: { operationId: string; state: ReceiptState };
+  lastTurnBoundaryStepId?: number;
   subagentLinks: Map<string, AntigravitySubagentChildRef[]>;
 } {
   const steps = readTranscriptSteps(binding.dataRoot, conversationId);
@@ -810,6 +1224,7 @@ function projectTranscriptMessages(
   const seenOpIds = new Set<string>();
   const subagentLinks = new Map<string, AntigravitySubagentChildRef[]>();
   let latestPlan: AntigravityPlanStep[] = [];
+  let lastTurnBoundaryStepId: number | undefined;
   let pendingToolMessageIndices: number[] = [];
   let pendingToolCursor = 0;
 
@@ -818,6 +1233,7 @@ function projectTranscriptMessages(
     if (!step) continue;
     const stepId = typeof step.step_index === 'number' ? step.step_index : idx;
     if (step.type === 'USER_INPUT' && typeof step.content === 'string') {
+      lastTurnBoundaryStepId = stepId;
       const stripped = stripOperationTag(step.content);
       if (stripped.operationId) seenOpIds.add(stripped.operationId);
       const matchedCmd = stripped.operationId
@@ -842,6 +1258,7 @@ function projectTranscriptMessages(
     }
 
     if (step.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string') {
+      lastTurnBoundaryStepId = stepId;
       const stripped = stripOperationTag(step.content);
       if (stripped.operationId) seenOpIds.add(stripped.operationId);
       const matchedCmd = stripped.operationId
@@ -1003,6 +1420,9 @@ function projectTranscriptMessages(
   for (const command of convCommands) {
     const rec = receipt(binding, command);
     if (rec.conversationId !== conversationId || rec.completion) continue;
+    // Unclaimed queued or cancelled commands stay in runtime.receipts (queued panel),
+    // never injected as fake already-sent chat bubbles in messages[].
+    if (rec.state === 'queued' || rec.state === 'cancelled') continue;
     if (rec.state === 'accepted' || rec.state === 'submitting' || rec.state === 'running') {
       activeCommand = { operationId: command.operationId, state: rec.state };
     }
@@ -1023,7 +1443,46 @@ function projectTranscriptMessages(
     }
   }
 
-  return { messages, plan: latestPlan, ...(activeCommand ? { activeCommand } : {}), subagentLinks };
+  return {
+    messages,
+    plan: latestPlan,
+    ...(activeCommand ? { activeCommand } : {}),
+    ...(lastTurnBoundaryStepId !== undefined ? { lastTurnBoundaryStepId } : {}),
+    subagentLinks,
+  };
+}
+
+function projectConversationReceipts(
+  binding: Binding,
+  conversationId: string,
+  hostId = '',
+): AntigravityHistoryReceipt[] {
+  const hookReady = isAntigravityHookConfigured(binding);
+  const matching = commands(binding)
+    .filter((cmd) => {
+      if ((cmd.action ?? (cmd.conversationId ? 'send' : 'create')) !== 'send') return false;
+      return resolvedCommandConversationId(binding, cmd) === conversationId;
+    })
+    .map((cmd) => ({ cmd, rec: receipt(binding, cmd) }));
+
+  const queued = matching
+    .filter(({ rec }) => rec.state === 'queued')
+    .sort((a, b) => compareDispatchPriority(binding, a.cmd, b.cmd))
+    .map(({ cmd }): AntigravityHistoryReceipt => ({
+      hostId,
+      threadId: conversationId,
+      clientMessageId: cmd.operationId,
+      state: 'queued',
+      turnId: null,
+      error: null,
+      text: cmd.text,
+      attachmentIds: cmd.attachmentIds ?? [],
+      queueSource: ANTIGRAVITY_QUEUE_SOURCE,
+      queuePresent: true,
+      canExecuteNow: hookReady,
+    }));
+
+  return queued;
 }
 
 export function readConversationHistory(
@@ -1031,6 +1490,7 @@ export function readConversationHistory(
   conversationId: string,
   cursor?: string,
   limit = 80,
+  hostId = '',
 ): AntigravityConversationHistory {
   if (!uuid(conversationId)) {
     throw new BridgeError(400, 'Invalid conversationId');
@@ -1050,11 +1510,12 @@ export function readConversationHistory(
           : 'UNKNOWN'
       : 'UNKNOWN');
 
-  const { messages, plan, activeCommand } = projectTranscriptMessages(
+  const { messages, plan, activeCommand, lastTurnBoundaryStepId } = projectTranscriptMessages(
     binding,
     conversationId,
     runState,
   );
+  const receipts = projectConversationReceipts(binding, conversationId, hostId);
 
   const clampedLimit = Math.max(1, Math.min(limit, 200));
   const parsedEnd = cursor !== undefined ? Number(cursor) : messages.length;
@@ -1084,7 +1545,7 @@ export function readConversationHistory(
   const activeTurnId = turnInProgress
     ? activeCommand
       ? activeCommand.operationId
-      : `agy-turn-${conv?.updateTime ?? 'running'}`
+      : `agy-turn-${conversationId.slice(0, 8)}-${lastTurnBoundaryStepId ?? 'running'}`
     : undefined;
 
   const lastObservedModel = [...messages]
@@ -1099,6 +1560,7 @@ export function readConversationHistory(
     ...(activeTurnId ? { activeTurnId } : {}),
     ...(lastObservedModel ? { lastObservedModel } : {}),
     ...(plan.length > 0 ? { plan } : {}),
+    receipts,
     runState,
   };
 }
@@ -1364,6 +1826,8 @@ export function accept(
     model?: string;
     projectId?: string;
     asUser?: boolean;
+    mode?: AntigravityDeliveryMode;
+    expectedTurnId?: string;
     attachmentIds?: string[];
     attachments?: CommandAttachmentSummary[];
     attachmentBlock?: string;
@@ -1396,6 +1860,8 @@ export function accept(
       (previous.title ?? undefined) !== (input.title ?? undefined) ||
       (previous.model ?? undefined) !== (input.model ?? undefined) ||
       (previous.asUser ?? undefined) !== (input.asUser ?? undefined) ||
+      (previous.mode ?? undefined) !== (input.mode ?? undefined) ||
+      (previous.expectedTurnId ?? undefined) !== (input.expectedTurnId ?? undefined) ||
       !sameStringArray(previous.attachmentIds, input.attachmentIds)
     ) {
       throw new BridgeError(409, 'Operation ID already belongs to a different message');
@@ -1403,28 +1869,62 @@ export function accept(
     return receipt(binding, previous);
   }
 
+  const existingCommands = commands(binding);
   if (binding.mode === 'bound-v1') {
+    if (input.mode === 'queue' || input.mode === 'steer') {
+      throw new BridgeError(409, 'Antigravity 固定会话模式不支持排队或立即追加');
+    }
     if (observation(binding)?.phase !== 'idle') {
       throw new BridgeError(409, 'Antigravity desktop is not ready for a new message');
     }
-    if (commands(binding).some((command) => !receipt(binding, command).completion)) {
+    if (existingCommands.some((command) => !receipt(binding, command).completion)) {
       throw new BridgeError(409, 'An earlier Antigravity operation is still pending');
     }
   } else {
     if (!sidecarReady(binding)) {
       throw new BridgeError(409, 'Antigravity sidecar is not ready');
     }
-    if (
-      action === 'send' &&
-      commands(binding).some((command) => {
-        const rec = receipt(binding, command);
-        return !rec.completion && rec.conversationId === targetConv;
-      })
-    ) {
-      throw new BridgeError(
-        409,
-        'An earlier operation on this Antigravity conversation is pending',
-      );
+    if (action === 'send' && targetConv) {
+      if (input.mode === 'steer') {
+        if (!isAntigravityHookConfigured(binding)) {
+          throw new BridgeError(409, 'Antigravity 官方插队钩子尚未就绪');
+        }
+        const history = readConversationHistory(binding, targetConv, undefined, 1);
+        if (!history.turnInProgress) {
+          throw new BridgeError(409, '当前任务已结束，无需立即追加，请直接发送');
+        }
+        if (
+          input.expectedTurnId &&
+          history.activeTurnId &&
+          history.activeTurnId !== input.expectedTurnId
+        ) {
+          throw new BridgeError(409, '当前运行任务已变化，请刷新后再试');
+        }
+      } else if (input.mode === 'queue') {
+        if (input.expectedTurnId) {
+          const history = readConversationHistory(binding, targetConv, undefined, 1);
+          if (
+            history.turnInProgress &&
+            history.activeTurnId &&
+            history.activeTurnId !== input.expectedTurnId
+          ) {
+            throw new BridgeError(409, '当前运行任务已变化，请刷新后再试');
+          }
+        }
+      } else {
+        // Legacy / next-turn mode: retain single in-flight guard for backward compatibility.
+        if (
+          existingCommands.some((command) => {
+            const rec = receipt(binding, command);
+            return !rec.completion && rec.conversationId === targetConv;
+          })
+        ) {
+          throw new BridgeError(
+            409,
+            'An earlier operation on this Antigravity conversation is pending',
+          );
+        }
+      }
     }
   }
 
@@ -1436,6 +1936,10 @@ export function accept(
     throw error;
   }
   makePrivateDirectorySync(directory);
+  const maxSeq = existingCommands.reduce(
+    (max, cmd) => (typeof cmd.queueSeq === 'number' && cmd.queueSeq > max ? cmd.queueSeq : max),
+    0,
+  );
   const command: Command = {
     operationId: input.operationId,
     action,
@@ -1445,6 +1949,9 @@ export function accept(
     ...(input.model ? { model: input.model } : {}),
     ...(input.projectId ? { projectId: input.projectId } : {}),
     ...(input.asUser !== undefined ? { asUser: input.asUser } : {}),
+    ...(input.mode ? { mode: input.mode } : {}),
+    ...(input.expectedTurnId ? { expectedTurnId: input.expectedTurnId } : {}),
+    queueSeq: maxSeq + 1,
     ...(input.attachmentIds && input.attachmentIds.length > 0
       ? { attachmentIds: [...input.attachmentIds] }
       : {}),

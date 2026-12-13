@@ -583,6 +583,11 @@ struct AntigravityDesktopReceipt: Decodable, Identifiable {
   let conversationId: String?
   let state: String
   let completion: Completion?
+  let queueSource: String?
+  let queuePresent: Bool?
+  let canExecuteNow: Bool?
+  let text: String?
+  let attachmentIds: [String]?
   var id: String { operationId }
 }
 
@@ -683,6 +688,8 @@ struct AntigravityDesktopSend: Codable {
   let text: String
   var asUser: Bool? = nil
   var model: String? = nil
+  var deliveryMode: String? = nil
+  var expectedTurnId: String? = nil
   var attachmentIds: [String] = []
   var strictV3: Bool = false
 
@@ -702,6 +709,8 @@ struct AntigravityDesktopSend: Codable {
       }
       if let asUser { values["asUser"] = asUser }
       if asUser == true, let model, !model.isEmpty { values["model"] = model }
+      if let deliveryMode, !deliveryMode.isEmpty { values["mode"] = deliveryMode }
+      if let expectedTurnId, !expectedTurnId.isEmpty { values["expectedTurnId"] = expectedTurnId }
       if !attachmentIds.isEmpty { values["attachmentIds"] = attachmentIds.map { $0.lowercased() } }
     }
     return values

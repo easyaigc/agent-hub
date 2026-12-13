@@ -118,7 +118,8 @@
 
 ### 真机安装新版前先卸载旧版
 
-- 每次给目标真机安装新的 Agent Hub 构建，先备齐新安装包并核对签名、准确设备、bundle ID、版本和用途。先卸载本次要替换的旧安装以及同轮已经淘汰的项目测试 App、UI 测试和 Phone Action 运行器；回读确认已卸载，再安装新版。按准确 bundle ID 操作。验收结束回读清单，移除本轮临时验收版和运行器，保留交付的当前版本及已连通的验收现场。
+- 每次给目标 iOS 真机安装新的 Agent Hub 构建，先备齐新安装包并核对签名、准确设备、bundle ID、版本和用途。先卸载本次要替换的旧安装以及同轮已经淘汰的项目测试 App、UI 测试和 Phone Action 运行器；回读确认已卸载，再安装新版。按准确 bundle ID 操作。验收结束回读清单，移除本轮临时验收版和运行器，保留交付的当前版本及已连通的验收现场。
+- **Android 物理真机固定独立验收包约定（用户 2026-12-13 明确确认）**：Android 真机（含小米 HyperOS/MIUI 等对新包名首次安装强制弹窗确认的设备）统一固定使用默认独立验收包 `com.easyai.agenthub.android.acceptance` 及配套测试运行器 `com.easyai.agenthub.android.acceptance.test`（`-PagentHubAcceptance=true`、固定测试签名证书，与正式版 `com.easyai.agenthub.android` 及 `.debug` 严格隔离；仅既有冷启动场景脚本按白名单使用对应固定后缀）。禁止为单次任务临时新造随机/日期后缀包名（如 `.agy1213`、`.agyphone1213`），也不在跨轮换装固定验收包时先卸载再重装；统一通过 `scripts/mobile/android-install-if-needed.mjs` 核对已装 `base.apk` SHA-256 后按需执行 `adb install --no-streaming -r` 原地覆盖并回读核验，需要干净初始态时执行 `adb shell pm clear com.easyai.agenthub.android.acceptance`。验收结束保留固定 `.acceptance` 及其 `.test` 运行器以供后续免重复确认复用，仅清理历史遗留的非白名单临时后缀测试包。
 - 如果目标是带有真实数据的正式版或用户保留的 DEV 版，卸载前先确认清除本地数据的授权，或验证连接、草稿、附件、未决操作及必要配置有可用的恢复路径。回读和所需恢复通过后才完成交付。不同项目的 App 及仍有用途的安装不纳入清理。排查问题时继续使用准确的当前安装，只有确实换装构建时才执行先卸后装。
 
 ## 原生双端一致性与功能维护

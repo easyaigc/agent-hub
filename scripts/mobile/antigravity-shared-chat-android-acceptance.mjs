@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
+import { installAndroidApkIfNeeded } from './android-install-if-needed.mjs';
 
 function readBody(req, limit = 128 * 1024) {
   return new Promise((resolveBody, rejectBody) => {
@@ -31,7 +32,11 @@ function shaHex(seed) {
 }
 
 const serial = process.env.ANDROID_SERIAL || '';
-assert(/^emulator-[0-9]{4,5}$/.test(serial), `Set ANDROID_SERIAL=emulator-... (got "${serial}")`);
+const allowPhysical = process.env.ALLOW_PHYSICAL_ANDROID === '1';
+assert(
+  /^emulator-[0-9]{4,5}$/.test(serial) || (allowPhysical && /^[A-Za-z0-9._:-]+$/.test(serial)),
+  `Set ANDROID_SERIAL=emulator-... (or ALLOW_PHYSICAL_ANDROID=1 with authorized serial, got "${serial}")`,
+);
 
 const toolchain = JSON.parse(readFileSync('.local/mobile-toolchain.json', 'utf8'));
 const adb = resolve(toolchain.androidSdk, 'platform-tools/adb');
@@ -558,8 +563,15 @@ try {
   const apk = '.build/native/android/outputs/apk/debug/android-debug.apk';
   const testApk =
     '.build/native/android/outputs/apk/androidTest/debug/android-debug-androidTest.apk';
-  execFileSync(adb, ['-s', serial, 'install', '-r', '-t', apk], { stdio: 'inherit' });
-  execFileSync(adb, ['-s', serial, 'install', '-r', '-t', testApk], { stdio: 'inherit' });
+  await installAndroidApkIfNeeded({ adb, serial, packageName: pkg, apk, allowPhysical });
+  await installAndroidApkIfNeeded({
+    adb,
+    serial,
+    packageName: `${pkg}.test`,
+    apk: testApk,
+    allowPhysical,
+  });
+  execFileSync(adb, ['-s', serial, 'shell', 'pm', 'clear', pkg], { stdio: 'inherit' });
 
   const instrArgs = [
     '-s',

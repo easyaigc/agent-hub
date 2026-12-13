@@ -315,6 +315,8 @@ body,
 
 /* Main Content */
 .main-area {
+  --content-top: 18px;
+  --content-gutter: 24px;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -361,7 +363,27 @@ body,
 .content-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 18px 24px 28px;
+  padding: var(--content-top) var(--content-gutter) 28px;
+}
+
+/* Keep the overview's top inset draggable even when the header scrolls away.
+   Windows already has its own title bar outside the scroller. */
+.app-shell:not(.app-shell-windows) .main-area:has(.overview-header) {
+  &::before {
+    content: '';
+    flex: 0 0 var(--content-top);
+    -webkit-app-region: drag;
+  }
+
+  .content-scroll {
+    padding-top: 0;
+  }
+
+  .overview-header {
+    margin-inline: calc(-1 * var(--content-gutter));
+    padding-inline: var(--content-gutter);
+    user-select: none;
+  }
 }
 
 .page-header {

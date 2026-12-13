@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -465,7 +466,9 @@ test('sidecar dispatches queued items in FIFO + promoted priority order on RUN_S
   let convState = 'RUN_STATE_RUNNING';
   const dispatchedCalls = [];
 
-  // Fake agentapi binary recording every send-message invocation as one JSON line
+  // Fake agentapi launcher recording every send-message invocation as one JSON line.
+  // On Windows, sidecar-entry.ts validates bin/agentapi.bat pointing to a real language_server.exe
+  // and invokes `<language_server.exe> agentapi <args...>` directly (no shell).
   const binDir = join(dataRoot, 'bin');
   mkdirSync(binDir, { recursive: true });
   const logFile = join(root, 'agentapi-calls.jsonl');
@@ -478,7 +481,17 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(
 `,
     'utf8',
   );
-  chmodSync(fakeAgentApi, 0o755);
+  if (process.platform === 'win32') {
+    const fakeLsExe = join(binDir, 'language_server.exe');
+    copyFileSync(process.execPath, fakeLsExe);
+    writeFileSync(
+      join(binDir, 'agentapi.bat'),
+      `@echo off\r\n"${fakeLsExe}" agentapi %*\r\n`,
+      'utf8',
+    );
+  } else {
+    chmodSync(fakeAgentApi, 0o755);
+  }
 
   // Mock product.v1.ConversationService HTTP server
   const server = createServer((req, res) => {
@@ -520,18 +533,23 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(
   const addr = server.address();
   const lsAddress = `127.0.0.1:${addr.port}`;
 
+  let sidecarStderr = '';
   const sidecar = spawn(
     process.execPath,
     [resolve('apps/host-agent/dist/antigravity/sidecar-entry.js'), bindingFile],
     {
+      cwd: binDir,
       env: {
         ...process.env,
         ANTIGRAVITY_LS_ADDRESS: lsAddress,
         ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
       },
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
     },
   );
+  sidecar.stderr?.on('data', (chunk) => {
+    sidecarStderr += String(chunk);
+  });
   t.after(() => sidecar.kill('SIGTERM'));
 
   // Wait for sidecar to auto-configure isolated hooks.json & sync conversations
@@ -542,7 +560,11 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  assert.equal(isAntigravityHookConfigured(binding), true);
+  assert.equal(
+    isAntigravityHookConfigured(binding),
+    true,
+    `sidecar auto-configured hooks.json (stderr: ${sidecarStderr.trim() || 'none'})`,
+  );
 
   const parentTarget = {
     agentId: 'codex',

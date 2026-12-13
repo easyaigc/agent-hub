@@ -27218,6 +27218,16 @@
         "scripts/antigravity-shared-chat-ios-acceptance.mjs": "09c71aa118122273615cc6d099f4be9faac35037354e76aa81f043a80b49c28f",
         "scripts/mobile/antigravity-shared-chat-android-acceptance.mjs": "91f811c52a667693ee6dc1695aa843bb936d5fe627d3b5e899c68bf118b66d40"
       }
+    },
+    {
+      "id": "antigravity-windows-hooks-config-write-20261213",
+      "baseCommit": "ae2f4beeb50efb9fd136c201abe1269462435978",
+      "features": ["F10", "F37", "F39"],
+      "summary": "Write Antigravity external ~/.gemini/config/hooks.json atomically with no-symlink checks without enforcing Agent Hub private-state ownership on Antigravity's Windows BUILTIN\\Administrators-owned config directory, and harden Windows test fixture private-state ownership.",
+      "files": {
+        "apps/host-agent/src/antigravity/bridge.ts": "d4b432edaa5d888868c91f3e8ec23662c61c592afdf904d06f8d060f7541424e",
+        "scripts/antigravity-queue-steer-stop.test.mjs": "efbb87aa7a999bc69bf0ea8e2b25267295006d74b2bf592bb167d4c8d80df92e"
+      }
     }
   ]
 }

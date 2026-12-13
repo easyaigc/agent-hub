@@ -361,6 +361,45 @@ export function isAntigravityHookConfigured(binding: Binding): boolean {
   }
 }
 
+function writeExternalConfigAtomic(file: string, value: unknown): void {
+  const dir = dirname(file);
+  if (existsSync(dir)) {
+    const dirStat = lstatSync(dir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      throw new Error('Invalid Antigravity hook config directory');
+    }
+  } else {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (existsSync(file)) {
+    const fileStat = lstatSync(file);
+    if (!fileStat.isFile() || fileStat.isSymbolicLink()) {
+      throw new Error('Invalid Antigravity hook config file');
+    }
+  }
+  // Antigravity's ~/.gemini/config may be owned by BUILTIN\Administrators on Windows
+  // with inherited ACLs; never mutate its owner/DACL or require Agent Hub private-state
+  // ownership, while still enforcing no-symlink + exclusive atomic temp-file replacement.
+  const pending = `${file}.${randomUUID()}.tmp`;
+  const fd = openSync(pending, 'wx', 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(value), 'utf8');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    renameSync(pending, file);
+  } catch (error) {
+    try {
+      unlinkSync(pending);
+    } catch {
+      /* ignore cleanup */
+    }
+    throw error;
+  }
+}
+
 export function ensureAntigravityHookConfigured(
   binding: Binding,
   hookEntryPath: string,
@@ -370,7 +409,13 @@ export function ensureAntigravityHookConfigured(
   const file = hooksConfigPath(binding);
   if (!file) return false;
   try {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const dir = dirname(file);
+    if (existsSync(dir)) {
+      const dirStat = lstatSync(dir);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return false;
+    } else {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
     const existing = existsSync(file) ? (readObject<Record<string, unknown>>(file) ?? {}) : {};
     const command = `"${process.execPath}" "${resolve(hookEntryPath)}" "${resolve(configPath)}"`;
     const desired = {
@@ -385,7 +430,7 @@ export function ensureAntigravityHookConfigured(
       ...existing,
       [ANTIGRAVITY_HOOK_NAME]: desired,
     };
-    putObject(file, merged);
+    writeExternalConfigAtomic(file, merged);
     return true;
   } catch {
     return false;

@@ -8,12 +8,19 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+
+import {
+  makePrivateDirectorySync,
+  protectWindowsStateDirectory,
+} from '../packages/codex-adapter/dist/index.js';
 
 import {
   antigravityDesktop,
@@ -42,22 +49,22 @@ function makeBindingFixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'agy-queue-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bridgeDir = join(root, 'bridge');
+  const privateDir = join(root, 'private');
   const dataRoot = join(root, 'antigravity');
   const projectConfigRoot = join(root, 'config', 'projects');
-  mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+  makePrivateDirectorySync(bridgeDir);
+  protectWindowsStateDirectory(bridgeDir);
+  makePrivateDirectorySync(privateDir);
+  protectWindowsStateDirectory(privateDir);
   mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
   mkdirSync(projectConfigRoot, { recursive: true, mode: 0o700 });
-  const bindingFile = join(root, 'binding.json');
-  writeFileSync(
-    bindingFile,
-    JSON.stringify({
-      mode: 'machine-v2',
-      directory: bridgeDir,
-      dataRoot,
-      projectConfigRoot,
-    }),
-    { mode: 0o600 },
-  );
+  const bindingFile = join(privateDir, 'binding.json');
+  putObject(bindingFile, {
+    mode: 'machine-v2',
+    directory: bridgeDir,
+    dataRoot,
+    projectConfigRoot,
+  });
   // Write a fresh heartbeat so sidecarReady(binding) is true
   putObject(join(bridgeDir, 'heartbeat.json'), {
     mode: 'machine-v2',
@@ -175,6 +182,20 @@ test('non-destructive hook configuration preserves other hooks and toggles steer
   // Now steer & stop capabilities are dynamically advertised without restarting desktop handle!
   assert.ok(desktop.capabilities.includes(ANTIGRAVITY_STEER_CAPABILITY));
   assert.ok(desktop.capabilities.includes(ANTIGRAVITY_STOP_CAPABILITY));
+
+  // Refuses symlinked hooks.json without following outside config directory
+  const outsideFile = join(binding.directory, 'outside-hooks.json');
+  writeFileSync(outsideFile, '{"untouched":true}', 'utf8');
+  unlinkSync(hooksFile);
+  try {
+    symlinkSync(outsideFile, hooksFile);
+    assert.equal(ensureAntigravityHookConfigured(binding, hookEntry, bindingFile), false);
+    assert.equal(isAntigravityHookConfigured(binding), false);
+    assert.equal(readFileSync(outsideFile, 'utf8'), '{"untouched":true}');
+  } catch (err) {
+    // Windows without Developer Mode may reject file symlink creation with EPERM; ignore only that setup error.
+    if (err?.code !== 'EPERM') throw err;
+  }
 });
 
 test('durable queue submission, history receipts projection, atomic cancel, hook steer/promote injection, and soft-stop', async (t) => {

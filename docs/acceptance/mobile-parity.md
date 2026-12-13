@@ -2555,3 +2555,11 @@ API36 独立原生模拟器的最新候选取得关键红绿 4 项、受影响�
 3. 全屏切换：进入并退出全屏保持同一 `MediaPlayer` 会话与同一 `readId`（`distinctReadIds=1`），无重复准备。
 4. 退出停止加载：关闭播放器后立即触发 `DELETE /v1/attachments/resolve` 取消（`cancelRequests=1`），随后窗口内无新增 `Range` 请求。
 5. 旧版回退：连接不含 `attachments:range-read:v1` 能力的 Host，自动回退完整校验下载并在同一原生播放器内播放及关闭。真实 Android 设备的硬件视频解码仍保留为待补验项。
+
+### Android 品牌启动与本地资料恢复页（F01）
+
+在固定隔离验收包（`com.easyai.agenthub.android.acceptance`）与 API 36 模拟器上执行 `StartupBrandScreenAcceptanceTest`（3/3 全部通过）：
+
+1. 冷启动与重开：`session.restoring` 期间展示品牌启动恢复页，本地资料就绪后进入 `product-surface`，退后台再回前台重开保持就绪。
+2. 浅色与深色模式：渲染 `80dp`（`18dp` 圆角）品牌 Logo、`Agent Hub` 标题与本地化「正在恢复本地数据…」提示，并补齐深色模式系统启动窗口背景（`values-night/styles.xml`）。
+3. 后台暂停与减少动态效果：真实 Activity 退后台（`ON_STOP`）立即暂停呼吸动画、回前台（`ON_RESUME`）恢复；切换真实系统设置 `settings put global animator_duration_scale 0` 立即关闭呼吸动效并隐藏装饰加载转圈，恢复 `1.0` 后同步恢复。

@@ -27135,6 +27135,18 @@
         "apps/android/src/main/kotlin/com/agenthub/android/NativeVideoPlayback.kt": "51160123142756a953cf1cde54d558a8dbf806bbeab5cc21f38613321a7960ba",
         "scripts/mobile/android-video-streaming-acceptance.mjs": "cdd89fdf87799d45983a5ef7ea24f1d4cd6aa589cb16c4685cdeee9217590f62"
       }
+    },
+    {
+      "id": "android-f01-brand-launch-recovery-20261213",
+      "baseCommit": "d253ccdf3e81692ffc12a9467c46456fa04466ff",
+      "features": ["F01"],
+      "summary": "Implement Android F01 branded launch and local-data recovery screen matching iOS AppStartupBrandView (80dp rounded logo with subtle glow, Agent Hub heading, localized recovery copy, dark window background, system reduced-motion observer disabling breathing and spinner, and lifecycle background pause/foreground resume) with API 36 emulator acceptance.",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/StartupBrandScreenAcceptanceTest.kt": "831aaa103452becb35b2481ebc0b92eabacad90bd7b0675aaf8459b3d086ea52",
+        "apps/android/src/main/kotlin/com/agenthub/android/AgentHubApp.kt": "2fdddaa70c5429a2981aae798a2f74e5db5a92e68de1e79543e097c0d2bc1904",
+        "apps/android/src/main/kotlin/com/agenthub/android/StartupBrandScreen.kt": "3ea4fcbb06925deb3006c54db587597036f2d6cc0526dcd8743cd11689413545",
+        "apps/android/src/main/res/values-night/styles.xml": "5b892c0e79171a8dead7164be6c4fd669442b487d7ae889114e8bc8415a10553"
+      }
     }
   ]
 }

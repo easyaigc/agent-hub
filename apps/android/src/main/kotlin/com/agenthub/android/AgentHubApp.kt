@@ -66,6 +66,10 @@ import com.agenthub.core.*
             LocalRecoveryNotice(session.restoring,session::retryLocalRecovery)
             return@MaterialTheme
         }
+        if(session.restoring) {
+            AppStartupBrandScreen()
+            return@MaterialTheme
+        }
         var sidebar by remember { mutableStateOf(false) }
         var sheet by remember { mutableStateOf<String?>(null) }
         var editing by remember { mutableStateOf<MobileClient?>(null) }
@@ -138,8 +142,7 @@ import com.agenthub.core.*
                     }
                     ChatHeader(session, openSidebar={ session.coverPanelNotices();session.chatNotifications?.navigationWillChange();focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide(); sidebar=true }, openClients={ openSheet("clients") }, newChat=openNewChat, settings={ openSheet("settings") },generation={ openSheet("generation") },search={ openSheet("chat-search") },archived={ openSheet("archived-chats") },replyRecords={ openSheet("reply-records") },openAntigravity={ openSheet("antigravity") },openDevService={ session.captureDevServiceSource()?.let { session.coverPanelNotices();devServiceTarget=it } },composerFocused=composerFocused,dismissKeyboard={ focus.clearFocus(force=true); keyboard?.hide(); nativeKeyboard.hide() })
                     NativeChatNotificationOpenStatus(session.chatNotifications)
-                    if (session.restoring) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) }
-                    else if (!session.hasClient) Onboarding { openSheet("add") }
+                    if (!session.hasClient) Onboarding { openSheet("add") }
                     else {
                         if (!session.selectedClient.isDemo && (!session.selectedClient.online || session.connectionChecking)) Text(productText(session.foregroundConnectionLabel),Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp).testTag("offline-cache"),fontSize=12.sp,color=colors.onSurfaceVariant)
                         ConversationSyncBanner(session)

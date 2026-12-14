@@ -102,3 +102,9 @@ export { createWindowsTraceDiagnostics } from './windows-trace-diagnostics.js';
 export { appendRuntimeDiagnostic, startRuntimeDiagnostics } from './runtime-diagnostics.js';
 
 export { beginCpuStage, startCpuStages } from './cpu-stages.js';
+export {
+  localMessagePath,
+  messageLinks,
+  mobileVisualizationLinks,
+  type MessageLink,
+} from './message-links.js';

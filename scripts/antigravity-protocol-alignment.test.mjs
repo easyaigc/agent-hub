@@ -694,6 +694,7 @@ test('Regression: mid-turn internal runtime <SYSTEM_MESSAGE> does NOT truncate A
 
     const bindingFile = join(dir, 'binding.json');
     writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+    const binding = localBinding(bindingFile);
 
     const opDir = join(bridgeDir, 'operations', opId);
     mkdirSync(join(opDir, 'claim'), { recursive: true, mode: 0o700 });
@@ -1035,7 +1036,7 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
     const projFile = join(projectRoot, 'README.md');
     const envFile = join(projectRoot, '.env');
     const gitConfigFile = join(projectRoot, '.git', 'config');
-    const outsideFile = join(outsideDir, 'secret.txt');
+    const outsideFile = join(outsideDir, 'outside-note.txt');
     mkdirSync(join(dataRoot, 'brain', convId, '.system_generated', 'logs'), {
       recursive: true,
       mode: 0o700,
@@ -1163,6 +1164,7 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
 
     const bindingFile = join(dir, 'binding.json');
     writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+    const binding = localBinding(bindingFile);
     putObject(join(bridgeDir, 'heartbeat.json'), {
       mode: 'machine-v2',
       startedAt: Date.now(),
@@ -1310,6 +1312,165 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
           `Blocked path ${blockedPath} must return 403`,
         );
       }
+    } finally {
+      agy.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('antigravity message & document links support encoded Chinese/spaces, plain paths, relative paths, escapes and visualization directives', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-link-encoding-'));
+  try {
+    const bridgeDir = join(dir, 'bridge');
+    const dataRoot = join(dir, 'antigravity-data');
+    const projectRoot = join(dir, 'AI 商业落地全栈');
+    const outsideDir = join(dir, 'outside');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(join(projectRoot, 'B站 截图'), { recursive: true, mode: 0o700 });
+    mkdirSync(outsideDir, { recursive: true, mode: 0o700 });
+
+    const convId = randomUUID();
+    const projId = randomUUID();
+    const brainDir = join(dataRoot, 'brain', convId);
+    mkdirSync(join(brainDir, '.system_generated', 'logs'), { recursive: true, mode: 0o700 });
+
+    const chineseDoc = join(projectRoot, 'B站投稿信息-v4.md');
+    const chineseSubDoc = join(projectRoot, 'B站 截图', 'EP01-server-time.jpg');
+    const escapedFile = join(projectRoot, 'shot(1)_ok.jpg');
+    const ledgerFile = join(projectRoot, '运营台账.json');
+    const brainNote = join(brainDir, 'walkthrough.md');
+    const chartHtml = join(brainDir, '数据 看板.html');
+    const unmentionedFile = join(projectRoot, 'not-linked.txt');
+    const codeOnlyFile = join(projectRoot, 'code-only.txt');
+    const outsideFile = join(outsideDir, 'outside-note.txt');
+
+    writeFileSync(
+      chineseDoc,
+      '参考截图 [EP01-server-time.jpg](<./B站 截图/EP01-server-time.jpg>)\n',
+    );
+    writeFileSync(chineseSubDoc, 'fake-jpg-bytes');
+    writeFileSync(escapedFile, 'fake-escaped-jpg');
+    writeFileSync(ledgerFile, '{"status":"ok"}');
+    writeFileSync(brainNote, '# Walkthrough');
+    writeFileSync(chartHtml, '<html><body>chart</body></html>');
+    writeFileSync(unmentionedFile, 'should not resolve');
+    writeFileSync(codeOnlyFile, 'inside code span only');
+    writeFileSync(outsideFile, 'outside secret');
+
+    const mixedFileUrl =
+      'file://' + projectRoot.replace(/ /g, '%20') + '/B站%20截图/EP01-server-time.jpg';
+    const messageContent = [
+      `1. 普通中文绝对路径：[B站投稿信息-v4.md](<${chineseDoc}>)`,
+      `2. 混合编码 file://：[EP01-server-time.jpg](${mixedFileUrl}#L1-L2)`,
+      `3. Markdown 转义字符：[shot](<${projectRoot}/shot\\(1\\)\\_ok.jpg>)`,
+      `4. 相对项目路径：[运营台账.json](./运营台账.json)`,
+      `5. 相对 brain 产物路径：[walkthrough.md](walkthrough.md#overview)`,
+      `6. 单斜杠 file:/：[note](file:${brainNote.replace(/ /g, '%20')})`,
+      `7. 可视化指令：visualize${JSON.stringify({ path: chartHtml })}`,
+      `8. 代码块内不应放行：\`[code](<${codeOnlyFile}>)\` \`file://${codeOnlyFile.replace(/ /g, '%20')}\``,
+      `9. 越权相对路径：[outside](../outside/outside-note.txt)`,
+    ].join('\n');
+
+    writeFileSync(
+      join(brainDir, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        content: messageContent,
+      }) + '\n',
+    );
+
+    const bindingFile = join(dir, 'binding.json');
+    writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+    putObject(join(bridgeDir, 'heartbeat.json'), {
+      mode: 'machine-v2',
+      startedAt: Date.now(),
+      hasConversationService: true,
+    });
+    putObject(join(bridgeDir, 'conversations.json'), {
+      updatedAt: Date.now(),
+      projectCompleteness: 'full',
+      projects: [{ id: projId, name: 'AI 商业落地全栈', path: projectRoot, roots: [projectRoot] }],
+      conversations: [
+        { id: convId, title: 'B站投稿测试', projectId: projId, runState: 'RUN_STATE_IDLE' },
+      ],
+    });
+
+    const hostId = randomUUID();
+    const parentTarget = {
+      agentId: 'codex',
+      hostId,
+      workspaceId: 'ws',
+      runtimeId: 'rt',
+    };
+    const agy = antigravityDesktop(bindingFile, parentTarget, {
+      hasSubscribers: false,
+      observe() {},
+    });
+    try {
+      const resolveMsg = (reference) =>
+        agy.respond(
+          { method: 'GET', headers: {} },
+          new URL(
+            `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=agy-msg-0&reference=${encodeURIComponent(reference)}`,
+          ),
+          async () => Buffer.alloc(0),
+        );
+
+      // 1) Plain path percent-encoded by iOS AttributedString(markdown:)
+      const resolvedChineseDoc = await resolveMsg(encodeURI(chineseDoc));
+      assert.equal(resolvedChineseDoc.attachment.name, 'B站投稿信息-v4.md');
+
+      // 2) Mixed-encoded file:// URL fully encoded by iOS
+      const resolvedMixed = await resolveMsg(encodeURI(`file://${chineseSubDoc}#L1-L2`));
+      assert.equal(resolvedMixed.attachment.name, 'EP01-server-time.jpg');
+
+      // 3) Markdown-escaped characters unescaped by iOS
+      const resolvedEscaped = await resolveMsg(encodeURI(escapedFile));
+      assert.equal(resolvedEscaped.attachment.name, 'shot(1)_ok.jpg');
+
+      // 4) Relative path with Chinese characters percent-encoded by iOS
+      const resolvedLedger = await resolveMsg('./' + encodeURIComponent('运营台账.json'));
+      assert.equal(resolvedLedger.attachment.name, '运营台账.json');
+
+      // 5) Relative artifact path in conversation brain dir with section anchor
+      const resolvedBrainNote = await resolveMsg('walkthrough.md#overview');
+      assert.equal(resolvedBrainNote.attachment.name, 'walkthrough.md');
+
+      // 6) Single-slash file:/ URL
+      const resolvedSingleSlash = await resolveMsg('file:' + encodeURI(brainNote));
+      assert.equal(resolvedSingleSlash.attachment.name, 'walkthrough.md');
+
+      // 7) Visualization directive rewritten on mobile to percent-encoded path
+      const resolvedChart = await resolveMsg(encodeURI(chartHtml));
+      assert.equal(resolvedChart.attachment.name, '数据 看板.html');
+
+      // 8) Document-relative link with Chinese + spaces percent-encoded by iOS
+      const resolvedDocLink = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/attachments/resolve-document-link?hostId=${hostId}&threadId=${convId}&sourceAttachmentId=${resolvedChineseDoc.attachment.id}&sourceSha256=${resolvedChineseDoc.attachment.sha256}&reference=${encodeURIComponent('./' + encodeURI('B站 截图/EP01-server-time.jpg'))}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(resolvedDocLink.attachment.name, 'EP01-server-time.jpg');
+
+      // 9) Security denials: unmentioned file, code-span-only link, and relative traversal outside root
+      await assert.rejects(
+        () => resolveMsg(encodeURI(unmentionedFile)),
+        (err) => err?.status === 403 && /消息正文未包含该文件链接/.test(err.message),
+      );
+      await assert.rejects(
+        () => resolveMsg(encodeURI(codeOnlyFile)),
+        (err) => err?.status === 403 && /消息正文未包含该文件链接/.test(err.message),
+      );
+      await assert.rejects(
+        () => resolveMsg('../outside/outside-note.txt'),
+        (err) => err?.status === 403 && /受控目录/.test(err.message),
+      );
     } finally {
       agy.close();
     }

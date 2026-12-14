@@ -10,12 +10,23 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  normalize,
+  relative,
+  resolve,
+} from 'node:path';
 import {
   RuntimeError,
   assertPrivateFile,
+  localMessagePath,
   makePrivateDirectorySync,
+  messageLinks,
+  mobileVisualizationLinks,
   openPrivateFileSync,
   protectWindowsStateDirectory,
   protectWindowsStateFile,
@@ -119,32 +130,112 @@ function deterministicUuid(parts: readonly string[]): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-function parseReferenceToPath(reference: string, baseDir?: string): string {
+function normalizeReferencePath(reference: string): string | undefined {
+  const trimmed = reference.trim();
+  if (!trimmed || trimmed.length > 2048 || trimmed.includes('\0')) {
+    return undefined;
+  }
+  const raw = /^file:/i.test(trimmed)
+    ? trimmed
+    : (trimmed.split('#')[0]?.split('?')[0]?.trim() ?? '');
+  if (!raw) return undefined;
+  const local = localMessagePath(raw);
+  if (!local) return undefined;
+  const normalized = normalize(local);
+  return normalized && normalized !== '.' ? normalized : undefined;
+}
+
+function referenceMatchKey(normalizedPath: string): string {
+  return normalizedPath.normalize('NFC');
+}
+
+function stripCodeBlocksAndSpans(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\\') {
+      out += text.slice(i, i + 2);
+      i += 1;
+      continue;
+    }
+    if (text[i] === '`') {
+      let end = i + 1;
+      while (text[end] === '`') end += 1;
+      const close = text.indexOf(text.slice(i, end), end);
+      if (close < 0) break;
+      i = close + end - i - 1;
+      out += ' ';
+      continue;
+    }
+    out += text[i];
+  }
+  return out;
+}
+
+function extractNormalizedReferences(text: string): Set<string> {
+  const refs = new Set<string>();
+  if (!text) return refs;
+  const rendered = mobileVisualizationLinks(text);
+  for (const link of messageLinks(rendered)) {
+    const normalized = normalizeReferencePath(link.reference);
+    if (normalized) refs.add(referenceMatchKey(normalized));
+  }
+  const plain = stripCodeBlocksAndSpans(rendered);
+  for (const match of plain.matchAll(/^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:<([^>\r\n]+)>|([^\s]+))/gm)) {
+    const dest = match[1] ?? match[2];
+    const normalized = dest ? normalizeReferencePath(dest) : undefined;
+    if (normalized) refs.add(referenceMatchKey(normalized));
+  }
+  for (const match of plain.matchAll(/<(file:[^>\r\n]+)>/gi)) {
+    const normalized = match[1] ? normalizeReferencePath(match[1]) : undefined;
+    if (normalized) refs.add(referenceMatchKey(normalized));
+  }
+  for (const match of plain.matchAll(/\bfile:(?:\/\/)?\/[^\s<>)\]"'`]+/gi)) {
+    const raw = match[0];
+    const normalized = normalizeReferencePath(raw);
+    if (normalized) refs.add(referenceMatchKey(normalized));
+    const trimmed = raw.replace(/[.,;:!?，。；：、）】》」』]+$/, '');
+    if (trimmed && trimmed !== raw) {
+      const trimmedNorm = normalizeReferencePath(trimmed);
+      if (trimmedNorm) refs.add(referenceMatchKey(trimmedNorm));
+    }
+  }
+  return refs;
+}
+
+function resolveReferenceToPath(
+  reference: string,
+  baseDirs: readonly string[],
+  requireAbsoluteWhenNoBase = true,
+): string {
   const trimmed = reference.trim();
   if (!trimmed || trimmed.length > 2048 || trimmed.includes('\0')) {
     throw new RuntimeError(400, '无效文件引用');
   }
-  const withoutHash = trimmed.split('#')[0]?.split('?')[0]?.trim() ?? '';
-  if (!withoutHash) throw new RuntimeError(400, '无效文件引用');
-  if (/^file:\/\//i.test(withoutHash)) {
-    try {
-      return fileURLToPath(withoutHash);
-    } catch {
+  const normalized = normalizeReferencePath(trimmed);
+  if (!normalized) {
+    if (/^file:/i.test(trimmed)) {
       throw new RuntimeError(400, '无法解析 file:// 文件链接');
     }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[a-z]:[\\/]/i.test(trimmed)) {
+      throw new RuntimeError(400, '仅支持本地受控文件链接');
+    }
+    throw new RuntimeError(400, '无效文件引用');
   }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(withoutHash) && !/^[a-z]:[\\/]/i.test(withoutHash)) {
-    throw new RuntimeError(400, '仅支持本地受控文件链接');
+  if (isAbsolute(normalized)) return resolve(normalized);
+  const validBases = baseDirs.filter((dir) => Boolean(dir));
+  if (validBases.length > 0) {
+    for (const baseDir of validBases) {
+      const candidate = resolve(baseDir, normalized);
+      if (isWithinRoot(resolve(baseDir), candidate) && existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    return resolve(validBases[0]!, normalized);
   }
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(withoutHash);
-  } catch {
-    decoded = withoutHash;
+  if (requireAbsoluteWhenNoBase) {
+    throw new RuntimeError(400, '消息文件引用必须为绝对路径或 file:// 链接');
   }
-  if (isAbsolute(decoded)) return resolve(decoded);
-  if (baseDir) return resolve(baseDir, decoded);
-  throw new RuntimeError(400, '消息文件引用必须为绝对路径或 file:// 链接');
+  throw new RuntimeError(400, '无效文件引用');
 }
 
 function isWithinRoot(realRoot: string, realFile: string): string | null {
@@ -155,18 +246,9 @@ function isWithinRoot(realRoot: string, realFile: string): string | null {
 
 function referenceMentionedInText(text: string, reference: string): boolean {
   if (!text) return false;
-  if (text.includes(reference)) return true;
-  const withoutHash = reference.split('#')[0] ?? reference;
-  if (withoutHash && text.includes(withoutHash)) return true;
-  if (/^file:\/\//i.test(withoutHash)) {
-    try {
-      const localPath = fileURLToPath(withoutHash);
-      if (text.includes(localPath)) return true;
-    } catch {
-      /* ignore */
-    }
-  }
-  return false;
+  const target = normalizeReferencePath(reference);
+  if (!target) return false;
+  return extractNormalizedReferences(text).has(referenceMatchKey(target));
 }
 
 export function sanitizeDisplayFilename(raw: string): string {
@@ -667,7 +749,11 @@ export class AntigravityAttachments {
     if (!referenceMentionedInText(input.messageText, input.reference)) {
       throw new RuntimeError(403, '消息正文未包含该文件链接');
     }
-    const candidatePath = parseReferenceToPath(input.reference);
+    const convBrainDir = uuid(input.conversationId)
+      ? join(this.binding.dataRoot, 'brain', input.conversationId)
+      : '';
+    const baseDirs = [...input.projectRoots, ...(convBrainDir ? [convBrainDir] : [])];
+    const candidatePath = resolveReferenceToPath(input.reference, baseDirs, true);
     return this.resolveAllowlistedFile({
       conversationId: input.conversationId,
       candidatePath,
@@ -701,8 +787,8 @@ export class AntigravityAttachments {
     if (!referenceMentionedInText(text, input.reference)) {
       throw new RuntimeError(403, '源文档未包含该文件链接');
     }
-    const baseDir = sourceRecord.originPath ? dirname(sourceRecord.originPath) : undefined;
-    const candidatePath = parseReferenceToPath(input.reference, baseDir);
+    const baseDirs = sourceRecord.originPath ? [dirname(sourceRecord.originPath)] : [];
+    const candidatePath = resolveReferenceToPath(input.reference, baseDirs, false);
     return this.resolveAllowlistedFile({
       conversationId: input.conversationId,
       candidatePath,

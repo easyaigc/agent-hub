@@ -1,0 +1,21 @@
+services:
+  relay-gateway:
+    build:
+      context: ../..
+      dockerfile: apps/relay-gateway/Dockerfile
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:8790:8790'
+      # Optional: uncomment to enable basic STUN UDP reflection
+      # - "3478:3478/udp"
+    environment:
+      RELAY_BIND: '0.0.0.0'
+      RELAY_PORT: '8790'
+      # Required in production: must match the public HTTPS origin clients connect to
+      RELAY_PUBLIC_ORIGIN: '${RELAY_PUBLIC_ORIGIN:-https://relay.example.com}'
+      # Optional deployment-level access token(s), comma-separated for rotation
+      RELAY_ACCESS_TOKEN: '${RELAY_ACCESS_TOKEN:-}'
+      RELAY_STUN_ENABLED: '${RELAY_STUN_ENABLED:-0}'
+      RELAY_STUN_ALLOW_SHORT_BINDING: '0'
+      RELAY_HEARTBEAT_INTERVAL_MS: '25000'
+      RELAY_IDLE_TIMEOUT_MS: '90000'

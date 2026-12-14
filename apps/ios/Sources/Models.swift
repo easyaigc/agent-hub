@@ -108,10 +108,24 @@ struct Client: Identifiable, Codable, Equatable, Sendable {
   var readingScopeId: String? = nil
   var readingTarget: AgentRuntimeTarget? = nil
   var codexDirect: CodexDirectConnection? = nil
+  var relayRoute: RelayPeerRoute? = nil
   var migrationNeedsVerification: Bool? = nil
   var hostDiscoveryObservation: HostDiscoveryObservation? = nil
   var authorization: ClientAuthorizationInfo? = nil
   var authorizationExpired: Bool? = nil
+
+  static func relaySyntheticEndpoint(hostId: String) -> String {
+    "https://\(hostId.lowercased()).relay.agent-hub.internal"
+  }
+
+  static func isRelaySyntheticEndpoint(_ endpoint: String?) -> Bool {
+    guard let endpoint, let host = URL(string: endpoint)?.host?.lowercased() else { return false }
+    return host.hasSuffix(".relay.agent-hub.internal")
+  }
+
+  var isPureRelay: Bool {
+    relayRoute != nil && (endpoint == nil || Self.isRelaySyntheticEndpoint(endpoint))
+  }
   var displayName: String {
     switch name {
     case "EasyWork", "本机 Codex · 原桌面", "Local Codex · Original desktop":

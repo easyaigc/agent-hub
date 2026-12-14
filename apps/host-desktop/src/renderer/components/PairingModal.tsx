@@ -12,13 +12,19 @@ interface Props {
 export function PairingModal({ peer, onClose, onSubmit }: Props) {
   const defaultEndpoint =
     peer.routes.find((r) => r.active)?.endpoint ?? peer.routes[0]?.endpoint ?? '';
+  const hasDirectRoute = Boolean(defaultEndpoint);
+  const hasRelayRoute = Boolean(peer.relayRoute?.active);
+  const [transport, setTransport] = useState<'direct' | 'relay'>(
+    hasDirectRoute ? 'direct' : hasRelayRoute ? 'relay' : 'direct',
+  );
   const [endpoint, setEndpoint] = useState(defaultEndpoint);
+  const [outOfBandConfirmed, setOutOfBandConfirmed] = useState(false);
   const [hostKey, setHostKey] = useState('');
   const [alias, setAlias] = useState(peer.alias ?? '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const isLegacyAuto = peer.connectionMode === 'automatic';
+  const isLegacyAuto = peer.connectionMode === 'automatic' && transport !== 'relay';
   const isRevoked = peer.authorizationStatus === 'revoked';
   const isCertChanged = peer.certificateChanged || peer.reachabilityStatus === 'tls_mismatch';
   const isReauth =
@@ -42,13 +48,19 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (transport === 'relay' && !outOfBandConfirmed) {
+      setError('请先勾选确认：已通过扫码或独立渠道核对目标 Host ID 与 TLS 证书指纹一致');
+      return;
+    }
     setError(null);
     setSubmitting(true);
     try {
       await onSubmit({
         peerId: peer.id,
-        endpoint,
+        transport,
+        ...(transport === 'direct' ? { endpoint } : {}),
         expectedFingerprint: peer.fingerprint,
+        ...(transport === 'relay' ? { outOfBandVerified: true } : {}),
         mode: isLegacyAuto ? 'automatic' : 'host-key',
         ...(isLegacyAuto ? {} : { hostKey }),
         ...(alias.trim() ? { alias: alias.trim() } : {}),
@@ -78,14 +90,18 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
                 ? '重新授权配对'
                 : peer.pendingClaim
                   ? '恢复待核对配对'
-                  : '核验并配对目标 Host'}
+                  : transport === 'relay'
+                    ? '中继 E2EE 核验并配对'
+                    : '核验并配对目标 Host'}
           </h2>
           <p className="modal-desc">
             {isCertChanged
               ? '目标电脑的 TLS 证书已更新，请核对最新 SHA-256 指纹后输入管理密钥重新建立配对。'
               : isReauth
                 ? '原设备凭据已失效或在目标机被撤销。请确认已获目标所有者重新授权，本次将建立新的独立设备绑定。'
-                : '提交前将在固定 TLS 路线上无凭据重读目标描述，核对完整机器身份与证书指纹。'}
+                : transport === 'relay'
+                  ? '首次经中继跨网配对必须先独立核对目标完整 Host ID 与下方证书指纹，再提交授权码交换端到端设备凭据。'
+                  : '提交前将在固定 TLS 路线上无凭据重读目标描述，核对完整机器身份与证书指纹。'}
           </p>
 
           {error && (
@@ -110,19 +126,76 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
               </div>
             </div>
 
-            <div className="form-field">
-              <label className="form-label" htmlFor="pair-endpoint">
-                连接地址（HTTPS）
-              </label>
-              <input
-                id="pair-endpoint"
-                className="input"
-                style={{ width: '100%' }}
-                value={endpoint}
-                onChange={(e) => setEndpoint(e.target.value)}
-                required
-              />
-            </div>
+            {hasDirectRoute && hasRelayRoute && (
+              <div className="form-field">
+                <label className="form-label">配对通道</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${transport === 'direct' ? 'btn-primary' : ''}`}
+                    onClick={() => setTransport('direct')}
+                  >
+                    局域网 / Tailscale 直连
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${transport === 'relay' ? 'btn-primary' : ''}`}
+                    onClick={() => setTransport('relay')}
+                  >
+                    中继 E2EE 隧道
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {transport === 'relay' ? (
+              <div className="form-field">
+                <label className="form-label">中继隧道通道</label>
+                <div className="card" style={{ padding: '8px 10px', marginBottom: 8 }}>
+                  <div className="mono cell-sub">
+                    {peer.relayRoute?.relayUrl ?? '当前已配置中继服务'}
+                    {peer.relayRoute?.roomId
+                      ? ` · 房间 ${peer.relayRoute.roomId.slice(0, 12)}…`
+                      : ''}
+                  </div>
+                </div>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    fontSize: 12.5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    data-testid="relay-oob-verify-checkbox"
+                    checked={outOfBandConfirmed}
+                    onChange={(e) => setOutOfBandConfirmed(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    我已通过独立渠道（当面 / 扫码 / 聊天核对）确认目标完整 Host ID 与上方 64 位
+                    SHA-256 证书指纹完全一致。
+                  </span>
+                </label>
+              </div>
+            ) : (
+              <div className="form-field">
+                <label className="form-label" htmlFor="pair-endpoint">
+                  连接地址（HTTPS）
+                </label>
+                <input
+                  id="pair-endpoint"
+                  className="input"
+                  style={{ width: '100%' }}
+                  value={endpoint}
+                  onChange={(e) => setEndpoint(e.target.value)}
+                  required
+                />
+              </div>
+            )}
 
             {!isLegacyAuto && (
               <div className="form-field">

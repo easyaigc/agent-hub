@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
+import { parseNetworkMode } from '@codex-manage/protocol';
+import { SharedNetworkConfigStore, summarizeNetworkConfig } from './network-config.js';
 import { UnifiedPeerRegistry } from './peer-registry.js';
+import { discoverRelayRoomPeers } from './relay-client.js';
 import {
   createPeerCodexThread,
   executePeerCodexQueuedMessage,
@@ -86,8 +89,10 @@ const USAGE = [
   '',
   'Commands:',
   '  agent-hub version',
+  '  agent-hub network status',
+  '  agent-hub relay discover [--timeout-ms <ms>]',
   '  agent-hub peers',
-  '  agent-hub probe --peer <name|alias|hostId>',
+  '  agent-hub probe --peer <name|alias|hostId> [--network-mode direct|relay|hybrid]',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
   '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
   '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id>] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
@@ -115,6 +120,8 @@ export async function runAgentHubCli(
   const stdout = options.stdout ?? ((line: string) => console.log(line));
   const registry = new UnifiedPeerRegistry(options.configDir);
   const secrets = registry.collectKnownSecrets();
+  const prevEnvNetworkMode = process.env.AGENT_HUB_NETWORK_MODE;
+  let envNetworkModeTouched = false;
 
   try {
     const { values, positionals } = parseArgs({
@@ -138,6 +145,7 @@ export async function runAgentHubCli(
         text: { type: 'string' },
         'text-file': { type: 'string' },
         mode: { type: 'string' },
+        'network-mode': { type: 'string' },
         'expected-turn-id': { type: 'string' },
         'permission-mode': { type: 'string' },
         effort: { type: 'string' },
@@ -153,7 +161,14 @@ export async function runAgentHubCli(
     const activeRegistry = values['config-dir']
       ? new UnifiedPeerRegistry(values['config-dir'])
       : registry;
-    const activeSecrets = activeRegistry.collectKnownSecrets();
+    const netStore = new SharedNetworkConfigStore({ configDir: activeRegistry.configDir });
+    const activeSecrets = [
+      ...new Set([...activeRegistry.collectKnownSecrets(), ...netStore.collectKnownSecrets()]),
+    ];
+    if (values['network-mode']) {
+      process.env.AGENT_HUB_NETWORK_MODE = parseNetworkMode(values['network-mode']);
+      envNetworkModeTouched = true;
+    }
 
     if (values.help || positionals.length === 0) {
       stdout(USAGE);
@@ -163,6 +178,41 @@ export async function runAgentHubCli(
     const cmd = positionals[0];
     const sub = positionals[1];
     const peerSelector = values.peer ?? values['host-id'];
+
+    if (cmd === 'network' && sub === 'status') {
+      const cfg = netStore.read();
+      printBoundedJson(
+        {
+          operation: 'network:status',
+          configDir: activeRegistry.configDir,
+          effectiveMode: values['network-mode']
+            ? parseNetworkMode(values['network-mode'])
+            : cfg.networkMode,
+          config: summarizeNetworkConfig(cfg),
+        },
+        activeSecrets,
+        stdout,
+      );
+      return 0;
+    }
+
+    if (cmd === 'relay' && sub === 'discover') {
+      const cfg = netStore.read();
+      const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : 10_000;
+      const peers = await discoverRelayRoomPeers(cfg, timeoutMs);
+      printBoundedJson(
+        {
+          operation: 'relay:discover',
+          relayUrl: cfg.relayUrl,
+          roomId: cfg.roomId,
+          count: peers.length,
+          peers,
+        },
+        activeSecrets,
+        stdout,
+      );
+      return 0;
+    }
 
     if (cmd === 'version') {
       const peers = activeRegistry.listPeers();
@@ -484,5 +534,10 @@ export async function runAgentHubCli(
       stdout,
     );
     return 1;
+  } finally {
+    if (envNetworkModeTouched) {
+      if (prevEnvNetworkMode === undefined) delete process.env.AGENT_HUB_NETWORK_MODE;
+      else process.env.AGENT_HUB_NETWORK_MODE = prevEnvNetworkMode;
+    }
   }
 }

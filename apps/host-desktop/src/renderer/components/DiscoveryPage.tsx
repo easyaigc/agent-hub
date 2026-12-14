@@ -1,5 +1,9 @@
 import { Fragment, useState } from 'react';
-import type { DiscoverySessionDto, PeerComputerDto } from '../../shared/ipc-contract.js';
+import type {
+  DiscoverySessionDto,
+  NetworkModeSnapshotDto,
+  PeerComputerDto,
+} from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import { AntigravityIcon, CodexIcon, ComputerDeviceAvatar, EasyWorkIcon } from './BrandIcons.js';
 import { formatFingerprint } from './HostDetailDrawer.js';
@@ -15,6 +19,7 @@ import {
 interface Props {
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
+  networkSnapshot: NetworkModeSnapshotDto | null;
   verifyStatuses: Record<string, VerifyButtonStatus>;
   checkingPeerIds: ReadonlySet<string>;
   onStartScan: () => void;
@@ -33,6 +38,7 @@ interface Props {
 export function DiscoveryPage({
   discovery,
   peers,
+  networkSnapshot,
   verifyStatuses,
   checkingPeerIds,
   onStartScan,
@@ -46,7 +52,14 @@ export function DiscoveryPage({
   const [manualUrl, setManualUrl] = useState('');
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
-  const knownByHostId = new Map(peers.map((p) => [p.target.hostId, p]));
+  const knownById = new Map(peers.map((p) => [p.id, p]));
+  const currentMode = networkSnapshot?.config.networkMode ?? 'direct';
+  const modeBadgeLabel =
+    currentMode === 'relay'
+      ? '纯中继模式'
+      : currentMode === 'hybrid'
+        ? '混合模式（直连 + 中继）'
+        : '局域网直连模式';
 
   const handleProbe = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,20 +79,26 @@ export function DiscoveryPage({
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">局域网发现</h1>
+          <h1 className="page-title">
+            {currentMode === 'direct' ? '局域网发现' : '跨网与局域网发现'}
+          </h1>
           <p className="page-subtitle">
-            发现局域网内的 Mac / Windows 电脑及其 Codex、Antigravity 客户端，或手动录入 HTTPS
-            地址核验。
+            {currentMode === 'relay'
+              ? '仅从当前已配置的中继隔离房间拉取在线主机（不广播局域网 mDNS），首次配对须核对完整目标与证书指纹。'
+              : currentMode === 'hybrid'
+                ? '同时扫描局域网并拉取中继隔离房间在线主机，按完整目标合并路线（优先直连，中继自动兜底）。'
+                : '发现局域网内的 Mac / Windows 电脑及其 Codex、Antigravity 客户端，或手动录入 HTTPS 地址核验。'}
           </p>
         </div>
-        <div className="header-actions">
+        <div className="header-actions" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span className="pill pill-neutral">{modeBadgeLabel}</span>
           {discovery.scanning ? (
             <button type="button" className="btn" onClick={onStopScan}>
               停止扫描
             </button>
           ) : (
             <button type="button" className="btn btn-primary" onClick={onStartScan}>
-              开始扫描
+              {currentMode === 'relay' ? '刷新中继房间' : '开始扫描'}
             </button>
           )}
         </div>
@@ -174,12 +193,15 @@ export function DiscoveryPage({
             </thead>
             <tbody>
               {discovery.candidates.map((cand) => {
-                const known = knownByHostId.get(cand.target.hostId);
+                const known = knownById.get(cand.id);
                 const resolvedPlatform =
                   cand.platform && cand.platform !== 'unknown' ? cand.platform : known?.platform;
                 const effective: PeerComputerDto = known
                   ? {
                       ...known,
+                      ...(cand.relayRoute && !known.relayRoute
+                        ? { relayRoute: cand.relayRoute }
+                        : {}),
                       ...(cand.supportsAntigravity ? { supportsAntigravity: true } : {}),
                       ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
                     }
@@ -224,10 +246,24 @@ export function DiscoveryPage({
                                     {cand.isLocalMachine && (
                                       <span className="pill pill-neutral">本机</span>
                                     )}
+                                    {cand.relayRoute?.active && (
+                                      <span className="pill pill-neutral">
+                                        {cand.routes.length > 0 ? '直连+中继' : '中继'}
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="cell-sub mono">
-                                    {cand.routes[0]?.endpoint ?? '—'} ·{' '}
-                                    {formatFingerprint(cand.fingerprint.slice(0, 8))}…
+                                    {cand.routes[0]?.endpoint ??
+                                      (cand.relayRoute?.active
+                                        ? `中继房间 · ${(() => {
+                                            try {
+                                              return new URL(cand.relayRoute.relayUrl).hostname;
+                                            } catch {
+                                              return cand.relayRoute.relayUrl;
+                                            }
+                                          })()}`
+                                        : '—')}{' '}
+                                    · {formatFingerprint(cand.fingerprint.slice(0, 8))}…
                                   </div>
                                 </div>
                               </div>

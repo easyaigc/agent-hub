@@ -39,6 +39,7 @@ export const PROTECTED_AUTHORITATIVE_STATE_FILES = new Set([
   'runtime.json',
   'access-token',
   'host-manager-intent-v1.json',
+  'relay-config-v1.json',
   'direct-discovery/cert.pem',
   'direct-discovery/key.pem',
 ]);

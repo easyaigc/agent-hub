@@ -5,6 +5,7 @@ import type {
   DiscoverySessionDto,
   InstallableAgentId,
   LocalInstallationDto,
+  NetworkModeSnapshotDto,
   PeerComputerDto,
 } from '../../shared/ipc-contract.js';
 import {
@@ -34,6 +35,7 @@ export {
 
 interface Props {
   installation: LocalInstallationDto | null;
+  networkSnapshot?: NetworkModeSnapshotDto | null;
   initialLoading?: boolean;
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
@@ -95,13 +97,24 @@ export function buildPeerAgentRows(peer: PeerComputerDto): PeerAgentKind[] {
 
 function formatPeerEndpointBrief(peer: PeerComputerDto): string | null {
   const active = peer.routes.find((r) => r.active) ?? peer.routes[0];
-  if (!active) return null;
-  try {
-    const u = new URL(active.endpoint);
-    return `${u.hostname}:${u.port || '443'}`;
-  } catch {
-    return active.endpoint;
+  if (active) {
+    try {
+      const u = new URL(active.endpoint);
+      const base = `${u.hostname}:${u.port || '443'}`;
+      return peer.relayRoute?.active ? `${base} + 中继` : base;
+    } catch {
+      return peer.relayRoute?.active ? `${active.endpoint} + 中继` : active.endpoint;
+    }
   }
+  if (peer.relayRoute?.active) {
+    try {
+      const u = new URL(peer.relayRoute.relayUrl);
+      return `中继 · ${u.hostname}`;
+    } catch {
+      return '中继房间';
+    }
+  }
+  return null;
 }
 
 function formatAntigravityMeta(peer: PeerComputerDto): string | null {
@@ -118,6 +131,7 @@ function formatAntigravityMeta(peer: PeerComputerDto): string | null {
 
 export function OverviewPage({
   installation,
+  networkSnapshot = null,
   initialLoading = false,
   discovery,
   peers,
@@ -183,7 +197,13 @@ export function OverviewPage({
       <div className="page-header overview-header">
         <div>
           <h1 className="page-title">总览</h1>
-          <p className="page-subtitle">管理本机 Host 与局域网电脑上的 Codex、Antigravity 连接。</p>
+          <p className="page-subtitle">
+            {networkSnapshot?.config.networkMode === 'relay'
+              ? '管理本机 Host 与中继隔离房间内电脑上的 Codex、Antigravity 连接。'
+              : networkSnapshot?.config.networkMode === 'hybrid'
+                ? '管理本机 Host 与局域网及中继房间内电脑上的 Codex、Antigravity 连接。'
+                : '管理本机 Host 与局域网电脑上的 Codex、Antigravity 连接。'}
+          </p>
         </div>
         <div className="header-actions">
           {discovery.scanning ? (
@@ -192,7 +212,11 @@ export function OverviewPage({
             </button>
           ) : (
             <button type="button" className="btn btn-primary" onClick={onStartScan}>
-              扫描局域网
+              {networkSnapshot?.config.networkMode === 'relay'
+                ? '刷新中继房间'
+                : networkSnapshot?.config.networkMode === 'hybrid'
+                  ? '扫描设备'
+                  : '扫描局域网'}
             </button>
           )}
           <button type="button" className="btn" onClick={onRefresh}>
@@ -539,7 +563,12 @@ export function OverviewPage({
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">局域网电脑</h2>
+            <h2 className="card-title">
+              {networkSnapshot?.config.networkMode &&
+              networkSnapshot.config.networkMode !== 'direct'
+                ? '可用电脑'
+                : '局域网电脑'}
+            </h2>
             <div className="card-subtitle">
               {initialLoading && peers.length === 0
                 ? '正在读取局域网与已保存电脑...'

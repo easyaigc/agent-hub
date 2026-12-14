@@ -86,6 +86,13 @@ const api: HostDesktopApi = {
     ipcRenderer.invoke(IPC_CHANNELS.openInstalledAgentApp, agentId),
   getCompanionStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getCompanionStatus),
   installCompanion: () => ipcRenderer.invoke(IPC_CHANNELS.installCompanion),
+  getNetworkModeSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.getNetworkModeSnapshot),
+  updateNetworkMode: (input) => ipcRenderer.invoke(IPC_CHANNELS.updateNetworkMode, input),
+  generateRelayRoomSecret: () => ipcRenderer.invoke(IPC_CHANNELS.generateRelayRoomSecret),
+  exportRelayInviteUri: () => ipcRenderer.invoke(IPC_CHANNELS.exportRelayInviteUri),
+  parseRelayInviteUri: (inviteUri) =>
+    ipcRenderer.invoke(IPC_CHANNELS.parseRelayInviteUri, inviteUri),
+  testRelayConnection: (input) => ipcRenderer.invoke(IPC_CHANNELS.testRelayConnection, input),
   onAgentInstallStateChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
       listener(state);

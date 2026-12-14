@@ -221,6 +221,7 @@ final class CodexHostRoutes: @unchecked Sendable {
   static let shared = CodexHostRoutes()
   private let lock = NSLock()
   private var pins: [String: String] = [:]
+  private var relayBindings: [String: RelayRouteBinding] = [:]
   private var sessions: [String: URLSession] = [:]
   private var systemSession = URLSession(configuration: .ephemeral, delegate: CodexSystemTrust(), delegateQueue: nil)
   private let pathMonitor = NWPathMonitor()
@@ -264,15 +265,50 @@ final class CodexHostRoutes: @unchecked Sendable {
     return components.url?.absoluteString
   }
   func register(_ client: Client) {
-    guard let connection = client.codexDirect else { return }
     lock.withLock {
-      for endpoint in connection.systemRoutes { if let url = URL(string: endpoint), let origin = origin(url) { pins.removeValue(forKey: origin) } }
-      if let endpoint = connection.observedRoute, !connection.systemRoutes.contains(endpoint),
-        let url = URL(string: endpoint), let origin = origin(url) { pins[origin] = connection.fingerprint }
-      for candidate in connection.candidates where !connection.systemRoutes.contains(candidate.endpoint) {
-        if let url = URL(string: candidate.endpoint), let origin = origin(url) { pins[origin] = connection.fingerprint }
+      if let connection = client.codexDirect {
+        for endpoint in connection.systemRoutes { if let url = URL(string: endpoint), let origin = origin(url) { pins.removeValue(forKey: origin) } }
+        if let endpoint = connection.observedRoute, !connection.systemRoutes.contains(endpoint),
+          let url = URL(string: endpoint), let origin = origin(url) { pins[origin] = connection.fingerprint }
+        for candidate in connection.candidates where !connection.systemRoutes.contains(candidate.endpoint) {
+          if let url = URL(string: candidate.endpoint), let origin = origin(url) { pins[origin] = connection.fingerprint }
+        }
+        if let route = client.relayRoute, route.active {
+          let binding = RelayRouteBinding(hostId: client.id, target: connection.target, fingerprint: connection.fingerprint.lowercased(), route: route)
+          let synthetic = Client.relaySyntheticEndpoint(hostId: client.id)
+          if let url = URL(string: synthetic), let o = origin(url) { relayBindings[o] = binding }
+          if let ep = client.endpoint, let url = URL(string: ep), let o = origin(url) { relayBindings[o] = binding }
+          if let ep = connection.observedRoute, let url = URL(string: ep), let o = origin(url) { relayBindings[o] = binding }
+          for candidate in connection.candidates {
+            if let url = URL(string: candidate.endpoint), let o = origin(url) { relayBindings[o] = binding }
+          }
+        }
       }
     }
+  }
+  private func relayBinding(for request: URLRequest) -> RelayRouteBinding? {
+    guard let url = request.url, let origin = origin(url) else { return nil }
+    return lock.withLock { relayBindings[origin] }
+  }
+  func shouldUseRelay(for request: URLRequest) -> Bool {
+    guard let url = request.url else { return false }
+    if Client.isRelaySyntheticEndpoint(url.absoluteString) { return true }
+    guard relayBinding(for: request) != nil else { return false }
+    let snap = RelaySettingsStore.currentSnapshot()
+    return snap.networkMode == .relay && snap.isConfigured
+  }
+  private func isNetworkTransportError(_ error: Error) -> Bool {
+    if let urlErr = error as? URLError {
+      switch urlErr.code {
+      case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+           .dnsLookupFailed, .notConnectedToInternet, .internationalRoamingOff,
+           .callIsActive, .dataNotAllowed, .cannotLoadFromNetwork:
+        return true
+      default:
+        return false
+      }
+    }
+    return false
   }
   func session(for request: URLRequest) -> URLSession {
     lock.withLock { () -> URLSession in
@@ -284,10 +320,30 @@ final class CodexHostRoutes: @unchecked Sendable {
     }
   }
   func download(for request: URLRequest, totalBytes: Int64, progress: FileDownloadProgressHandler?) async throws -> (Data, URLResponse) {
-    try await FileDownloadOperation(totalBytes: totalBytes, progress: progress)
-      .run(session: session(for: request), request: request)
+    if let binding = relayBinding(for: request), shouldUseRelay(for: request) {
+      let (data, response) = try await RelayTransportManager.shared.performURLRequest(request, binding: binding)
+      progress?(FileDownloadProgress(phase: .downloading, receivedBytes: Int64(data.count), totalBytes: max(totalBytes, Int64(data.count))))
+      return (data, response)
+    }
+    do {
+      return try await FileDownloadOperation(totalBytes: totalBytes, progress: progress)
+        .run(session: session(for: request), request: request)
+    } catch {
+      let snap = RelaySettingsStore.currentSnapshot()
+      if snap.networkMode == .hybrid, snap.isConfigured,
+         let binding = relayBinding(for: request),
+         isNetworkTransportError(error) {
+        let (data, response) = try await RelayTransportManager.shared.performURLRequest(request, binding: binding)
+        progress?(FileDownloadProgress(phase: .downloading, receivedBytes: Int64(data.count), totalBytes: max(totalBytes, Int64(data.count))))
+        return (data, response)
+      }
+      throw error
+    }
   }
   func data(for request: URLRequest, maxBytes: Int? = nil) async throws -> (Data, URLResponse) {
+    if let binding = relayBinding(for: request), shouldUseRelay(for: request) {
+      return try await RelayTransportManager.shared.performURLRequest(request, binding: binding, maxBytes: maxBytes)
+    }
     let session = session(for: request)
     let read: @Sendable () async throws -> (Data, URLResponse) = {
       if let maxBytes {
@@ -302,15 +358,31 @@ final class CodexHostRoutes: @unchecked Sendable {
       }
       return try await session.data(for: request)
     }
-    // Legacy binary uploads and downloads retain their transfer budgets.
-    // A JSON control response, unlike an idle timeout, must finish even when
-    // an old connection keeps delivering small amounts of data indefinitely.
-    if let type = request.value(forHTTPHeaderField: "Content-Type"),
-      !type.lowercased().hasPrefix("application/json") { return try await read() }
-    let timeout = request.httpMethod == "GET" && request.url?.path != "/v1/events"
-      ? min(request.timeoutInterval, CodexControlRequestBudget.readTimeout ?? request.timeoutInterval)
-      : request.timeoutInterval
-    return try await CodexControlRequestBudget.perform(timeout: timeout, operation: read)
+    let performDirect: () async throws -> (Data, URLResponse) = {
+      // Legacy binary uploads and downloads retain their transfer budgets.
+      // A JSON control response, unlike an idle timeout, must finish even when
+      // an old connection keeps delivering small amounts of data indefinitely.
+      if let type = request.value(forHTTPHeaderField: "Content-Type"),
+        !type.lowercased().hasPrefix("application/json") { return try await read() }
+      let timeout = request.httpMethod == "GET" && request.url?.path != "/v1/events"
+        ? min(request.timeoutInterval, CodexControlRequestBudget.readTimeout ?? request.timeoutInterval)
+        : request.timeoutInterval
+      return try await CodexControlRequestBudget.perform(timeout: timeout, operation: read)
+    }
+    do {
+      return try await performDirect()
+    } catch {
+      let snap = RelaySettingsStore.currentSnapshot()
+      let method = (request.httpMethod ?? "GET").uppercased()
+      let safeForHybridFallback = (method == "GET" || method == "HEAD")
+      if snap.networkMode == .hybrid, snap.isConfigured,
+         safeForHybridFallback,
+         let binding = relayBinding(for: request),
+         isNetworkTransportError(error) {
+        return try await RelayTransportManager.shared.performURLRequest(request, binding: binding, maxBytes: maxBytes)
+      }
+      throw error
+    }
   }
 }
 

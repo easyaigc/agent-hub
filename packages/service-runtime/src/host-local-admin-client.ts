@@ -16,7 +16,10 @@ import {
   type HostLocalAdminResponse,
   type HostLocalAdminRevokeReceipt,
   type HostLocalAdminUnknownReceipt,
+  type RelayRuntimeConfigSummary,
+  type RelayRuntimeStatus,
 } from '@codex-manage/protocol';
+import type { UpdateNetworkConfigInput } from './network-config.js';
 
 export class LegacyHostAdminUnavailableError extends Error {
   readonly code = 'LEGACY_HOST_ADMIN_UNAVAILABLE' as const;
@@ -357,5 +360,76 @@ export class HostLocalAdminClient {
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
     return res.result as HostLocalAdminBindingSummary;
+  }
+
+  async getRelayConfig(target: HostLocalAdminMachineTarget): Promise<RelayRuntimeConfigSummary> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getRelayConfig',
+        target,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as RelayRuntimeConfigSummary;
+  }
+
+  async getRelayStatus(target: HostLocalAdminMachineTarget): Promise<RelayRuntimeStatus> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getRelayStatus',
+        target,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as RelayRuntimeStatus;
+  }
+
+  async setRelayConfig(
+    target: HostLocalAdminMachineTarget,
+    input: UpdateNetworkConfigInput,
+  ): Promise<{
+    persistedRevision: number;
+    config: RelayRuntimeConfigSummary;
+    status: RelayRuntimeStatus;
+  }> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'setRelayConfig',
+        target,
+        expectedRevision: input.expectedRevision,
+        networkMode: input.networkMode,
+        ...(input.relayUrl !== undefined ? { relayUrl: input.relayUrl } : {}),
+        ...(input.roomSecret !== undefined ? { roomSecret: input.roomSecret } : {}),
+        ...(input.accessToken !== undefined ? { accessToken: input.accessToken } : {}),
+        ...(input.p2pEnabled !== undefined ? { p2pEnabled: input.p2pEnabled } : {}),
+        ...(input.allowLoopbackHttp !== undefined
+          ? { allowLoopbackHttp: input.allowLoopbackHttp }
+          : {}),
+        ...(input.allowPrivateHttps !== undefined
+          ? { allowPrivateHttps: input.allowPrivateHttps }
+          : {}),
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as {
+      persistedRevision: number;
+      config: RelayRuntimeConfigSummary;
+      status: RelayRuntimeStatus;
+    };
   }
 }

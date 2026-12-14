@@ -66,8 +66,8 @@ import androidx.compose.foundation.text.KeyboardOptions
         BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compactConnectionKeyboard=page=="add"&&(maxHeight<480.dp||WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current)>0)
         Column(Modifier.fillMaxWidth().fillMaxHeight(if(compactConnectionKeyboard)1f else .9f).testTag("sheet-$page")) {
-            val title=t.tr(when(page) { "antigravity"->"Antigravity 协调消息与回执"; "file-transfers"->"文件互传"; "migration"->"安全迁移"; "chat-notifications"->"通知"; "voice"->"语音输入"; "ai-sharing", "ai-sharing-settings"->"AI 数据共享"; "settings"->"设置"; "language"->"语言"; "clients"->"客户端"; "add"->if(editing==null) "添加客户端" else "编辑客户端"; "add-project"->"添加项目"; "projects"->"选择项目"; "generation"->"模型、推理与权限"; "reply-records"->"发送记录"; "chat-search"->"在聊天中查找"; "archived-chats"->"已归档对话"; "workspace-archive"->"批量归档对话"; "external-attachments"->"来自其他应用的附件"; else->"外观" })
-            val back=page in listOf("antigravity","appearance","language","ai-sharing-settings","voice","chat-notifications","migration")
+            val title=t.tr(when(page) { "relay-settings"->"中继与网络模式"; "antigravity"->"Antigravity 协调消息与回执"; "file-transfers"->"文件互传"; "migration"->"安全迁移"; "chat-notifications"->"通知"; "voice"->"语音输入"; "ai-sharing", "ai-sharing-settings"->"AI 数据共享"; "settings"->"设置"; "language"->"语言"; "clients"->"客户端"; "add"->if(editing==null) "添加客户端" else "编辑客户端"; "add-project"->"添加项目"; "projects"->"选择项目"; "generation"->"模型、推理与权限"; "reply-records"->"发送记录"; "chat-search"->"在聊天中查找"; "archived-chats"->"已归档对话"; "workspace-archive"->"批量归档对话"; "external-attachments"->"来自其他应用的附件"; else->"外观" })
+            val back=page in listOf("relay-settings","antigravity","appearance","language","ai-sharing-settings","voice","chat-notifications","migration")
             val action=t.tr(if(page=="external-attachments") "稍后添加" else if(page=="ai-sharing" || page=="projects" || page=="add" && editing==null) "取消" else "完成")
             val titleStyle=LocalTextStyle.current.copy(fontSize=17.sp,lineHeight=24.sp,fontWeight=FontWeight.SemiBold)
             val measure=androidx.compose.ui.text.rememberTextMeasurer();val density=androidx.compose.ui.platform.LocalDensity.current
@@ -99,6 +99,7 @@ import androidx.compose.foundation.text.KeyboardOptions
                 "ai-sharing" -> AISharingPage(session)
                 "ai-sharing-settings" -> AISharingPage(session,settings=true)
                 "settings" -> SettingsPage(session,navigate,uri::openUri)
+                "relay-settings" -> RelaySettingsPage(session, close)
                 "antigravity" -> key(session.selectedClient.id) { AntigravityDesktopPage(session, session.selectedClient) }
                 "clients" -> ClientsPage(session,navigate,edit,close)
                 "add" -> key(editing?.id) { ConnectionPage(session,editing,header=if(compactConnectionKeyboard)header else null) { navigate("clients") } }
@@ -132,6 +133,7 @@ import androidx.compose.foundation.text.KeyboardOptions
         GroupCard {
             SettingsRow(t.tr("客户端"),t.tr("%@ 个",session.clients.size),"settings-clients",icon="laptop") { navigate("clients") }
             SettingsRow(t.tr("添加客户端"),"","settings-add-client",icon="plus") { navigate("add") }
+            SettingsRow(t.tr("中继与网络模式"),RelaySettingsStore.networkMode.title,"settings-relay-network",icon="laptop") { navigate("relay-settings") }
             if (!session.selectedClient.isDemo && session.supportsAntigravity(session.selectedClient)) {
                 SettingsRow(t.tr("Antigravity 协调消息与回执"), "", "settings-antigravity-desktop", icon="laptop") { navigate("antigravity") }
             }
@@ -388,7 +390,20 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
         error = null
         smartPasteNotice = "已自动填充电脑端分享信息"
     }
-    fun connectQR(value: String) { connecting=true; session.connectionBusy=true;error=null; tasks.launch { try { session.connectCodexQR(value,name); saved() } catch(cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch(failure: Exception) { error=failure.message ?: "连接失败" } finally { connecting=false;session.connectionBusy=false } } }
+    fun connectQR(value: String) {
+        if (value.trim().startsWith("ahrelay://v1?")) {
+            try {
+                RelaySettingsStore.importInviteUri(value.trim())
+                error = null
+                method = "自动发现"
+                tasks.launch { RelaySettingsStore.refreshOnlinePeers() }
+            } catch (failure: Exception) {
+                error = failure.message ?: "导入中继邀请失败"
+            }
+            return
+        }
+        connecting=true; session.connectionBusy=true;error=null; tasks.launch { try { session.connectCodexQR(value,name); saved() } catch(cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch(failure: Exception) { error=failure.message ?: "连接失败" } finally { connecting=false;session.connectionBusy=false } }
+    }
     fun connectDiscovered(host: DiscoveredCodexHost, openAntigravity: Boolean = false) {
         focus.clearFocus();keyboard?.hide()
         connecting=true;session.connectionBusy=true;error=null;failedKnownHost=null
@@ -449,6 +464,7 @@ private fun languageTitle(value: String,t: NativeL10n)=when(NativeAppLanguage.fr
                 TextButton(onClick={ discovery?.scan() },enabled=!connecting,modifier=Modifier.fillMaxWidth().testTag("codex-discovery-rescan")) { Text(productText("重新查找")) }
             }
             Text(productText("自动查找同一网络的电脑；需要密钥的电脑会在首次连接时要求输入 Host Key。"),Modifier.padding(16.dp),fontSize=14.sp,color=colors.onSurfaceVariant)
+            RelayRoomDiscoverySection(session, saved)
             OfficeDiscoverySection(
                 session = session,
                 onSelectCodex = { host ->

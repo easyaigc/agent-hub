@@ -6,16 +6,20 @@ import {
   diffieHellman,
   generateKeyPairSync,
   hkdfSync,
-  X509Certificate,
 } from 'node:crypto';
-import { request as httpsRequest } from 'node:https';
 import {
   codexPrivateConnectionContext,
   machineRuntimeTargetKey,
+  parseRelayHostDescriptor,
   type CodexPrivateConnectionReply,
 } from '@codex-manage/protocol';
-import type { UnifiedPeerRegistry } from '@codex-manage/service-runtime';
-import type { PairHostInput, PeerComputerDto } from '../shared/ipc-contract.js';
+import {
+  pinnedPeerHttpsRequest,
+  RelayRoomClient,
+  type ResolvedNetworkConfig,
+  type UnifiedPeerRegistry,
+} from '@codex-manage/service-runtime';
+import type { PairHostInput, PeerComputerDto, PeerRelayRouteDto } from '../shared/ipc-contract.js';
 import { probeHttpsHostDescriptor } from './discovery.js';
 import type { DesktopManagerStore, StoredPeerRecord } from './store.js';
 
@@ -70,6 +74,10 @@ export function decryptV1ClaimReply(
   return plain;
 }
 
+/**
+ * Pre-HTTP pinned TLS JSON request: delegates to service-runtime's `pinnedPeerHttpsRequest`,
+ * which establishes TLS and verifies leaf DER SHA-256 BEFORE writing ANY HTTP bytes.
+ */
 async function pinnedHttpsJsonRequest(options: {
   endpointUrl: string;
   path: string;
@@ -84,94 +92,21 @@ async function pinnedHttpsJsonRequest(options: {
   peerFingerprint: string;
   peerCertPem: string;
 }> {
-  const parsed = new URL(options.endpointUrl);
-  const expectedFp = options.expectedFingerprint.toLowerCase();
-  const timeoutMs = options.timeoutMs ?? 8_000;
-
-  return await new Promise((resolveReq, rejectReq) => {
-    let settled = false;
-    const req = httpsRequest(
-      {
-        protocol: 'https:',
-        hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
-        port: parsed.port ? Number(parsed.port) : 443,
-        path: options.path,
-        method: options.method,
-        agent: false,
-        rejectUnauthorized: false,
-        headers: {
-          Accept: 'application/json',
-          Connection: 'close',
-          ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-          ...(options.authorization ? { Authorization: options.authorization } : {}),
-        },
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const tlsSocket = res.socket as {
-          getPeerX509Certificate?: () => X509Certificate | undefined;
-          getPeerCertificate?: (detailed?: boolean) => { raw?: Buffer };
-        };
-        const x509 =
-          tlsSocket.getPeerX509Certificate?.() ??
-          (() => {
-            const rawCert = tlsSocket.getPeerCertificate?.(false)?.raw;
-            return rawCert ? new X509Certificate(rawCert) : undefined;
-          })();
-        if (!x509) {
-          req.destroy();
-          finish(Object.assign(new Error('无法验证对端 TLS 证书'), { code: 'TLS_MISSING' }));
-          return;
-        }
-        const peerFp = x509.fingerprint256.replaceAll(':', '').toLowerCase();
-        const peerCertPem = x509.toString();
-        if (peerFp !== expectedFp) {
-          req.destroy();
-          finish(
-            Object.assign(new Error('对端 TLS 证书指纹发生变化，已停止发送凭据并等待重新核验'), {
-              code: 'TLS_CERT_CHANGED',
-            }),
-          );
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let size = 0;
-        res.on('data', (chunk: Buffer) => {
-          size += chunk.length;
-          if (size > 4 * 1024 * 1024) {
-            req.destroy();
-            finish(Object.assign(new Error('响应过大'), { code: 'RESPONSE_TOO_LARGE' }));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on('end', () => {
-          finish(undefined, {
-            statusCode: res.statusCode ?? 0,
-            bodyText: Buffer.concat(chunks).toString('utf8'),
-            peerFingerprint: peerFp,
-            peerCertPem,
-          });
-        });
-      },
-    );
-    const finish = (
-      err?: Error,
-      val?: { statusCode: number; bodyText: string; peerFingerprint: string; peerCertPem: string },
-    ) => {
-      if (settled) return;
-      settled = true;
-      if (err) rejectReq(err);
-      else resolveReq(val!);
-    };
-    req.on('timeout', () => {
-      req.destroy();
-      finish(Object.assign(new Error('请求超时，响应结果待核对'), { code: 'TIMEOUT' }));
-    });
-    req.on('error', (err) => finish(err));
-    if (options.body) req.write(options.body);
-    req.end();
+  const res = await pinnedPeerHttpsRequest({
+    endpointUrl: options.endpointUrl,
+    path: options.path,
+    method: options.method,
+    expectedFingerprint: options.expectedFingerprint,
+    ...(options.authorization ? { authorization: options.authorization } : {}),
+    ...(options.body !== undefined ? { body: options.body, contentType: 'application/json' } : {}),
+    timeoutMs: options.timeoutMs ?? 8_000,
   });
+  return {
+    statusCode: res.statusCode,
+    bodyText: res.bodyText,
+    peerFingerprint: res.peerFingerprint,
+    peerCertPem: res.peerCertPem,
+  };
 }
 
 export class PeerConnectionManager {
@@ -180,6 +115,7 @@ export class PeerConnectionManager {
     private readonly options: {
       allowLoopback?: boolean;
       unifiedRegistry?: UnifiedPeerRegistry;
+      getNetworkConfig?: () => ResolvedNetworkConfig;
       onUpdate?: () => void;
     } = {},
   ) {}
@@ -225,6 +161,7 @@ export class PeerConnectionManager {
           ...(certPath ? { certificatePath: certPath } : {}),
           certificateChanged: record.certificateChanged,
           routes: record.routes,
+          ...(record.relayRoute ? { relayRoute: record.relayRoute } : {}),
           ...(record.capabilities.includes('antigravity:desktop:v1')
             ? { supportsAntigravity: true }
             : {}),
@@ -264,8 +201,27 @@ export class PeerConnectionManager {
       throw new Error('需要完整的 64 位十六进制 TLS 证书 SHA-256 指纹');
     }
 
+    const endpointTrimmed = input.endpoint?.trim() ?? '';
+    const netConfig = this.options.getNetworkConfig?.();
+    const shouldUseRelay =
+      input.transport === 'relay' ||
+      (!endpointTrimmed &&
+        (Boolean(candidateHint?.relayRoute?.active) ||
+          Boolean(this.store.getPeer(input.peerId)?.relayRoute?.active))) ||
+      (netConfig?.networkMode === 'relay' && !endpointTrimmed);
+
+    if (shouldUseRelay) {
+      return await this.pairHostViaRelay(input, expectedFp, candidateHint);
+    }
+
+    if (!endpointTrimmed) {
+      throw Object.assign(new Error('缺少目标 Host 的 HTTPS 连接地址或有效中继路由'), {
+        code: 'PEER_NO_ROUTES',
+      });
+    }
+
     // 1. Preflight unauthenticated re-read on the target endpoint
-    const fresh = await probeHttpsHostDescriptor(input.endpoint, {
+    const fresh = await probeHttpsHostDescriptor(endpointTrimmed, {
       allowLoopback: this.options.allowLoopback ?? false,
       timeoutMs: 5_000,
     });
@@ -328,6 +284,11 @@ export class PeerConnectionManager {
             active: true,
           },
         ],
+        ...(candidateHint?.relayRoute
+          ? { relayRoute: candidateHint.relayRoute }
+          : existing?.relayRoute
+            ? { relayRoute: existing.relayRoute }
+            : {}),
         discoveryStatus: 'saved',
         reachabilityStatus: 'reachable',
         connectionStatus: 'connected',
@@ -397,6 +358,11 @@ export class PeerConnectionManager {
             active: true,
           },
         ],
+        ...(candidateHint?.relayRoute
+          ? { relayRoute: candidateHint.relayRoute }
+          : existing?.relayRoute
+            ? { relayRoute: existing.relayRoute }
+            : {}),
         discoveryStatus: 'saved',
         reachabilityStatus: 'reachable',
         connectionStatus: 'connecting',
@@ -547,18 +513,307 @@ export class PeerConnectionManager {
   }
 
   /**
+   * Pairs with a target Host purely over an E2EE Relay tunnel (P0-1: requires out-of-band
+   * verified full machine target + 64-char leaf DER fingerprint BEFORE sending any grant code).
+   */
+  private async pairHostViaRelay(
+    input: PairHostInput,
+    expectedFp: string,
+    candidateHint?: PeerComputerDto,
+  ): Promise<PeerComputerDto> {
+    if (input.mode === 'automatic') {
+      throw Object.assign(new Error('中继模式禁止旧免密模式，必须使用授权码（v1）配对'), {
+        code: 'DOWNGRADE_FORBIDDEN',
+      });
+    }
+    if (input.outOfBandVerified === false) {
+      throw Object.assign(
+        new Error('请先通过扫码或带外方式核对目标完整 Host ID 与 TLS 证书指纹后再发送授权码'),
+        { code: 'OUT_OF_BAND_VERIFICATION_REQUIRED' },
+      );
+    }
+    const existingById = this.store.getPeer(input.peerId);
+    const expectedTarget = candidateHint?.target ?? existingById?.target;
+    if (!expectedTarget) {
+      throw Object.assign(
+        new Error('中继首次配对缺少完整机器目标，请先在当前中继房间发现目标电脑'),
+        { code: 'TARGET_REQUIRED' },
+      );
+    }
+    const netCfg = this.options.getNetworkConfig?.();
+    if (!netCfg || !netCfg.relayUrl || !netCfg.roomSecret || !netCfg.roomId) {
+      throw Object.assign(new Error('尚未配置有效的中继服务器地址与房间密钥'), {
+        code: 'RELAY_NOT_CONFIGURED',
+      });
+    }
+    const rawHostKey = input.hostKey?.trim() ?? '';
+    if (!rawHostKey) {
+      throw Object.assign(new Error('请输入目标 Host 授权码'), { code: 'HOST_KEY_REQUIRED' });
+    }
+    const hostKeyBuf = Buffer.from(rawHostKey, 'utf8');
+    const machineId = machineRuntimeTargetKey(expectedTarget);
+    const existing = this.store.getPeer(machineId) ?? existingById;
+
+    const roomClient = new RelayRoomClient({
+      relayUrl: netCfg.relayUrl,
+      roomSecret: netCfg.roomSecret,
+      ...(netCfg.accessToken ? { accessToken: netCfg.accessToken } : {}),
+    });
+
+    try {
+      await roomClient.connect(10_000);
+      const tunnel = await roomClient.openTunnel({
+        targetHostId: expectedTarget.hostId,
+        expectedTarget,
+        expectedFingerprint: expectedFp,
+        timeoutMs: 12_000,
+      });
+
+      // 1. Unauthenticated /relay-host check over pin-verified E2EE tunnel (never self-certifies new pin/target)
+      const descRes = await tunnel.request({
+        method: 'GET',
+        path: '/relay-host',
+        timeoutMs: 8_000,
+      });
+      if (descRes.statusCode !== 200) {
+        throw Object.assign(new Error(`读取中继目标描述失败（HTTP ${descRes.statusCode}）`), {
+          code: `RELAY_HOST_HTTP_${descRes.statusCode}`,
+        });
+      }
+      const desc = parseRelayHostDescriptor(JSON.parse(descRes.bodyText));
+      if (desc.fingerprint !== expectedFp) {
+        throw Object.assign(new Error('目标 Host 的实际 TLS 证书指纹与核验值不一致，已中止配对'), {
+          code: 'TLS_MISMATCH',
+        });
+      }
+      if (machineRuntimeTargetKey(desc.target) !== machineId) {
+        throw Object.assign(new Error('目标机器身份发生变化，请重新确认目标后再配对'), {
+          code: 'TARGET_MISMATCH',
+        });
+      }
+
+      // 2. Reuse pending X25519 keypair if not revoked, or generate fresh keypair
+      let privateKeyPem: string;
+      let publicKeyBase64Url: string;
+      const canReusePending =
+        existing &&
+        existing.authorizationStatus !== 'revoked' &&
+        existing.secrets.x25519PrivateKeyPemEnc &&
+        existing.secrets.x25519PublicKeyBase64Url;
+
+      if (canReusePending) {
+        privateKeyPem = this.store.revealSecret(existing.secrets.x25519PrivateKeyPemEnc)!;
+        publicKeyBase64Url = existing.secrets.x25519PublicKeyBase64Url!;
+      } else {
+        const pair = generateKeyPairSync('x25519');
+        privateKeyPem = pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+        publicKeyBase64Url = rawX25519PublicKeyBase64Url(
+          pair.publicKey.export({ format: 'der', type: 'spki' }),
+        );
+      }
+      const pubSha = sha256OfPublicKeyBase64Url(publicKeyBase64Url);
+      const now = new Date().toISOString();
+      const relayRoute: PeerRelayRouteDto = {
+        relayUrl: netCfg.relayUrl,
+        roomId: netCfg.roomId,
+        configRevision: netCfg.configRevision,
+        active: true,
+        lastVerifiedAt: now,
+      };
+      const mergedRoutes =
+        existing?.routes && existing.routes.length > 0
+          ? existing.routes
+          : [...(candidateHint?.routes ?? [])];
+
+      // Persist pending claim record + protected private key BEFORE sending /connection/claim
+      const pendingRecord: StoredPeerRecord = {
+        id: machineId,
+        agentId: 'codex',
+        name: desc.name || candidateHint?.name || existing?.name || 'Remote Host',
+        ...(input.alias
+          ? { alias: input.alias }
+          : existing?.alias
+            ? { alias: existing.alias }
+            : {}),
+        target: {
+          agentId: 'codex',
+          hostId: desc.target.hostId,
+          workspaceId: desc.target.workspaceId,
+          runtimeId: desc.target.runtimeId,
+        },
+        connectionMode: 'host-key',
+        fingerprint: desc.fingerprint,
+        trustedFingerprint: desc.fingerprint,
+        certificateChanged: false,
+        routes: mergedRoutes,
+        relayRoute,
+        discoveryStatus: 'saved',
+        reachabilityStatus: 'reachable',
+        connectionStatus: 'connecting',
+        authorizationStatus: 'pending_verification',
+        devicePublicKeySha256: pubSha,
+        pendingClaim: {
+          publicKeySha256: pubSha,
+          startedAt: now,
+          reason: '等待目标 Host 通过中继隧道返回配对响应',
+        },
+        capabilities: existing?.capabilities ?? [],
+        lastVerifiedAt: now,
+        secrets: {
+          ...(existing?.secrets ?? {}),
+          x25519PrivateKeyPemEnc: this.store.protectSecret(privateKeyPem),
+          x25519PublicKeyBase64Url: publicKeyBase64Url,
+        },
+      };
+      this.store.upsertPeer(pendingRecord);
+
+      // 3. Submit v1 claim over E2EE Relay tunnel
+      const claimRes = await tunnel.request({
+        method: 'POST',
+        path: '/connection/claim',
+        headers: {
+          authorization: `Bearer ${hostKeyBuf.toString('utf8')}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          version: 1,
+          target: desc.target,
+          publicKey: publicKeyBase64Url,
+        }),
+        timeoutMs: 12_000,
+      });
+
+      if (claimRes.statusCode === 401) {
+        let code = 'HOST_KEY_REJECTED';
+        let message = '授权码无效或已过期';
+        try {
+          const errJson = JSON.parse(claimRes.bodyText) as { error?: unknown; code?: unknown };
+          if (errJson.code === 'AUTH_GRANT_EXPIRED') {
+            code = 'AUTH_GRANT_EXPIRED';
+            message =
+              typeof errJson.error === 'string'
+                ? errJson.error
+                : '该临时授权码已到期，请向对方重新申请';
+          }
+        } catch {
+          /* Plain 401 body. */
+        }
+        pendingRecord.connectionStatus = 'error';
+        pendingRecord.authorizationStatus = 'credentials_rejected';
+        pendingRecord.lastError = message;
+        pendingRecord.lastErrorCode = code;
+        this.store.upsertPeer(pendingRecord);
+        this.options.onUpdate?.();
+        throw Object.assign(new Error(message), { code });
+      }
+      if (claimRes.statusCode === 403) {
+        let code = 'DEVICE_REVOKED';
+        let message = '此设备公钥已在目标机撤销，请重新授权';
+        let isGrantError = false;
+        try {
+          const errJson = JSON.parse(claimRes.bodyText) as { error?: unknown; code?: unknown };
+          if (errJson.code === 'AUTH_GRANT_REVOKED' || errJson.code === 'AUTH_GRANT_CLAIM_LIMIT') {
+            code = errJson.code;
+            message =
+              typeof errJson.error === 'string'
+                ? errJson.error
+                : errJson.code === 'AUTH_GRANT_REVOKED'
+                  ? '该授权码已停用，无法配对'
+                  : '该授权码已达到可绑定设备上限';
+            isGrantError = true;
+          }
+        } catch {
+          /* Plain 403 body. */
+        }
+        pendingRecord.connectionStatus = 'error';
+        pendingRecord.authorizationStatus = isGrantError ? 'credentials_rejected' : 'revoked';
+        pendingRecord.lastError = message;
+        pendingRecord.lastErrorCode = code;
+        this.store.upsertPeer(pendingRecord);
+        this.options.onUpdate?.();
+        throw Object.assign(new Error(message), { code });
+      }
+      if (claimRes.statusCode !== 200) {
+        pendingRecord.connectionStatus = 'error';
+        pendingRecord.lastError = `中继配对请求返回状态 ${claimRes.statusCode}，已保留待核对记录`;
+        pendingRecord.lastErrorCode = `CLAIM_HTTP_${claimRes.statusCode}`;
+        this.store.upsertPeer(pendingRecord);
+        this.options.onUpdate?.();
+        throw Object.assign(new Error(pendingRecord.lastError), {
+          code: pendingRecord.lastErrorCode,
+        });
+      }
+
+      const reply = JSON.parse(claimRes.bodyText) as CodexPrivateConnectionReply;
+      const deviceToken = decryptV1ClaimReply(reply, privateKeyPem, publicKeyBase64Url);
+
+      const completedRecord: StoredPeerRecord = {
+        ...pendingRecord,
+        connectionStatus: 'connected',
+        authorizationStatus: 'authorized',
+        lastVerifiedAt: new Date().toISOString(),
+        secrets: {
+          ...pendingRecord.secrets,
+          deviceTokenEnc: this.store.protectSecret(deviceToken),
+        },
+      };
+      delete completedRecord.pendingClaim;
+      delete completedRecord.lastError;
+      delete completedRecord.lastErrorCode;
+      this.store.upsertPeer(completedRecord);
+      this.syncPeerToUnifiedRegistry(completedRecord, {
+        peerCertPem: tunnel.hostCertPem,
+        deviceToken,
+        x25519PrivateKeyPem: privateKeyPem,
+        x25519PublicKeyBase64Url: publicKeyBase64Url,
+      });
+      this.store.addDiagnostic({
+        scope: 'peer-pairing',
+        stage: 'confirmed-relay',
+        level: 'info',
+        targetHostId: desc.target.hostId,
+        message: `完成中继 E2EE v1 设备配对（设备摘要 ${pubSha.slice(0, 12)}）`,
+      });
+      this.options.onUpdate?.();
+      tunnel.close('PAIR_COMPLETE', true);
+      roomClient.close();
+      return await this.verifyPeer(machineId);
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      if (err.code === 'TIMEOUT' || err.code === 'RELAY_STREAM_TIMEOUT') {
+        const rec = this.store.getPeer(machineId);
+        if (rec) {
+          rec.connectionStatus = 'disconnected';
+          rec.authorizationStatus = 'pending_verification';
+          rec.lastError = '中继配对回包超时，已保留原设备公钥，请在目标机核对后恢复同一绑定';
+          rec.lastErrorCode = 'CLAIM_RESPONSE_LOST';
+          this.store.upsertPeer(rec);
+          this.options.onUpdate?.();
+        }
+      }
+      throw error;
+    } finally {
+      hostKeyBuf.fill(0);
+      roomClient.close();
+    }
+  }
+
+  /**
    * Recovers a pending claim whose response was lost, reusing the exact persisted X25519 keypair.
    */
   async recoverPendingClaim(peerId: string, hostKey: string): Promise<PeerComputerDto> {
     const existing = this.store.getPeer(peerId);
     if (!existing) throw new Error('未找到对应的待核对连接记录');
     const activeRoute = existing.routes.find((r) => r.active) ?? existing.routes[0];
-    if (!activeRoute) throw new Error('缺少可用连接地址');
+    if (!activeRoute && !existing.relayRoute?.active) {
+      throw new Error('缺少可用连接地址或有效中继路由');
+    }
     return await this.pairHost(
       {
         peerId,
-        endpoint: activeRoute.endpoint,
+        ...(activeRoute ? { endpoint: activeRoute.endpoint } : { transport: 'relay' }),
         expectedFingerprint: existing.trustedFingerprint ?? existing.fingerprint,
+        outOfBandVerified: true,
         hostKey,
         mode: 'host-key',
       },
@@ -566,15 +821,66 @@ export class PeerConnectionManager {
     );
   }
 
+  private async verifyWorkspaceOverRelay(
+    existing: StoredPeerRecord,
+    expectedFp: string,
+    deviceToken: string,
+    netCfg: ResolvedNetworkConfig,
+  ): Promise<{ statusCode: number; bodyText: string; peerCertPem: string }> {
+    if (!netCfg.relayUrl || !netCfg.roomSecret) {
+      throw Object.assign(new Error('中继配置不完整'), { code: 'RELAY_NOT_CONFIGURED' });
+    }
+    const roomClient = new RelayRoomClient({
+      relayUrl: netCfg.relayUrl,
+      roomSecret: netCfg.roomSecret,
+      ...(netCfg.accessToken ? { accessToken: netCfg.accessToken } : {}),
+    });
+    try {
+      await roomClient.connect(10_000);
+      const tunnel = await roomClient.openTunnel({
+        targetHostId: existing.target.hostId,
+        expectedTarget: existing.target,
+        expectedFingerprint: expectedFp,
+        timeoutMs: 10_000,
+      });
+      await tunnel.authenticateDevice(deviceToken, existing.target);
+      const res = await tunnel.request({
+        method: 'GET',
+        path: '/v1/workspace',
+        headers: { authorization: `Bearer ${deviceToken}` },
+        timeoutMs: 8_000,
+      });
+      const peerCertPem = tunnel.hostCertPem;
+      tunnel.close('VERIFY_DONE', true);
+      return { statusCode: res.statusCode, bodyText: res.bodyText, peerCertPem };
+    } finally {
+      roomClient.close();
+    }
+  }
+
   /**
    * Verifies an authorized peer using its persisted independent device token against /v1/workspace.
-   * Separately computes reachability, connection, and authorization statuses.
+   * Respects direct / relay / hybrid network mode; separately computes reachability, connection,
+   * and authorization statuses.
    */
   async verifyPeer(peerId: string): Promise<PeerComputerDto> {
     const existing = this.store.getPeer(peerId);
     if (!existing) throw new Error('未找到已保存的目标 Host');
     const activeRoute = existing.routes.find((r) => r.active) ?? existing.routes[0];
-    if (!activeRoute) throw new Error('该目标缺少可用路由');
+    const netCfg = this.options.getNetworkConfig?.();
+    const relayConfigured = Boolean(
+      netCfg && netCfg.networkMode !== 'direct' && netCfg.relayUrl && netCfg.roomSecret,
+    );
+    const relayUsable =
+      relayConfigured &&
+      Boolean(
+        existing.relayRoute?.active ||
+        netCfg?.networkMode === 'relay' ||
+        netCfg?.networkMode === 'hybrid',
+      );
+    if (!activeRoute && !relayUsable) {
+      throw new Error('该目标缺少可用路由');
+    }
     const expectedFp = existing.trustedFingerprint ?? existing.fingerprint;
 
     let deviceToken: string | null = null;
@@ -591,14 +897,59 @@ export class PeerConnectionManager {
 
     let verifiedCertPem: string | undefined;
     try {
-      const res = await pinnedHttpsJsonRequest({
-        endpointUrl: activeRoute.endpoint,
-        path: '/v1/workspace',
-        method: 'GET',
-        expectedFingerprint: expectedFp,
-        ...(deviceToken ? { authorization: `Bearer ${deviceToken}` } : {}),
-        timeoutMs: 5_000,
-      });
+      let res: { statusCode: number; bodyText: string; peerCertPem: string };
+      const preferRelayOnly = netCfg?.networkMode === 'relay' || !activeRoute;
+
+      if (preferRelayOnly) {
+        if (!relayConfigured || !netCfg || !deviceToken) {
+          throw Object.assign(new Error('当前未启用中继模式或缺少设备凭据'), {
+            code: 'RELAY_UNAVAILABLE',
+          });
+        }
+        res = await this.verifyWorkspaceOverRelay(existing, expectedFp, deviceToken, netCfg);
+        if (res.statusCode === 200 && netCfg.relayUrl && netCfg.roomId) {
+          existing.relayRoute = {
+            relayUrl: netCfg.relayUrl,
+            roomId: netCfg.roomId,
+            configRevision: netCfg.configRevision,
+            active: true,
+            lastVerifiedAt: new Date().toISOString(),
+          };
+        }
+      } else {
+        try {
+          res = await pinnedHttpsJsonRequest({
+            endpointUrl: activeRoute.endpoint,
+            path: '/v1/workspace',
+            method: 'GET',
+            expectedFingerprint: expectedFp,
+            ...(deviceToken ? { authorization: `Bearer ${deviceToken}` } : {}),
+            timeoutMs: 5_000,
+          });
+        } catch (directErr) {
+          const directCode = (directErr as NodeJS.ErrnoException | undefined)?.code;
+          // Never mask TLS_CERT_CHANGED by falling back!
+          if (
+            directCode === 'TLS_CERT_CHANGED' ||
+            netCfg?.networkMode !== 'hybrid' ||
+            !relayConfigured ||
+            !netCfg ||
+            !deviceToken
+          ) {
+            throw directErr;
+          }
+          res = await this.verifyWorkspaceOverRelay(existing, expectedFp, deviceToken, netCfg);
+          if (res.statusCode === 200 && netCfg.relayUrl && netCfg.roomId) {
+            existing.relayRoute = {
+              relayUrl: netCfg.relayUrl,
+              roomId: netCfg.roomId,
+              configRevision: netCfg.configRevision,
+              active: true,
+              lastVerifiedAt: new Date().toISOString(),
+            };
+          }
+        }
+      }
       verifiedCertPem = res.peerCertPem;
 
       const now = new Date().toISOString();
@@ -687,12 +1038,26 @@ export class PeerConnectionManager {
         existing.reachabilityStatus = 'tls_mismatch';
         existing.connectionStatus = 'error';
         existing.certificateChanged = true;
-        existing.routes = existing.routes.map((r) =>
-          r.endpoint === activeRoute.endpoint ? { ...r, active: false } : r,
-        );
+        if (activeRoute) {
+          existing.routes = existing.routes.map((r) =>
+            r.endpoint === activeRoute.endpoint ? { ...r, active: false } : r,
+          );
+        }
+        if (existing.relayRoute) {
+          existing.relayRoute = { ...existing.relayRoute, active: false };
+        }
         existing.lastError = '对端 TLS 证书已变化，受影响路由已停用，需重新核验指纹';
         existing.lastErrorCode = 'TLS_CERT_CHANGED';
-      } else if (err.code === 'TIMEOUT') {
+      } else if (err.code === 'RELAY_AUTH_FAILED' || err.code === 'AUTH_GRANT_EXPIRED') {
+        existing.reachabilityStatus = 'reachable';
+        existing.connectionStatus = 'disconnected';
+        existing.authorizationStatus = 'credentials_rejected';
+        existing.lastError =
+          err.code === 'AUTH_GRANT_EXPIRED'
+            ? '临时授权已到期，请向对方申请新的授权码后重新配对'
+            : '中继设备凭据被目标 Host 拒绝，可能已撤销或失效';
+        existing.lastErrorCode = err.code;
+      } else if (err.code === 'TIMEOUT' || err.code === 'RELAY_STREAM_TIMEOUT') {
         existing.reachabilityStatus = 'timeout';
         existing.connectionStatus = 'disconnected';
         existing.lastError = '连接目标 Host 超时';

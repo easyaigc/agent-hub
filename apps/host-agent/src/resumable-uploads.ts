@@ -97,7 +97,8 @@ export class ResumableUploads {
   }
   private async exclusive<T>(id: string, action: () => Promise<T>) {
     this.paths(id);
-    if (this.active.has(id)) throw new RuntimeError(409, '原上传正在处理中，请先查询进度');
+    if (this.active.has(id))
+      throw new RuntimeError(409, '原上传正在处理中，请先查询进度', 'UPLOAD_BUSY');
     if (this.active.size >= 2) throw new RuntimeError(429, '同时最多上传两个文件');
     this.active.add(id);
     try {

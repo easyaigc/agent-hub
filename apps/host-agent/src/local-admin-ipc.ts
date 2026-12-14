@@ -10,8 +10,11 @@ import {
   type HostLocalAdminHealthResult,
   type HostLocalAdminRequest,
   type HostLocalAdminResponse,
+  type RelayRuntimeConfigSummary,
+  type RelayRuntimeStatus,
   type RuntimeTarget,
 } from '@codex-manage/protocol';
+import type { UpdateNetworkConfigInput } from '@codex-manage/service-runtime';
 import {
   makePrivateDirectorySync,
   protectWindowsStateDirectory,
@@ -26,6 +29,7 @@ export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   'private-connections:list:v1',
   'private-connections:revoke:v1',
   'access-grants:v1',
+  'relay-config:v1',
 ] as const;
 
 export function resolveHostLocalAdminEndpoint(directory: string, hostId: string): string {
@@ -78,6 +82,16 @@ export interface HostLocalAdminServerHandle {
   close: () => void;
 }
 
+export interface HostLocalAdminRelayController {
+  getConfig: () => RelayRuntimeConfigSummary;
+  setConfig: (input: UpdateNetworkConfigInput) => Promise<{
+    persistedRevision: number;
+    config: RelayRuntimeConfigSummary;
+    status: RelayRuntimeStatus;
+  }>;
+  getStatus: () => RelayRuntimeStatus;
+}
+
 /**
  * Authoritative same-process local admin IPC server for Host Desktop Manager.
  * macOS/POSIX binds a 0600 Unix socket inside the 0700 private state dir.
@@ -87,6 +101,7 @@ export async function startHostLocalAdminServer(options: {
   directory: string;
   connections: PrivateConnections;
   grants?: AccessGrantStore;
+  relay?: HostLocalAdminRelayController;
   target: () => RuntimeTarget;
   endpoint?: string | undefined;
 }): Promise<HostLocalAdminServerHandle> {
@@ -112,7 +127,7 @@ export async function startHostLocalAdminServer(options: {
   }
 
   const sockets = new Set<Socket>();
-  const handleRequest = (raw: string): HostLocalAdminResponse => {
+  const handleRequest = async (raw: string): Promise<HostLocalAdminResponse> => {
     let requestId = 'unknown';
     try {
       const parsedJson: unknown = JSON.parse(raw);
@@ -130,9 +145,11 @@ export async function startHostLocalAdminServer(options: {
       const machineTarget = codexPrivateMachineTarget(currentTarget);
 
       if (req.operation === 'health') {
-        const caps = options.grants
-          ? [...HOST_LOCAL_ADMIN_CAPABILITIES]
-          : HOST_LOCAL_ADMIN_CAPABILITIES.filter((c) => c !== 'access-grants:v1');
+        const caps = HOST_LOCAL_ADMIN_CAPABILITIES.filter((c) => {
+          if (c === 'access-grants:v1' && !options.grants) return false;
+          if (c === 'relay-config:v1' && !options.relay) return false;
+          return true;
+        });
         const result: HostLocalAdminHealthResult = {
           protocolVersion: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
           hostId: currentTarget.hostId,
@@ -278,7 +295,57 @@ export async function startHostLocalAdminServer(options: {
           result: revoked,
         };
       }
+      if (req.operation === 'getRelayConfig') {
+        if (!options.relay) {
+          throw new RuntimeError(501, '此 Host 未启用中继配置能力', 'RELAY_CONFIG_UNSUPPORTED');
+        }
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: options.relay.getConfig(),
+        };
+      }
+      if (req.operation === 'getRelayStatus') {
+        if (!options.relay) {
+          throw new RuntimeError(501, '此 Host 未启用中继配置能力', 'RELAY_CONFIG_UNSUPPORTED');
+        }
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: options.relay.getStatus(),
+        };
+      }
+      if (req.operation === 'setRelayConfig') {
+        if (!options.relay) {
+          throw new RuntimeError(501, '此 Host 未启用中继配置能力', 'RELAY_CONFIG_UNSUPPORTED');
+        }
+        const updated = await options.relay.setConfig({
+          expectedRevision: req.expectedRevision,
+          networkMode: req.networkMode,
+          ...(req.relayUrl !== undefined ? { relayUrl: req.relayUrl } : {}),
+          ...(req.roomSecret !== undefined ? { roomSecret: req.roomSecret } : {}),
+          ...(req.accessToken !== undefined ? { accessToken: req.accessToken } : {}),
+          ...(req.p2pEnabled !== undefined ? { p2pEnabled: req.p2pEnabled } : {}),
+          ...(req.allowLoopbackHttp !== undefined
+            ? { allowLoopbackHttp: req.allowLoopbackHttp }
+            : {}),
+          ...(req.allowPrivateHttps !== undefined
+            ? { allowPrivateHttps: req.allowPrivateHttps }
+            : {}),
+        });
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: updated,
+        };
+      }
       if (req.operation === 'pruneGrants') {
+        if (!options.grants) {
+          throw new RuntimeError(501, '此 Host 未启用授权码能力', 'ACCESS_GRANTS_UNSUPPORTED');
+        }
         return {
           version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
           requestId,
@@ -298,13 +365,21 @@ export async function startHostLocalAdminServer(options: {
           message: error.message,
         };
       }
+      const errStatus =
+        typeof (error as { status?: unknown })?.status === 'number'
+          ? (error as { status: number }).status
+          : 400;
+      const errCode =
+        typeof (error as { code?: unknown })?.code === 'string'
+          ? (error as { code: string }).code
+          : 'INVALID_LOCAL_ADMIN_REQUEST';
       return {
         version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
         requestId,
         ok: false,
-        status: 400,
-        code: 'INVALID_LOCAL_ADMIN_REQUEST',
-        message: '无效本机管理请求',
+        status: errStatus,
+        code: errCode,
+        message: error instanceof Error ? error.message : '无效本机管理请求',
       };
     }
   };
@@ -313,19 +388,21 @@ export async function startHostLocalAdminServer(options: {
     sockets.add(socket);
     socket.setTimeout(10_000);
     let buffer = Buffer.alloc(0);
+    let requestLocked = false;
     let handled = false;
     const finish = (response: HostLocalAdminResponse) => {
       if (handled) return;
       handled = true;
-      socket.end(JSON.stringify(response) + '\n');
+      if (!socket.destroyed) socket.end(JSON.stringify(response) + '\n');
     };
     socket.on('timeout', () => {
       socket.destroy();
     });
     socket.on('data', (chunk) => {
-      if (handled) return;
+      if (handled || requestLocked) return;
       buffer = Buffer.concat([buffer, chunk]);
       if (buffer.length > HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES) {
+        requestLocked = true;
         finish({
           version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
           requestId: 'unknown',
@@ -338,8 +415,10 @@ export async function startHostLocalAdminServer(options: {
       }
       const newline = buffer.indexOf(0x0a);
       if (newline === -1) return;
+      // Lock single-request state BEFORE awaiting async handlers to prevent re-entrant dispatch.
+      requestLocked = true;
       const line = buffer.subarray(0, newline).toString('utf8');
-      finish(handleRequest(line));
+      void handleRequest(line).then(finish);
     });
     socket.on('close', () => {
       sockets.delete(socket);

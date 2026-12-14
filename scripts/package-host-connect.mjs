@@ -64,6 +64,7 @@ const fixedSourceFiles = new Set([
   'gradle/wrapper/gradle-wrapper.jar',
   'gradle/wrapper/gradle-wrapper.properties',
   'scripts/ci/Dockerfile',
+  'apps/relay-gateway/Dockerfile',
   'scripts/ci/legacy-bootstrap.bash',
   'scripts/ci/legacy-sdkmanager.bash',
   'apps/ios/CodexManage.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved',
@@ -520,7 +521,9 @@ export async function packageHostConnect({
       );
       for (const [name, version] of Object.entries(manifest.dependencies ?? {})) {
         if (
-          ['apps/host-agent', 'packages/dev-preview'].includes(component) &&
+          ['apps/host-agent', 'packages/dev-preview', 'packages/service-runtime'].includes(
+            component,
+          ) &&
           ['bonjour-service', 'qrcode', 'ws'].includes(name)
         )
           continue;

@@ -1,9 +1,26 @@
 import { createHash, randomUUID, X509Certificate } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
-import { request as httpsRequest } from 'node:https';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+} from 'node:fs';
+import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import { basename, join } from 'node:path';
-import type { RuntimeTarget } from '@codex-manage/protocol';
+import {
+  parseNetworkMode,
+  stripRelayMachineTarget,
+  type NetworkMode,
+  type RelayTransportKind,
+  type RuntimeTarget,
+} from '@codex-manage/protocol';
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
+import { SharedNetworkConfigStore } from './network-config.js';
+import { RelayRoomClient } from './relay-client.js';
 import {
   assertSafePrivateRead,
   type UnifiedAntigravitySummary,
@@ -143,6 +160,8 @@ const NON_FAILOVER_ERROR_CODES = new Set([
   'AUTH_GRANT_REVOKED',
   'AUTH_GRANT_CLAIM_LIMIT',
   'AGENT_SCOPE_FORBIDDEN',
+  'MASTER_KEY_FORBIDDEN_OVER_RELAY',
+  'OPERATION_OUTCOME_UNKNOWN',
 ]);
 
 export function createPeerHttpError(
@@ -191,11 +210,24 @@ export interface PinnedRequestResult {
   endpointUsed: string;
   peerFingerprint: string;
   peerCertPem: string;
+  transportUsed?: RelayTransportKind;
+}
+
+function classifyDirectTransportKind(endpointUrl: string): RelayTransportKind {
+  try {
+    const host = new URL(endpointUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (host.endsWith('.ts.net') || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)) {
+      return 'tailscale';
+    }
+  } catch {
+    /* ignore */
+  }
+  return 'lan';
 }
 
 /**
- * Performs a single HTTPS request pinned strictly to the peer's expected leaf certificate SHA-256
- * (and optional PEM certificate pin). Never disables certificate fingerprint verification.
+ * Performs a single HTTPS request pinned strictly to the peer's expected leaf certificate DER SHA-256
+ * BEFORE writing a single HTTP byte (including Authorization headers) to the socket.
  */
 export async function pinnedPeerHttpsRequest(options: {
   endpointUrl: string;
@@ -206,6 +238,7 @@ export async function pinnedPeerHttpsRequest(options: {
   authorization?: string;
   body?: string | Buffer;
   contentType?: string;
+  headers?: Record<string, string>;
   timeoutMs?: number;
 }): Promise<PinnedRequestResult> {
   const expectedFp = options.expectedFingerprint.trim().toLowerCase();
@@ -220,7 +253,7 @@ export async function pinnedPeerHttpsRequest(options: {
     assertSafePrivateRead(options.certificatePath);
     const pem = readFileSync(options.certificatePath, 'utf8');
     const cert = new X509Certificate(pem);
-    const pinFp = cert.fingerprint256.replaceAll(':', '').toLowerCase();
+    const pinFp = sha256Hex(cert.raw);
     if (pinFp !== expectedFp) {
       throw Object.assign(new Error('TLS_PIN_CERTIFICATE_MISMATCH'), {
         code: 'TLS_PIN_CERTIFICATE_MISMATCH',
@@ -233,42 +266,127 @@ export async function pinnedPeerHttpsRequest(options: {
   if (parsed.protocol !== 'https:') {
     throw Object.assign(new Error('HTTPS_ENDPOINT_REQUIRED'), { code: 'HTTPS_REQUIRED' });
   }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  const port = parsed.port ? Number(parsed.port) : 443;
   const timeoutMs = options.timeoutMs ?? 10_000;
 
+  // Step 1: Establish TLS and strictly verify leaf DER SHA-256 BEFORE writing ANY HTTP bytes.
+  const verified = await new Promise<{
+    socket: TLSSocket;
+    peerFingerprint: string;
+    peerCertPem: string;
+  }>((resolveTls, rejectTls) => {
+    let done = false;
+    const finishTls = (
+      err?: Error,
+      val?: { socket: TLSSocket; peerFingerprint: string; peerCertPem: string },
+    ) => {
+      if (done) return;
+      done = true;
+      clearTimeout(connectTimer);
+      if (err) rejectTls(err);
+      else resolveTls(val!);
+    };
+    const connectTimer = setTimeout(() => {
+      socket.destroy();
+      finishTls(Object.assign(new Error('NETWORK_TIMEOUT'), { code: 'TIMEOUT' }));
+    }, timeoutMs);
+    connectTimer.unref();
+
+    const socket = tlsConnect({
+      host,
+      port,
+      ...(caPem
+        ? {
+            ca: caPem,
+            rejectUnauthorized: true,
+            checkServerIdentity: (_hostname, peer) => {
+              if (!Buffer.isBuffer(peer.raw) || sha256Hex(peer.raw) !== expectedFp) {
+                return Object.assign(new Error('TLS_CERT_CHANGED'), { code: 'TLS_CERT_CHANGED' });
+              }
+              return undefined;
+            },
+          }
+        : { rejectUnauthorized: false }),
+    });
+
+    socket.once('error', (err) => {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (
+        caPem &&
+        (code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+          code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+          code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+          code === 'CERT_SIGNATURE_FAILURE' ||
+          code === 'ERR_TLS_CERT_ALTNAME_INVALID')
+      ) {
+        finishTls(Object.assign(new Error('TLS_CERT_CHANGED'), { code: 'TLS_CERT_CHANGED' }));
+        return;
+      }
+      finishTls(err);
+    });
+
+    socket.once('secureConnect', () => {
+      const x509 = socket.getPeerX509Certificate();
+      if (!x509) {
+        socket.destroy();
+        finishTls(Object.assign(new Error('TLS_MISSING'), { code: 'TLS_MISSING' }));
+        return;
+      }
+      const peerFp = sha256Hex(x509.raw);
+      if (peerFp !== expectedFp) {
+        socket.destroy();
+        finishTls(Object.assign(new Error('TLS_CERT_CHANGED'), { code: 'TLS_CERT_CHANGED' }));
+        return;
+      }
+      finishTls(undefined, {
+        socket,
+        peerFingerprint: peerFp,
+        peerCertPem: x509.toString(),
+      });
+    });
+  });
+
+  // Step 2: Only after leaf DER pin verified, write HTTP over that exact verified TLS socket.
   return await new Promise<PinnedRequestResult>((resolveReq, rejectReq) => {
     let settled = false;
+    let dispatched = false;
     const finish = (err?: Error, value?: PinnedRequestResult) => {
       if (settled) return;
       settled = true;
-      if (err) rejectReq(err);
-      else resolveReq(value!);
+      if (err) {
+        if (!verified.socket.destroyed) verified.socket.destroy();
+        rejectReq(err);
+      } else {
+        resolveReq(value!);
+      }
     };
 
-    const req = httpsRequest(
+    // Single-use agent bound strictly to THIS already pin-verified TLSSocket (never reconnects silently).
+    const oneShotAgent = new HttpAgent({ keepAlive: false });
+    let socketHandedOut = false;
+    (oneShotAgent as unknown as { createConnection: () => TLSSocket }).createConnection = () => {
+      if (socketHandedOut) {
+        throw Object.assign(new Error('TLS_PIN_RECONNECT_FORBIDDEN'), {
+          code: 'TLS_PIN_RECONNECT_FORBIDDEN',
+        });
+      }
+      socketHandedOut = true;
+      return verified.socket;
+    };
+
+    const req = httpRequest(
       {
-        protocol: 'https:',
-        hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
-        port: parsed.port ? Number(parsed.port) : 443,
+        hostname: host,
+        port,
         path: options.path,
         method: options.method,
-        agent: false,
-        ...(caPem
-          ? {
-              ca: caPem,
-              rejectUnauthorized: true,
-              checkServerIdentity: (_hostname, peer) => {
-                if (!Buffer.isBuffer(peer.raw) || sha256Hex(peer.raw) !== expectedFp) {
-                  return Object.assign(new Error('TLS_CERT_CHANGED'), {
-                    code: 'TLS_CERT_CHANGED',
-                  });
-                }
-                return undefined;
-              },
-            }
-          : { rejectUnauthorized: false }),
+        agent: oneShotAgent,
         headers: {
+          Host: parsed.host,
           Accept: 'application/json',
           Connection: 'close',
+          ...(options.headers ?? {}),
           ...(options.body !== undefined
             ? {
                 'Content-Type':
@@ -284,28 +402,6 @@ export async function pinnedPeerHttpsRequest(options: {
         timeout: timeoutMs,
       },
       (res) => {
-        const tlsSocket = res.socket as {
-          getPeerX509Certificate?: () => X509Certificate | undefined;
-          getPeerCertificate?: (detailed?: boolean) => { raw?: Buffer };
-        };
-        const x509 =
-          tlsSocket.getPeerX509Certificate?.() ??
-          (() => {
-            const rawCert = tlsSocket.getPeerCertificate?.(false)?.raw;
-            return rawCert ? new X509Certificate(rawCert) : undefined;
-          })();
-        if (!x509) {
-          req.destroy();
-          finish(Object.assign(new Error('TLS_MISSING'), { code: 'TLS_MISSING' }));
-          return;
-        }
-        const peerFp = x509.fingerprint256.replaceAll(':', '').toLowerCase();
-        if (peerFp !== expectedFp) {
-          req.destroy();
-          finish(Object.assign(new Error('TLS_CERT_CHANGED'), { code: 'TLS_CERT_CHANGED' }));
-          return;
-        }
-        const peerCertPem = x509.toString();
         const chunks: Buffer[] = [];
         let size = 0;
         res.on('data', (chunk: Buffer) => {
@@ -322,32 +418,44 @@ export async function pinnedPeerHttpsRequest(options: {
             statusCode: res.statusCode ?? 0,
             bodyText: Buffer.concat(chunks).toString('utf8'),
             endpointUsed: `${parsed.protocol}//${parsed.host}`,
-            peerFingerprint: peerFp,
-            peerCertPem,
+            peerFingerprint: verified.peerFingerprint,
+            peerCertPem: verified.peerCertPem,
+            transportUsed: classifyDirectTransportKind(options.endpointUrl),
           });
         });
+        res.on('error', (err) => finish(err));
       },
     );
 
     req.on('timeout', () => {
       req.destroy();
-      finish(Object.assign(new Error('NETWORK_TIMEOUT'), { code: 'TIMEOUT' }));
+      finish(
+        Object.assign(
+          new Error(
+            dispatched && options.method === 'POST'
+              ? 'OPERATION_OUTCOME_UNKNOWN'
+              : 'NETWORK_TIMEOUT',
+          ),
+          {
+            code: dispatched && options.method === 'POST' ? 'OPERATION_OUTCOME_UNKNOWN' : 'TIMEOUT',
+            dispatched,
+          },
+        ),
+      );
     });
     req.on('error', (err) => {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (
-        caPem &&
-        (code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
-          code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
-          code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
-          code === 'CERT_SIGNATURE_FAILURE' ||
-          code === 'ERR_TLS_CERT_ALTNAME_INVALID')
-      ) {
-        finish(Object.assign(new Error('TLS_CERT_CHANGED'), { code: 'TLS_CERT_CHANGED' }));
+      if (dispatched && options.method === 'POST') {
+        finish(
+          Object.assign(err, {
+            code: 'OPERATION_OUTCOME_UNKNOWN',
+            dispatched: true,
+          }),
+        );
         return;
       }
       finish(err);
     });
+    dispatched = true;
     if (options.body !== undefined) req.write(options.body);
     req.end();
   });
@@ -373,10 +481,86 @@ function orderedPeerEndpoints(peer: UnifiedPeerEntry): string[] {
   return endpoints;
 }
 
+async function executeViaRelayTunnel(
+  configDir: string,
+  peer: UnifiedPeerEntry,
+  credToken: string,
+  expectedFingerprint: string,
+  options: {
+    path: string;
+    method: 'GET' | 'POST';
+    body?: string | Buffer;
+    contentType?: string;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+  },
+): Promise<PinnedRequestResult> {
+  const netStore = new SharedNetworkConfigStore({ configDir });
+  const netConfig = netStore.read();
+  if (!netConfig.relayUrl || !netConfig.roomSecret) {
+    throw Object.assign(new Error('RELAY_NOT_CONFIGURED'), { code: 'RELAY_NOT_CONFIGURED' });
+  }
+  if (
+    peer.relayRoute &&
+    peer.relayRoute.roomId &&
+    netConfig.roomId &&
+    peer.relayRoute.roomId !== netConfig.roomId
+  ) {
+    throw Object.assign(new Error('RELAY_ROOM_MISMATCH'), { code: 'RELAY_ROOM_MISMATCH' });
+  }
+  const client = new RelayRoomClient({
+    relayUrl: netConfig.relayUrl,
+    roomSecret: netConfig.roomSecret,
+    accessToken: netConfig.accessToken,
+  });
+  try {
+    const tunnel = await client.openTunnel({
+      targetHostId: peer.target.hostId,
+      expectedTarget: stripRelayMachineTarget(peer.target),
+      expectedFingerprint,
+      timeoutMs: options.timeoutMs ?? 12_000,
+    });
+    try {
+      await tunnel.authenticateDevice(credToken, peer.target, options.timeoutMs ?? 10_000);
+      const headers: Record<string, string> = {
+        accept: 'application/json',
+        authorization: `Bearer ${credToken}`,
+        ...(options.headers ?? {}),
+        ...(options.body !== undefined
+          ? {
+              'content-type':
+                options.contentType ??
+                (Buffer.isBuffer(options.body) ? 'application/octet-stream' : 'application/json'),
+            }
+          : {}),
+      };
+      const res = await tunnel.request({
+        method: options.method,
+        path: options.path,
+        headers,
+        ...(options.body !== undefined ? { body: options.body } : {}),
+        ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+      });
+      return {
+        statusCode: res.statusCode,
+        bodyText: res.bodyText,
+        endpointUsed: `relay://${netConfig.relayUrl.replace(/^https?:\/\//, '')}/${peer.target.hostId}`,
+        peerFingerprint: tunnel.hostFingerprint,
+        peerCertPem: tunnel.hostCertPem,
+        transportUsed: 'relay',
+      };
+    } finally {
+      tunnel.close('REQUEST_DONE', true);
+    }
+  } finally {
+    client.close();
+  }
+}
+
 /**
- * Executes an authenticated pinned HTTPS request against a unified peer with automatic
- * multi-route failover (LAN -> Tailscale) for idempotent reads or initial connect failures.
- * Never retries across routes on auth errors (401/403) or TLS pin mismatches.
+ * Executes an authenticated request respecting active NetworkMode (direct / relay / hybrid).
+ * Selects transport by mode BEFORE failing on missing direct routes (supports relay-only peers).
+ * Never retries across routes on auth errors (401/403), TLS pin mismatches, or dispatched POST writes.
  */
 export async function executeAuthenticatedPeerRequest(
   registry: UnifiedPeerRegistry,
@@ -386,8 +570,10 @@ export async function executeAuthenticatedPeerRequest(
     method: 'GET' | 'POST';
     body?: string | Buffer;
     contentType?: string;
+    headers?: Record<string, string>;
     timeoutMs?: number;
     allowRouteFailover?: boolean;
+    networkMode?: NetworkMode;
   },
 ): Promise<{ result: PinnedRequestResult; authKind: 'device-token-v1' | 'legacy-client-key' }> {
   const cred = registry.resolveCredential(peer);
@@ -403,8 +589,58 @@ export async function executeAuthenticatedPeerRequest(
       code: 'INVALID_TLS_PIN',
     });
   }
+
+  let effectiveMode: NetworkMode;
+  if (options.networkMode) {
+    effectiveMode = options.networkMode;
+  } else if (process.env.AGENT_HUB_NETWORK_MODE?.trim()) {
+    effectiveMode = parseNetworkMode(process.env.AGENT_HUB_NETWORK_MODE.trim());
+  } else {
+    try {
+      effectiveMode = new SharedNetworkConfigStore({ configDir: registry.configDir }).read()
+        .networkMode;
+    } catch {
+      effectiveMode = 'direct';
+    }
+  }
+
+  if (effectiveMode === 'relay') {
+    const result = await executeViaRelayTunnel(
+      registry.configDir,
+      peer,
+      cred.token,
+      expectedFingerprint,
+      options,
+    );
+    if (result.statusCode === 401 || result.statusCode === 403) {
+      throw createPeerHttpError(
+        result.statusCode,
+        result.bodyText,
+        result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+      );
+    }
+    return { result, authKind: cred.authKind };
+  }
+
   const endpoints = orderedPeerEndpoints(peer);
   if (endpoints.length === 0) {
+    if (effectiveMode === 'hybrid') {
+      const result = await executeViaRelayTunnel(
+        registry.configDir,
+        peer,
+        cred.token,
+        expectedFingerprint,
+        options,
+      );
+      if (result.statusCode === 401 || result.statusCode === 403) {
+        throw createPeerHttpError(
+          result.statusCode,
+          result.bodyText,
+          result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+        );
+      }
+      return { result, authKind: cred.authKind };
+    }
     throw Object.assign(new Error(`PEER_NO_ROUTES: ${peer.name}`), { code: 'PEER_NO_ROUTES' });
   }
 
@@ -422,6 +658,7 @@ export async function executeAuthenticatedPeerRequest(
         authorization: `Bearer ${cred.token}`,
         ...(options.body !== undefined ? { body: options.body } : {}),
         ...(options.contentType ? { contentType: options.contentType } : {}),
+        ...(options.headers ? { headers: options.headers } : {}),
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
       });
       if (result.statusCode === 401 || result.statusCode === 403) {
@@ -434,11 +671,13 @@ export async function executeAuthenticatedPeerRequest(
       return { result, authKind: cred.authKind };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      // Never fail over on TLS mismatch or credential/grant/scope rejection!
+      const wasDispatched = Boolean((error as { dispatched?: unknown })?.dispatched);
       if (code && NON_FAILOVER_ERROR_CODES.has(code)) {
         throw error;
       }
-      // For POST mutations, only fail over if connection failed strictly BEFORE transmitting.
+      if (options.method === 'POST' && wasDispatched) {
+        throw error;
+      }
       if (
         options.method === 'POST' &&
         code !== 'ECONNREFUSED' &&
@@ -450,6 +689,24 @@ export async function executeAuthenticatedPeerRequest(
       }
       lastErr = error;
     }
+  }
+
+  if (effectiveMode === 'hybrid' && options.allowRouteFailover !== false) {
+    const result = await executeViaRelayTunnel(
+      registry.configDir,
+      peer,
+      cred.token,
+      expectedFingerprint,
+      options,
+    );
+    if (result.statusCode === 401 || result.statusCode === 403) {
+      throw createPeerHttpError(
+        result.statusCode,
+        result.bodyText,
+        result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+      );
+    }
+    return { result, authKind: cred.authKind };
   }
   throw lastErr ?? new Error('PEER_UNREACHABLE');
 }
@@ -1573,6 +1830,10 @@ export async function fetchPeerCodexReceipt(
 
 interface SavedFileTransferIntent {
   version: 1;
+  /** Fixed at intent creation so legacy intents NEVER cross-protocol resubmit to /v1/uploads. */
+  protocol?: 'legacy-file-transfer-v1' | 'resumable-upload-v1';
+  target?: RuntimeTarget;
+  maxChunkBytes?: number;
   manifest: {
     hostId: string;
     id: string;
@@ -1582,6 +1843,29 @@ interface SavedFileTransferIntent {
     sha256: string;
   };
   createdAt: string;
+}
+
+function readChunkSlice(filePath: string, offset: number, length: number): Buffer {
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    let total = 0;
+    while (total < length) {
+      const n = readSync(fd, buf, total, length - total, offset + total);
+      if (n <= 0) break;
+      total += n;
+    }
+    return total === length ? buf : buf.subarray(0, total);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+  });
 }
 
 function validateTransferFileName(name: string): void {
@@ -1674,8 +1958,46 @@ export async function transferPeerFile(
       throw Object.assign(new Error('INVALID_FILE_MANIFEST'), { code: 'INVALID_FILE_MANIFEST' });
     }
     ensurePrivateDirectory(transferDir);
+    // Negotiate resumable-upload-v1 capability before fixing protocol in intent.json.
+    const cleanTarget = stripRelayMachineTarget(peer.target);
+    let negotiatedProtocol: 'resumable-upload-v1' | 'legacy-file-transfer-v1' =
+      'legacy-file-transfer-v1';
+    let negotiatedMaxChunkBytes = 256 * 1024;
+    try {
+      const capQs = new URLSearchParams({
+        hostId: peer.target.hostId,
+        target: JSON.stringify(cleanTarget),
+      }).toString();
+      const capRes = await executeAuthenticatedPeerRequest(registry, peer, {
+        path: `/v1/uploads/capabilities?${capQs}`,
+        method: 'GET',
+        timeoutMs: 8_000,
+      });
+      if (capRes.result.statusCode === 200) {
+        const cap = JSON.parse(capRes.result.bodyText) as {
+          version?: unknown;
+          maxChunkBytes?: unknown;
+        };
+        if (
+          cap.version === 1 &&
+          typeof cap.maxChunkBytes === 'number' &&
+          Number.isSafeInteger(cap.maxChunkBytes) &&
+          cap.maxChunkBytes > 0
+        ) {
+          negotiatedProtocol = 'resumable-upload-v1';
+          negotiatedMaxChunkBytes = Math.min(cap.maxChunkBytes, 256 * 1024);
+        }
+      }
+    } catch {
+      /* Older Host without /v1/uploads/capabilities falls back cleanly to legacy-file-transfer-v1. */
+    }
     saved = {
       version: 1,
+      protocol: negotiatedProtocol,
+      target: cleanTarget,
+      ...(negotiatedProtocol === 'resumable-upload-v1'
+        ? { maxChunkBytes: negotiatedMaxChunkBytes }
+        : {}),
       manifest: {
         hostId: peer.target.hostId,
         id: operationId,
@@ -1703,13 +2025,6 @@ export async function transferPeerFile(
     }
   }
 
-  const queryQs = new URLSearchParams({ hostId: peer.target.hostId, id: operationId }).toString();
-  const queryRes = await executeAuthenticatedPeerRequest(registry, peer, {
-    path: `/v1/file-transfers?${queryQs}`,
-    method: 'GET',
-    timeoutMs: 12_000,
-  });
-
   const finalize = (status: string, endpointUsed: string, receipt?: Record<string, unknown>) => {
     const out = {
       operation: action,
@@ -1723,11 +2038,248 @@ export async function transferPeerFile(
       receiptPath,
       JSON.stringify({ ...out, checkedAt: new Date().toISOString() }, null, 2) + '\n',
     );
-    if (receipt?.phase === 'completed' && existsSync(contentPath)) {
+    if ((receipt?.phase === 'completed' || status === 'completed') && existsSync(contentPath)) {
       rmSync(contentPath, { force: true });
     }
     return out;
   };
+
+  // ResumableUploads v1 protocol path (only when fixed in intent.json; legacy intents NEVER cross-submit here).
+  if (saved.protocol === 'resumable-upload-v1') {
+    const uploadTarget = stripRelayMachineTarget(saved.target ?? peer.target);
+    const targetParam = JSON.stringify(uploadTarget);
+    const baseQs = (extra: Record<string, string> = {}) =>
+      new URLSearchParams({
+        hostId: peer.target.hostId,
+        target: targetParam,
+        id: operationId,
+        ...extra,
+      }).toString();
+
+    const queryUploadStatus = async () => {
+      const res = await executeAuthenticatedPeerRequest(registry, peer, {
+        path: `/v1/uploads?${baseQs()}`,
+        method: 'GET',
+        timeoutMs: 12_000,
+      });
+      if (res.result.statusCode === 404) {
+        return {
+          receipt: null as Record<string, unknown> | null,
+          endpointUsed: res.result.endpointUsed,
+        };
+      }
+      if (res.result.statusCode !== 200) {
+        throw createPeerHttpError(
+          res.result.statusCode,
+          res.result.bodyText,
+          `HTTP_${res.result.statusCode}`,
+        );
+      }
+      return {
+        receipt: JSON.parse(res.result.bodyText) as Record<string, unknown>,
+        endpointUsed: res.result.endpointUsed,
+      };
+    };
+
+    const reconcileVerifyingViaFileTransfers = async (endpointFallback: string) => {
+      const ftQs = new URLSearchParams({
+        hostId: peer.target.hostId,
+        target: targetParam,
+        id: operationId,
+      }).toString();
+      const ftRes = await executeAuthenticatedPeerRequest(registry, peer, {
+        path: `/v1/file-transfers?${ftQs}`,
+        method: 'GET',
+        timeoutMs: 12_000,
+      });
+      if (ftRes.result.statusCode === 200) {
+        const ftReceipt = JSON.parse(ftRes.result.bodyText) as Record<string, unknown>;
+        if (
+          ftReceipt.phase === 'completed' &&
+          ftReceipt.sha256 === saved.manifest.sha256 &&
+          ftReceipt.sizeBytes === saved.manifest.sizeBytes
+        ) {
+          return finalize('completed', ftRes.result.endpointUsed, ftReceipt);
+        }
+      }
+      return finalize('outcome-unknown', endpointFallback);
+    };
+
+    let { receipt: uploadReceipt, endpointUsed } = await queryUploadStatus();
+    if (uploadReceipt) {
+      const phase = typeof uploadReceipt.phase === 'string' ? uploadReceipt.phase : 'uploading';
+      if (phase === 'completed') {
+        const resultObj =
+          uploadReceipt.result && typeof uploadReceipt.result === 'object'
+            ? (uploadReceipt.result as Record<string, unknown>)
+            : uploadReceipt;
+        return finalize('completed', endpointUsed, resultObj);
+      }
+      if (phase === 'cancelled' || phase === 'failed') {
+        return finalize(phase, endpointUsed, uploadReceipt);
+      }
+      if (phase === 'verifying') {
+        // Never blindly re-post /v1/uploads/complete; reconcile idempotently via /v1/file-transfers.
+        return await reconcileVerifyingViaFileTransfers(endpointUsed);
+      }
+      if (action === 'status' || (action === 'send' && !createdHere)) {
+        return finalize(phase, endpointUsed, uploadReceipt);
+      }
+    } else if (action === 'status' || (action === 'send' && !createdHere)) {
+      return finalize('not-found', endpointUsed);
+    }
+
+    assertSafePrivateRead(contentPath);
+    const stat = lstatSync(contentPath);
+    if (stat.size !== saved.manifest.sizeBytes) {
+      throw Object.assign(new Error('SAVED_CONTENT_CHANGED'), { code: 'SAVED_CONTENT_CHANGED' });
+    }
+
+    if (!uploadReceipt) {
+      const prepQs = new URLSearchParams({
+        hostId: peer.target.hostId,
+        target: targetParam,
+      }).toString();
+      const prepRes = await executeAuthenticatedPeerRequest(registry, peer, {
+        path: `/v1/uploads?${prepQs}`,
+        method: 'POST',
+        body: JSON.stringify({
+          version: 1,
+          hostId: peer.target.hostId,
+          id: operationId,
+          purpose: 'file-transfer',
+          threadId: null,
+          creationId: null,
+          attachmentId: null,
+          name: saved.manifest.name,
+          mediaType: saved.manifest.mediaType,
+          sizeBytes: saved.manifest.sizeBytes,
+          sha256: saved.manifest.sha256,
+        }),
+        timeoutMs: 20_000,
+      });
+      if (prepRes.result.statusCode !== 200) {
+        throw createPeerHttpError(
+          prepRes.result.statusCode,
+          prepRes.result.bodyText,
+          `HTTP_${prepRes.result.statusCode}`,
+        );
+      }
+      uploadReceipt = JSON.parse(prepRes.result.bodyText) as Record<string, unknown>;
+      endpointUsed = prepRes.result.endpointUsed;
+    }
+
+    const maxChunk = Math.min(saved.maxChunkBytes ?? 256 * 1024, 256 * 1024);
+    let committedBytes =
+      typeof uploadReceipt.committedBytes === 'number' ? uploadReceipt.committedBytes : 0;
+    const busyDelays = [500, 1000, 2000, 2000, 2000];
+
+    while (committedBytes < saved.manifest.sizeBytes) {
+      const chunkLen = Math.min(maxChunk, saved.manifest.sizeBytes - committedBytes);
+      const chunkBytes = readChunkSlice(contentPath, committedBytes, chunkLen);
+      const chunkSha = sha256Hex(chunkBytes);
+      let chunkCommitted = false;
+
+      for (let attempt = 0; attempt <= busyDelays.length; attempt++) {
+        const chunkRes = await executeAuthenticatedPeerRequest(registry, peer, {
+          path: `/v1/uploads/chunk?${baseQs({ offset: String(committedBytes) })}`,
+          method: 'POST',
+          body: chunkBytes,
+          contentType: 'application/octet-stream',
+          headers: { 'x-content-sha256': chunkSha },
+          timeoutMs: 40_000,
+        });
+        endpointUsed = chunkRes.result.endpointUsed;
+        if (chunkRes.result.statusCode === 200) {
+          const updated = JSON.parse(chunkRes.result.bodyText) as Record<string, unknown>;
+          committedBytes =
+            typeof updated.committedBytes === 'number'
+              ? updated.committedBytes
+              : committedBytes + chunkBytes.byteLength;
+          chunkCommitted = true;
+          break;
+        }
+        if (chunkRes.result.statusCode === 409) {
+          let errCode: string | undefined;
+          try {
+            const parsedErr = JSON.parse(chunkRes.result.bodyText) as { code?: unknown };
+            if (typeof parsedErr.code === 'string') errCode = parsedErr.code;
+          } catch {
+            /* ignore */
+          }
+          if (errCode === 'UPLOAD_BUSY' && attempt < busyDelays.length) {
+            await sleepMs(busyDelays[attempt]!);
+            const polled = await queryUploadStatus();
+            endpointUsed = polled.endpointUsed;
+            if (polled.receipt) {
+              const p =
+                typeof polled.receipt.phase === 'string' ? polled.receipt.phase : 'uploading';
+              if (p === 'completed') {
+                return finalize(
+                  'completed',
+                  endpointUsed,
+                  (polled.receipt.result as Record<string, unknown> | undefined) ?? polled.receipt,
+                );
+              }
+              if (p === 'verifying') {
+                return await reconcileVerifyingViaFileTransfers(endpointUsed);
+              }
+              if (p === 'cancelled' || p === 'failed') {
+                return finalize(p, endpointUsed, polled.receipt);
+              }
+              if (typeof polled.receipt.committedBytes === 'number') {
+                committedBytes = polled.receipt.committedBytes;
+                if (committedBytes >= saved.manifest.sizeBytes) {
+                  chunkCommitted = true;
+                  break;
+                }
+              }
+            }
+            continue;
+          }
+        }
+        throw createPeerHttpError(
+          chunkRes.result.statusCode,
+          chunkRes.result.bodyText,
+          `HTTP_${chunkRes.result.statusCode}`,
+        );
+      }
+      if (!chunkCommitted) {
+        return finalize('outcome-unknown', endpointUsed);
+      }
+    }
+
+    const completeRes = await executeAuthenticatedPeerRequest(registry, peer, {
+      path: `/v1/uploads/complete?${baseQs()}`,
+      method: 'POST',
+      timeoutMs: 30_000,
+    });
+    if (completeRes.result.statusCode !== 200) {
+      throw createPeerHttpError(
+        completeRes.result.statusCode,
+        completeRes.result.bodyText,
+        `HTTP_${completeRes.result.statusCode}`,
+      );
+    }
+    const completed = JSON.parse(completeRes.result.bodyText) as Record<string, unknown>;
+    const finalPhase = typeof completed.phase === 'string' ? completed.phase : 'completed';
+    if (finalPhase === 'verifying') {
+      return await reconcileVerifyingViaFileTransfers(completeRes.result.endpointUsed);
+    }
+    return finalize(
+      finalPhase,
+      completeRes.result.endpointUsed,
+      (completed.result as Record<string, unknown> | undefined) ?? completed,
+    );
+  }
+
+  // Legacy file-transfer-v1 path (strictly preserved for existing intents & older Hosts; never cross-submits).
+  const queryQs = new URLSearchParams({ hostId: peer.target.hostId, id: operationId }).toString();
+  const queryRes = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/file-transfers?${queryQs}`,
+    method: 'GET',
+    timeoutMs: 12_000,
+  });
 
   let existingReceipt: Record<string, unknown> | undefined;
   if (queryRes.result.statusCode === 200) {

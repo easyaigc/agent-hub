@@ -22,6 +22,7 @@ struct CodexManageApp: App {
         QuickAttachmentAcceptance.resetOwnedInboxIfRequested()
         NativeNetworkAcceptanceProbe.start()
         NativeThermalAcceptanceProbe.start()
+        RelayModeAcceptanceProbe.start()
         #endif
     }
     var body: some Scene {

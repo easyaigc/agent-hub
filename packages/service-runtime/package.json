@@ -18,11 +18,13 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@codex-manage/protocol": "workspace:*"
+    "@codex-manage/protocol": "workspace:*",
+    "ws": "8.18.3"
   },
   "devDependencies": {
     "@codex-manage/tsconfig": "workspace:*",
     "@types/node": "catalog:",
+    "@types/ws": "8.18.1",
     "typescript": "catalog:"
   }
 }

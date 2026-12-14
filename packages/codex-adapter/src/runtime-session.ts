@@ -6993,6 +6993,7 @@ export class RuntimeSession {
     signal: AbortSignal,
     threadId?: string,
     windowed = false,
+    coalesceMs = 75,
   ) {
     if (threadId) {
       this.thread(threadId);
@@ -7023,8 +7024,44 @@ export class RuntimeSession {
         this.listeners.add(finish);
         signal.addEventListener('abort', finish, { once: true });
       });
-    if (!signal.aborted && !reset && this.seq > after)
-      await new Promise<void>((done) => setTimeout(done, 75));
+    const hasUrgentEventSince = () => {
+      for (let i = this.events.length - 1; i >= 0; i--) {
+        const ev = this.events[i]!;
+        if (ev.seq <= after) break;
+        if (threadId && ev.threadId !== threadId) continue;
+        const kind = ev.kind.toLowerCase();
+        if (
+          kind.includes('approval') ||
+          kind.includes('completed') ||
+          kind.includes('failed') ||
+          kind.includes('stopped') ||
+          kind.includes('cancelled') ||
+          kind.includes('resync') ||
+          kind.includes('error')
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const boundedCoalesceMs =
+      Number.isSafeInteger(coalesceMs) && coalesceMs > 0 ? Math.min(coalesceMs, 500) : 75;
+    if (!signal.aborted && !reset && this.seq > after && !hasUrgentEventSince()) {
+      await new Promise<void>((done) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.listeners.delete(onEvent);
+          signal.removeEventListener('abort', wake);
+          done();
+        };
+        const onEvent = () => {
+          if (requiresReset() || hasUrgentEventSince()) wake();
+        };
+        const timer = setTimeout(wake, boundedCoalesceMs);
+        this.listeners.add(onEvent);
+        signal.addEventListener('abort', wake, { once: true });
+      });
+    }
     // The epoch or retained window can change during either await above.
     reset = reset || requiresReset();
     if (windowed && threadId && this.runtime instanceof DesktopRuntime) {

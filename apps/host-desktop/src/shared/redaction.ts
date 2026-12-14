@@ -9,7 +9,8 @@ const PRE_URL_SECRET_PATTERNS: readonly RegExp[] = [
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /agenthub:\/\/[^\s"'`]+/gi,
-  /(?:hostKey|accessToken|token|privateKey|ciphertext|secret|authorization)["'\s:=]+[A-Za-z0-9_+/=-]{12,}/gi,
+  /ahrelay:\/\/[^\s"'`]+/gi,
+  /(?:hostKey|roomSecret|accessToken|token|privateKey|ciphertext|secret|authorization)["'\s:=]+[A-Za-z0-9_+/=-]{12,}/gi,
 ];
 
 const HTTPS_URL_PATTERN = /https:\/\/[^\s"'`<>()]*/g;

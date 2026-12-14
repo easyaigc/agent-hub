@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { beginCpuStage } from '@codex-manage/codex-adapter';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { promisify } from 'node:util';
@@ -68,13 +69,25 @@ function requiredCompression(bytes: Buffer, response: ServerResponse): Promise<B
   });
 }
 
+export interface SendReadJSONOptions {
+  compressBytes?: typeof compressSnapshot;
+  /** Opt-in post-projection weak ETag (RFC 9111 private, no-cache) for selected read-only GETs. */
+  conditionalEtag?: boolean;
+}
+
 /** Compress authenticated read snapshots off the event loop; wire JSON stays unchanged. */
 export async function sendReadJSON(
   request: IncomingMessage,
   response: ServerResponse,
   value: unknown,
-  compressBytes = compressSnapshot,
+  compressOrOptions: typeof compressSnapshot | SendReadJSONOptions = compressSnapshot,
 ): Promise<void> {
+  const compressBytes =
+    typeof compressOrOptions === 'function'
+      ? compressOrOptions
+      : (compressOrOptions.compressBytes ?? compressSnapshot);
+  const conditionalEtag =
+    typeof compressOrOptions === 'function' ? false : Boolean(compressOrOptions.conditionalEtag);
   if (response.destroyed) return;
   const { gzip: supportsGzip, identity } = encodingPreferences(request.headers['accept-encoding']);
   if (!supportsGzip && !identity) {
@@ -88,6 +101,32 @@ export async function sendReadJSON(
     bytes = Buffer.from(JSON.stringify(value));
   } finally {
     end?.();
+  }
+  const wantsEtag =
+    conditionalEtag &&
+    (request.headers['if-none-match'] !== undefined || request.headers['x-agent-hub-etag'] === '1');
+  let etag: string | undefined;
+  if (wantsEtag) {
+    const digest = createHash('sha256')
+      .update(bytes)
+      .digest()
+      .subarray(0, 16)
+      .toString('base64url');
+    etag = `W/"${digest}"`;
+    const ifNoneMatch = request.headers['if-none-match'];
+    const candidates = (Array.isArray(ifNoneMatch) ? ifNoneMatch.join(',') : (ifNoneMatch ?? ''))
+      .split(',')
+      .map((item) => item.trim());
+    if (candidates.includes(etag) || candidates.includes(`"${digest}"`)) {
+      response.writeHead(304, {
+        'Cache-Control': 'private, no-cache',
+        ETag: etag,
+        'X-Content-Type-Options': 'nosniff',
+        Vary: 'Accept-Encoding, Authorization',
+      });
+      response.end();
+      return;
+    }
   }
   let encoding: string | undefined;
   if (supportsGzip && (bytes.length >= 1024 || !identity)) {
@@ -105,9 +144,10 @@ export async function sendReadJSON(
   response.writeHead(200, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': bytes.length,
-    'Cache-Control': 'no-store',
+    'Cache-Control': etag ? 'private, no-cache' : 'no-store',
+    ...(etag ? { ETag: etag } : {}),
     'X-Content-Type-Options': 'nosniff',
-    Vary: 'Accept-Encoding',
+    Vary: etag ? 'Accept-Encoding, Authorization' : 'Accept-Encoding',
     ...(encoding ? { 'Content-Encoding': encoding } : {}),
   });
   response.end(bytes);

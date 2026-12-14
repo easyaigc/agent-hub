@@ -467,9 +467,9 @@ export function HostDetailDrawer({
           </div>
 
           <div className="drawer-section">
-            <h3 className="drawer-section-title">可用路线（LAN / Tailscale）</h3>
-            {peer.routes.length === 0 ? (
-              <div className="cell-sub">暂无可用 HTTPS 路线</div>
+            <h3 className="drawer-section-title">可用路线（LAN / Tailscale / 中继）</h3>
+            {peer.routes.length === 0 && !peer.relayRoute ? (
+              <div className="cell-sub">暂无可用 HTTPS 或中继路线</div>
             ) : (
               <table className="data-table">
                 <thead>
@@ -491,6 +491,21 @@ export function HostDetailDrawer({
                       </td>
                     </tr>
                   ))}
+                  {peer.relayRoute && (
+                    <tr key={`relay:${peer.relayRoute.relayUrl}:${peer.relayRoute.roomId}`}>
+                      <td style={{ whiteSpace: 'nowrap' }}>中继 E2EE</td>
+                      <td className="mono">
+                        {peer.relayRoute.relayUrl} · 房间 {peer.relayRoute.roomId.slice(0, 10)}…
+                      </td>
+                      <td>
+                        <span
+                          className={`pill ${peer.relayRoute.active ? 'pill-success' : 'pill-neutral'}`}
+                        >
+                          {peer.relayRoute.active ? '启用' : '停用'}
+                        </span>
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             )}

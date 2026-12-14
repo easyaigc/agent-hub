@@ -10,6 +10,7 @@ import type {
   DiagnosticEntryDto,
   InboundBindingViewDto,
   PeerComputerDto,
+  PeerRelayRouteDto,
   PeerRouteDto,
 } from '../shared/ipc-contract.js';
 import { redactDiagnosticText } from '../shared/redaction.js';
@@ -38,6 +39,7 @@ export interface StoredPeerRecord {
   trustedFingerprint?: string;
   certificateChanged: boolean;
   routes: PeerRouteDto[];
+  relayRoute?: PeerRelayRouteDto;
   discoveryStatus: PeerComputerDto['discoveryStatus'];
   reachabilityStatus: PeerComputerDto['reachabilityStatus'];
   connectionStatus: PeerComputerDto['connectionStatus'];
@@ -245,6 +247,7 @@ export class DesktopManagerStore {
       ...(record.trustedFingerprint ? { trustedFingerprint: record.trustedFingerprint } : {}),
       certificateChanged: record.certificateChanged,
       routes: record.routes,
+      ...(record.relayRoute ? { relayRoute: record.relayRoute } : {}),
       discoveryStatus: record.discoveryStatus,
       reachabilityStatus: record.reachabilityStatus,
       connectionStatus: record.connectionStatus,

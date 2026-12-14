@@ -30,8 +30,8 @@ export function isPeerConfigInvalid(peer: PeerComputerDto): boolean {
   }
   if (peer.authorizationStatus === 'authorized') {
     const missingPin = !peer.trustedFingerprint && !peer.fingerprint;
-    const missingRoutes = peer.routes.length === 0;
-    if (missingPin || missingRoutes) return true;
+    const hasUsableRoute = peer.routes.length > 0 || Boolean(peer.relayRoute?.active);
+    if (missingPin || !hasUsableRoute) return true;
   }
   return false;
 }

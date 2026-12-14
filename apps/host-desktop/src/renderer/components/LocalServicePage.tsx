@@ -1,19 +1,26 @@
 import { useEffect, useState } from 'react';
+import type { NetworkMode } from '@codex-manage/protocol';
 import type {
   CompanionStatusDto,
   DiagnosticEntryDto,
   InstallableAgentId,
   LocalInstallationDto,
+  NetworkModeSnapshotDto,
+  RelayConnectionTestResultDto,
+  UpdateNetworkModeInputDto,
 } from '../../shared/ipc-contract.js';
+import { formatUserVisibleError } from '../../shared/redaction.js';
 import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
 import { FingerprintGroups } from './HostDetailDrawer.js';
 
 interface Props {
   installation: LocalInstallationDto | null;
+  networkSnapshot: NetworkModeSnapshotDto | null;
   diagnostics: readonly DiagnosticEntryDto[];
   busyAction: string | null;
   onToggleListening: (enabled: boolean) => void;
   onToggleAutostart: (enabled: boolean) => void;
+  onUpdateNetworkMode: (input: UpdateNetworkModeInputDto) => Promise<NetworkModeSnapshotDto>;
   onOpenInstall: () => void;
   onUninstallHost: (purgeState: boolean) => void;
   onOpenEasyWork: () => void;
@@ -77,10 +84,12 @@ function autostartMatrixDescription(inst: LocalInstallationDto): {
 
 export function LocalServicePage({
   installation,
+  networkSnapshot,
   diagnostics,
   busyAction,
   onToggleListening,
   onToggleAutostart,
+  onUpdateNetworkMode,
   onOpenInstall,
   onUninstallHost,
   onOpenEasyWork,
@@ -104,6 +113,31 @@ export function LocalServicePage({
   const [syncingCompanion, setSyncingCompanion] = useState(false);
   const [companionNotice, setCompanionNotice] = useState<string | null>(null);
   const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
+
+  // Tri-mode network & relay config form state
+  const [draftMode, setDraftMode] = useState<NetworkMode>(
+    networkSnapshot?.config.networkMode ?? 'direct',
+  );
+  const [draftRelayUrl, setDraftRelayUrl] = useState(networkSnapshot?.config.relayUrl ?? '');
+  const [draftRoomSecret, setDraftRoomSecret] = useState('');
+  const [draftAccessToken, setDraftAccessToken] = useState('');
+  const [inviteUriInput, setInviteUriInput] = useState('');
+  const [showInviteImport, setShowInviteImport] = useState(false);
+  const [savingNetwork, setSavingNetwork] = useState(false);
+  const [testingRelay, setTestingRelay] = useState(false);
+  const [relayTestResult, setRelayTestResult] = useState<RelayConnectionTestResultDto | null>(null);
+  const [networkError, setNetworkError] = useState<string | null>(null);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+
+  useEffect(() => {
+    if (!networkSnapshot) return;
+    setDraftMode(networkSnapshot.config.networkMode);
+    setDraftRelayUrl(networkSnapshot.config.relayUrl ?? '');
+  }, [
+    networkSnapshot?.config.configRevision,
+    networkSnapshot?.config.networkMode,
+    networkSnapshot?.config.relayUrl,
+  ]);
 
   useEffect(() => {
     void window.hostDesktop.getAntigravityGuide().then(setAgyGuide);
@@ -144,6 +178,115 @@ export function LocalServicePage({
     setCopiedFp(true);
     setTimeout(() => setCopiedFp(false), 1800);
   };
+
+  const handleGenerateRoomSecret = async () => {
+    setNetworkError(null);
+    try {
+      const { roomSecret } = await window.hostDesktop.generateRelayRoomSecret();
+      setDraftRoomSecret(roomSecret);
+    } catch (err) {
+      setNetworkError(formatUserVisibleError(err, '生成房间密钥失败'));
+    }
+  };
+
+  const handleImportInviteUri = async () => {
+    setNetworkError(null);
+    const trimmed = inviteUriInput.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = await window.hostDesktop.parseRelayInviteUri(trimmed);
+      setDraftRelayUrl(parsed.relayUrl);
+      setDraftRoomSecret(parsed.roomSecret);
+      if (parsed.accessToken !== undefined) setDraftAccessToken(parsed.accessToken);
+      if (draftMode === 'direct') setDraftMode('hybrid');
+      setInviteUriInput('');
+      setShowInviteImport(false);
+      setRelayTestResult(null);
+    } catch (err) {
+      setNetworkError(formatUserVisibleError(err, '邀请码格式无效'));
+    }
+  };
+
+  const handleCopyInviteUri = async () => {
+    setNetworkError(null);
+    try {
+      const res = await window.hostDesktop.exportRelayInviteUri();
+      await window.hostDesktop.copyTextToClipboard(res.inviteUri);
+      setCopiedInvite(true);
+      setTimeout(() => setCopiedInvite(false), 2000);
+    } catch (err) {
+      setNetworkError(formatUserVisibleError(err, '导出房间邀请码失败'));
+    }
+  };
+
+  const handleTestRelay = async () => {
+    setNetworkError(null);
+    setTestingRelay(true);
+    setRelayTestResult(null);
+    try {
+      const res = await window.hostDesktop.testRelayConnection({
+        ...(draftRelayUrl.trim() ? { relayUrl: draftRelayUrl.trim() } : {}),
+        ...(draftRoomSecret.trim() ? { roomSecret: draftRoomSecret.trim() } : {}),
+        ...(draftAccessToken.trim() ? { accessToken: draftAccessToken.trim() } : {}),
+      });
+      setRelayTestResult(res);
+    } catch (err) {
+      setNetworkError(formatUserVisibleError(err, '中继连通性测试失败'));
+    } finally {
+      setTestingRelay(false);
+    }
+  };
+
+  const handleSaveNetworkMode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNetworkError(null);
+    setSavingNetwork(true);
+    try {
+      const currentRev = networkSnapshot?.config.configRevision ?? 0;
+      const input: UpdateNetworkModeInputDto = {
+        expectedRevision: currentRev,
+        networkMode: draftMode,
+        ...(draftMode !== 'direct'
+          ? {
+              ...(draftRelayUrl.trim() ? { relayUrl: draftRelayUrl.trim() } : {}),
+              ...(draftRoomSecret.trim() ? { roomSecret: draftRoomSecret.trim() } : {}),
+              ...(draftAccessToken.trim() ? { accessToken: draftAccessToken.trim() } : {}),
+            }
+          : {}),
+      };
+      await onUpdateNetworkMode(input);
+      setDraftRoomSecret('');
+      setDraftAccessToken('');
+      setRelayTestResult(null);
+    } catch (err) {
+      setNetworkError(formatUserVisibleError(err, '保存网络与中继配置失败'));
+    } finally {
+      setSavingNetwork(false);
+    }
+  };
+
+  const relayStatusBadge = (() => {
+    const mode = networkSnapshot?.config.networkMode ?? 'direct';
+    if (mode === 'direct') return { label: '直连模式（局域网 / Tailscale）', cls: 'pill-neutral' };
+    const st = networkSnapshot?.hostStatus;
+    if (!st) return { label: '客户端已配置（本机 Host 未同步）', cls: 'pill-warn' };
+    if (st.connectionState === 'online') {
+      return {
+        label: `中继已在线 · ${st.activeAuthenticatedTunnels} 隧道`,
+        cls: 'pill-success',
+      };
+    }
+    if (st.connectionState === 'connecting' || st.connectionState === 'reconnecting') {
+      return { label: '中继连接中...', cls: 'pill-warn' };
+    }
+    if (st.connectionState === 'error') {
+      return {
+        label: `中继异常${st.lastErrorCode ? ` (${st.lastErrorCode})` : ''}`,
+        cls: 'pill-danger',
+      };
+    }
+    return { label: '中继未启用', cls: 'pill-neutral' };
+  })();
 
   return (
     <div>
@@ -286,6 +429,229 @@ export function LocalServicePage({
             </div>
           </div>
         )}
+      </div>
+
+      {/* Tri-Mode Network & Self-Hosted Relay Configuration */}
+      <div className="card" data-section="network-relay-config">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">网络模式与独立中继房间</h2>
+            <div className="card-subtitle">
+              直连与中继层解耦：支持纯局域网/Tailscale、混合优先直连兜底中继，或跨网纯中继隔离房间（端到端加密，网关不可解密业务内容）。
+            </div>
+          </div>
+          <span className={`pill ${relayStatusBadge.cls}`}>{relayStatusBadge.label}</span>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveNetworkMode(e)}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+            {(
+              [
+                { id: 'direct', label: '局域网 / Tailscale 直连', desc: '默认零中继依赖' },
+                { id: 'hybrid', label: '混合模式（推荐跨网）', desc: '直连优先，自动兜底中继' },
+                { id: 'relay', label: '纯中继模式', desc: '停发局域网广播，仅走隔离房间' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                data-action={`network-mode-${opt.id}`}
+                className={`btn btn-sm ${draftMode === opt.id ? 'btn-primary' : ''}`}
+                onClick={() => {
+                  setDraftMode(opt.id);
+                  setNetworkError(null);
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {networkSnapshot?.hostNotice && (
+            <div className="banner banner-warn" style={{ marginBottom: 12 }}>
+              <div>{networkSnapshot.hostNotice}</div>
+            </div>
+          )}
+
+          {draftMode !== 'direct' && (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: 'var(--bg-subtle, rgba(127,127,127,0.06))',
+                marginBottom: 12,
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span className="cell-sub">
+                  {networkSnapshot?.config.roomId
+                    ? `当前房间 ID：${networkSnapshot.config.roomId.slice(0, 14)}…（rev ${networkSnapshot.config.configRevision}）`
+                    : '填写同一中继地址与强随机房间密钥即可跨网自动发现'}
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setShowInviteImport((v) => !v)}
+                  >
+                    {showInviteImport ? '收起邀请码导入' : '导入房间邀请码'}
+                  </button>
+                  {networkSnapshot?.config.hasRoomSecret && networkSnapshot.config.relayUrl && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleCopyInviteUri()}
+                    >
+                      {copiedInvite ? '已复制邀请码 ✓' : '复制房间邀请码'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {showInviteImport && (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <input
+                    type="password"
+                    className="input"
+                    style={{ flex: 1 }}
+                    placeholder="粘贴 ahrelay://v1?relay=...&room=... 邀请码"
+                    value={inviteUriInput}
+                    onChange={(e) => setInviteUriInput(e.target.value)}
+                    autoComplete="off"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => void handleImportInviteUri()}
+                  >
+                    解析填入
+                  </button>
+                </div>
+              )}
+
+              <div className="form-field" style={{ marginBottom: 0 }}>
+                <label className="form-label" htmlFor="relay-url-input">
+                  中继服务地址（HTTPS）
+                </label>
+                <input
+                  id="relay-url-input"
+                  type="url"
+                  className="input"
+                  style={{ width: '100%' }}
+                  placeholder="例如：https://relay.example.com"
+                  value={draftRelayUrl}
+                  onChange={(e) => setDraftRelayUrl(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="form-field" style={{ marginBottom: 0 }}>
+                <label className="form-label" htmlFor="relay-room-secret-input">
+                  房间隔离密钥（≥128 位强随机，绝不上传明文）
+                </label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    id="relay-room-secret-input"
+                    type="password"
+                    className="input"
+                    style={{ flex: 1 }}
+                    placeholder={
+                      networkSnapshot?.config.hasRoomSecret
+                        ? '已加密保存（留空保持不变，或输入新密钥切换房间）'
+                        : '点击右侧生成强随机房间密钥，或粘贴已有房间密钥'
+                    }
+                    value={draftRoomSecret}
+                    onChange={(e) => setDraftRoomSecret(e.target.value)}
+                    autoComplete="off"
+                    required={!networkSnapshot?.config.hasRoomSecret}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleGenerateRoomSecret()}
+                  >
+                    生成强密钥
+                  </button>
+                </div>
+              </div>
+
+              <div className="form-field" style={{ marginBottom: 0 }}>
+                <label className="form-label" htmlFor="relay-access-token-input">
+                  中继访问令牌（可选，自建网关开启 RELAY_ACCESS_TOKENS 时填写）
+                </label>
+                <input
+                  id="relay-access-token-input"
+                  type="password"
+                  className="input"
+                  style={{ width: '100%' }}
+                  placeholder={
+                    networkSnapshot?.config.hasAccessToken
+                      ? '已加密保存（留空保持不变）'
+                      : '若自建网关未设全局令牌，可留空'
+                  }
+                  value={draftAccessToken}
+                  onChange={(e) => setDraftAccessToken(e.target.value)}
+                  autoComplete="off"
+                />
+              </div>
+
+              <div className="cell-sub">
+                P2P 跨 NAT 直连升级（L3b）：按设计门禁当前保持禁用（返回
+                P2P_DISABLED），同网段直连与中继省流量压缩已启用。
+              </div>
+            </div>
+          )}
+
+          {networkError && (
+            <div className="banner banner-danger" style={{ marginBottom: 10 }}>
+              <div>{networkError}</div>
+            </div>
+          )}
+
+          {relayTestResult && (
+            <div
+              className={`banner ${relayTestResult.ok ? 'banner-info' : 'banner-danger'}`}
+              style={{ marginBottom: 10 }}
+            >
+              <div>
+                <strong>{relayTestResult.ok ? '中继测试通过' : '中继测试未通过'}</strong> ·{' '}
+                {relayTestResult.message}（{relayTestResult.latencyMs} ms）
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+            {draftMode !== 'direct' && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={testingRelay || !draftRelayUrl.trim()}
+                onClick={() => void handleTestRelay()}
+              >
+                {testingRelay ? '测试中...' : '测试中继连接'}
+              </button>
+            )}
+            <button
+              type="submit"
+              data-action="save-network-mode"
+              className="btn btn-sm btn-primary"
+              disabled={savingNetwork}
+            >
+              {savingNetwork ? '正在同步配置...' : '保存并应用'}
+            </button>
+          </div>
+        </form>
       </div>
 
       {/* Routes & Pairing Identity */}

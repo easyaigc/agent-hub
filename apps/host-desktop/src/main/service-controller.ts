@@ -2,20 +2,28 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type {
-  HostAccessGrantSummary,
-  HostLocalAdminBindingSummary,
-  HostLocalAdminMachineTarget,
-  HostLocalAdminRevokeReceipt,
-  HostLocalAdminUnknownReceipt,
-  HostLifecycleOperationReceipt,
+import {
+  canonicalRelayOrigin,
+  formatRelayInviteUri,
+  machineRuntimeTargetKey,
+  parseRelayInviteUri,
+  type HostAccessGrantSummary,
+  type HostLocalAdminBindingSummary,
+  type HostLocalAdminMachineTarget,
+  type HostLocalAdminRevokeReceipt,
+  type HostLocalAdminUnknownReceipt,
+  type HostLifecycleOperationReceipt,
+  type RelayHostPresence,
 } from '@codex-manage/protocol';
 import {
   applyMacOsHostLifecycle,
   compareSemver,
   DEFAULT_MACOS_HOST_LABEL,
+  deriveRelayRoomKeys,
   detectExistingWindowsHostStateDir,
+  discoverRelayRoomPeers,
   fetchPeerAntigravityStatus,
+  generateStrongRoomSecret,
   HostLocalAdminClient,
   inspectCompanionStatus,
   installCompanionAssets,
@@ -27,14 +35,18 @@ import {
   readLifecycleOperation,
   resolveHostAutostartPlan,
   sendPeerAntigravityMessage,
+  SharedNetworkConfigStore,
+  summarizeNetworkConfig,
   UnifiedPeerRegistry,
   uninstallMacOsHostLifecycle,
   verifySignedReleaseManifest,
   writeHostLifecycleIntent,
   type HostInstallationSnapshot,
+  type ResolvedNetworkConfig,
   type SignedHostReleaseManifest,
   type TrustAnchorKey,
   type UnifiedPeerEntry,
+  type UpdateNetworkConfigInput,
 } from '@codex-manage/service-runtime';
 import type {
   AccessGrantsSnapshotDto,
@@ -54,12 +66,17 @@ import type {
   InstallableAgentId,
   InstallPlanDto,
   LocalInstallationDto,
+  NetworkModeSnapshotDto,
   PairHostInput,
   PeerAntigravityConversationsDto,
   PeerAntigravitySendInput,
   PeerAntigravitySendResultDto,
   PeerAntigravitySummaryDto,
   PeerComputerDto,
+  RelayConnectionTestInputDto,
+  RelayConnectionTestResultDto,
+  RelayInviteUriResultDto,
+  UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
 import { AgentInstallerManager } from './agent-installer.js';
 import { inferPeerPlatform, LanDiscoveryController } from './discovery.js';
@@ -296,6 +313,10 @@ export class HostDesktopServiceController {
   private readonly discovery: LanDiscoveryController;
   private readonly peers: PeerConnectionManager;
   private readonly unifiedRegistry?: UnifiedPeerRegistry;
+  private readonly networkConfigStore: SharedNetworkConfigStore;
+  private relayCandidates: PeerComputerDto[] = [];
+  private relayDiscoveryError: string | null = null;
+  private relayDiscoveryGeneration = 0;
   private readonly unifiedLiveState = new Map<string, UnifiedPeerLiveState>();
   private readonly updater: HostDesktopUpdater;
   private readonly agentInstaller: AgentInstallerManager;
@@ -330,6 +351,14 @@ export class HostDesktopServiceController {
     if (options.unifiedConfigDir !== undefined) {
       this.unifiedRegistry = new UnifiedPeerRegistry(options.unifiedConfigDir);
     }
+    this.networkConfigStore = new SharedNetworkConfigStore({
+      ...(options.unifiedConfigDir !== undefined ? { configDir: options.unifiedConfigDir } : {}),
+    });
+    try {
+      this.networkConfigStore.reconcilePendingTransaction();
+    } catch {
+      /* Vault recovery errors surface cleanly when user inspects network settings. */
+    }
 
     this.discovery = new LanDiscoveryController({
       allowLoopback,
@@ -353,6 +382,7 @@ export class HostDesktopServiceController {
     this.peers = new PeerConnectionManager(this.store, {
       allowLoopback,
       ...(this.unifiedRegistry ? { unifiedRegistry: this.unifiedRegistry } : {}),
+      getNetworkConfig: () => this.networkConfigStore.read(),
       onUpdate: () => this.options.onStateChanged?.(),
     });
 
@@ -831,12 +861,528 @@ export class HostDesktopServiceController {
     return readLifecycleOperation(this.hostStateDir, operationId);
   }
 
+  private resolveLocalAdminTargetFromRaw(
+    raw: HostInstallationSnapshot,
+  ): HostLocalAdminMachineTarget | null {
+    if (!raw.hostId) return null;
+    return {
+      agentId: 'codex',
+      hostId: raw.hostId,
+      workspaceId: raw.hostId,
+      runtimeId: 'desktop-runtime',
+    };
+  }
+
+  async getNetworkModeSnapshot(): Promise<NetworkModeSnapshotDto> {
+    const cfg = this.networkConfigStore.read();
+    const summary = summarizeNetworkConfig(cfg);
+    const raw = this.inspectRaw();
+    const shouldProbeAdmin =
+      Boolean(raw.localAdminEndpoint) && (raw.localAdminAvailable || raw.platform === 'win32');
+
+    if (!shouldProbeAdmin || !raw.localAdminEndpoint) {
+      return {
+        config: summary,
+        hostStatus: null,
+        hostSynced: false,
+        hostNotice: raw.installed
+          ? '本机 Host 当前未运行，配置已保存在客户端；启动本机 Host 后将同步生效'
+          : '本机 Host 尚未安装，当前配置仅作用于本机客户端与 CLI',
+        p2pGateStatus: 'disabled_pending_gate',
+      };
+    }
+
+    try {
+      const client = new HostLocalAdminClient(raw.localAdminEndpoint, 3_000);
+      const health = await client.health();
+      if (!health.capabilities.includes('relay-config:v1')) {
+        return {
+          config: summary,
+          hostStatus: null,
+          hostSynced: false,
+          hostNotice: '当前运行的本机 Host 版本尚未支持中继配置同步（缺少 relay-config:v1）',
+          p2pGateStatus: 'disabled_pending_gate',
+        };
+      }
+      const target = this.resolveLocalAdminTargetFromRaw({
+        ...raw,
+        hostId: health.hostId || raw.hostId,
+      });
+      if (!target) {
+        return {
+          config: summary,
+          hostStatus: null,
+          hostSynced: false,
+          hostNotice: '无法识别本机 Host ID',
+          p2pGateStatus: 'disabled_pending_gate',
+        };
+      }
+      const [hostCfg, hostStatus] = await Promise.all([
+        client.getRelayConfig(target),
+        client.getRelayStatus(target),
+      ]);
+      const hostSynced =
+        hostCfg.networkMode === summary.networkMode &&
+        hostCfg.relayUrl === summary.relayUrl &&
+        hostCfg.roomId === summary.roomId;
+      return {
+        config: summary,
+        hostStatus,
+        hostSynced,
+        ...(!hostSynced
+          ? {
+              hostNotice: `本机 Host（rev ${hostCfg.configRevision}）与客户端（rev ${summary.configRevision}）网络配置尚未一致，点击“保存并应用”即可同步`,
+            }
+          : {}),
+        p2pGateStatus: 'disabled_pending_gate',
+      };
+    } catch (err) {
+      const isLegacy = err instanceof LegacyHostAdminUnavailableError;
+      return {
+        config: summary,
+        hostStatus: null,
+        hostSynced: false,
+        hostNotice: isLegacy
+          ? '本机 Host 本地管理通道暂不可用，请确认服务正在运行'
+          : err instanceof Error
+            ? `读取本机 Host 中继状态失败：${err.message}`
+            : '读取本机 Host 中继状态失败',
+        p2pGateStatus: 'disabled_pending_gate',
+      };
+    }
+  }
+
+  async updateNetworkMode(input: UpdateNetworkModeInputDto): Promise<NetworkModeSnapshotDto> {
+    const allowLoopbackHttp = Boolean(
+      input.allowLoopbackHttp ?? this.options.allowLoopbackDiscovery ?? false,
+    );
+    const allowPrivateHttps = Boolean(input.allowPrivateHttps ?? false);
+    const prev = this.networkConfigStore.read();
+
+    let relayUrl = input.relayUrl;
+    let roomSecret = input.roomSecret;
+    let accessToken = input.accessToken;
+    if (input.inviteUri && input.inviteUri.trim()) {
+      const parsed = parseRelayInviteUri(input.inviteUri.trim(), {
+        allowLoopbackHttp,
+        allowPrivateHttps,
+      });
+      relayUrl = parsed.relayUrl;
+      roomSecret = parsed.roomSecret;
+      if (parsed.accessToken !== undefined) accessToken = parsed.accessToken;
+    }
+
+    const updateInput: UpdateNetworkConfigInput = {
+      expectedRevision: input.expectedRevision,
+      networkMode: input.networkMode,
+      ...(relayUrl !== undefined ? { relayUrl } : {}),
+      ...(roomSecret !== undefined ? { roomSecret } : {}),
+      ...(accessToken !== undefined ? { accessToken } : {}),
+      allowLoopbackHttp,
+      allowPrivateHttps,
+    };
+
+    const raw = this.inspectRaw();
+    const shouldProbeAdmin =
+      Boolean(raw.localAdminEndpoint) && (raw.localAdminAvailable || raw.platform === 'win32');
+
+    let hostNotice: string | undefined;
+    const next = await this.networkConfigStore.commitCoordinated(updateInput, async (desired) => {
+      if (!shouldProbeAdmin || !raw.localAdminEndpoint) {
+        hostNotice = raw.installed
+          ? '客户端配置已落盘；本机 Host 当前未运行，启动后请再次同步'
+          : '客户端配置已落盘；本机 Host 尚未安装';
+        return;
+      }
+      const client = new HostLocalAdminClient(raw.localAdminEndpoint, 4_000);
+      let health;
+      try {
+        health = await client.health();
+      } catch {
+        hostNotice = '客户端配置已落盘；本机 Host 当前未运行，启动后请再次同步';
+        return;
+      }
+      if (!health.capabilities.includes('relay-config:v1')) {
+        hostNotice = '客户端配置已落盘；当前本机 Host 为旧版本，尚不支持中继模式';
+        return;
+      }
+      const target = this.resolveLocalAdminTargetFromRaw({
+        ...raw,
+        hostId: health.hostId || raw.hostId,
+      });
+      if (!target) {
+        hostNotice = '客户端配置已落盘；无法识别本机 Host ID';
+        return;
+      }
+      const hostCfg = await client.getRelayConfig(target);
+      await client.setRelayConfig(target, {
+        expectedRevision: hostCfg.configRevision,
+        networkMode: desired.networkMode,
+        relayUrl: desired.relayUrl,
+        roomSecret: desired.roomSecret,
+        accessToken: desired.accessToken,
+        p2pEnabled: false,
+        allowLoopbackHttp: desired.allowLoopbackHttp,
+        allowPrivateHttps: desired.allowPrivateHttps,
+      });
+    });
+
+    // Clear stale relay discovery candidates immediately on room or mode change.
+    if (prev.roomId !== next.roomId || next.networkMode === 'direct') {
+      this.relayCandidates = [];
+      this.relayDiscoveryError = null;
+    }
+
+    this.store.addDiagnostic({
+      scope: 'network-mode',
+      stage: 'updated',
+      level: 'info',
+      message: `网络模式已切换为 ${next.networkMode}（rev ${next.configRevision}${next.roomId ? `，房间 ${next.roomId.slice(0, 12)}…` : ''}）`,
+    });
+    this.options.onStateChanged?.();
+
+    const snap = await this.getNetworkModeSnapshot();
+    return hostNotice && !snap.hostNotice ? { ...snap, hostNotice } : snap;
+  }
+
+  async generateRelayRoomSecret(): Promise<{ roomSecret: string }> {
+    return { roomSecret: generateStrongRoomSecret() };
+  }
+
+  async exportRelayInviteUri(): Promise<RelayInviteUriResultDto> {
+    const cfg = this.networkConfigStore.read();
+    if (!cfg.relayUrl || !cfg.roomSecret || !cfg.roomId) {
+      throw new Error('请先配置并保存中继服务地址与房间密钥，再导出邀请码');
+    }
+    const inviteUri = formatRelayInviteUri({
+      relayUrl: cfg.relayUrl,
+      roomSecret: cfg.roomSecret,
+      ...(cfg.accessToken ? { accessToken: cfg.accessToken } : {}),
+      allowLoopbackHttp: cfg.allowLoopbackHttp,
+      allowPrivateHttps: cfg.allowPrivateHttps,
+    });
+    return {
+      inviteUri,
+      relayUrl: cfg.relayUrl,
+      roomId: cfg.roomId,
+      hasAccessToken: Boolean(cfg.accessToken),
+    };
+  }
+
+  async parseRelayInviteUriInput(
+    inviteUri: string,
+  ): Promise<{ relayUrl: string; roomSecret: string; accessToken?: string }> {
+    const allowLoopbackHttp = Boolean(this.options.allowLoopbackDiscovery ?? false);
+    const parsed = parseRelayInviteUri(inviteUri.trim(), {
+      allowLoopbackHttp,
+      allowPrivateHttps: true,
+    });
+    return {
+      relayUrl: parsed.relayUrl,
+      roomSecret: parsed.roomSecret,
+      ...(parsed.accessToken ? { accessToken: parsed.accessToken } : {}),
+    };
+  }
+
+  async testRelayConnection(
+    input?: RelayConnectionTestInputDto,
+  ): Promise<RelayConnectionTestResultDto> {
+    const stored = this.networkConfigStore.read();
+    const allowLoopbackHttp = Boolean(
+      input?.allowLoopbackHttp ??
+      stored.allowLoopbackHttp ??
+      this.options.allowLoopbackDiscovery ??
+      false,
+    );
+    const allowPrivateHttps = Boolean(
+      input?.allowPrivateHttps ?? stored.allowPrivateHttps ?? false,
+    );
+    const rawUrl = input?.relayUrl?.trim() || stored.relayUrl || '';
+    const roomSecret = input?.roomSecret?.trim() || stored.roomSecret || '';
+    const accessToken =
+      input?.accessToken !== undefined
+        ? input.accessToken.trim() || null
+        : (stored.accessToken ?? null);
+
+    if (!rawUrl) {
+      return {
+        ok: false,
+        relayUrl: '',
+        latencyMs: 0,
+        onlinePeerCount: 0,
+        errorCode: 'RELAY_URL_REQUIRED',
+        message: '请输入中继服务地址（https://...）',
+      };
+    }
+
+    let origin: string;
+    try {
+      origin = canonicalRelayOrigin(rawUrl, { allowLoopbackHttp, allowPrivateHttps });
+    } catch (err) {
+      return {
+        ok: false,
+        relayUrl: rawUrl,
+        latencyMs: 0,
+        onlinePeerCount: 0,
+        errorCode: 'INVALID_RELAY_URL',
+        message: err instanceof Error ? err.message : '中继服务地址格式无效',
+      };
+    }
+
+    const started = Date.now();
+    let requiresAccessToken: boolean | undefined;
+    let stunEnabled: boolean | undefined;
+    try {
+      const healthRes = await fetch(`${origin}/relay/v1/health`, {
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (!healthRes.ok) {
+        return {
+          ok: false,
+          relayUrl: origin,
+          latencyMs: Date.now() - started,
+          onlinePeerCount: 0,
+          errorCode: `HEALTH_HTTP_${healthRes.status}`,
+          message: `中继健康检查失败（HTTP ${healthRes.status}）`,
+        };
+      }
+      const healthJson = (await healthRes.json()) as {
+        requiresAccessToken?: unknown;
+        stunEnabled?: unknown;
+      };
+      if (typeof healthJson.requiresAccessToken === 'boolean') {
+        requiresAccessToken = healthJson.requiresAccessToken;
+      }
+      if (typeof healthJson.stunEnabled === 'boolean') {
+        stunEnabled = healthJson.stunEnabled;
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        relayUrl: origin,
+        latencyMs: Date.now() - started,
+        onlinePeerCount: 0,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: err instanceof Error ? `无法连接中继网关：${err.message}` : '无法连接中继网关',
+      };
+    }
+
+    if (!roomSecret) {
+      return {
+        ok: true,
+        relayUrl: origin,
+        latencyMs: Date.now() - started,
+        onlinePeerCount: 0,
+        ...(requiresAccessToken !== undefined ? { requiresAccessToken } : {}),
+        ...(stunEnabled !== undefined ? { stunEnabled } : {}),
+        message: '中继网关健康检查通过（尚未填写房间密钥，未测试房间准入）',
+      };
+    }
+
+    try {
+      const roomId = deriveRelayRoomKeys(roomSecret, origin).roomId;
+      const probeCfg: ResolvedNetworkConfig = {
+        configRevision: stored.configRevision,
+        networkMode: 'relay',
+        relayUrl: origin,
+        roomId,
+        roomSecret,
+        accessToken,
+        p2pEnabled: false,
+        allowLoopbackHttp,
+        allowPrivateHttps,
+        updatedAt: new Date().toISOString(),
+      };
+      const peers = await discoverRelayRoomPeers(probeCfg, 8_000);
+      return {
+        ok: true,
+        relayUrl: origin,
+        roomId,
+        latencyMs: Date.now() - started,
+        onlinePeerCount: peers.length,
+        ...(requiresAccessToken !== undefined ? { requiresAccessToken } : {}),
+        ...(stunEnabled !== undefined ? { stunEnabled } : {}),
+        message: `中继连接正常，当前房间在线 ${peers.length} 台主机`,
+      };
+    } catch (err) {
+      const code = (err as { code?: string } | undefined)?.code ?? 'RELAY_ADMIT_FAILED';
+      return {
+        ok: false,
+        relayUrl: origin,
+        latencyMs: Date.now() - started,
+        onlinePeerCount: 0,
+        ...(requiresAccessToken !== undefined ? { requiresAccessToken } : {}),
+        ...(stunEnabled !== undefined ? { stunEnabled } : {}),
+        errorCode: code,
+        message:
+          code === 'RELAY_AUTH_FAILED'
+            ? '房间准入校验失败，请检查访问令牌或房间密钥'
+            : err instanceof Error
+              ? `中继房间连接失败：${err.message}`
+              : '中继房间连接失败',
+      };
+    }
+  }
+
+  private relayPresenceToCandidateDto(
+    presence: RelayHostPresence,
+    relayUrl: string,
+    roomId: string,
+    configRevision: number,
+    localHostId: string | null,
+    localHasAntigravity: boolean,
+  ): PeerComputerDto {
+    const id = machineRuntimeTargetKey(presence.target);
+    const isLocalMachine = Boolean(localHostId && presence.target.hostId === localHostId);
+    const now = new Date().toISOString();
+    return {
+      id,
+      agentId: presence.target.agentId === 'easywork' ? 'easywork' : 'codex',
+      name: presence.displayName,
+      platform: inferPeerPlatform({
+        explicitPlatform: presence.platform,
+        name: presence.displayName,
+        isLocalMachine,
+      }),
+      ...(isLocalMachine ? { isLocalMachine: true } : {}),
+      ...(presence.supportsAntigravity || (isLocalMachine && localHasAntigravity)
+        ? { supportsAntigravity: true }
+        : {}),
+      target: {
+        agentId: presence.target.agentId,
+        hostId: presence.target.hostId,
+        workspaceId: presence.target.workspaceId,
+        runtimeId: presence.target.runtimeId,
+      },
+      connectionMode: 'host-key',
+      fingerprint: presence.fingerprint,
+      certificateChanged: false,
+      routes: [],
+      relayRoute: {
+        relayUrl,
+        roomId,
+        configRevision,
+        active: true,
+        lastVerifiedAt: now,
+      },
+      discoveryStatus: 'discovered',
+      reachabilityStatus: 'reachable',
+      connectionStatus: 'disconnected',
+      authorizationStatus: 'unpaired',
+      capabilities: [],
+      lastVerifiedAt: now,
+    };
+  }
+
+  private buildMergedDiscoverySession(lanSession: DiscoverySessionDto): DiscoverySessionDto {
+    const cfg = this.networkConfigStore.read();
+    const mergedById = new Map<string, PeerComputerDto>();
+    for (const c of lanSession.candidates) {
+      mergedById.set(c.id, c);
+    }
+    for (const rc of this.relayCandidates) {
+      const existing = mergedById.get(rc.id);
+      if (existing) {
+        const mergedPlatform =
+          existing.platform && existing.platform !== 'unknown' ? existing.platform : rc.platform;
+        mergedById.set(rc.id, {
+          ...existing,
+          ...(rc.relayRoute ? { relayRoute: rc.relayRoute } : {}),
+          ...(rc.supportsAntigravity ? { supportsAntigravity: true } : {}),
+          ...(mergedPlatform ? { platform: mergedPlatform } : {}),
+        });
+      } else {
+        mergedById.set(rc.id, rc);
+      }
+    }
+    const candidates = [...mergedById.values()];
+    const modeLabel =
+      cfg.networkMode === 'relay'
+        ? '纯中继房间发现'
+        : cfg.networkMode === 'hybrid'
+          ? '局域网 + 中继房间发现'
+          : '局域网发现';
+    const message =
+      cfg.networkMode === 'relay'
+        ? this.relayDiscoveryError
+          ? `中继发现失败：${this.relayDiscoveryError}`
+          : `${modeLabel} · 共 ${candidates.length} 台`
+        : cfg.networkMode === 'hybrid'
+          ? this.relayDiscoveryError
+            ? `${lanSession.message || modeLabel}（中继发现异常：${this.relayDiscoveryError}）`
+            : `${modeLabel} · 共 ${candidates.length} 台（中继在线 ${this.relayCandidates.length} 台）`
+          : lanSession.message;
+    return {
+      ...lanSession,
+      generation: Math.max(lanSession.generation, this.relayDiscoveryGeneration),
+      ...(message ? { message } : {}),
+      candidates,
+    };
+  }
+
   async discoverHosts(options?: { durationMs?: number }): Promise<DiscoverySessionDto> {
-    return await this.discovery.startScan(options?.durationMs ?? 6_000);
+    const cfg = this.networkConfigStore.read();
+    const rawLocal = this.inspectRaw();
+    const localHostId = rawLocal.hostId;
+    const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
+    const durationMs = options?.durationMs ?? 6_000;
+
+    const runRelayDiscovery = async (): Promise<void> => {
+      if (cfg.networkMode === 'direct' || !cfg.relayUrl || !cfg.roomSecret) {
+        this.relayCandidates = [];
+        this.relayDiscoveryError = null;
+        return;
+      }
+      this.relayDiscoveryGeneration += 1;
+      try {
+        const peers = await discoverRelayRoomPeers(cfg, Math.min(durationMs, 8_000));
+        const roomId = cfg.roomId ?? deriveRelayRoomKeys(cfg.roomSecret, cfg.relayUrl).roomId;
+        this.relayCandidates = peers.map((p) =>
+          this.relayPresenceToCandidateDto(
+            p,
+            cfg.relayUrl!,
+            roomId,
+            cfg.configRevision,
+            localHostId,
+            localHasAntigravity,
+          ),
+        );
+        this.relayDiscoveryError = null;
+      } catch (err) {
+        this.relayCandidates = [];
+        this.relayDiscoveryError =
+          err instanceof Error ? err.message : '无法获取中继房间在线主机列表';
+      }
+    };
+
+    if (cfg.networkMode === 'relay') {
+      await runRelayDiscovery();
+      this.options.onStateChanged?.();
+      return this.buildMergedDiscoverySession({
+        scanning: false,
+        generation: this.relayDiscoveryGeneration,
+        permissionStatus: 'granted',
+        finishedAt: new Date().toISOString(),
+        candidates: [],
+      });
+    }
+
+    if (cfg.networkMode === 'hybrid') {
+      const [lanSession] = await Promise.all([
+        this.discovery.startScan(durationMs),
+        runRelayDiscovery(),
+      ]);
+      this.options.onStateChanged?.();
+      return this.buildMergedDiscoverySession(lanSession);
+    }
+
+    this.relayCandidates = [];
+    this.relayDiscoveryError = null;
+    return await this.discovery.startScan(durationMs);
   }
 
   async stopDiscovery(): Promise<DiscoverySessionDto> {
-    return this.discovery.stopScan();
+    return this.buildMergedDiscoverySession(this.discovery.stopScan());
   }
 
   async probeManualHost(httpsUrl: string): Promise<PeerComputerDto> {
@@ -880,10 +1426,13 @@ export class HostDesktopServiceController {
           ...(entry.antigravity.checkedAt ? { checkedAt: entry.antigravity.checkedAt } : {}),
         }
       : undefined;
-    const live = this.unifiedLiveState.get(entry.target.hostId);
+    const live =
+      this.unifiedLiveState.get(entry.id) ?? this.unifiedLiveState.get(entry.target.hostId);
     const missingPin =
       entry.authorizationStatus === 'authorized' && !entry.trustedFingerprint && !entry.fingerprint;
-    const missingRoutes = entry.authorizationStatus === 'authorized' && entry.routes.length === 0;
+    const hasRelayRoute = Boolean(entry.relayRoute?.active);
+    const missingRoutes =
+      entry.authorizationStatus === 'authorized' && entry.routes.length === 0 && !hasRelayRoute;
     const staticConfigInvalid = missingPin || missingRoutes;
     const certificateChanged = Boolean(entry.certificateChanged || live?.certificateChanged);
     const reachabilityStatus: PeerComputerDto['reachabilityStatus'] = live
@@ -903,7 +1452,7 @@ export class HostDesktopServiceController {
     const staticError = missingPin
       ? '该历史记录缺少可信 TLS 证书指纹，无法核验连接，建议移除后重新扫描配对'
       : missingRoutes
-        ? '该记录缺少可用的 HTTPS 连接地址，建议移除后重新扫描配对'
+        ? '该记录缺少可用的 HTTPS 或中继连接路由，建议移除后重新扫描配对'
         : undefined;
     const staticErrorCode = missingPin
       ? 'INVALID_TLS_PIN'
@@ -937,6 +1486,7 @@ export class HostDesktopServiceController {
         ...(r.lastVerifiedAt ? { lastVerifiedAt: r.lastVerifiedAt } : {}),
         active: r.active,
       })),
+      ...(entry.relayRoute ? { relayRoute: entry.relayRoute } : {}),
       discoveryStatus: 'saved',
       reachabilityStatus,
       connectionStatus,
@@ -958,22 +1508,23 @@ export class HostDesktopServiceController {
     const rawLocal = this.inspectRaw();
     const localHostId = rawLocal.hostId;
     const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
-    const disc = this.discovery.snapshot();
-    const candByHostId = new Map(disc.candidates.map((c) => [c.target.hostId, c]));
+    const disc = this.buildMergedDiscoverySession(this.discovery.snapshot());
+    const candById = new Map(disc.candidates.map((c) => [c.id, c]));
     const unifiedEntries = this.unifiedRegistry?.listPeers() ?? [];
-    const unifiedByHostId = new Map(unifiedEntries.map((u) => [u.target.hostId, u]));
+    const unifiedById = new Map(unifiedEntries.map((u) => [u.id, u]));
 
-    const byHostId = new Map<string, PeerComputerDto>();
+    // P1-9: Merge strictly by exact full machine target key (peer.id), never bare hostId.
+    const byPeerId = new Map<string, PeerComputerDto>();
 
-    // 1. Desktop Manager saved peers (enriched with unified registry + live discovery)
+    // 1. Desktop Manager saved peers (enriched with unified registry + live LAN/Relay discovery)
     for (const stored of this.store.listPeers()) {
       const base = this.store.toPeerDto(stored);
       const isLocalMachine = Boolean(localHostId && base.target.hostId === localHostId);
-      const unified = unifiedByHostId.get(base.target.hostId);
+      const unified = unifiedById.get(base.id);
       const unifiedDto = unified
         ? this.unifiedPeerToDto(unified, localHostId, localHasAntigravity)
         : undefined;
-      const cand = candByHostId.get(base.target.hostId);
+      const cand = candById.get(base.id);
       const supportsAntigravity = Boolean(
         base.supportsAntigravity ||
         unifiedDto?.supportsAntigravity ||
@@ -990,9 +1541,11 @@ export class HostDesktopServiceController {
         name: base.name,
         isLocalMachine,
       });
-      byHostId.set(base.target.hostId, {
+      const relayRoute = base.relayRoute ?? unifiedDto?.relayRoute ?? cand?.relayRoute;
+      byPeerId.set(base.id, {
         ...base,
         platform,
+        ...(relayRoute ? { relayRoute } : {}),
         ...(isLocalMachine ? { isLocalMachine: true } : {}),
         ...(supportsAntigravity ? { supportsAntigravity: true } : {}),
         ...(unifiedDto?.antigravity ? { antigravity: unifiedDto.antigravity } : {}),
@@ -1002,9 +1555,9 @@ export class HostDesktopServiceController {
 
     // 2. Unified peer registry entries (~/.config/agent-hub/peers-v2.json + legacy hosts.json)
     for (const u of unifiedEntries) {
-      if (byHostId.has(u.target.hostId)) continue;
+      if (byPeerId.has(u.id)) continue;
       const dto = this.unifiedPeerToDto(u, localHostId, localHasAntigravity);
-      const cand = candByHostId.get(u.target.hostId);
+      const cand = candById.get(u.id);
       const routeMap = new Map(dto.routes.map((r) => [r.endpoint, r]));
       for (const r of cand?.routes ?? []) {
         if (!routeMap.has(r.endpoint)) routeMap.set(r.endpoint, r);
@@ -1014,21 +1567,23 @@ export class HostDesktopServiceController {
         name: dto.name,
         isLocalMachine: Boolean(dto.isLocalMachine),
       });
-      byHostId.set(u.target.hostId, {
+      const relayRoute = dto.relayRoute ?? cand?.relayRoute;
+      byPeerId.set(u.id, {
         ...dto,
         platform,
         routes: [...routeMap.values()],
+        ...(relayRoute ? { relayRoute } : {}),
         ...(cand?.supportsAntigravity ? { supportsAntigravity: true } : {}),
       });
     }
 
-    // 3. Newly discovered LAN candidates not yet in saved/unified store
+    // 3. Newly discovered LAN / Relay candidates not yet in saved/unified store
     for (const candidate of disc.candidates) {
-      if (byHostId.has(candidate.target.hostId)) continue;
+      if (byPeerId.has(candidate.id)) continue;
       const isLocalMachine = Boolean(
         candidate.isLocalMachine || (localHostId && candidate.target.hostId === localHostId),
       );
-      byHostId.set(candidate.target.hostId, {
+      byPeerId.set(candidate.id, {
         ...candidate,
         platform: inferPeerPlatform({
           explicitPlatform: candidate.platform,
@@ -1040,7 +1595,7 @@ export class HostDesktopServiceController {
       });
     }
 
-    const merged = [...byHostId.values()];
+    const merged = [...byPeerId.values()];
     merged.sort((a, b) => {
       const localDiff = Number(Boolean(b.isLocalMachine)) - Number(Boolean(a.isLocalMachine));
       if (localDiff !== 0) return localDiff;
@@ -1060,7 +1615,8 @@ export class HostDesktopServiceController {
   }
 
   async pairHost(input: PairHostInput): Promise<PeerComputerDto> {
-    const candidate = this.discovery.snapshot().candidates.find((c) => c.id === input.peerId);
+    const mergedDisc = this.buildMergedDiscoverySession(this.discovery.snapshot());
+    const candidate = mergedDisc.candidates.find((c) => c.id === input.peerId);
     return await this.peers.pairHost(input, candidate);
   }
 
@@ -1074,20 +1630,20 @@ export class HostDesktopServiceController {
       const verified = await this.peers.verifyPeer(peerId);
       const now = new Date().toISOString();
       if (verified.connectionStatus === 'connected') {
-        this.unifiedLiveState.set(verified.target.hostId, {
+        this.unifiedLiveState.set(verified.id, {
           reachabilityStatus: 'reachable',
           connectionStatus: 'connected',
           checkedAt: now,
         });
         if (this.unifiedRegistry) {
           try {
-            await probeUnifiedPeer(this.unifiedRegistry, verified.target.hostId);
+            await probeUnifiedPeer(this.unifiedRegistry, verified.id);
           } catch {
             /* Best-effort Antigravity v2 metadata enrichment. */
           }
         }
       } else {
-        this.unifiedLiveState.set(verified.target.hostId, {
+        this.unifiedLiveState.set(verified.id, {
           reachabilityStatus: verified.reachabilityStatus,
           connectionStatus: verified.connectionStatus,
           ...(verified.authorizationStatus !== 'authorized'
@@ -1104,20 +1660,23 @@ export class HostDesktopServiceController {
       return snap.peers.find((p) => p.id === verified.id) ?? verified;
     }
     if (this.unifiedRegistry) {
-      const target = this.unifiedRegistry
-        .listPeers()
-        .find((p) => p.id === peerId || p.target.hostId === peerId);
+      const allUnified = this.unifiedRegistry.listPeers();
+      const exactMatch = allUnified.find((p) => p.id === peerId);
+      const hostMatches = exactMatch
+        ? [exactMatch]
+        : allUnified.filter((p) => p.target.hostId === peerId);
+      const target = hostMatches.length === 1 ? hostMatches[0] : undefined;
       if (target) {
         try {
-          await probeUnifiedPeer(this.unifiedRegistry, target.target.hostId);
-          this.unifiedLiveState.set(target.target.hostId, {
+          await probeUnifiedPeer(this.unifiedRegistry, target.id);
+          this.unifiedLiveState.set(target.id, {
             reachabilityStatus: 'reachable',
             connectionStatus: 'connected',
             checkedAt: new Date().toISOString(),
           });
         } catch (error) {
           const failed = classifyUnifiedVerifyError(error);
-          this.unifiedLiveState.set(target.target.hostId, failed);
+          this.unifiedLiveState.set(target.id, failed);
           this.store.addDiagnostic({
             scope: 'peer-verify',
             stage: 'probe',
@@ -1128,7 +1687,7 @@ export class HostDesktopServiceController {
         }
         this.options.onStateChanged?.();
         const snap = await this.getPeersSnapshot();
-        const found = snap.peers.find((p) => p.target.hostId === target.target.hostId);
+        const found = snap.peers.find((p) => p.id === target.id);
         if (found) return found;
       }
     }
@@ -1269,7 +1828,7 @@ export class HostDesktopServiceController {
     const inStore = this.store.listPeers().some((p) => p.id === peerId);
     if (inStore) {
       const closed = this.peers.closePeerConnection(peerId);
-      this.unifiedLiveState.set(closed.target.hostId, {
+      this.unifiedLiveState.set(closed.id, {
         reachabilityStatus: 'reachable',
         connectionStatus: 'disconnected',
         lastErrorCode: 'USER_DISCONNECTED',
@@ -1279,11 +1838,12 @@ export class HostDesktopServiceController {
       return closed;
     }
     if (this.unifiedRegistry) {
-      const target = this.unifiedRegistry
-        .listPeers()
-        .find((p) => p.id === peerId || p.target.hostId === peerId);
+      const allUnified = this.unifiedRegistry.listPeers();
+      const exact = allUnified.find((p) => p.id === peerId);
+      const byHost = exact ? [exact] : allUnified.filter((p) => p.target.hostId === peerId);
+      const target = byHost.length === 1 ? byHost[0] : undefined;
       if (target) {
-        this.unifiedLiveState.set(target.target.hostId, {
+        this.unifiedLiveState.set(target.id, {
           reachabilityStatus: 'reachable',
           connectionStatus: 'disconnected',
           lastErrorCode: 'USER_DISCONNECTED',
@@ -1291,7 +1851,7 @@ export class HostDesktopServiceController {
         });
         this.options.onStateChanged?.();
         const snap = await this.getPeersSnapshot();
-        const found = snap.peers.find((p) => p.target.hostId === target.target.hostId);
+        const found = snap.peers.find((p) => p.id === target.id);
         if (found) return found;
       }
     }
@@ -1299,25 +1859,28 @@ export class HostDesktopServiceController {
   }
 
   async forgetPeer(peerId: string): Promise<{ removed: boolean }> {
-    const storeEntry = this.store
-      .listPeers()
-      .find((p) => p.id === peerId || p.target.hostId === peerId);
+    const allStored = this.store.listPeers();
+    const exactStore = allStored.find((p) => p.id === peerId);
+    const byHostStore = exactStore
+      ? [exactStore]
+      : allStored.filter((p) => p.target.hostId === peerId);
+    const storeEntry = byHostStore.length === 1 ? byHostStore[0] : undefined;
     const res = this.peers.forgetPeer(storeEntry?.id ?? peerId);
     let removed = res.removed;
     if (storeEntry) {
+      this.unifiedLiveState.delete(storeEntry.id);
       this.unifiedLiveState.delete(storeEntry.target.hostId);
     }
     if (this.unifiedRegistry) {
-      const target = this.unifiedRegistry
-        .listPeers()
-        .find(
-          (p) =>
-            p.id === peerId ||
-            p.target.hostId === peerId ||
-            (storeEntry !== undefined && p.target.hostId === storeEntry.target.hostId),
-        );
+      const allUnified = this.unifiedRegistry.listPeers();
+      const exactUnified = allUnified.find((p) => p.id === (storeEntry?.id ?? peerId));
+      const byHostUnified = exactUnified
+        ? [exactUnified]
+        : allUnified.filter((p) => p.target.hostId === peerId);
+      const target = byHostUnified.length === 1 ? byHostUnified[0] : undefined;
       if (target) {
         const removedUnified = this.unifiedRegistry.removePeer(target.id);
+        this.unifiedLiveState.delete(target.id);
         this.unifiedLiveState.delete(target.target.hostId);
         if (removedUnified) removed = true;
       }

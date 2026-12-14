@@ -454,6 +454,8 @@ struct AddClientView: View {
                     Task { await scanClients() }
                 }.disabled(busy).accessibilityIdentifier("refresh-discovered-clients")
             }
+            RelayRoomDiscoverySection(store: store)
+                .disabled(busy)
             OfficeDiscoverySection(store: store)
                 .disabled(busy)
         case .qr:
@@ -501,6 +503,17 @@ struct AddClientView: View {
     private func connectLink() {
         let link = pairingLink.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !busy else { return }
+        if link.hasPrefix("ahrelay://v1?") {
+            do {
+                _ = try RelaySettingsStore.shared.importInviteUri(link)
+                pairingError = nil
+                method = .discovery
+                Task { await RelaySettingsStore.shared.refreshOnlinePeers() }
+            } catch {
+                pairingError = error.localizedDescription
+            }
+            return
+        }
         guard let adapter = AgentConfigurationViews.adapter(for: link) else {
             pairingError = L10n.tr("无法识别连接信息，请使用电脑提供的配对二维码。")
             return
@@ -1346,6 +1359,17 @@ struct SettingsView: View {
                         Label(L10n.tr("添加客户端"), systemImage: "plus")
                     }
                     .accessibilityIdentifier("settings-add-client")
+                    NavigationLink {
+                        RelaySettingsView(store: store)
+                    } label: {
+                        HStack {
+                            Label(L10n.tr("中继与网络模式"), systemImage: "antenna.radiowaves.left.and.right")
+                            Spacer()
+                            Text(RelaySettingsStore.shared.networkMode.title)
+                                .foregroundStyle(Palette.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings-relay-network")
                     if let host = store.client, store.supportsAntigravity(host) {
                         NavigationLink(L10n.tr("Antigravity 协调消息与回执")) { AntigravityDesktopView(host: host, store: store) }
                             .accessibilityIdentifier("settings-antigravity-desktop")

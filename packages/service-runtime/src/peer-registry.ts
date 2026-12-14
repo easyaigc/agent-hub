@@ -1,8 +1,12 @@
-import { createHash } from 'node:crypto';
+import { createHash, X509Certificate } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { machineRuntimeTargetKey, type RuntimeTarget } from '@codex-manage/protocol';
+import {
+  machineRuntimeTargetKey,
+  type RelayPeerRoute,
+  type RuntimeTarget,
+} from '@codex-manage/protocol';
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
 
 export interface UnifiedPeerRoute {
@@ -44,6 +48,8 @@ export interface UnifiedPeerEntry {
   certificatePath?: string;
   certificateChanged: boolean;
   routes: UnifiedPeerRoute[];
+  /** Independent optional Relay route; never placed into `routes[]` so older LAN clients ignore it. */
+  relayRoute?: RelayPeerRoute;
   supportsAntigravity?: boolean;
   antigravity?: UnifiedAntigravitySummary;
   capabilities: string[];
@@ -338,11 +344,13 @@ export class UnifiedPeerRegistry {
   listPeers(): UnifiedPeerEntry[] {
     const v2 = this.readV2Peers();
     const creds = this.readV2Credentials();
-    const byHostId = new Map<string, UnifiedPeerEntry>();
+    const byPeerId = new Map<string, UnifiedPeerEntry>();
+    const v2HostIds = new Set<string>();
 
     for (const peer of Object.values(v2.peers)) {
       const hasV2Token = Boolean(creds.credentials[peer.id]?.deviceToken);
-      byHostId.set(peer.target.hostId, {
+      v2HostIds.add(peer.target.hostId);
+      byPeerId.set(peer.id, {
         ...peer,
         source: 'unified-v2',
         ...(hasV2Token ? { authKind: 'device-token-v1' as const } : {}),
@@ -352,27 +360,30 @@ export class UnifiedPeerRegistry {
     const dismissedLegacy = new Set(v2.dismissedLegacyHostIds ?? []);
 
     for (const { peer: legacy } of this.readLegacyHosts()) {
-      const existing = byHostId.get(legacy.target.hostId);
-      if (existing) {
-        existing.routes = mergeRoutes(existing.routes, legacy.routes);
-        if (!existing.certificatePath && legacy.certificatePath) {
-          existing.certificatePath = legacy.certificatePath;
+      const exactExisting = byPeerId.get(legacy.id);
+      if (exactExisting) {
+        exactExisting.routes = mergeRoutes(exactExisting.routes, legacy.routes);
+        if (!exactExisting.certificatePath && legacy.certificatePath) {
+          exactExisting.certificatePath = legacy.certificatePath;
         }
-        if (!existing.trustedFingerprint && legacy.trustedFingerprint) {
-          existing.trustedFingerprint = legacy.trustedFingerprint;
-          if (!existing.fingerprint) existing.fingerprint = legacy.trustedFingerprint;
+        if (!exactExisting.trustedFingerprint && legacy.trustedFingerprint) {
+          exactExisting.trustedFingerprint = legacy.trustedFingerprint;
+          if (!exactExisting.fingerprint) exactExisting.fingerprint = legacy.trustedFingerprint;
         }
-      } else if (!dismissedLegacy.has(legacy.target.hostId)) {
-        byHostId.set(legacy.target.hostId, legacy);
+      } else if (
+        !dismissedLegacy.has(legacy.target.hostId) &&
+        !v2HostIds.has(legacy.target.hostId)
+      ) {
+        byPeerId.set(legacy.id, legacy);
       }
     }
 
-    return [...byHostId.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return [...byPeerId.values()].sort((a, b) => a.name.localeCompare(b.name));
   }
 
   /**
-   * Resolves a peer by exact `id`, exact `hostId`, exact `alias`, exact `name`,
-   * or unique case-insensitive substring of `alias`/`name`.
+   * Resolves a peer by exact `id` (full machineRuntimeTargetKey) first, then unique `hostId`,
+   * exact `alias`/`name`, or unique case-insensitive substring. Multiple matches throw AMBIGUOUS_PEER_SELECTOR.
    */
   resolvePeer(selector: string): UnifiedPeerEntry {
     const trimmed = selector.trim();
@@ -380,8 +391,19 @@ export class UnifiedPeerRegistry {
       throw Object.assign(new Error('PEER_SELECTOR_REQUIRED'), { code: 'PEER_SELECTOR_REQUIRED' });
     }
     const peers = this.listPeers();
-    const exactId = peers.find((p) => p.id === trimmed || p.target.hostId === trimmed);
+    const exactId = peers.find((p) => p.id === trimmed);
     if (exactId) return exactId;
+
+    const byHostId = peers.filter((p) => p.target.hostId === trimmed);
+    if (byHostId.length === 1) return byHostId[0]!;
+    if (byHostId.length > 1) {
+      throw Object.assign(
+        new Error(
+          `AMBIGUOUS_PEER_SELECTOR: ${trimmed} matched multiple targets (${byHostId.map((p) => p.id).join(', ')})`,
+        ),
+        { code: 'AMBIGUOUS_PEER_SELECTOR' },
+      );
+    }
 
     const lower = trimmed.toLowerCase();
     const exactName = peers.filter(
@@ -413,9 +435,8 @@ export class UnifiedPeerRegistry {
   }
 
   /**
-   * Resolves the usable Bearer credential for a peer without any OS Keychain prompt.
-   * Prefers revocable v1 `deviceToken` from `credentials-v2.json`, falling back to legacy
-   * `hosts.json` `clientKey` only when no v1 device token is stored.
+   * Resolves the usable Bearer credential strictly scoped to exact `peer.id` (never cross-targets via bare hostId).
+   * Falls back to legacy `hosts.json` `clientKey` only for matching full target or legacy-only entries.
    */
   resolveCredential(peer: UnifiedPeerEntry): {
     token: string;
@@ -424,9 +445,7 @@ export class UnifiedPeerRegistry {
     x25519PublicKeyBase64Url?: string;
   } | null {
     const creds = this.readV2Credentials();
-    const direct =
-      creds.credentials[peer.id] ??
-      Object.values(creds.credentials).find((c) => c.hostId === peer.target.hostId);
+    const direct = creds.credentials[peer.id];
     if (direct?.deviceToken) {
       return {
         token: direct.deviceToken,
@@ -438,7 +457,10 @@ export class UnifiedPeerRegistry {
       };
     }
     const legacy = this.readLegacyHosts().find(
-      (item) => item.peer.target.hostId === peer.target.hostId && item.legacyClientKey,
+      (item) =>
+        item.legacyClientKey &&
+        (item.peer.id === peer.id ||
+          (peer.source === 'legacy-hosts-json' && item.peer.target.hostId === peer.target.hostId)),
     );
     if (legacy?.legacyClientKey) {
       return {
@@ -469,13 +491,20 @@ export class UnifiedPeerRegistry {
     return [...secrets];
   }
 
-  saveCertificatePem(hostId: string, pem: string): string {
+  saveCertificatePem(hostIdOrPin: string, pem: string): string {
     if (!pem.includes('-----BEGIN CERTIFICATE-----')) {
       throw new Error('INVALID_CERTIFICATE_PEM');
     }
+    let certFilenameToken: string;
+    try {
+      const x509 = new X509Certificate(pem);
+      certFilenameToken = createHash('sha256').update(x509.raw).digest('hex');
+    } catch {
+      certFilenameToken = sanitizeSafeFileToken(hostIdOrPin);
+    }
     ensurePrivateDirectory(this.configDir);
     ensurePrivateDirectory(this.certsDir);
-    const certPath = join(this.certsDir, `${sanitizeSafeFileToken(hostId)}.pem`);
+    const certPath = join(this.certsDir, `${certFilenameToken}.pem`);
     writeAtomicPrivateFile(certPath, pem.trim() + '\n');
     return certPath;
   }
@@ -548,25 +577,45 @@ export class UnifiedPeerRegistry {
 
     const v2 = this.readV2Peers();
     let v2Dirty = false;
-    const targetKey = v2.peers[peerId]
-      ? peerId
-      : Object.keys(v2.peers).find((k) => v2.peers[k]?.target.hostId === peerId);
+    let targetKey: string | undefined;
+    if (v2.peers[peerId]) {
+      targetKey = peerId;
+    } else {
+      const hostMatches = Object.keys(v2.peers).filter(
+        (k) => v2.peers[k]?.target.hostId === peerId,
+      );
+      if (hostMatches.length > 1) {
+        throw Object.assign(
+          new Error(`AMBIGUOUS_PEER_SELECTOR: ${peerId} matched multiple targets`),
+          { code: 'AMBIGUOUS_PEER_SELECTOR' },
+        );
+      }
+      targetKey = hostMatches[0];
+    }
     if (targetKey) {
       const target = v2.peers[targetKey]!;
       matchedHostId = target.target.hostId;
       delete v2.peers[targetKey];
       v2Dirty = true;
       removed = true;
+      // Only remove certificate file when no remaining peer still references the same cert path.
       if (target.certificatePath?.startsWith(this.certsDir) && existsSync(target.certificatePath)) {
-        rmSync(target.certificatePath, { force: true });
+        const stillReferenced = Object.values(v2.peers).some(
+          (other) => other.certificatePath === target.certificatePath,
+        );
+        if (!stillReferenced) {
+          rmSync(target.certificatePath, { force: true });
+        }
       }
     }
 
     const legacyMatch = this.readLegacyHosts().find(
       (item) =>
         item.peer.id === peerId ||
-        item.peer.target.hostId === peerId ||
-        (matchedHostId !== undefined && item.peer.target.hostId === matchedHostId),
+        (!targetKey && item.peer.target.hostId === peerId) ||
+        (matchedHostId !== undefined &&
+          item.peer.target.hostId === matchedHostId &&
+          !Object.values(v2.peers).some((other) => other.target.hostId === matchedHostId)),
     );
     if (legacyMatch) {
       const dismissed = new Set(v2.dismissedLegacyHostIds ?? []);
@@ -586,14 +635,8 @@ export class UnifiedPeerRegistry {
 
     if (existsSync(this.credentialsPath)) {
       const creds = this.readV2Credentials();
-      const credKey = creds.credentials[peerId]
-        ? peerId
-        : Object.keys(creds.credentials).find(
-            (k) =>
-              creds.credentials[k]?.hostId === peerId ||
-              (matchedHostId !== undefined && creds.credentials[k]?.hostId === matchedHostId),
-          );
-      if (credKey) {
+      const credKey = targetKey ?? (creds.credentials[peerId] ? peerId : undefined);
+      if (credKey && creds.credentials[credKey]) {
         delete creds.credentials[credKey];
         creds.updatedAt = now;
         writeAtomicPrivateFile(this.credentialsPath, JSON.stringify(creds, null, 2) + '\n');

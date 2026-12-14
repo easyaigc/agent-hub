@@ -8,6 +8,9 @@ export * from './peer-transport.js';
 export * from './agent-hub-cli.js';
 export * from './companion-installer.js';
 export * from './release-manifest.js';
+export * from './relay-crypto.js';
+export * from './network-config.js';
+export * from './relay-client.js';
 
 interface ServiceOptions {
   service: ServiceName;

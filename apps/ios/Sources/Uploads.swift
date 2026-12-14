@@ -170,8 +170,14 @@ enum CodexUploadAPI {
       request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
       request.setValue(HostService.hash(bytes ?? Data()), forHTTPHeaderField: "X-Content-SHA256")
     }
-    let session = CodexHostRoutes.shared.session(for: request)
-    let (data, response) = try await UploadWireOperation().run(session: session, request: request, sent: sent)
+    let (data, response): (Data, URLResponse)
+    if CodexHostRoutes.shared.shouldUseRelay(for: request) {
+      (data, response) = try await CodexHostRoutes.shared.data(for: request)
+      if let bytes { sent?(Int64(bytes.count)) }
+    } else {
+      let session = CodexHostRoutes.shared.session(for: request)
+      (data, response) = try await UploadWireOperation().run(session: session, request: request, sent: sent)
+    }
     guard let http = response as? HTTPURLResponse else { throw HostServiceError.invalidResponse }
     guard http.statusCode == 200 else {
       let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -305,14 +311,25 @@ struct UploadJob: Codable, Identifiable, Sendable {
     jobs[manifest.id]?.batch = UploadBatch.current
     defer { jobs.removeValue(forKey: manifest.id) }
     let started = ProcessInfo.processInfo.systemUptime
-    let (data, response) = try await UploadWireOperation().run(session: CodexHostRoutes.shared.session(for: request), request: request, file: source, sent: { count in
+    let (data, response): (Data, URLResponse)
+    if CodexHostRoutes.shared.shouldUseRelay(for: request) {
+      var relayReq = request
+      relayReq.httpBody = try Data(contentsOf: source)
+      (data, response) = try await CodexHostRoutes.shared.data(for: relayReq)
       Task { @MainActor in
-        self.jobs[manifest.id]?.sentBytes = min(manifest.sizeBytes, Int(count))
-        if count >= manifest.sizeBytes { self.jobs[manifest.id]?.phase = "legacy-verifying" }
-        self.jobs[manifest.id]?.bytesPerSecond = Double(count) / max(0.001, ProcessInfo.processInfo.systemUptime - started)
-        self.jobs[manifest.id]?.sampledAt = ProcessInfo.processInfo.systemUptime
+        self.jobs[manifest.id]?.sentBytes = manifest.sizeBytes
+        self.jobs[manifest.id]?.phase = "legacy-verifying"
       }
-    })
+    } else {
+      (data, response) = try await UploadWireOperation().run(session: CodexHostRoutes.shared.session(for: request), request: request, file: source, sent: { count in
+        Task { @MainActor in
+          self.jobs[manifest.id]?.sentBytes = min(manifest.sizeBytes, Int(count))
+          if count >= manifest.sizeBytes { self.jobs[manifest.id]?.phase = "legacy-verifying" }
+          self.jobs[manifest.id]?.bytesPerSecond = Double(count) / max(0.001, ProcessInfo.processInfo.systemUptime - started)
+          self.jobs[manifest.id]?.sampledAt = ProcessInfo.processInfo.systemUptime
+        }
+      })
+    }
     guard let http = response as? HTTPURLResponse else { throw HostServiceError.invalidResponse }
     guard http.statusCode == 200 else {
       let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]

@@ -41,7 +41,6 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands, A
             else if(path=="v1/antigravity/actions") { require(definition=="chatActionRequest");require(com.agenthub.core.ChatManagementRules.validIntent(body.toString())) { "Antigravity 聊天操作格式无效" } }
             else CodexCommandCodec.validate(body,definition)
         }
-        val base=NativeHostReads.baseAddress(client.endpoint ?: throw CodexCommandError("尚未配置电脑地址")).toString().trimEnd('/')
         val isAntigravityTarget = client.scope?.agentId == "antigravity"
         val omitTargetQuery =
             (!isAntigravityTarget && (path in setOf("v1/file-transfers","v1/file-transfers/content") || path.startsWith("v1/voice/"))) ||
@@ -49,6 +48,47 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands, A
                 path == "v1/antigravity" ||
                 (post && path in setOf("v1/antigravity/threads","v1/antigravity/actions","v1/antigravity/read","v1/antigravity/stop","v1/antigravity/queue/cancel","v1/antigravity/queue/execute"))
         val parameters=if(path=="v1/usage")query else mapOf("hostId" to client.id)+query+if(omitTargetQuery || "target" in query) emptyMap() else mapOf("target" to CodexCommandCodec.target(client.scope!!).toString())
+        if (RelayTransportManager.shouldUseRelay(client)) {
+            val reqHeaders = mutableMapOf(
+                "Accept" to if (!post && (path == "v1/attachments" || path == "v1/antigravity/attachments")) "application/octet-stream" else "application/json",
+                "X-Agent-Hub-Approvals" to "mcp-v1",
+            )
+            val payloadBytes: ByteArray? = if (post) {
+                if (transfer != null) {
+                    val out = java.io.ByteArrayOutputStream()
+                    transfer.copyTo(out, { true }, progress)
+                    reqHeaders["Content-Type"] = transfer.file.mediaType
+                    reqHeaders["X-Content-SHA256"] = transfer.file.sha256
+                    out.toByteArray()
+                } else {
+                    val content = bytes ?: body!!.toString().toByteArray(Charsets.UTF_8)
+                    reqHeaders["Content-Type"] = mediaType ?: "application/json; charset=utf-8"
+                    if (bytes != null) reqHeaders["X-Content-SHA256"] = hash(bytes)
+                    content
+                }
+            } else null
+            val res = try {
+                RelayTransportManager.executeHttp(
+                    client = client,
+                    deviceToken = token(client.id),
+                    method = if (post) "POST" else "GET",
+                    path = path,
+                    query = parameters,
+                    headers = reqHeaders,
+                    body = payloadBytes,
+                    timeoutMs = 35_000L,
+                )
+            } catch (failure: Exception) {
+                throw if (!post && path in RESOURCE_READ_ROUTES) CodexCommandError("读取电脑资源失败，请重试。", cause = failure, appOwnedCopy = true)
+                else CodexCommandError("电脑操作未确认，请查询原操作记录", cause = failure)
+            }
+            if (res.statusCode != 200) {
+                val detail = runCatching { JSONObject(res.bodyText).optional("error") }.getOrNull()
+                throw CodexCommandError(detail ?: "电脑请求失败（${res.statusCode}）", res.statusCode, appOwnedCopy = detail == null)
+            }
+            return java.io.ByteArrayInputStream(res.body).use { input -> decode(input) { true } }
+        }
+        val base=NativeHostReads.baseAddress(client.endpoint ?: throw CodexCommandError("尚未配置电脑地址")).toString().trimEnd('/')
         val encoded=parameters.entries.joinToString("&") { (k,v)->URLEncoder.encode(k,"UTF-8")+"="+URLEncoder.encode(v,"UTF-8") }
         val url=URI("$base/$path?$encoded").toURL()
         return suspendCancellableCoroutine { continuation ->

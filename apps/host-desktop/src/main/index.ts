@@ -29,6 +29,8 @@ import {
   type InstallableAgentId,
   type PairHostInput,
   type PeerAntigravitySendInput,
+  type RelayConnectionTestInputDto,
+  type UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
 import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
 import { HostDesktopServiceController } from './service-controller.js';
@@ -520,6 +522,18 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   );
   handle(IPC_CHANNELS.getCompanionStatus, () => controller.getCompanionStatus());
   handle(IPC_CHANNELS.installCompanion, () => controller.installCompanion());
+  handle(IPC_CHANNELS.getNetworkModeSnapshot, () => controller.getNetworkModeSnapshot());
+  handle(IPC_CHANNELS.updateNetworkMode, (input: UpdateNetworkModeInputDto) =>
+    controller.updateNetworkMode(input),
+  );
+  handle(IPC_CHANNELS.generateRelayRoomSecret, () => controller.generateRelayRoomSecret());
+  handle(IPC_CHANNELS.exportRelayInviteUri, () => controller.exportRelayInviteUri());
+  handle(IPC_CHANNELS.parseRelayInviteUri, (inviteUri: string) =>
+    controller.parseRelayInviteUriInput(String(inviteUri)),
+  );
+  handle(IPC_CHANNELS.testRelayConnection, (input?: RelayConnectionTestInputDto) =>
+    controller.testRelayConnection(input),
+  );
 }
 
 function configureWindowsTitlebarMenu(controller: HostDesktopServiceController): void {
@@ -672,6 +686,198 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
     isQuitting = true;
     app.quit();
     return;
+  }
+
+  if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_RELAY_FLOW_FILE) {
+    const flow = JSON.parse(
+      readFileSync(process.env.HOST_DESKTOP_ACCEPTANCE_RELAY_FLOW_FILE, 'utf8'),
+    ) as {
+      inviteUri: string;
+      grantCode: string;
+      remoteHostName: string;
+    };
+    const setInputValue = async (selector: string, val: string) => {
+      await win.webContents.executeJavaScript(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) throw new Error('Missing input: ' + ${JSON.stringify(selector)});
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+        setter.call(el, ${JSON.stringify(val)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+    };
+    const waitForText = async (needle: string, timeoutMs = 15_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const txt = (await win.webContents.executeJavaScript(
+          `document.body.innerText || ''`,
+        )) as string;
+        if (txt.includes(needle)) return txt;
+        await wait(200);
+      }
+      const lastTxt = (await win.webContents.executeJavaScript(
+        `document.body.innerText || ''`,
+      )) as string;
+      throw new Error(
+        `Timed out waiting for UI text "${needle}". Seen snippet: ${lastTxt.slice(0, 400)}`,
+      );
+    };
+
+    try {
+      // 1. Open Local Service -> switch to Pure Relay -> import ahrelay://v1 invite -> test -> save
+      await win.webContents.executeJavaScript(
+        `document.querySelector('[data-nav="service"]')?.click()`,
+      );
+      await wait(450);
+      await win.webContents.executeJavaScript(`
+        document.querySelector('[data-section="network-relay-config"]')?.scrollIntoView({ behavior: 'instant', block: 'start' });
+      `);
+      await wait(250);
+      await win.webContents.executeJavaScript(
+        `document.querySelector('[data-action="network-mode-relay"]')?.click()`,
+      );
+      await wait(250);
+      await win.webContents.executeJavaScript(`(() => {
+        const btn = [...document.querySelectorAll('[data-section="network-relay-config"] button')].find((b) => b.textContent?.includes('导入房间邀请码'));
+        if (!btn) throw new Error('Missing import invite button');
+        btn.click();
+      })()`);
+      await wait(200);
+      await setInputValue('input[placeholder*="ahrelay://v1"]', flow.inviteUri);
+      await win.webContents.executeJavaScript(`(() => {
+        const btn = [...document.querySelectorAll('[data-section="network-relay-config"] button')].find((b) => b.textContent?.includes('解析填入'));
+        if (!btn) throw new Error('Missing parse invite button');
+        btn.click();
+      })()`);
+      await wait(350);
+
+      // Click "测试中继连接" against live public https://relay.51easyai.com
+      await win.webContents.executeJavaScript(`(() => {
+        const btn = [...document.querySelectorAll('[data-section="network-relay-config"] button')].find((b) => b.textContent?.includes('测试中继连接'));
+        if (!btn) throw new Error('Missing test relay button');
+        btn.click();
+      })()`);
+      await waitForText('中继测试通过', 15_000);
+      await capture('01-relay-service-config-tested.png');
+
+      // Click "保存并应用" -> wait for Local Host to sync & come online
+      await win.webContents.executeJavaScript(
+        `document.querySelector('[data-action="save-network-mode"]')?.click()`,
+      );
+      await waitForText('已保存并切换为纯中继模式', 10_000);
+      // Poll refresh until Host status pill shows 中继已在线
+      const onlineDeadline = Date.now() + 12_000;
+      while (Date.now() < onlineDeadline) {
+        const snap = (await win.webContents.executeJavaScript(
+          `window.hostDesktop.getNetworkModeSnapshot()`,
+        )) as { hostStatus?: { connectionState?: string } };
+        if (snap?.hostStatus?.connectionState === 'online') {
+          await win.webContents.executeJavaScript(
+            `document.querySelector('[data-nav="overview"]')?.click(); setTimeout(() => document.querySelector('[data-nav="service"]')?.click(), 80);`,
+          );
+          await wait(500);
+          break;
+        }
+        await wait(250);
+      }
+      await win.webContents.executeJavaScript(`
+        document.querySelector('[data-section="network-relay-config"]')?.scrollIntoView({ behavior: 'instant', block: 'start' });
+      `);
+      await capture('02-relay-service-online.png');
+
+      // 2. Open Discovery page -> click 刷新中继房间 -> confirm remote Host discovered purely over public Relay
+      await win.webContents.executeJavaScript(
+        `document.querySelector('[data-nav="discovery"]')?.click()`,
+      );
+      await wait(300);
+      await win.webContents.executeJavaScript(`(() => {
+        const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('刷新中继房间') || b.textContent?.includes('开始扫描'));
+        if (!btn) throw new Error('Missing scan button');
+        btn.click();
+      })()`);
+      await waitForText(flow.remoteHostName, 15_000);
+      await capture('03-relay-discovery-candidate.png');
+
+      // 3. Click 配对 on the pure-relay candidate -> test OOB checkbox gate -> pair over public E2EE Relay
+      await win.webContents.executeJavaScript(`(() => {
+        const rows = [...document.querySelectorAll('tbody tr')];
+        const row = rows.find((r) => r.textContent?.includes(${JSON.stringify(flow.remoteHostName)}));
+        const btn = row ? [...row.querySelectorAll('button')].find((b) => b.textContent?.trim() === '配对') : null;
+        if (!btn) throw new Error('Missing pair button for remote relay host');
+        btn.click();
+      })()`);
+      await waitForText('中继 E2EE 核验并配对', 6_000);
+      await setInputValue('#pair-host-key', flow.grantCode);
+      // Submit WITHOUT OOB checkbox first -> verify refusal banner
+      await win.webContents.executeJavaScript(
+        `document.querySelector('.modal-card button[type="submit"]')?.click()`,
+      );
+      await waitForText('请先勾选确认', 4_000);
+      await capture('04-relay-pairing-modal-oob-guard.png');
+
+      // Now check OOB checkbox and submit real E2EE Relay pairing
+      await win.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="relay-oob-verify-checkbox"]')?.click()`,
+      );
+      await wait(150);
+      await win.webContents.executeJavaScript(
+        `document.querySelector('.modal-card button[type="submit"]')?.click()`,
+      );
+      // Wait for modal to close after live pairing + workspace verify completes
+      const modalDeadline = Date.now() + 20_000;
+      while (Date.now() < modalDeadline) {
+        const open = (await win.webContents.executeJavaScript(
+          `Boolean(document.querySelector('.modal-card'))`,
+        )) as boolean;
+        if (!open) break;
+        await wait(250);
+      }
+      const stillOpen = (await win.webContents.executeJavaScript(
+        `Boolean(document.querySelector('.modal-card'))`,
+      )) as boolean;
+      if (stillOpen) {
+        await capture('04-relay-pairing-failed.png');
+        throw new Error('PairingModal stayed open after submit');
+      }
+
+      // 4. Open Overview -> verify pure-relay peer shows 已连接 + 中继 · relay.51easyai.com
+      await win.webContents.executeJavaScript(
+        `document.querySelector('[data-nav="overview"]')?.click()`,
+      );
+      await waitForText('已连接', 10_000);
+      await capture('05-relay-overview-connected.png');
+
+      // 5. Open HostDetailDrawer on the connected pure-relay peer -> verify 中继 E2EE route
+      await win.webContents.executeJavaScript(`(() => {
+        const rows = [...document.querySelectorAll('tbody tr')];
+        const row = rows.find((r) => r.textContent?.includes(${JSON.stringify(flow.remoteHostName)}));
+        const btn = row?.querySelector('[data-testid="peer-detail-btn"]') ?? document.querySelector('[data-testid="peer-detail-btn"]');
+        if (!btn) throw new Error('Missing peer detail button');
+        btn.click();
+      })()`);
+      await waitForText('中继 E2EE', 6_000);
+      await capture('06-relay-detail-drawer.png');
+
+      writeFileSync(
+        join(outDir, 'relay-acceptance-result.json'),
+        JSON.stringify({ ok: true, completedAt: new Date().toISOString() }, null, 2) + '\n',
+      );
+      isQuitting = true;
+      app.quit();
+      return;
+    } catch (err) {
+      writeFileSync(
+        join(outDir, 'relay-acceptance-result.json'),
+        JSON.stringify(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          null,
+          2,
+        ) + '\n',
+      );
+      isQuitting = true;
+      app.exit(1);
+      return;
+    }
   }
 
   // 1. Overview

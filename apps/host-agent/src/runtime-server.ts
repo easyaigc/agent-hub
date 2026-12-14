@@ -46,9 +46,13 @@ import { notificationRecoveryRoute } from './notification-recovery-routes.js';
 import { startDirectDiscovery } from './direct-discovery.js';
 import { DirectDiscoveryRecovery } from './direct-discovery-recovery.js';
 import { SystemDirectAddressProvider, VPNPeerDirectory } from './direct-endpoints.js';
+import { loadOrCreateHostTlsIdentity, type HostTlsIdentity } from './host-identity-tls.js';
+import { HostRelayConfigStore } from './relay-config.js';
+import { HostRelayConnector } from './relay-connector.js';
 import { PrivateConnections } from './private-connections.js';
 import { AccessGrantStore } from './access-grants.js';
-import { parseCodexPrivateConnectionClaim } from '@codex-manage/protocol';
+import { parseCodexPrivateConnectionClaim, type NetworkMode } from '@codex-manage/protocol';
+import { summarizeNetworkConfig } from '@codex-manage/service-runtime';
 import {
   privateConnectionHostKeyAuthorized,
   privateConnectionManagementRoute,
@@ -673,7 +677,10 @@ export async function startRuntimeServer() {
   // Host-owned readiness, including collector and trace-directory changes.
   const attachmentReads = new AttachmentReads(session, directory);
   const rangeReadsEnabled = process.env.HOST_AGENT_ATTACHMENT_RANGE_READ !== '0';
-  const mergeHostCapabilities = (capabilities: string[]): string[] => [
+  const mergeHostCapabilities = (
+    capabilities: string[],
+    transport: 'direct' | 'relay' | 'p2p' = 'direct',
+  ): string[] => [
     ...new Set([
       ...capabilities,
       ...suggestionObserver.capabilities,
@@ -687,14 +694,21 @@ export async function startRuntimeServer() {
       'files:upload',
       UPLOAD_CAPABILITY,
       ...(rangeReadsEnabled ? [ATTACHMENT_READ_CAPABILITY] : []),
-      ...(process.platform === 'darwin' ? DEV_PREVIEW_CAPABILITIES : []),
+      ...(process.platform === 'darwin' && transport === 'direct' ? DEV_PREVIEW_CAPABILITIES : []),
       'commands:target-bound:v1',
       ...(projectGitAvailable ? [PROJECT_GIT_CAPABILITY, PROJECT_GIT_FILES_CAPABILITY] : []),
     ]),
   ];
   let fencedSuggestionPending = false;
   let suggestionDiagnosticRequest = 0;
-  const handler = async (request: IncomingMessage, response: ServerResponse) => {
+  const handler = async (
+    request: IncomingMessage,
+    response: ServerResponse,
+    dispatchContext: { transport: 'direct' | 'relay' | 'p2p'; networkMode: NetworkMode } = {
+      transport: 'direct',
+      networkMode: 'direct',
+    },
+  ) => {
     receivingDeadline(request, response);
     const requestStartedAt = performance.now();
     const requestId = randomUUID();
@@ -1193,29 +1207,34 @@ export async function startRuntimeServer() {
         // Pure Antigravity grants MUST NOT read or project Codex projects/threads.
         if (authenticatedDevice && !authenticatedDevice.allowedAgents.includes('codex')) {
           const scopedCaps = filterScopedCapabilities(
-            mergeHostCapabilities(['health']),
+            mergeHostCapabilities(['health'], dispatchContext.transport),
             authenticatedDevice.allowedAgents,
           );
-          await sendReadJSON(request, response, {
-            hostId: session.hostId,
-            name: process.env.HOST_AGENT_NAME ?? 'Agent Hub Host',
-            connectionMode: 'antigravity-only',
-            projects: [],
-            threads: [],
-            nextProjectCursor: null,
-            nextThreadCursor: null,
-            capabilities: scopedCaps,
-            ...(antigravity ? { readTarget: antigravity.target } : {}),
-            authorization: {
-              grantType: authenticatedDevice.grantType,
-              ...(authenticatedDevice.grantId ? { grantId: authenticatedDevice.grantId } : {}),
-              ...(authenticatedDevice.grantLabel
-                ? { grantLabel: authenticatedDevice.grantLabel }
-                : {}),
-              allowedAgents: authenticatedDevice.allowedAgents,
-              expiresAt: authenticatedDevice.expiresAt,
+          await sendReadJSON(
+            request,
+            response,
+            {
+              hostId: session.hostId,
+              name: process.env.HOST_AGENT_NAME ?? 'Agent Hub Host',
+              connectionMode: 'antigravity-only',
+              projects: [],
+              threads: [],
+              nextProjectCursor: null,
+              nextThreadCursor: null,
+              capabilities: scopedCaps,
+              ...(antigravity ? { readTarget: antigravity.target } : {}),
+              authorization: {
+                grantType: authenticatedDevice.grantType,
+                ...(authenticatedDevice.grantId ? { grantId: authenticatedDevice.grantId } : {}),
+                ...(authenticatedDevice.grantLabel
+                  ? { grantLabel: authenticatedDevice.grantLabel }
+                  : {}),
+                allowedAgents: authenticatedDevice.allowedAgents,
+                expiresAt: authenticatedDevice.expiresAt,
+              },
             },
-          });
+            { conditionalEtag: true },
+          );
           return;
         }
         for (const id of chatActions?.deletedThreadIds() ?? []) {
@@ -1241,7 +1260,7 @@ export async function startRuntimeServer() {
         } finally {
           response.removeListener('close', disconnected);
         }
-        const allCaps = mergeHostCapabilities(workspace.capabilities);
+        const allCaps = mergeHostCapabilities(workspace.capabilities, dispatchContext.transport);
         const scopedCaps = authenticatedDevice
           ? filterScopedCapabilities(allCaps, authenticatedDevice.allowedAgents)
           : allCaps;
@@ -1269,6 +1288,7 @@ export async function startRuntimeServer() {
                 },
               }
             : projected,
+          { conditionalEtag: true },
         );
         return;
       }
@@ -1534,7 +1554,11 @@ export async function startRuntimeServer() {
             '电脑未能保存或读取文件，请检查接收目录和可用空间，并查询原传输结果',
           );
         }
-        json(response, 200, transferResult);
+        if (url.pathname === '/v1/file-transfers' && request.method === 'GET') {
+          await sendReadJSON(request, response, transferResult, { conditionalEtag: true });
+        } else {
+          json(response, 200, transferResult);
+        }
         return;
       }
       const threadId = text(data.threadId) || url.searchParams.get('threadId') || '';
@@ -2023,10 +2047,11 @@ export async function startRuntimeServer() {
             controller.signal,
             url.searchParams.get('threadId') ?? undefined,
             url.searchParams.get('window') === 'latest-v1',
+            dispatchContext.transport === 'relay' ? 200 : 75,
           );
           result = {
             ...batch,
-            capabilities: mergeHostCapabilities(batch.capabilities),
+            capabilities: mergeHostCapabilities(batch.capabilities, dispatchContext.transport),
           };
           if (response.destroyed) return;
         } else if (url.pathname === '/v1/receipts')
@@ -2260,8 +2285,13 @@ export async function startRuntimeServer() {
         ),
         readerId,
       );
-      if (request.method === 'GET' && ['/v1/history', '/v1/events'].includes(url.pathname))
-        await sendReadJSON(request, response, projected);
+      if (
+        request.method === 'GET' &&
+        ['/v1/history', '/v1/events', '/v1/models'].includes(url.pathname)
+      )
+        await sendReadJSON(request, response, projected, {
+          conditionalEtag: url.pathname === '/v1/models',
+        });
       else json(response, 200, projected);
     } catch (error) {
       const status =
@@ -2330,6 +2360,99 @@ export async function startRuntimeServer() {
   server.requestTimeout = 120_000;
   devPreviews.attach(server);
   server.headersTimeout = 10_000;
+  const claimWithGrant = (suppliedBearerToken: Buffer, input: unknown) => {
+    const target = session.readingTarget();
+    let claimingPubSha: string | undefined;
+    try {
+      const parsed = parseCodexPrivateConnectionClaim(input);
+      const rawKey = Buffer.from(parsed.publicKey, 'base64url');
+      if (rawKey.length === 32) {
+        claimingPubSha = createHash('sha256').update(rawKey).digest('hex');
+      }
+    } catch {
+      /* Let privateConnections.claim return standard 400 validation error. */
+    }
+    const grant = accessGrants.matchForClaim(suppliedBearerToken, target, claimingPubSha);
+    if (!grant) return null;
+    const reply = privateConnections.claim(input, target, {
+      grantId: grant.grantId,
+      grantType: grant.grantType,
+      ...(grant.label ? { grantLabel: grant.label } : {}),
+      allowedAgents: grant.allowedAgents,
+      expiresAt: grant.accessExpiresAt,
+    });
+    if (claimingPubSha) {
+      accessGrants.recordClaim(grant.grantId, claimingPubSha);
+    }
+    return reply;
+  };
+  const relayConfigStore = new HostRelayConfigStore({ stateDirectory: directory });
+  let cachedTlsIdentity: HostTlsIdentity | undefined;
+  let relayConnector: HostRelayConnector | undefined;
+  const ensureRelayConnector = async () => {
+    if (relayConnector) return relayConnector;
+    cachedTlsIdentity ??= await loadOrCreateHostTlsIdentity(directory);
+    relayConnector = new HostRelayConnector(
+      {
+        name: process.env.HOST_AGENT_NAME ?? 'Codex Host',
+        tlsIdentity: cachedTlsIdentity,
+        target: () => session.readingTarget(),
+        supportsAntigravity: () => Boolean(antigravity),
+        authenticateDevice: (suppliedToken, target) =>
+          privateConnections.authenticate(suppliedToken, target),
+        trackDeviceChannel,
+        claimDispatcher: {
+          masterToken: token,
+          claim: (input) => privateConnections.claim(input, session.readingTarget()),
+          claimWithGrant,
+        },
+        dispatchHttp: (req, res, ctx) => handler(req, res, ctx),
+        onNetworkModeApplied: async (networkMode) => {
+          if (direct) {
+            await direct.setBonjourEnabled(networkMode !== 'relay');
+          }
+        },
+      },
+      relayConfigStore.read(),
+    );
+    return relayConnector;
+  };
+  const relayAdminController = {
+    getConfig: () => relayConfigStore.summary(),
+    getStatus: () => {
+      if (relayConnector) return relayConnector.status();
+      const cfg = relayConfigStore.read();
+      return {
+        configRevision: cfg.configRevision,
+        networkMode: cfg.networkMode,
+        connectionState: 'disabled' as const,
+        relayUrl: cfg.relayUrl,
+        roomId: cfg.roomId,
+        connectionEpoch: 0,
+        activeAuthenticatedTunnels: 0,
+        activeUnauthenticatedTunnels: 0,
+        activeP2pChannels: 0,
+        lastConnectedAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        checkedAt: new Date().toISOString(),
+      };
+    },
+    setConfig: async (input: Parameters<HostRelayConfigStore['update']>[0]) => {
+      const updated = relayConfigStore.update(input);
+      if (updated.networkMode !== 'direct' || relayConnector) {
+        const connector = await ensureRelayConnector();
+        await connector.applyConfig(updated);
+      } else if (direct) {
+        await direct.setBonjourEnabled(true);
+      }
+      return {
+        persistedRevision: updated.configRevision,
+        config: summarizeNetworkConfig(updated),
+        status: relayAdminController.getStatus(),
+      };
+    },
+  };
   let localAdmin: HostLocalAdminServerHandle | undefined;
   try {
     await new Promise<void>((done, reject) => {
@@ -2341,11 +2464,18 @@ export async function startRuntimeServer() {
         directory,
         connections: privateConnections,
         grants: accessGrants,
+        relay: relayAdminController,
         target: () => session.readingTarget(),
         endpoint: process.env.HOST_AGENT_LOCAL_ADMIN_ENDPOINT,
       });
     }
+    const initialRelayConfig = relayConfigStore.read();
+    if (initialRelayConfig.networkMode !== 'direct') {
+      const connector = await ensureRelayConnector();
+      connector.start();
+    }
   } catch (error) {
+    relayConnector?.close();
     localAdmin?.close();
     unsubscribePrivateRevocations();
     clearInterval(notificationTimer);
@@ -2388,36 +2518,14 @@ export async function startRuntimeServer() {
             upgrade: (server, admit) => devPreviews.attach(server, admit),
             peers: () => vpnDirectory.peers(),
             claim: (input) => privateConnections.claim(input, session.readingTarget()),
-            claimWithGrant: (suppliedBearerToken, input) => {
-              const target = session.readingTarget();
-              let claimingPubSha: string | undefined;
-              try {
-                const parsed = parseCodexPrivateConnectionClaim(input);
-                const rawKey = Buffer.from(parsed.publicKey, 'base64url');
-                if (rawKey.length === 32) {
-                  claimingPubSha = createHash('sha256').update(rawKey).digest('hex');
-                }
-              } catch {
-                /* Let privateConnections.claim return standard 400 validation error. */
-              }
-              const grant = accessGrants.matchForClaim(suppliedBearerToken, target, claimingPubSha);
-              if (!grant) return null;
-              const reply = privateConnections.claim(input, target, {
-                grantId: grant.grantId,
-                grantType: grant.grantType,
-                ...(grant.label ? { grantLabel: grant.label } : {}),
-                allowedAgents: grant.allowedAgents,
-                expiresAt: grant.accessExpiresAt,
-              });
-              if (claimingPubSha) {
-                accessGrants.recordClaim(grant.grantId, claimingPubSha);
-              }
-              return reply;
-            },
+            claimWithGrant,
             supportsAntigravity: () => Boolean(antigravity),
           }),
         (value) => {
           direct = value;
+          if (relayConfigStore.read().networkMode === 'relay') {
+            void direct.setBonjourEnabled(false).catch(() => undefined);
+          }
           console.log(
             JSON.stringify({
               service: 'host-agent-discovery',
@@ -2459,6 +2567,7 @@ export async function startRuntimeServer() {
     clearInterval(voiceExpiryTimer);
     for (const dispose of [
       closeCpuProfile,
+      () => relayConnector?.close(),
       () => localAdmin?.close(),
       () => privateConnections.close(),
       unsubscribePrivateRevocations,

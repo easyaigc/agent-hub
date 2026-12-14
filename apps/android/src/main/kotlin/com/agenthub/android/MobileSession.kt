@@ -22,8 +22,20 @@ data class MobileClient(val id: String, val name: String, val scope: TargetScope
     val agentConnection: AgentConnection? = null,
     val storageIdentity: MobileStorageIdentity? = null,
     val migrationEasyWork: MigratedEasyWorkConnection? = null,
+    val relayRoute: RelayPeerRoute? = null,
     val authorization: ClientAuthorizationInfo? = null,
     val authorizationExpired: Boolean = false) {
+    companion object {
+        fun relaySyntheticEndpoint(hostId: String): String =
+            "https://${hostId.lowercase()}.relay.agent-hub.internal"
+
+        fun isRelaySyntheticEndpoint(endpoint: String?): Boolean {
+            val host = try { endpoint?.let { java.net.URI(it).host?.lowercase() } } catch (_: Exception) { null }
+            return host?.endsWith(".relay.agent-hub.internal") == true
+        }
+    }
+    val isPureRelay: Boolean
+        get() = relayRoute != null && (endpoint == null || isRelaySyntheticEndpoint(endpoint))
     fun isAuthorizationExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
         !isDemo && agentConnection == null && (authorizationExpired || authorization?.isExpired(nowMillis) == true)
     fun authorizationExpirySummary(nowMillis: Long = System.currentTimeMillis()): String? {
@@ -80,6 +92,7 @@ internal class NativeTimelineCache {
 @Stable
 class MobileSession(private val storage: NativeSessionStorage? = null, reader: HostReads? = null, commandProvider: CodexCommands? = null) : NativePanelNoticeSession {
     companion object { const val P9_NOTIFICATION_COLD_PORT_HOOK = NativeChatNotificationColdStart.HOOK_VERSION }
+    init { RelaySettingsStore.attach(storage) }
     var voice by mutableStateOf<VoiceInputController?>(null)
         private set
     internal var questionVoice by mutableStateOf<VoiceInputController?>(null);private set
@@ -3690,6 +3703,55 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         }
         }
     }
+    suspend fun connectCodexRelay(
+        presence: RelayHostPresence,
+        hostKey: String,
+        confirmedFingerprint: String,
+        customName: String = "",
+    ): MobileClient {
+        val (directoryObservation, store, prior, revision) = withContext(Dispatchers.Main.immediate) {
+            val s = storage ?: error("本地安全存储不可用")
+            Tuple4Relay(captureWorkspacePublications(), s, realClients.firstOrNull { it.id == presence.hostId }, revisions[presence.hostId] ?: 0)
+        }
+        val paired = withContext(Dispatchers.IO) {
+            val identity = EasyWorkIdentity.load(store)
+            RelayTransportManager.pairViaRelay(
+                presence = presence,
+                rawHostKey = hostKey,
+                confirmedFingerprint = confirmedFingerprint,
+                identity = identity,
+                customName = customName,
+            )
+        }
+        val target = paired.descriptor.target.toTargetScope()
+        require(prior == null || sameScope(prior.scope, target)) { "电脑运行时身份已变化，原连接已保留" }
+        require(prior?.codexDirect == null || prior.codexDirect.fingerprint == paired.descriptor.fingerprint.lowercase()) { "已配对电脑证书发生变化，原连接已保留" }
+        val preservedEndpoint = prior?.endpoint?.takeIf { !MobileClient.isRelaySyntheticEndpoint(it) } ?: paired.client.endpoint
+        val preservedDirect = prior?.codexDirect ?: paired.client.codexDirect
+        val resolvedName = customName.trim().takeIf { it.isNotEmpty() } ?: prior?.name ?: paired.descriptor.name
+        val client = paired.client.copy(
+            name = resolvedName,
+            endpoint = preservedEndpoint,
+            readerId = prior?.readerId ?: paired.client.readerId,
+            codexDirect = preservedDirect,
+            storageIdentity = prior?.storageIdentity,
+            authorization = paired.workspace.authorization,
+            authorizationExpired = false,
+        )
+        withContext(Dispatchers.IO) {
+            CodexConnectionVault(store).save(client, paired.deviceToken)
+        }
+        return withContext(Dispatchers.Main.immediate) {
+            invalidatePanelNoticeCredential(presence.hostId); chatNotifications?.connectionsWillChange()
+            revisions[presence.hostId] = revision + 1
+            val remembered = replaceClient(client)
+            installWorkspaceDirectory(remembered.cacheKey(null), paired.workspace, observed = directoryObservation)
+            selectVerifiedClient(remembered)
+            remembered
+        }
+    }
+    private data class Tuple4Relay<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
     suspend fun connectCodexDiscovered(host: DiscoveredCodexHost, hostKey: String = "", customName: String? = null, expectedFingerprintPrefix: String? = null, openAntigravity: Boolean = false): MobileClient {
         val directoryObservation=captureWorkspacePublications()
         check(android.os.Looper.myLooper()==android.os.Looper.getMainLooper())
@@ -4133,7 +4195,8 @@ internal fun encodeClient(client: MobileClient) = JSONObject().put("id", client.
     .put("storageIdentity",client.storageIdentity?.json() ?: JSONObject.NULL).put("mode", client.mode).put("readerId", client.readerId).put("scope", client.scope?.let { s -> JSONObject().put("agentId", s.agentId).put("hostId", s.hostId).put("workspaceId", s.workspaceId).put("runtimeId", s.runtimeId).apply { if (s.accountAuthority != null) put("account", JSONObject().put("authority", s.accountAuthority).put("subject", s.accountSubject)) } })
     .put("authorization", client.authorization?.json() ?: JSONObject.NULL)
     .put("authorizationExpired", client.authorizationExpired)
-internal fun decodeClient(json: JSONObject) = MobileClient(json.getString("id"), json.getString("name"), HostReadCodec.target(json.optJSONObject("scope")), json.getString("endpoint"), false, json.getString("mode"), false, json.optional("readerId"), json.optBoolean("requiresReadTarget"), json.optJSONObject("codexDirect")?.let(::decodeCodexDirect),agentConnection=json.optJSONObject("agentConnection")?.let(AgentConnection::decode),migrationEasyWork=json.optJSONObject("migrationEasyWork")?.let(MigratedEasyWorkConnection::decode),storageIdentity=json.optJSONObject("storageIdentity")?.let(MobileStorageIdentity::decode) ?: if(json.has("storageIdentity")) null else HostReadCodec.target(json.optJSONObject("scope"))?.takeIf { it.agentId=="codex" }?.let { MobileStorageIdentity(it,emptyList()) }, authorization = json.optJSONObject("authorization")?.let(ClientAuthorizationInfo::decode), authorizationExpired = json.optBoolean("authorizationExpired", false)).also { require(it.codexDirect == null || sameScope(it.scope, it.codexDirect.target));require(it.agentConnection==null||sameScope(it.scope,it.agentConnection.target));NativeMigrationEasyWorkGate.validate(it) }
+    .apply { client.relayRoute?.let { put("relayRoute", it.toJson()) } }
+internal fun decodeClient(json: JSONObject) = MobileClient(json.getString("id"), json.getString("name"), HostReadCodec.target(json.optJSONObject("scope")), json.getString("endpoint"), false, json.getString("mode"), false, json.optional("readerId"), json.optBoolean("requiresReadTarget"), json.optJSONObject("codexDirect")?.let { decodeCodexDirect(it, allowEmptyRoutes = json.optJSONObject("relayRoute") != null) },agentConnection=json.optJSONObject("agentConnection")?.let(AgentConnection::decode),migrationEasyWork=json.optJSONObject("migrationEasyWork")?.let(MigratedEasyWorkConnection::decode),storageIdentity=json.optJSONObject("storageIdentity")?.let(MobileStorageIdentity::decode) ?: if(json.has("storageIdentity")) null else HostReadCodec.target(json.optJSONObject("scope"))?.takeIf { it.agentId=="codex" }?.let { MobileStorageIdentity(it,emptyList()) }, relayRoute = json.optJSONObject("relayRoute")?.let(RelayPeerRoute::fromJson), authorization = json.optJSONObject("authorization")?.let(ClientAuthorizationInfo::decode), authorizationExpired = json.optBoolean("authorizationExpired", false)).also { require(it.codexDirect == null || sameScope(it.scope, it.codexDirect.target));require(it.agentConnection==null||sameScope(it.scope,it.agentConnection.target));NativeMigrationEasyWorkGate.validate(it) }
 internal fun encodeWorkspace(w: MobileWorkspace) = MobileWorkspaceMetadata.encode(w)
 internal fun encodeMessage(m: MobileMessage) = JSONObject().put("id", m.id).put("role", m.role).put("text", m.text).put("status", m.status).put("kind", m.kind).put("detail", m.detail).put("runId", m.runId).put("replyPhase", m.replyPhase).put("replyMessageId", m.replyMessageId).put("files", JSONArray(m.files)).put("blocks", m.blocks?.let(::JSONArray)).put("attachments", JSONArray(m.attachments.map { f -> JSONObject().put("id", f.id).put("name", f.name).put("mediaType", f.mediaType).put("sizeBytes", f.sizeBytes).put("hostId", f.hostId).put("threadId", f.threadId).put("sha256", f.sha256).put("resourceId",f.resourceId) }))
 

@@ -3666,6 +3666,109 @@ private var userRequestedWorkspaceGeneration: UUID?
       expectedClient: expectedClient)
     try saveCodexConnection(offer, incoming: incoming, rawSnapshot: rawSnapshot, name: name, observed: directoryObservation)
   }
+  func addCodexRelay(presence: RelayHostPresence, hostKey: String, confirmedFingerprint: String, name: String = "") async throws {
+    let directoryObservation = captureWorkspacePublications()
+    let (descriptor, incoming, rawSnapshot, deviceToken) = try await RelayTransportManager.shared.pairViaRelay(
+      presence: presence,
+      hostKey: hostKey,
+      confirmedFingerprint: confirmedFingerprint,
+      name: name
+    )
+    if let old = saved.clients.first(where: { $0.id == incoming.id }) {
+      let existingTarget = old.codexDirect?.target ?? old.readingTarget ?? saved.workspaces[old.id]?.readTarget
+      guard !old.isDemo, old.agentConnection == nil, existingTarget == nil || existingTarget == descriptor.target.agentRuntimeTarget else {
+        throw HostServiceError.wrongHost
+      }
+      if let oldFp = old.codexDirect?.fingerprint, oldFp.lowercased() != descriptor.fingerprint.lowercased() {
+        throw HostServiceError.wrongHost
+      }
+    }
+    if deviceToken != (try CredentialVault.existingToken(incoming.id)) {
+      try CredentialVault.set(deviceToken, id: incoming.id)
+    }
+    var snapshot = rawSnapshot
+    snapshot.capabilities = CodexAgentClient().normalizedCapabilities(snapshot.capabilities ?? [], connectionMode: snapshot.connectionMode)
+    var client = incoming
+    client.online = true
+    client.authorization = rawSnapshot.authorization
+    client.authorizationExpired = false
+    if let index = saved.clients.firstIndex(where: { $0.id == incoming.id }) {
+      // Preserve existing direct LAN/VPN candidates when attaching a relayRoute to an already-paired host.
+      if !Client.isRelaySyntheticEndpoint(saved.clients[index].endpoint),
+         let existingEndpoint = saved.clients[index].endpoint, !existingEndpoint.isEmpty {
+        client.endpoint = existingEndpoint
+      }
+      if let existingDirect = saved.clients[index].codexDirect {
+        client.codexDirect = existingDirect
+      }
+      saved.clients[index].endpoint = client.endpoint
+      saved.clients[index].codexDirect = client.codexDirect
+      saved.clients[index].relayRoute = incoming.relayRoute
+      saved.clients[index].online = true
+      if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        saved.clients[index].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      saved.clients[index].authorization = rawSnapshot.authorization
+      saved.clients[index].authorizationExpired = false
+      client = saved.clients[index]
+    } else {
+      saved.clients.append(client)
+    }
+    CodexHostRoutes.shared.register(client)
+    installWorkspaceDirectory(snapshot, observed: directoryObservation)
+    selectVerifiedClient(client.id)
+    persist()
+  }
+
+  /// Attaches the active relay room route to an already-paired client whose pinned
+  /// certificate fingerprint, runtime target, and Keychain credential match `peer`.
+  /// Returns `false` when OOB fingerprint verification & grant pairing is required.
+  @discardableResult
+  func attachRelayRouteIfVerified(_ peer: RelayHostPresence) -> Bool {
+    guard let index = saved.clients.firstIndex(where: { $0.id == peer.hostId }) else {
+      return false
+    }
+    let existing = saved.clients[index]
+    guard !existing.isDemo, existing.agentConnection == nil else {
+      return false
+    }
+    let existingTarget = existing.codexDirect?.target ?? existing.readingTarget ?? saved.workspaces[existing.id]?.readTarget
+    if let existingTarget, existingTarget != peer.target.agentRuntimeTarget {
+      return false
+    }
+    guard let pinnedFingerprint = existing.codexDirect?.fingerprint,
+          pinnedFingerprint.lowercased() == peer.fingerprint.lowercased() else {
+      return false
+    }
+    guard let existingToken = try? CredentialVault.existingToken(existing.id),
+          !existingToken.isEmpty else {
+      return false
+    }
+    let relaySnap = RelaySettingsStore.shared.snapshot()
+    guard !relaySnap.relayUrl.isEmpty, !relaySnap.roomId.isEmpty else {
+      return false
+    }
+    let nowIso = ISO8601DateFormatter().string(from: Date())
+    let route = RelayPeerRoute(
+      relayUrl: relaySnap.relayUrl,
+      roomId: relaySnap.roomId,
+      configRevision: relaySnap.configRevision,
+      lastVerifiedAt: nowIso,
+      lastTransportUsed: "relay",
+      active: true
+    )
+    if saved.clients[index].relayRoute?.relayUrl != route.relayUrl
+      || saved.clients[index].relayRoute?.roomId != route.roomId
+      || saved.clients[index].relayRoute?.configRevision != route.configRevision
+      || saved.clients[index].relayRoute?.active != true {
+      saved.clients[index].relayRoute = route
+      saved.clients[index].online = true
+      CodexHostRoutes.shared.register(saved.clients[index])
+      persist()
+    }
+    selectClient(existing.id)
+    return true
+  }
   private func saveCodexConnection(_ offer: CodexHostDescriptor, incoming: Client, rawSnapshot: WorkspaceSnapshot, name: String, observed: [String: WorkspacePublication]) throws {
     guard rawSnapshot.projects.allSatisfy({ $0.hostId == incoming.id }), rawSnapshot.threads.allSatisfy({ $0.hostId == incoming.id }) else { throw HostServiceError.wrongHost }
     if let old = saved.clients.first(where: { $0.id == incoming.id }) {

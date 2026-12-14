@@ -10,6 +10,9 @@ import type {
   HostLifecycleIntent,
   HostLifecycleOperationReceipt,
   HostServiceState,
+  NetworkMode,
+  RelayRuntimeConfigSummary,
+  RelayRuntimeStatus,
 } from '@codex-manage/protocol';
 
 export const IPC_CHANNELS = {
@@ -71,6 +74,12 @@ export const IPC_CHANNELS = {
   openInstalledAgentApp: 'hostDesktop:openInstalledAgentApp',
   getCompanionStatus: 'hostDesktop:getCompanionStatus',
   installCompanion: 'hostDesktop:installCompanion',
+  getNetworkModeSnapshot: 'hostDesktop:getNetworkModeSnapshot',
+  updateNetworkMode: 'hostDesktop:updateNetworkMode',
+  generateRelayRoomSecret: 'hostDesktop:generateRelayRoomSecret',
+  exportRelayInviteUri: 'hostDesktop:exportRelayInviteUri',
+  parseRelayInviteUri: 'hostDesktop:parseRelayInviteUri',
+  testRelayConnection: 'hostDesktop:testRelayConnection',
   onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
@@ -217,6 +226,60 @@ export interface PeerRouteDto {
   active: boolean;
 }
 
+export interface PeerRelayRouteDto {
+  relayUrl: string;
+  roomId: string;
+  configRevision: number;
+  active: boolean;
+  lastVerifiedAt?: string;
+}
+
+export interface NetworkModeSnapshotDto {
+  config: RelayRuntimeConfigSummary;
+  hostStatus: RelayRuntimeStatus | null;
+  hostSynced: boolean;
+  hostNotice?: string;
+  p2pGateStatus: 'disabled_pending_gate';
+}
+
+export interface UpdateNetworkModeInputDto {
+  expectedRevision: number;
+  networkMode: NetworkMode;
+  relayUrl?: string | null;
+  roomSecret?: string | null;
+  accessToken?: string | null;
+  inviteUri?: string;
+  allowLoopbackHttp?: boolean;
+  allowPrivateHttps?: boolean;
+}
+
+export interface RelayInviteUriResultDto {
+  inviteUri: string;
+  relayUrl: string;
+  roomId: string;
+  hasAccessToken: boolean;
+}
+
+export interface RelayConnectionTestInputDto {
+  relayUrl?: string;
+  roomSecret?: string;
+  accessToken?: string;
+  allowLoopbackHttp?: boolean;
+  allowPrivateHttps?: boolean;
+}
+
+export interface RelayConnectionTestResultDto {
+  ok: boolean;
+  relayUrl: string;
+  roomId?: string;
+  latencyMs: number;
+  onlinePeerCount: number;
+  requiresAccessToken?: boolean;
+  stunEnabled?: boolean;
+  errorCode?: string;
+  message: string;
+}
+
 export interface PeerAuthorizationMetaDto {
   grantType?: HostAccessGrantType;
   grantId?: string;
@@ -241,6 +304,7 @@ export interface PeerComputerDto {
   trustedFingerprint?: string;
   certificateChanged: boolean;
   routes: readonly PeerRouteDto[];
+  relayRoute?: PeerRelayRouteDto;
   discoveryStatus: PeerDiscoveryStatus;
   reachabilityStatus: PeerReachabilityStatus;
   connectionStatus: PeerConnectionStatus;
@@ -458,8 +522,10 @@ export interface DownloadsSnapshotDto {
 
 export interface PairHostInput {
   peerId: string;
-  endpoint: string;
+  endpoint?: string;
+  transport?: 'direct' | 'relay';
   expectedFingerprint: string;
+  outOfBandVerified?: boolean;
   hostKey?: string;
   mode: 'host-key' | 'automatic';
   alias?: string;
@@ -623,6 +689,16 @@ export interface HostDesktopApi {
   ) => Promise<{ opened: boolean; message?: string }>;
   getCompanionStatus: () => Promise<CompanionStatusDto>;
   installCompanion: () => Promise<CompanionInstallResultDto>;
+  getNetworkModeSnapshot: () => Promise<NetworkModeSnapshotDto>;
+  updateNetworkMode: (input: UpdateNetworkModeInputDto) => Promise<NetworkModeSnapshotDto>;
+  generateRelayRoomSecret: () => Promise<{ roomSecret: string }>;
+  exportRelayInviteUri: () => Promise<RelayInviteUriResultDto>;
+  parseRelayInviteUri: (
+    inviteUri: string,
+  ) => Promise<{ relayUrl: string; roomSecret: string; accessToken?: string }>;
+  testRelayConnection: (
+    input?: RelayConnectionTestInputDto,
+  ) => Promise<RelayConnectionTestResultDto>;
   onAgentInstallStateChanged: (listener: (state: AgentInstallStateDto) => void) => () => void;
   onStateChanged: (listener: () => void) => () => void;
 }

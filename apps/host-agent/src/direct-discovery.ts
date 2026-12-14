@@ -1,11 +1,7 @@
-import { withWindowsProcessCreation } from '@codex-manage/codex-adapter';
 import { createServer, type Server } from 'node:https';
 import { type IncomingMessage, type ServerResponse } from 'node:http';
-import { X509Certificate, timingSafeEqual, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fstatSync } from 'node:fs';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { readFile, chmod, lstat, rm, rmdir } from 'node:fs/promises';
+import { timingSafeEqual, randomUUID } from 'node:crypto';
+import { lstat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DirectBonjourPublisher, type DirectBonjourState } from './direct-bonjour.js';
 import QRCode from 'qrcode';
@@ -16,14 +12,11 @@ import {
   isLocalLanAddress,
   type DirectEndpoint,
 } from './direct-endpoints.js';
+import { loadOrCreateHostTlsIdentity } from './host-identity-tls.js';
 import {
-  makePrivateDirectorySync,
-  openPrivateFileSync,
   openPrivateFile,
   renamePrivateFileSync,
   protectWindowsStateFile,
-  protectWindowsStateDirectory,
-  assertPrivateFile,
   RuntimeError,
   appendRuntimeDiagnostic,
 } from '@codex-manage/codex-adapter';
@@ -45,7 +38,6 @@ export type CodexHostDescriptor = {
   endpointHints: DirectEndpoint[];
   connectionMode?: 'host-key';
 };
-const execute = promisify(execFile);
 
 // A separate private HTTPS listener leaves existing loopback and Serve routes intact.
 export async function startDirectDiscovery(options: {
@@ -63,122 +55,8 @@ export async function startDirectDiscovery(options: {
   port?: number;
   bind?: string;
 }) {
-  const directory = join(options.directory, 'direct-discovery');
-  makePrivateDirectorySync(directory);
-  protectWindowsStateDirectory(directory);
-  const certPath = process.env.HOST_AGENT_DISCOVERY_TLS_CERT ?? join(directory, 'cert.pem');
-  const keyPath = process.env.HOST_AGENT_DISCOVERY_TLS_KEY ?? join(directory, 'key.pem');
-  if (
-    Boolean(process.env.HOST_AGENT_DISCOVERY_TLS_CERT) !==
-    Boolean(process.env.HOST_AGENT_DISCOVERY_TLS_KEY)
-  )
-    throw Error('Set both discovery TLS files');
-  if (!process.env.HOST_AGENT_DISCOVERY_TLS_CERT) {
-    try {
-      await readFile(certPath);
-      await readFile(keyPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      // Refuse a partial identity instead of silently rotating a paired certificate.
-      const present = await Promise.all(
-        [certPath, keyPath].map((path) =>
-          readFile(path).then(
-            () => true,
-            () => false,
-          ),
-        ),
-      );
-      if (present.some(Boolean))
-        throw Error('Incomplete discovery certificate; restore the original files', {
-          cause: error,
-        });
-      const openssl =
-        process.env.HOST_AGENT_OPENSSL ??
-        (process.platform === 'win32'
-          ? join(
-              process.env.ProgramFiles ?? 'C:\\Program Files',
-              'Git',
-              'usr',
-              'bin',
-              'openssl.exe',
-            )
-          : '/usr/bin/openssl');
-      const scratch = join(directory, 'certificate-' + randomUUID());
-      if (existsSync(scratch))
-        throw Object.assign(new Error('Certificate scratch directory already exists'), {
-          code: 'EEXIST',
-        });
-      makePrivateDirectorySync(scratch);
-      const created: { path: string; dev: bigint; ino: bigint }[] = [];
-      try {
-        // OpenSSL must overwrite our User-owned files, never create Admin-owned outputs.
-        for (const name of ['key.pem', 'cert.pem']) {
-          const path = join(scratch, name);
-          const file = openPrivateFileSync(path, 'wx', 0o600);
-          try {
-            const identity = fstatSync(file, { bigint: true });
-            created.push({ path, dev: identity.dev, ino: identity.ino });
-          } finally {
-            closeSync(file);
-          }
-        }
-        await withWindowsProcessCreation(15000, (timeout) =>
-          execute(
-            openssl,
-            [
-              'req',
-              '-x509',
-              '-newkey',
-              'rsa:2048',
-              '-nodes',
-              '-keyout',
-              join(scratch, 'key.pem'),
-              '-out',
-              join(scratch, 'cert.pem'),
-              '-days',
-              '3650',
-              '-subj',
-              '/CN=Agent Hub Private Host',
-            ],
-            { timeout, maxBuffer: 65536, windowsHide: true },
-          ),
-        );
-        for (const reserved of created) {
-          const current = await lstat(reserved.path, { bigint: true });
-          if (
-            !current.isFile() ||
-            current.isSymbolicLink() ||
-            current.dev !== reserved.dev ||
-            current.ino !== reserved.ino
-          )
-            throw new Error('Certificate output identity changed', { cause: error });
-          await chmod(reserved.path, 0o600);
-          protectWindowsStateFile(reserved.path);
-        }
-        renamePrivateFileSync(join(scratch, 'key.pem'), keyPath);
-        renamePrivateFileSync(join(scratch, 'cert.pem'), certPath);
-      } finally {
-        for (const reserved of created) {
-          // A missing, replaced or uninspectable path is not ours to remove.
-          const current = await lstat(reserved.path, { bigint: true }).catch(() => undefined);
-          if (
-            current?.isFile() &&
-            !current.isSymbolicLink() &&
-            current.dev === reserved.dev &&
-            current.ino === reserved.ino
-          )
-            await rm(reserved.path, { force: true });
-        }
-        await rmdir(scratch).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== 'ENOTEMPTY' && error.code !== 'EEXIST') throw error;
-        });
-      }
-    }
-  }
-  assertPrivateFile(keyPath);
-  const cert = await readFile(certPath),
-    key = await readFile(keyPath);
-  const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase();
+  const tlsIdentity = await loadOrCreateHostTlsIdentity(options.directory);
+  const { directory, cert, key, fingerprint } = tlsIdentity;
   let endpoints: DirectEndpoint[] = [];
   const hostPlatform =
     process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux'
@@ -506,20 +384,33 @@ export async function startDirectDiscovery(options: {
       });
     }, 15000);
     timer.unref();
-    if (process.env.HOST_AGENT_DISCOVERY_BONJOUR !== '0') {
+    const startBonjourIfNeeded = () => {
+      if (closed || bonjour || process.env.HOST_AGENT_DISCOVERY_BONJOUR === '0') return;
       bonjour = new DirectBonjourPublisher(
         { name: options.name, hostId: options.target().hostId, port: actual.port },
         saveBonjourState,
       );
       bonjour.setAddresses(directBonjourAddresses(endpoints, bind === '::'));
       bonjour.start();
-    }
+    };
+    const setBonjourEnabled = async (enabled: boolean) => {
+      if (closed) return;
+      if (enabled) {
+        startBonjourIfNeeded();
+      } else if (bonjour) {
+        const current = bonjour;
+        bonjour = undefined;
+        await current.close();
+      }
+    };
+    startBonjourIfNeeded();
     return {
       server: server as Server,
       descriptor,
       pagePath,
       close,
       refresh,
+      setBonjourEnabled,
       bonjourState: () => bonjour?.snapshot(),
     };
   } catch (error) {

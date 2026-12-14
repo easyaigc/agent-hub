@@ -11,8 +11,10 @@ import type {
   InstallableAgentId,
   InstallPlanDto,
   LocalInstallationDto,
+  NetworkModeSnapshotDto,
   PairHostInput,
   PeerComputerDto,
+  UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
 import agentHubBrandIcon from './assets/agent-hub-icon.png';
@@ -62,6 +64,7 @@ export function App() {
   const windowsChrome = window.hostDesktop.platform === 'win32';
   const [tab, setTab] = useState<NavTab>('overview');
   const [installation, setInstallation] = useState<LocalInstallationDto | null>(null);
+  const [networkSnapshot, setNetworkSnapshot] = useState<NetworkModeSnapshotDto | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [discovery, setDiscovery] = useState<DiscoverySessionDto>(INITIAL_DISCOVERY);
   const [peers, setPeers] = useState<readonly PeerComputerDto[]>([]);
@@ -114,16 +117,25 @@ export function App() {
         return Promise.reject(err);
       }
     };
-    const [instRes, peersRes, inboundRes, grantsRes, diagRes, agentInstallsRes, companionRes] =
-      await Promise.allSettled([
-        safe(() => window.hostDesktop.inspectInstallation()),
-        safe(() => window.hostDesktop.getPeersSnapshot()),
-        safe(() => window.hostDesktop.listInboundBindings()),
-        safe(() => window.hostDesktop.listAccessGrants()),
-        safe(() => window.hostDesktop.getDiagnostics()),
-        safe(() => window.hostDesktop.getAgentInstallStates()),
-        safe(() => window.hostDesktop.getCompanionStatus()),
-      ]);
+    const [
+      instRes,
+      peersRes,
+      inboundRes,
+      grantsRes,
+      diagRes,
+      agentInstallsRes,
+      companionRes,
+      networkRes,
+    ] = await Promise.allSettled([
+      safe(() => window.hostDesktop.inspectInstallation()),
+      safe(() => window.hostDesktop.getPeersSnapshot()),
+      safe(() => window.hostDesktop.listInboundBindings()),
+      safe(() => window.hostDesktop.listAccessGrants()),
+      safe(() => window.hostDesktop.getDiagnostics()),
+      safe(() => window.hostDesktop.getAgentInstallStates()),
+      safe(() => window.hostDesktop.getCompanionStatus()),
+      safe(() => window.hostDesktop.getNetworkModeSnapshot()),
+    ]);
     if (instRes.status === 'fulfilled') setInstallation(instRes.value);
     if (peersRes.status === 'fulfilled') {
       setDiscovery(peersRes.value.discovery);
@@ -134,6 +146,7 @@ export function App() {
     if (diagRes.status === 'fulfilled') setDiagnostics(diagRes.value);
     if (agentInstallsRes.status === 'fulfilled') setAgentInstallStates(agentInstallsRes.value);
     if (companionRes.status === 'fulfilled') setCompanion(companionRes.value);
+    if (networkRes.status === 'fulfilled') setNetworkSnapshot(networkRes.value);
     setInitialLoading(false);
   }, []);
 
@@ -236,6 +249,22 @@ export function App() {
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleUpdateNetworkMode = async (
+    input: UpdateNetworkModeInputDto,
+  ): Promise<NetworkModeSnapshotDto> => {
+    const next = await window.hostDesktop.updateNetworkMode(input);
+    setNetworkSnapshot(next);
+    showToast(
+      next.config.networkMode === 'direct'
+        ? '已切换为局域网 / Tailscale 直连模式'
+        : next.config.networkMode === 'relay'
+          ? '已保存并切换为纯中继模式'
+          : '已保存并切换为混合模式（直连优先 + 中继兜底）',
+    );
+    void refreshAll();
+    return next;
   };
 
   const handleToggleAutostart = async (enabled: boolean) => {
@@ -733,7 +762,12 @@ export function App() {
             className={`nav-item ${tab === 'discovery' ? 'active' : ''}`}
             onClick={() => setTab('discovery')}
           >
-            <span>局域网发现</span>
+            <span>
+              {networkSnapshot?.config.networkMode &&
+              networkSnapshot.config.networkMode !== 'direct'
+                ? '设备发现'
+                : '局域网发现'}
+            </span>
             {discovery.candidates.length > 0 && (
               <span className="nav-badge">{discovery.candidates.length}</span>
             )}
@@ -852,6 +886,7 @@ export function App() {
           {tab === 'overview' && (
             <OverviewPage
               installation={installation}
+              networkSnapshot={networkSnapshot}
               initialLoading={initialLoading}
               discovery={discovery}
               peers={peers}
@@ -878,10 +913,12 @@ export function App() {
           {tab === 'service' && (
             <LocalServicePage
               installation={installation}
+              networkSnapshot={networkSnapshot}
               diagnostics={diagnostics}
               busyAction={busyAction}
               onToggleListening={(enabled) => void handleToggleListening(enabled)}
               onToggleAutostart={(enabled) => void handleToggleAutostart(enabled)}
+              onUpdateNetworkMode={handleUpdateNetworkMode}
               onOpenInstall={() => void handleOpenInstall()}
               onUninstallHost={(purgeState) => void handleUninstallHost(purgeState)}
               onOpenEasyWork={() => void handleOpenEasyWork()}
@@ -897,6 +934,7 @@ export function App() {
             <DiscoveryPage
               discovery={discovery}
               peers={peers}
+              networkSnapshot={networkSnapshot}
               verifyStatuses={verifyStatuses}
               checkingPeerIds={checkingPeerIds}
               onStartScan={() => void handleStartScan()}

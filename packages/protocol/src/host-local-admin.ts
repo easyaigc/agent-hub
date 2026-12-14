@@ -1,4 +1,12 @@
 import type { RuntimeTarget } from './agent-management.js';
+import {
+  assertStrongRoomSecret,
+  canonicalRelayOrigin,
+  parseNetworkMode,
+  type NetworkMode,
+  type RelayRuntimeConfigSummary,
+  type RelayRuntimeStatus,
+} from './relay-transport.js';
 
 /** Versioned local Host management IPC contract, distinct from mobile business routes. */
 export const HOST_LOCAL_ADMIN_PROTOCOL_VERSION = 1 as const;
@@ -154,6 +162,32 @@ export type HostLocalAdminRequest =
       target: HostLocalAdminMachineTarget;
       publicKeySha256: string;
       expiresAt: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'getRelayConfig';
+      target: HostLocalAdminMachineTarget;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'setRelayConfig';
+      target: HostLocalAdminMachineTarget;
+      expectedRevision: number;
+      networkMode: NetworkMode;
+      relayUrl?: string | null;
+      roomSecret?: string | null;
+      accessToken?: string | null;
+      p2pEnabled?: boolean;
+      allowLoopbackHttp?: boolean;
+      allowPrivateHttps?: boolean;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'getRelayStatus';
+      target: HostLocalAdminMachineTarget;
     };
 
 export type HostLocalAdminResponse =
@@ -178,7 +212,14 @@ export type HostLocalAdminResponse =
             checkedAt: string;
           }
         | HostAccessGrantSummary
-        | { removedCount: number };
+        | { removedCount: number }
+        | RelayRuntimeConfigSummary
+        | {
+            persistedRevision: number;
+            config: RelayRuntimeConfigSummary;
+            status: RelayRuntimeStatus;
+          }
+        | RelayRuntimeStatus;
     }
   | {
       version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
@@ -498,6 +539,120 @@ export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminReques
       target: parseHostLocalAdminMachineTarget(raw.target),
       publicKeySha256: parseSha256Hex(raw.publicKeySha256),
       expiresAt: parseIsoTimestamp(raw.expiresAt),
+    };
+  }
+  if (operation === 'getRelayConfig') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'getRelayConfig',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+    };
+  }
+  if (operation === 'getRelayStatus') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'getRelayStatus',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+    };
+  }
+  if (operation === 'setRelayConfig') {
+    const allowed = new Set([
+      'version',
+      'requestId',
+      'operation',
+      'target',
+      'expectedRevision',
+      'networkMode',
+      'relayUrl',
+      'roomSecret',
+      'accessToken',
+      'p2pEnabled',
+      'allowLoopbackHttp',
+      'allowPrivateHttps',
+    ]);
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      Array.isArray(raw) ||
+      Object.keys(raw).some((key) => !allowed.has(key)) ||
+      !('target' in raw) ||
+      !('expectedRevision' in raw) ||
+      !('networkMode' in raw)
+    ) {
+      throw new Error('Invalid setRelayConfig object');
+    }
+    if (
+      typeof raw.expectedRevision !== 'number' ||
+      !Number.isSafeInteger(raw.expectedRevision) ||
+      raw.expectedRevision < 0
+    ) {
+      throw new Error('Invalid expectedRevision');
+    }
+    const networkMode = parseNetworkMode(raw.networkMode);
+    const allowLoopbackHttp =
+      raw.allowLoopbackHttp === undefined ? false : Boolean(raw.allowLoopbackHttp);
+    const allowPrivateHttps =
+      raw.allowPrivateHttps === undefined ? false : Boolean(raw.allowPrivateHttps);
+    if (raw.allowLoopbackHttp !== undefined && typeof raw.allowLoopbackHttp !== 'boolean') {
+      throw new Error('Invalid allowLoopbackHttp');
+    }
+    if (raw.allowPrivateHttps !== undefined && typeof raw.allowPrivateHttps !== 'boolean') {
+      throw new Error('Invalid allowPrivateHttps');
+    }
+    if (raw.p2pEnabled !== undefined && typeof raw.p2pEnabled !== 'boolean') {
+      throw new Error('Invalid p2pEnabled');
+    }
+    let relayUrl: string | null | undefined;
+    if (raw.relayUrl !== undefined) {
+      if (raw.relayUrl === null) relayUrl = null;
+      else if (typeof raw.relayUrl === 'string') {
+        relayUrl = canonicalRelayOrigin(raw.relayUrl, {
+          allowLoopbackHttp,
+          allowPrivateHttps,
+        });
+      } else {
+        throw new Error('Invalid relayUrl');
+      }
+    }
+    let roomSecret: string | null | undefined;
+    if (raw.roomSecret !== undefined) {
+      if (raw.roomSecret === null) roomSecret = null;
+      else if (typeof raw.roomSecret === 'string') {
+        roomSecret = assertStrongRoomSecret(raw.roomSecret);
+      } else {
+        throw new Error('Invalid roomSecret');
+      }
+    }
+    let accessToken: string | null | undefined;
+    if (raw.accessToken !== undefined) {
+      if (raw.accessToken === null) accessToken = null;
+      else if (
+        typeof raw.accessToken === 'string' &&
+        raw.accessToken.length >= 8 &&
+        raw.accessToken.length <= 512
+      ) {
+        accessToken = raw.accessToken;
+      } else {
+        throw new Error('Invalid accessToken');
+      }
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'setRelayConfig',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      expectedRevision: raw.expectedRevision,
+      networkMode,
+      ...(relayUrl !== undefined ? { relayUrl } : {}),
+      ...(roomSecret !== undefined ? { roomSecret } : {}),
+      ...(accessToken !== undefined ? { accessToken } : {}),
+      ...(raw.p2pEnabled !== undefined ? { p2pEnabled: raw.p2pEnabled } : {}),
+      ...(raw.allowLoopbackHttp !== undefined ? { allowLoopbackHttp } : {}),
+      ...(raw.allowPrivateHttps !== undefined ? { allowPrivateHttps } : {}),
     };
   }
   throw new Error('Unsupported local admin operation');

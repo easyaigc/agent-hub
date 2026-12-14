@@ -266,7 +266,48 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
     }
     private suspend fun read(client: MobileClient, path: String, query: Map<String, String>,descriptorBudget: CodexConnectionReadBudget=CodexConnectionReadBudget.BACKGROUND_DISCOVERY, onHeader: ((HttpURLConnection) -> Unit)? = null): String =
         readResponse(client,path,query,descriptorBudget, onHeader) { input,active -> NativeWireReader.read(input,if(path=="host") 65_536 else 64*1024*1024,active) }
-    private suspend fun <T> readResponse(client: MobileClient, path: String, query: Map<String, String>,descriptorBudget: CodexConnectionReadBudget=CodexConnectionReadBudget.BACKGROUND_DISCOVERY, onHeader: ((HttpURLConnection) -> Unit)? = null, decode: (java.io.InputStream,()->Boolean)->T): T = suspendCancellableCoroutine { continuation ->
+    private suspend fun <T> readViaRelay(client: MobileClient, path: String, query: Map<String, String>, decode: (java.io.InputStream,()->Boolean)->T): T {
+        val relayPath = if (path == "host") "relay-host" else path
+        val allowCache = relayPath in setOf("v1/workspace", "v1/history", "v1/antigravity/history")
+        val res = RelayTransportManager.executeHttp(
+            client = client,
+            deviceToken = token(client.id),
+            method = "GET",
+            path = relayPath,
+            query = query,
+            headers = mapOf("Accept" to "application/json", "X-Agent-Hub-Approvals" to "mcp-v1"),
+            timeoutMs = 35_000L,
+            allowConditionalCache = allowCache,
+        )
+        if (res.statusCode != 200) {
+            val errorJson = runCatching { JSONObject(res.bodyText) }.getOrNull()
+            val errorCode = errorJson?.optional("code")
+            val message = when {
+                res.statusCode == 401 && errorCode == "AUTH_GRANT_EXPIRED" -> "临时授权已到期，请向电脑端重新获取授权码。"
+                res.statusCode == 403 && errorCode == "AGENT_SCOPE_FORBIDDEN" -> "当前授权不包含此应用，请检查电脑端授权范围。"
+                res.statusCode == 403 && errorCode == "AUTH_GRANT_REVOKED" -> "此授权已被电脑端撤销，请重新获取授权码。"
+                res.statusCode == 401 || res.statusCode == 403 -> "客户端密钥无效或未获得读取权限"
+                else -> "电脑请求失败（${res.statusCode}）"
+            }
+            throw HostReadError(message, transient = res.statusCode in listOf(502, 503, 504), status = res.statusCode, errorCode = errorCode)
+        }
+        return java.io.ByteArrayInputStream(res.body).use { input -> decode(input) { true } }
+    }
+    private suspend fun <T> readResponse(client: MobileClient, path: String, query: Map<String, String>,descriptorBudget: CodexConnectionReadBudget=CodexConnectionReadBudget.BACKGROUND_DISCOVERY, onHeader: ((HttpURLConnection) -> Unit)? = null, decode: (java.io.InputStream,()->Boolean)->T): T {
+        if (RelayTransportManager.shouldUseRelay(client)) {
+            return readViaRelay(client, path, query, decode)
+        }
+        return try {
+            readResponseDirect(client, path, query, descriptorBudget, onHeader, decode)
+        } catch (err: HostReadError) {
+            if (err.transient && RelayTransportManager.canHybridFallback(client)) {
+                readViaRelay(client, path, query, decode)
+            } else {
+                throw err
+            }
+        }
+    }
+    private suspend fun <T> readResponseDirect(client: MobileClient, path: String, query: Map<String, String>,descriptorBudget: CodexConnectionReadBudget=CodexConnectionReadBudget.BACKGROUND_DISCOVERY, onHeader: ((HttpURLConnection) -> Unit)? = null, decode: (java.io.InputStream,()->Boolean)->T): T = suspendCancellableCoroutine { continuation ->
         val active = AtomicReference<HttpURLConnection?>()
         val future = NativeMigrationIoWork.submit(executor,continuation.context) {
             var connection: HttpURLConnection? = null

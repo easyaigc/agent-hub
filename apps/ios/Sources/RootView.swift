@@ -1900,11 +1900,11 @@ struct RootView: View {
   }
 
   private var accessibleEasyWorkToolbar: Bool {
-    store.client?.agentConnection?.target.agentId=="easywork" && dynamicTypeSize.isAccessibilitySize
+    store.usesNativeEasyWorkUI && dynamicTypeSize.isAccessibilitySize
   }
 
   private var sidebarToggle: some View {
-    IconButton(symbol: "line.3.horizontal", label: L10n.tr("打开项目和对话"), id: "open-sidebar", native:store.client?.agentConnection?.target.agentId=="easywork", action: openSidebar)
+    IconButton(symbol: "line.3.horizontal", label: L10n.tr("打开项目和对话"), id: "open-sidebar", native:store.usesNativeEasyWorkUI, action: openSidebar)
       .floatingSurface()
   }
 
@@ -1946,7 +1946,7 @@ struct RootView: View {
   private var chatActions: some View {
       HStack(spacing: 0) {
         if composerFocused {
-          IconButton(symbol: "keyboard.chevron.compact.down", label: L10n.tr("收起键盘"), id: "composer-dismiss-keyboard", native: store.client?.agentConnection?.target.agentId=="easywork") {
+          IconButton(symbol: "keyboard.chevron.compact.down", label: L10n.tr("收起键盘"), id: "composer-dismiss-keyboard", native: store.usesNativeEasyWorkUI) {
             composerFocused = false
           }
         }
@@ -1956,7 +1956,7 @@ struct RootView: View {
         .disabled(store.client == nil)
         IconButton(symbol: "checklist", label: L10n.tr("项目与任务"), id: "task-hub-entry") { store.sheet = .taskHub }
         Menu {
-          if store.client?.agentConnection?.target.agentId == "easywork" { ProjectGitMenuEntry(store: store) }
+          if store.usesNativeEasyWorkUI { ProjectGitMenuEntry(store: store) }
           if store.supportsDevPreview, let client = store.client, let conversation = store.conversation {
             Button(L10n.tr("开发服务"), systemImage: "network") {
               var captured = client; captured.readingTarget = store.mobileReadingTarget(client)
@@ -1997,7 +1997,7 @@ struct RootView: View {
               }
             }
           }
-          if store.client?.agentConnection?.target.agentId == "easywork" { ProjectGitMenuEntry(store: store) }
+          if store.usesNativeEasyWorkUI { ProjectGitMenuEntry(store: store) }
           if store.supportsChatManagement {
             Button(L10n.tr("已归档对话"), systemImage: "archivebox") { store.sheet = .archivedChats }.accessibilityIdentifier("archived-chats")
           }
@@ -2051,7 +2051,7 @@ struct RootView: View {
           }
           Button(L10n.tr("设置"), systemImage: "gearshape") { store.sheet = .settings }
         } label: {
-          Image(systemName: "ellipsis").easyWorkCompactMenuSymbol(store.client?.agentConnection?.target.agentId=="easywork").frame(width: 44, height: 44)
+          Image(systemName: "ellipsis").easyWorkCompactMenuSymbol(store.usesNativeEasyWorkUI).frame(width: 44, height: 44)
             .background {
               NativeMenuReadingCover(covers: readingCovers, context: store.readingContextKey)
               #if DEBUG
@@ -2164,7 +2164,7 @@ struct RootView: View {
       ScrollViewReader { proxy in
         GeometryReader { viewport in
           let target = store.targetKey
-          let latestReservedHeight:CGFloat = store.client?.agentConnection?.target.agentId=="easywork" && !followsLatest ? 68:0
+          let latestReservedHeight:CGFloat = store.usesNativeEasyWorkUI && !followsLatest ? 68:0
           let timeline = timelineCache.project(targetKey: target, messages: store.messages, messageLimit: visibleMessageLimit,
             activeRunId: store.runtime?.turnId, isRunning: store.isRunning || store.runtime?.state == "paused", focusedMessageId: store.chatSearchJump?.message.id)
           ScrollView {
@@ -2278,7 +2278,7 @@ struct RootView: View {
                 latestMessageVisibility = visibility
               }
               let nativeGeometry:Bool
-              if #available(iOS 18.0,*) {nativeGeometry=store.client?.agentConnection?.target.agentId=="easywork"}else{nativeGeometry=false}
+              if #available(iOS 18.0,*) {nativeGeometry=store.usesNativeEasyWorkUI}else{nativeGeometry=false}
               if userScrolling && !nativeGeometry {
                 let follows = visibility.isNearBottom
                 if followsLatest != follows { followsLatest = follows }
@@ -2288,7 +2288,7 @@ struct RootView: View {
               DragGesture().onChanged { _ in if !userScrolling { userScrolling = true } }
                 .onEnded { _ in userScrolling = false; saveSettledReadingPosition() }
             )
-            .modifier(NativeUserScrollPhaseObserver(enabled:store.client?.agentConnection?.target.agentId=="easywork"){active,near in
+            .modifier(NativeUserScrollPhaseObserver(enabled:store.usesNativeEasyWorkUI){active,near in
               nativeUserScrolling=active
               if let near,followsLatest != near {followsLatest=near}
               if !active { saveSettledReadingPosition() }
@@ -2327,7 +2327,7 @@ struct RootView: View {
               Task { @MainActor in
                 await Task.yield()
                 guard store.chatSearchJump?.token == token else { return }
-                withAnimation(store.client?.agentConnection?.target.agentId=="easywork" && reduceMotion ? nil : .default) {
+                withAnimation(store.usesNativeEasyWorkUI && reduceMotion ? nil : .default) {
                   proxy.scrollTo("message-" + jump.message.id, anchor: .center)
                 }
               }
@@ -2360,7 +2360,7 @@ struct RootView: View {
             .onChange(of: composerFocused) { _, focused in
               if focused { earlierHistoryPosition.cancel() }
               if focused {
-                withAnimation(store.client?.agentConnection?.target.agentId=="easywork" && reduceMotion ? nil : .default) {
+                withAnimation(store.usesNativeEasyWorkUI && reduceMotion ? nil : .default) {
                   proxy.scrollTo("bottom", anchor: .bottom)
                 }
               }
@@ -2377,7 +2377,7 @@ struct RootView: View {
             }
             .overlay(alignment: .bottomTrailing) {
               if !followsLatest {
-                AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",identifier:"scroll-latest",label:L10n.tr("跳转最新消息")) {
+                AssistedContentButton(native:store.usesNativeEasyWorkUI,identifier:"scroll-latest",label:L10n.tr("跳转最新消息")) {
                   Image(systemName: "arrow.down").frame(width: 44, height: 44)
                     .floatingSurface()
                 } action:{followsLatest=true;proxy.scrollTo("bottom",anchor:.bottom)}
@@ -2415,7 +2415,7 @@ struct RootView: View {
 
   @ViewBuilder private func earlierHistoryControl(timeline: ChatTimeline) -> some View {
     if timeline.hasEarlierMessages || store.historyCursor != nil || earlierHistoryRequest != nil {
-      AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+      AssistedContentButton(native:store.usesNativeEasyWorkUI,
         identifier:timeline.hasEarlierMessages ? "history-local-more" : "history-more",
         label:earlierHistoryRequest != nil ? L10n.tr("正在加载更早消息…") : L10n.tr("显示更早消息")) {
         HStack(spacing: 6) {
@@ -2518,7 +2518,7 @@ struct RootView: View {
         parentInputs: ComposerParentInputs(store: ObjectIdentifier(store), drafts: ObjectIdentifier(store.drafts),
           voice: ObjectIdentifier(voice), suggestion: ObjectIdentifier(store.desktopSuggestionReader),
           attachmentModalPresented: attachmentModalPresented, showActions: showComposerActions, focused: composerFocused))
-      if store.client?.agentConnection?.target.agentId == "easywork" { editor.equatable() } else { editor }
+      if store.usesNativeEasyWorkUI { editor.equatable() } else { editor }
     }
   }
 
@@ -2549,7 +2549,7 @@ struct RootView: View {
         }.accessibilityLabel(L10n.tr("切换客户端，\(store.client?.displayName ?? L10n.tr("未连接"))，\(store.sourceLabel(for: store.client))"))
           .accessibilityIdentifier("sidebar-client-switch")
           .accessibilityValue(L10n.tr("手机共\(notifications.unreadCount)个未读对话"))
-        IconButton(symbol: "magnifyingglass", label: L10n.tr("搜索项目和对话"), id: "sidebar-search-toggle",native:store.client?.agentConnection?.target.agentId=="easywork") {
+        IconButton(symbol: "magnifyingglass", label: L10n.tr("搜索项目和对话"), id: "sidebar-search-toggle",native:store.usesNativeEasyWorkUI) {
           sidebarSearchVisible.toggle()
           sidebarSearchFocused = sidebarSearchVisible
           if !sidebarSearchVisible { store.search = "" }
@@ -2632,7 +2632,7 @@ struct RootView: View {
             }.id("sidebar-pinned-section")
           }
           if !recentThreads.isEmpty {
-            AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+            AssistedContentButton(native:store.usesNativeEasyWorkUI,
               identifier:"sidebar-recent-toggle",label:recentSectionExpanded ? L10n.tr("收起最近聊天") : L10n.tr("展开最近聊天"),
               value:recentSectionExpanded ? L10n.tr("已展开") : L10n.tr("已折叠")) {
               HStack(spacing: 6) {
@@ -2658,7 +2658,7 @@ struct RootView: View {
                 threadRow(thread, idPrefix: "recent-thread")
               }
               if store.search.isEmpty && recentThreads.count > 5 {
-                AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+                AssistedContentButton(native:store.usesNativeEasyWorkUI,
                   identifier:"sidebar-more-recent",label:expanded ? L10n.tr("收起更多最近聊天") : L10n.tr("展开更多最近聊天")) {
                   Text(expanded ? L10n.tr("收起显示") : L10n.tr("展开显示"))
                     .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
@@ -2681,7 +2681,7 @@ struct RootView: View {
           }
           if !filteredProjects.isEmpty || store.canCreateProject {
             HStack(spacing: 0) {
-              AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+              AssistedContentButton(native:store.usesNativeEasyWorkUI,
                 identifier:"sidebar-projects-toggle",label:L10n.tr("项目"),
                 value:projectsSectionExpanded ? L10n.tr("已展开") : L10n.tr("已折叠")) {
                 HStack(spacing: 6) {
@@ -2885,7 +2885,7 @@ struct RootView: View {
     let showAll = expandedProjectLists.contains(listKey)
     let rows = Group {
       HStack(spacing: 0) {
-        AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+        AssistedContentButton(native:store.usesNativeEasyWorkUI,
           identifier:"project-\(project.id)",label:project.name,
           value:expanded ? L10n.tr("已展开") : L10n.tr("已折叠")) {
           if let client = store.projectGitClient {
@@ -2893,7 +2893,7 @@ struct RootView: View {
               supported: store.supportsProjectGit, active: !hostedExaminerOwnsRefresh && store.drawerOpen && store.sheet == nil, expanded: expanded)
           } else {
           HStack(spacing: 10) {
-            Image(systemName: "folder").easyWorkCompactMenuSymbol(store.client?.agentConnection?.target.agentId=="easywork" && dynamicTypeSize.isAccessibilitySize).frame(width: 20)
+            Image(systemName: "folder").easyWorkCompactMenuSymbol(store.usesNativeEasyWorkUI && dynamicTypeSize.isAccessibilitySize).frame(width: 20)
             Text(project.name).lineLimit(1).truncationMode(.tail)
               .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: expanded ? "chevron.down" : "chevron.right")
@@ -2913,7 +2913,7 @@ struct RootView: View {
           ProjectGitCycleButton(client: client, target: store.mobileReadingTarget(client), projectId: project.id)
         }
         if store.canCreateThread {
-          IconButton(symbol: "square.and.pencil", label: L10n.tr("在 \(project.name) 新建对话"), id: "new-in-\(project.id)", native:store.client?.agentConnection?.target.agentId=="easywork") {
+          IconButton(symbol: "square.and.pencil", label: L10n.tr("在 \(project.name) 新建对话"), id: "new-in-\(project.id)", native:store.usesNativeEasyWorkUI) {
             sidebarSearchFocused = false
             store.newConversation(in: project)
           }.disabled(store.client?.online != true)
@@ -2921,10 +2921,10 @@ struct RootView: View {
       }.padding(.leading, 9)
       if expanded {
         ForEach(limitedThreads(children, expanded: showAll)) { thread in
-          threadRow(thread,idPrefix:store.client?.agentConnection?.target.agentId=="easywork" ? "project-thread-\(project.id)" : "thread",project:project).padding(.leading,24)
+          threadRow(thread,idPrefix:store.usesNativeEasyWorkUI ? "project-thread-\(project.id)" : "thread",project:project).padding(.leading,24)
         }
         if store.search.isEmpty && children.count > 5 {
-          AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+          AssistedContentButton(native:store.usesNativeEasyWorkUI,
             identifier:"sidebar-more-project-\(project.id)",label:showAll ? L10n.tr("折叠 \(project.name) 的聊天") : L10n.tr("展开 \(project.name) 的更多聊天")) {
             Text(showAll ? L10n.tr("收起显示") : L10n.tr("展开显示"))
               .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
@@ -2964,7 +2964,7 @@ struct RootView: View {
     let status = [thread.state == "running" ? L10n.tr("执行中") : thread.state == "waiting-for-approval" ? L10n.tr("等待审批") : nil,
       questionCount > 0 ? L10n.tr("\(questionCount) 个问题待回答") : nil,
       questionCount == 0 && store.showsUnreadDot(thread) ? L10n.tr("未读") : nil].compactMap { $0 }.joined(separator: L10n.tr("，"))
-    return AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+    return AssistedContentButton(native:store.usesNativeEasyWorkUI,
       identifier:"\(idPrefix)-\(thread.id)",label:thread.title,value:status,selected:thread.id==store.selectedThreadId) {
       HStack(spacing: 8) {
         Text(thread.title).lineLimit(1).truncationMode(.tail)
@@ -3171,7 +3171,7 @@ struct MessageView: View, Equatable {
           HStack {
             Spacer(minLength: 24)
             UserMessageBubble(id: message.id, text: message.text, files: message.files,
-              native:client?.agentConnection?.target.agentId=="easywork")
+              native:(client?.isEasyWorkAgent == true))
           }
         }
       } else {
@@ -3184,7 +3184,7 @@ struct MessageView: View, Equatable {
         if message.status == "inProgress" {
           Text(verbatim: message.text).textSelection(.enabled).lineSpacing(4)
         } else {
-          MarkdownBody(text: message.text,native:client?.agentConnection?.target.agentId=="easywork").equatable()
+          MarkdownBody(text: message.text,native:(client?.isEasyWorkAgent == true)).equatable()
         }
         if message.status == "inProgress" {
           HStack(spacing: 4) {
@@ -3431,7 +3431,7 @@ private struct ReplyActionsView: View {
             .accessibilityIdentifier("fork-\(environment.rawValue)")
             .accessibilityHint(reason ?? L10n.tr("继承此轮次之前的对话，不发送新消息"))
         }
-        if source?.target.agentId != "easywork",
+        if store.showsWorktreeForkFooter(source: source),
           let reason = store.forkReason(source: source, turnId: turnId, environment: .worktree) {
           Text(reason)
         }
@@ -3439,7 +3439,7 @@ private struct ReplyActionsView: View {
         Group {
           if store.forkBusy(source) { ProgressView().controlSize(.small) }
           else { Image(systemName: "arrow.triangle.branch") }
-        }.easyWorkCompactMenuSymbol(store.client?.agentConnection?.target.agentId=="easywork" && dynamicTypeSize.isAccessibilitySize).frame(width: 44, height: 44).background { NativeMenuReadingCover() }
+        }.easyWorkCompactMenuSymbol(store.usesNativeEasyWorkUI && dynamicTypeSize.isAccessibilitySize).frame(width: 44, height: 44).background { NativeMenuReadingCover() }
       }.accessibilityLabel(L10n.tr("分支对话")).accessibilityIdentifier("fork-reply")
         .simultaneousGesture(TapGesture().onEnded {
           if turnId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
@@ -3447,7 +3447,7 @@ private struct ReplyActionsView: View {
           }
         })
       ShareLink(item: text) {
-        Image(systemName: "square.and.arrow.up").easyWorkCompactMenuSymbol(store.client?.agentConnection?.target.agentId=="easywork" && dynamicTypeSize.isAccessibilitySize).frame(width: 44, height: 44)
+        Image(systemName: "square.and.arrow.up").easyWorkCompactMenuSymbol(store.usesNativeEasyWorkUI && dynamicTypeSize.isAccessibilitySize).frame(width: 44, height: 44)
       }.accessibilityLabel(L10n.tr("分享回复")).accessibilityIdentifier("share-reply")
     }.foregroundStyle(Palette.secondary).padding(.leading, -10)
       .background {
@@ -3572,7 +3572,7 @@ struct ToolCallGroupView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       if messages.count > 1 {
-        AssistedContentButton(native:client?.agentConnection?.target.agentId=="easywork",
+        AssistedContentButton(native:(client?.isEasyWorkAgent == true),
           identifier:"tool-group-\(id)",label:summary,
           value:groupExpanded ? L10n.tr("已展开") : L10n.tr("已折叠")) {
           HStack(spacing: 8) {
@@ -3671,11 +3671,11 @@ struct ToolCallView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      AssistedContentButton(native:client?.agentConnection?.target.agentId=="easywork",
+      AssistedContentButton(native:(client?.isEasyWorkAgent == true),
         identifier:"tool-item-\(message.id)",label:title,
         value:L10n.tr("\(statusLabel)，\(expanded ? L10n.tr("已展开") : L10n.tr("已折叠"))")) {
         HStack(spacing: 8) {
-          Image(systemName: style.symbol).easyWorkCompactMenuSymbol(client?.agentConnection?.target.agentId=="easywork" && dynamicTypeSize.isAccessibilitySize).frame(width: 18)
+          Image(systemName: style.symbol).easyWorkCompactMenuSymbol((client?.isEasyWorkAgent == true) && dynamicTypeSize.isAccessibilitySize).frame(width: 18)
           Text(title).lineLimit(1).fontWeight(single || emphasized ? .semibold : .regular)
             .foregroundStyle(emphasized ? Color.primary : Palette.secondary)
           if single || expanded || hovered {
@@ -4018,93 +4018,6 @@ struct MarkdownTextParagraph: View {
   }
 }
 
-// File sharing is lazy: validate when the system requests bytes, then hand it
-// a versioned snapshot so later cache refreshes cannot change the shared file.
-struct VerifiedResourceExport: Transferable {
-  let source: URL
-  let name: String
-  let mediaType: String
-  let sizeBytes: Int
-  let sha256: String
-  init(file: RemoteAttachment, url: URL) {
-    source=url;name=file.name;mediaType=file.mediaType;sizeBytes=file.sizeBytes;sha256=file.sha256
-  }
-  static var transferRepresentation: some TransferRepresentation {
-    FileRepresentation(exportedContentType:.png) { (item:Self) in try await item.transfer() }
-      .exportingCondition { $0.mediaType=="image/png" }.suggestedFileName { $0.name }
-    FileRepresentation(exportedContentType:.jpeg) { (item:Self) in try await item.transfer() }
-      .exportingCondition { $0.mediaType=="image/jpeg" }.suggestedFileName { $0.name }
-    FileRepresentation(exportedContentType:.pdf) { (item:Self) in try await item.transfer() }
-      .exportingCondition { $0.mediaType=="application/pdf" }.suggestedFileName { $0.name }
-    FileRepresentation(exportedContentType:.plainText) { (item:Self) in try await item.transfer() }
-      .exportingCondition { $0.mediaType.hasPrefix("text/") }.suggestedFileName { $0.name }
-    FileRepresentation(exportedContentType:.data) { (item:Self) in try await item.transfer() }
-      .suggestedFileName { $0.name }
-  }
-  private func transfer() async throws -> SentTransferredFile {
-    let url=try await Task.detached(priority:.userInitiated) { try validatedSnapshot() }.value
-    return SentTransferredFile(url)
-  }
-  func validatedSnapshot() throws -> URL {
-    guard source.isFileURL,name==(name as NSString).lastPathComponent,!name.isEmpty,
-      source.lastPathComponent==name,sizeBytes>=0,
-      sha256.range(of:"^[a-f0-9]{64}$",options:.regularExpression) != nil else { throw HostServiceError.message(L10n.tr("文件完整性校验失败")) }
-    let descriptor=Darwin.open(source.path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW)
-    guard descriptor>=0 else { throw HostServiceError.message(L10n.tr("文件完整性校验失败")) }
-    let input=FileHandle(fileDescriptor:descriptor,closeOnDealloc:true);defer { try? input.close() }
-    var before=stat()
-    guard fstat(descriptor,&before)==0,before.st_mode & S_IFMT == S_IFREG,before.st_size==sizeBytes else { throw HostServiceError.message(L10n.tr("文件完整性校验失败")) }
-    let parent=source.deletingLastPathComponent()
-    let alreadyImmutable=parent.lastPathComponent==sha256 && parent.deletingLastPathComponent().lastPathComponent=="immutable-exports"
-    let directory=alreadyImmutable ? parent : parent.appendingPathComponent("immutable-exports",isDirectory:true).appendingPathComponent(sha256,isDirectory:true)
-    try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-    guard directory.standardizedFileURL.path==directory.resolvingSymlinksInPath().standardizedFileURL.path else { throw HostServiceError.invalidResponse }
-    let temporary=directory.appendingPathComponent(".snapshot-"+UUID().uuidString)
-    let outputDescriptor=Darwin.open(temporary.path,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,S_IRUSR|S_IWUSR)
-    guard outputDescriptor>=0 else { throw HostServiceError.invalidResponse }
-    let output=FileHandle(fileDescriptor:outputDescriptor,closeOnDealloc:true)
-    defer { try? output.close();try? FileManager.default.removeItem(at:temporary) }
-    try FileManager.default.setAttributes([.protectionKey:FileProtectionType.completeUnlessOpen],ofItemAtPath:temporary.path)
-    var digest=SHA256(),count=0
-    while let chunk=try input.read(upToCount:65_536),!chunk.isEmpty {
-      guard chunk.count<=sizeBytes-count else { throw HostServiceError.invalidResponse }
-      count+=chunk.count;digest.update(data:chunk);try output.write(contentsOf:chunk)
-    }
-    var after=stat()
-    guard count==sizeBytes,digest.finalize().map({String(format:"%02x",$0)}).joined()==sha256,
-      fstat(descriptor,&after)==0,before.st_dev==after.st_dev,before.st_ino==after.st_ino,before.st_size==after.st_size,
-      before.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec,before.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec,
-      before.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec,before.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec else { throw HostServiceError.message(L10n.tr("文件完整性校验失败")) }
-    try output.synchronize();try output.close()
-    if alreadyImmutable { return source }
-    let snapshot=directory.appendingPathComponent(name)
-    guard Darwin.rename(temporary.path,snapshot.path)==0 else { throw HostServiceError.invalidResponse }
-    return snapshot
-  }
-}
-
-enum ResourceImageDecoder {
-  static func load(_ url:URL) throws -> UIImage {
-    guard let source=CGImageSourceCreateWithURL(url as CFURL,nil),
-      let properties=CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
-      let width=properties[kCGImagePropertyPixelWidth] as? NSNumber,
-      let height=properties[kCGImagePropertyPixelHeight] as? NSNumber,
-      width.doubleValue>0,height.doubleValue>0,width.doubleValue*height.doubleValue<=100_000_000,
-      let image=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,
-        kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:2048] as CFDictionary) else {
-      throw HostServiceError.message(L10n.tr("图片暂不可预览，可保存后打开。"))
-    }
-    return UIImage(cgImage:image)
-  }
-}
-
-struct ResourceImagePreviewItem: Identifiable {
-  let id=UUID()
-  let file:RemoteAttachment
-  let url:URL
-  let image:UIImage
-}
-
 struct ResourceImagePreview: View {
   let item:ResourceImagePreviewItem
   @Environment(\.dismiss) private var dismiss
@@ -4185,7 +4098,7 @@ struct RemoteFileView: View {
           .accessibilityIdentifier("received-image-\(file.name)")
       }
       if localURL == nil && !loading {
-        AssistedContentButton(native:client.agentConnection?.target.agentId=="easywork",identifier:"download-\(file.name)",label:file.name+L10n.tr("，下载")) {
+        AssistedContentButton(native:client.isEasyWorkAgent,identifier:"download-\(file.name)",label:file.name+L10n.tr("，下载")) {
           HStack(spacing: 8) {
             fileSummary
             Spacer()
@@ -4199,7 +4112,7 @@ struct RemoteFileView: View {
           Spacer()
           if loading && localURL == nil { ProgressView() }
           else if let localURL {
-            AssistedContentButton(native:client.agentConnection?.target.agentId=="easywork",identifier:"preview-\(file.name)",label:file.name+L10n.tr("，预览")) {
+            AssistedContentButton(native:client.isEasyWorkAgent,identifier:"preview-\(file.name)",label:file.name+L10n.tr("，预览")) {
               Text(L10n.tr("预览")).font(.caption).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             } action: { Task { await download(preview:true) } }
               .frame(width:44).buttonStyle(.plain).accessibilityIdentifier("preview-\(file.name)")
@@ -4232,10 +4145,10 @@ struct RemoteFileView: View {
         activeVersion=displayVersion;downloadOwner=nil;loading=false
         downloadProgress = FileDownloadProgress()
         localURL=nil;image=nil;error=nil
-        if client.agentConnection?.target.agentId=="easywork" {
+        if client.preloadsCachedResourcePreview {
           let version=displayVersion,owner=UUID();downloadOwner=owner;loading=true
           defer { if downloadOwner==owner { loading=false;downloadOwner=nil } }
-          if let cached=try? await AgentClients.resolve(client).cachedDownload(client,file:file) {
+          if let cached=try? await client.cachedResourceDownload(file:file) {
             let resource=file
             let prepared=try? await Task.detached(priority:.utility) { try VerifiedResourceExport(file:resource,url:cached).validatedSnapshot() }.value
             guard !Task.isCancelled,activeVersion==version,displayVersion==version,downloadOwner==owner else { return }
@@ -4275,7 +4188,7 @@ struct RemoteFileView: View {
     // exact target/thread/content cache; never replay a transfer to open it.
     let verifiedLocalObserver=Task {
       while !Task.isCancelled,mounted,activeVersion==version,displayVersion==version,downloadOwner==owner {
-        if let cached=try? await AgentClients.resolve(client).cachedDownload(client,file:file) {
+        if let cached=try? await client.cachedResourceDownload(file:file) {
           let resource=file
           if let snapshot=try? await Task.detached(priority:.utility) { try VerifiedResourceExport(file:resource,url:cached).validatedSnapshot() }.value {
             guard !Task.isCancelled,mounted,activeVersion==version,displayVersion==version,downloadOwner==owner else{return}
@@ -4292,7 +4205,7 @@ struct RemoteFileView: View {
     }
     defer { verifiedLocalObserver.cancel();if downloadOwner==owner { loading=false } }
     do {
-      let downloaded = try await AgentClients.resolve(client).download(client, file: file, progress: { value in
+      let downloaded = try await client.downloadResource(file: file, progress: { value in
         Task { @MainActor in
           guard mounted, loading, activeVersion == version, displayVersion == version,
             downloadOwner == owner, value.sampledAt >= downloadProgress.sampledAt else { return }
@@ -4364,7 +4277,7 @@ struct ReplyDeliveryRecordsView: View {
           Text(status(record.receipt)).font(.caption).foregroundStyle(Palette.secondary)
             .accessibilityIdentifier("reply-record-state-" + record.id)
           if let error = [record.error, record.receipt?.error].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
-            Text(EasyWorkFailurePresentation.text(error, enabled: store.client?.agentConnection?.target.agentId == "easywork"))
+            Text(EasyWorkFailurePresentation.text(error, enabled: store.usesNativeEasyWorkUI))
               .font(.caption).textSelection(.enabled)
               .accessibilityIdentifier("reply-record-error-" + record.id)
           }
@@ -4461,7 +4374,7 @@ struct RuntimePanel: View {
                 .font(.caption)
             }
             if let error = receipt.error, !error.isEmpty {
-              Text(EasyWorkFailurePresentation.text(error,enabled:store.client?.agentConnection?.target.agentId=="easywork")).font(.caption).foregroundStyle(Palette.secondary).textSelection(.enabled)
+              Text(EasyWorkFailurePresentation.text(error,enabled:store.usesNativeEasyWorkUI)).font(.caption).foregroundStyle(Palette.secondary).textSelection(.enabled)
             }
             if receipt.state == "failed", receipt.turnId?.isEmpty != false {
               HStack(spacing: 16) {
@@ -4490,7 +4403,7 @@ struct RuntimePanel: View {
           .accessibilityIdentifier("receipt-notice-\(receipt.id)")
       }
       if let error = runtime.error {
-        Text(EasyWorkFailurePresentation.text(error,enabled:store.client?.agentConnection?.target.agentId=="easywork")).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+        Text(EasyWorkFailurePresentation.text(error,enabled:store.usesNativeEasyWorkUI)).font(.caption).foregroundStyle(.red).textSelection(.enabled)
       }
     }
   }
@@ -4600,7 +4513,7 @@ struct PlanReviewCard: View {
   let plan: ProposedPlan
   @State private var feedback = ""
   @State private var adjusting = false
-  private var native:Bool {store.client?.agentConnection?.target.agentId=="easywork"}
+  private var native:Bool {store.usesNativeEasyWorkUI}
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text(L10n.tr("实施此计划？")).font(.subheadline.weight(.semibold))
@@ -5649,7 +5562,7 @@ private struct ComposerView: View,Equatable {
   // Build one toolbar. Multiple proposed layouts can leave duplicate action
   // accessibility elements with stale frames after keyboard/sheet transitions.
   private func toolbarDensity(width: CGFloat) -> ToolbarDensity {
-    if store.client?.agentConnection?.target.agentId=="easywork", dynamicTypeSize.isAccessibilitySize { return .icons }
+    if store.usesNativeEasyWorkUI, dynamicTypeSize.isAccessibilitySize { return .icons }
     let plan = store.supportsPlanMode || store.selectedCollaborationMode == "plan"
     if width >= (plan ? 480 : 420) { return .full }
     if width >= (plan ? 330 : 280) { return .compact }
@@ -5711,7 +5624,7 @@ private struct ComposerView: View,Equatable {
   private func toolbarPermissionButton(_ density: ToolbarDensity) -> some View {
     Button { composerFocused = false; store.sheet = .generation } label: {
       HStack(spacing: 4) {
-        Image(systemName: store.selectedPermissionOption?.icon ?? "shield").easyWorkCompactMenuSymbol(store.client?.agentConnection?.target.agentId=="easywork" && density == .icons)
+        Image(systemName: store.selectedPermissionOption?.icon ?? "shield").easyWorkCompactMenuSymbol(store.usesNativeEasyWorkUI && density == .icons)
         if density == .full || density == .compact {
           Text(density == .full ? store.permissionLabel : store.permissionLabel.replacingOccurrences(of: L10n.tr("权限"), with: ""))
             .lineLimit(1)
@@ -5801,10 +5714,10 @@ private struct ComposerView: View,Equatable {
   private var composerActionButton: some View {
       // Render EasyWork's icon, label and enabled state from the same live
       // decision once. Execution and long-press guards still query the store.
-      let easyWorkDecision=store.client?.agentConnection?.target.agentId=="easywork" ? store.composerDecision:nil
+      let easyWorkDecision=store.liveComposerDecisionForPresentation
       let presentationAction = { easyWorkDecision?.action ?? store.composerAction }
       let presentationEnabled = { easyWorkDecision?.enabled ?? store.canPerformComposerAction }
-      let nativeSend=store.client?.agentConnection?.target.agentId=="easywork" && presentationAction() == .send
+      let nativeSend=store.usesNativeEasyWorkUI && presentationAction() == .send
       return ZStack {
         AssistedContentButton(native:nativeSend,identifier:presentationAction().identifier,
           label:presentationAction().label,
@@ -5896,7 +5809,7 @@ private struct ChatHistorySearchView: View {
         if loading { ProgressView(L10n.tr("正在读取完整历史…")) }
         if let failure {
           Text(failure).foregroundStyle(.secondary)
-          AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+          AssistedContentButton(native:store.usesNativeEasyWorkUI,
             identifier:"chat-search-retry",label:L10n.tr("重试")) {
             Text(L10n.tr("重试")).foregroundStyle(.tint)
           } action: { reload = UUID() }
@@ -5904,7 +5817,7 @@ private struct ChatHistorySearchView: View {
         if !resultsCurrent && hasQuery { ProgressView() }
         if !loading && failure == nil && resultsCurrent && hasQuery && results.isEmpty { Text(L10n.tr("没有匹配结果")) }
         ForEach(resultsCurrent ? results : []) { message in
-          AssistedContentButton(native:store.client?.agentConnection?.target.agentId=="easywork",
+          AssistedContentButton(native:store.usesNativeEasyWorkUI,
             identifier:"chat-search-result-"+message.id,
             label:(message.role == "tool" ? L10n.tr("工具输出") : message.role == "user" ? L10n.tr("你") : L10n.tr("回复"))+"，"+searchSnippet(message.searchableText,query:query)) {
             VStack(alignment: .leading, spacing: 4) {

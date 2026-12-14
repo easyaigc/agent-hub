@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import CoreFoundation
 import SwiftUI
+import MobileCore
 import UniformTypeIdentifiers
 import Network
 
@@ -475,8 +476,9 @@ struct UploadJob: Codable, Identifiable, Sendable {
         jobs[id]?.phase = receipt.committedBytes == manifest.sizeBytes ? "verifying" : "uploading"
         try save(id)
         let started = ProcessInfo.processInfo.systemUptime
+        let uploadingComplete = receipt.committedBytes == manifest.sizeBytes
         do {
-          if receipt.committedBytes == manifest.sizeBytes { receipt = try await call(client, manifest: manifest, action: .complete) }
+          if uploadingComplete { receipt = try await call(client, manifest: manifest, action: .complete) }
           else {
             let offset = receipt.committedBytes, length = min(receipt.maxChunkBytes, chunkLimit, manifest.sizeBytes - offset), file = source(id)
             let data = try await Task.detached { () throws -> Data in
@@ -493,11 +495,15 @@ struct UploadJob: Codable, Identifiable, Sendable {
           jobs[id]?.bytesPerSecond = 0
           if paused.contains(id) || cancelled.contains(id) { needsReconcile = true; continue }
           let status: Int? = { if case HostServiceError.rejected(let status, _) = error { return status }; return nil }()
-          let transient = error is URLError || status.map { [408, 409, 429, 502, 503, 504].contains($0) } == true
-          guard transient, failures < 3 else { throw error }
-          chunkLimit = max(16 * 1024, chunkLimit / 2)
+          guard UploadPolicy.shared.canRetryTransientChunk(
+            isTransportFailure: error is URLError,
+            httpStatus: status.map { KotlinInt(int: Int32($0)) },
+            attemptCount: Int32(failures),
+            isCompleteAction: uploadingComplete) else { throw error }
+          chunkLimit = Int(UploadPolicy.shared.reducedChunkLimit(currentChunkLimit: Int32(chunkLimit)))
           failures += 1; jobs[id]?.phase = "waiting"; try save(id)
-          try await Task.sleep(for: .seconds(Double(failures * 2)))
+          let waitMs = UploadPolicy.shared.retryDelayMillis(nextAttemptNumber: Int32(failures))
+          try await Task.sleep(for: .milliseconds(Int64(waitMs)))
           // Unknown chunk/completion results are queried, never blindly appended or resubmitted.
           receipt = try await call(client, manifest: manifest, action: .status)
         }
@@ -505,75 +511,15 @@ struct UploadJob: Codable, Identifiable, Sendable {
     } catch {
       jobs[id]?.bytesPerSecond = 0
       if !["cancelled", "completed"].contains(jobs[id]?.phase ?? "") {
-        jobs[id]?.phase = jobs[id]?.cancelRequested == true ? "cancel-pending" : (paused.contains(id) ? "paused" : (error is URLError ? "waiting" : "failed"))
+        jobs[id]?.phase = UploadPolicy.shared.failurePhase(
+          cancelRequested: jobs[id]?.cancelRequested == true,
+          paused: paused.contains(id),
+          isTransportFailure: error is URLError,
+          allowFailedPhase: true)
         jobs[id]?.error = error.localizedDescription
       }
       try? save(id); throw error
     }
-  }
-}
-
-struct UploadProgressView: View {
-  let job: UploadJob
-  private var legacy: Bool { job.phase.hasPrefix("legacy") }
-  private var title: String {
-    switch job.phase {
-    case "preparing": return L10n.tr("正在准备文件…")
-    case "queued": return L10n.tr("排队等待上传")
-    case "paused": return L10n.tr("已暂停")
-    case "waiting": return L10n.tr("等待网络恢复")
-    case "reconciling": return L10n.tr("正在核对上传进度…")
-    case "verifying": return L10n.tr("正在校验文件…")
-    case "completed": return L10n.tr("上传完成")
-    case "cancelled": return L10n.tr("上传已取消")
-    case "cancel-pending": return L10n.tr("正在确认取消结果…")
-    case "failed": return L10n.tr("上传中断，进度已保留")
-    case "legacy": return L10n.tr("正在上传（不支持续传）")
-    case "legacy-verifying": return L10n.tr("文件已发送，正在等待电脑确认…")
-    default: return L10n.tr("正在上传…")
-    }
-  }
-  var body: some View {
-    TimelineView(.periodic(from: .now, by: 1)) { _ in content }
-  }
-  private var content: some View {
-    VStack(alignment: .leading, spacing: 7) {
-      HStack {
-        Text(job.manifest.name).lineLimit(1); Spacer(); Text(title)
-        Text("\(Int(Double(legacy ? job.sentBytes : job.committedBytes) / Double(max(1, job.manifest.sizeBytes)) * 100))%").monospacedDigit()
-      }.font(.caption)
-      ProgressView(value: Double(legacy ? job.sentBytes : job.committedBytes), total: Double(max(1, job.manifest.sizeBytes)))
-      HStack {
-        Text("\(ByteCountFormatter.string(fromByteCount: Int64(legacy ? job.sentBytes : job.committedBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(job.manifest.sizeBytes), countStyle: .file))")
-        Spacer()
-        if ["uploading", "legacy"].contains(job.phase), job.bytesPerSecond > 0, ProcessInfo.processInfo.systemUptime - job.sampledAt < 3 {
-          Text(ByteCountFormatter.string(fromByteCount: Int64(job.bytesPerSecond), countStyle: .file) + "/s")
-          Text(L10n.tr("剩余约 \(max(1, Int(Double(job.manifest.sizeBytes - job.committedBytes) / job.bytesPerSecond))) 秒"))
-        } else if job.phase == "uploading" { Text(L10n.tr("正在等待传输进展…")) }
-      }.font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-      if let error = job.error, !error.isEmpty, ["failed", "paused", "waiting"].contains(job.phase) {
-        Text(UploadFailurePresentation.text(error)).font(.caption2).foregroundStyle(.red)
-          .accessibilityIdentifier("upload-error-" + job.id)
-      }
-      if legacy { Text(L10n.tr("此电脑版本不支持断点续传，中断后需重新上传")).font(.caption2).foregroundStyle(.secondary) }
-      if !["completed", "cancelled", "verifying"].contains(job.phase) && !legacy {
-        HStack {
-          Button {
-            if ["paused", "failed", "waiting", "cancel-pending"].contains(job.phase) { UploadCenter.shared.resume(job.id) } else { UploadCenter.shared.pause(job.id) }
-          } label: {
-            Text(job.phase == "cancel-pending" ? L10n.tr("查询结果") : (["paused", "failed", "waiting"].contains(job.phase) ? L10n.tr("继续上传") : L10n.tr("暂停")))
-              .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-          }.accessibilityIdentifier("upload-pause-resume-\(job.id)")
-          if job.phase != "cancel-pending" {
-            Button { UploadCenter.shared.cancel(job.id) } label: {
-              Text(job.client.agentConnection == nil ? L10n.tr("取消上传") : L10n.tr("停止上传"))
-                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-            }.accessibilityIdentifier("upload-cancel-\(job.id)")
-          }
-        }.font(.caption).buttonStyle(.borderless)
-        Text(L10n.tr("取消结果以电脑回执为准；消息和原附件保留。")).font(.caption2).foregroundStyle(.secondary)
-      }
-    }.accessibilityElement(children: .contain).accessibilityIdentifier("upload-progress-\(job.id)")
   }
 }
 

@@ -93,6 +93,7 @@ enum NativeReadAcceptanceTiming {
 enum HostServiceError: LocalizedError, ConnectionAuthorizationFailure {
   case invalidAddress, invalidResponse, unavailable, wrongHost, hostKeyRequired
   case message(String)
+  case staleHistoryWindow(String)
   case rejected(Int, String)
   case authorizationExpired(String)
   var errorDescription: String? {
@@ -103,6 +104,7 @@ enum HostServiceError: LocalizedError, ConnectionAuthorizationFailure {
     case .wrongHost: return L10n.tr("电脑身份不一致，已停止操作。请重新添加客户端。")
     case .hostKeyRequired: return L10n.tr("请输入这台电脑的授权码或 Host Key")
     case .message(let text): return text
+    case .staleHistoryWindow(let text): return text
     case .rejected(_, let text): return text
     case .authorizationExpired(let text): return text
     }
@@ -227,6 +229,9 @@ struct HostService {
       }
       if http.statusCode == 401 && code == "AUTH_GRANT_EXPIRED" {
         throw HostServiceError.authorizationExpired(detail)
+      }
+      if http.statusCode == 409 && code == "HOST_HISTORY_CURSOR_EXPIRED" {
+        throw HostServiceError.staleHistoryWindow(detail)
       }
       throw HostServiceError.rejected(http.statusCode, detail)
     }

@@ -326,7 +326,7 @@ private val MobileApproval.identity get()=ApprovalIdentity(this)
     }
     val async=approval.interactionMode=="async"
     val answers=approval.questions.associate { question ->
-        question.id to approvalQuestionAnswers(selected[question.id].orEmpty(),questionText(question),async && session.selectedClient.scope?.agentId!="easywork")
+        question.id to approvalQuestionAnswers(selected[question.id].orEmpty(),questionText(question),async && session.clearsAsyncQuestionTextOnChoice)
     }
     ExecutionCard(if(async) "" else productText(if(approval.kind=="question") "需要回复" else "需要审批"),"approval-${approval.id}",compact=compact) {
         if(async) Text(productText(if(session.runtime?.turnId==approval.turnId) "任务仍在继续，可随时回答或跳过" else "任务已结束，回答将继续此对话"),fontSize=12.sp,modifier=Modifier.testTag("async-question-status"))
@@ -342,7 +342,7 @@ private val MobileApproval.identity get()=ApprovalIdentity(this)
                 val choiceState=productText(if(chosen)"已选择" else "未选择")
                 val select={
                     selected[question.id]=if(question.multiple) { if(chosen) selected[question.id].orEmpty()-option.label else selected[question.id].orEmpty()+option.label } else listOf(option.label)
-                    if(async && session.selectedClient.scope?.agentId!="easywork") changeQuestionText(question,"")
+                    if(async && session.clearsAsyncQuestionTextOnChoice) changeQuestionText(question,"")
                 }
                 val choice=if(question.multiple) Modifier.toggleable(chosen,enabled=editable,role=Role.Checkbox) { select() }
                     else Modifier.selectable(chosen,enabled=editable,role=Role.RadioButton,onClick=select)

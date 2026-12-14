@@ -157,6 +157,35 @@ class AntigravitySharedChatAcceptanceTest {
         waitForText("System instruction header")
         waitForTag("system-message-badge-alpha-sys-0")
 
+        // 1b. Load earlier history pages (local window + intermediate remote page + oldest page)
+        // and verify neither stale-history error nor disconnect occurs.
+        for (step in 0 until 24) {
+            assertFalse(
+                "Unexpected stale history error while paging earlier Antigravity history",
+                (session.error ?: "").contains("聊天历史已变化"),
+            )
+            assertTrue("Host must stay online while paging earlier Antigravity history", session.selectedClient.online)
+            if (ui.onAllNodesWithText("Alpha history item 0", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()) {
+                break
+            }
+            val list = ui.onAllNodesWithTag("message-list").fetchSemanticsNodes()
+            if (list.isNotEmpty()) {
+                ui.onNodeWithTag("message-list").performTouchInput { swipeDown() }
+            }
+            if (hasTag("history-more")) {
+                ui.onNodeWithTag("history-more").performClick()
+                Thread.sleep(600)
+            } else if (hasTag("history-local-more")) {
+                ui.onNodeWithTag("history-local-more").performClick()
+                Thread.sleep(250)
+            } else {
+                Thread.sleep(250)
+            }
+        }
+        assertFalse("Stale history error appeared after paging", (session.error ?: "").contains("聊天历史已变化"))
+        assertTrue("Host disconnected after paging earlier Antigravity history", session.selectedClient.online)
+        waitForText("Alpha history item 0")
+
         // 2. Open sidebar, inspect projects & switch from convAlpha -> convBeta
         ui.onNodeWithTag("open-sidebar").performClick()
         waitForTag("project-$projectAlpha")

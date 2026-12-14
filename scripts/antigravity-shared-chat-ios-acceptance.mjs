@@ -192,16 +192,27 @@ function syncConversationsSnapshot() {
 syncConversationsSnapshot();
 
 const alphaSteps = [
-  { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Existing alpha prompt' },
+  ...Array.from({ length: 176 }, (_, index) => ({
+    step_index: index,
+    type: index % 2 === 0 ? 'USER_INPUT' : 'PLANNER_RESPONSE',
+    source: index % 2 === 0 ? 'USER_EXPLICIT' : 'MODEL',
+    content: `Alpha history item ${index}`,
+  })),
   {
-    step_index: 1,
+    step_index: 176,
+    type: 'USER_INPUT',
+    source: 'USER_EXPLICIT',
+    content: 'Existing alpha prompt',
+  },
+  {
+    step_index: 177,
     type: 'SYSTEM_MESSAGE',
     source: 'SYSTEM',
     content:
       'Existing alpha sys notice\n\n[Agent Hub operation 99999999-9999-4999-8999-999999999999]',
   },
   {
-    step_index: 2,
+    step_index: 178,
     type: 'TOOL_CALL',
     tool_name: 'update_steps',
     arguments: JSON.stringify({
@@ -212,7 +223,7 @@ const alphaSteps = [
     }),
   },
   {
-    step_index: 3,
+    step_index: 179,
     type: 'PLANNER_RESPONSE',
     source: 'MODEL',
     thinking: 'Inspecting alpha state',
@@ -564,9 +575,17 @@ const hostServer = createServer(async (req, res) => {
     try {
       const result = await agyRouter.respond(req, url, bufferedBody, ac.signal);
       if (url.pathname === '/v1/antigravity/history' && Array.isArray(result?.messages)) {
+        if (
+          url.searchParams.get('conversationId') === convAlpha &&
+          url.searchParams.get('cursor')
+        ) {
+          recorded.earlierHistoryPages = (recorded.earlierHistoryPages ?? 0) + 1;
+        }
         console.log(
           '[acceptance-host] history messages:',
-          JSON.stringify(result.messages.map((m) => ({ id: m.id, role: m.role, text: m.text }))),
+          result.messages.length,
+          'nextCursor:',
+          result.nextCursor ?? null,
         );
       }
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1136,9 +1155,14 @@ try {
       recorded.stops.some((s) => s.threadId === convGamma),
       `Expected Host to record /v1/antigravity/stop on convGamma; got ${JSON.stringify(recorded.stops)}`,
     );
+    assert.ok(
+      (recorded.earlierHistoryPages ?? 0) >= 2,
+      `Expected at least 2 remote earlier-history pages for convAlpha; got ${recorded.earlierHistoryPages ?? 0}`,
+    );
     console.log('Antigravity shared chat native iOS acceptance PASSED:', {
       simId,
       resultBundle,
+      earlierHistoryPages: recorded.earlierHistoryPages,
       antigravityPosts: recorded.antigravityPosts,
       queueCancels: recorded.queueCancels,
       queueExecutes: recorded.queueExecutes,

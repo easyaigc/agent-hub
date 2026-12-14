@@ -1829,87 +1829,27 @@ struct OfficeDiscoverySection: View {
 struct AntigravityDesktopView: View {
   let host: Client
   @ObservedObject var store: SessionStore
-  @State private var snapshot: AntigravityDesktopSnapshot?
-  @State private var directory: AntigravityDesktopDirectory?
-  @State private var selection: String?
-  @State private var drafts: [String: String] = [:]
-  @State private var recovered: [String: AntigravityDesktopReceipt] = [:]
-  @State private var sharingRequest: AISharingRequest?
-  @State private var connectionFailure: String?
-  @State private var sendFailure: String?
-  @State private var refreshing = false
-  @State private var sending = false
+  @StateObject private var controller: AntigravityCoordinationController
 
-  private func conversationID(_ value: AntigravityDesktopSnapshot) -> String? {
-    value.connectionMode == .bound ? value.conversationId : selection
-  }
-
-  private func waitingKey(_ value: AntigravityDesktopSnapshot, _ conversation: String) -> String {
-    let target = value.target
-    if value.connectionMode == .bound {
-      // Retain the key used by previously installed v1 clients.
-      return "antigravity.pending.\(target.hostId).\(target.runtimeId).\(conversation)"
-    }
-    return "antigravity.pending.v2.\(target.hostId).\(target.workspaceId).\(target.runtimeId).\(conversation)"
-  }
-
-  private func waitingID(_ key: String) -> String? {
-    let defaults = UserDefaults.standard
-    if let data = defaults.data(forKey: key) {
-      return (try? JSONDecoder().decode(AntigravityDesktopSend.self, from: data))?.operationId
-    }
-    return defaults.string(forKey: key)
-  }
-
-  private func endWaiting(_ key: String, _ operationId: String) {
-    let defaults = UserDefaults.standard
-    defaults.set(defaults.object(forKey: key), forKey: "\(key).detached.\(operationId)")
-    defaults.removeObject(forKey: key)
-  }
-
-  private func canSend(
-    _ value: AntigravityDesktopSnapshot, _ conversation: String, directory: AntigravityDesktopDirectory?
-  ) -> Bool {
-    guard value.ready else { return false }
-    if value.connectionMode == .bound {
-      return value.phase == "idle" && !value.pending
-    }
-    return directory?.ready == true
-      && directory?.activeConversations.contains { $0.id == conversation && $0.runState == "RUN_STATE_IDLE" } == true
-      && !value.operations.contains {
-        $0.conversationId == conversation && $0.completion == nil
-      }
-  }
-
-  private func receipts(_ value: AntigravityDesktopSnapshot, _ conversation: String) -> [AntigravityDesktopReceipt] {
-    let current = value.operations.filter { $0.conversationId == conversation }
-    let currentIDs = Set(current.map(\.id))
-    let recoveredMissing = recovered.values.filter {
-      $0.conversationId == conversation && !currentIDs.contains($0.id)
-    }
-    return current + recoveredMissing.sorted { $0.id < $1.id }
-  }
-
-  private func scope(_ value: AntigravityDesktopSnapshot) -> AISharingScope {
-    AISharingScope(target: value.target, model: "follow-computer")
+  init(host: Client, store: SessionStore) {
+    self.host = host
+    self.store = store
+    _controller = StateObject(wrappedValue: AntigravityCoordinationController(host: host))
   }
 
   var body: some View {
     Form {
-      if let value = snapshot {
+      if let value = controller.snapshot {
         Section {
           if value.connectionMode == .machine {
-            let available = directory?.activeConversations ?? []
-            if directory?.ready != true || available.isEmpty {
-              Text(L10n.tr(directory?.ready == true ? "没有可用的 Antigravity 会话" : "连接中"))
+            let available = controller.directory?.activeConversations ?? []
+            if controller.directory?.ready != true || available.isEmpty {
+              Text(L10n.tr(controller.directory?.ready == true ? "没有可用的 Antigravity 会话" : "连接中"))
             } else {
               Picker(L10n.tr("会话"), selection: Binding(
-                get: { selection },
+                get: { controller.selection },
                 set: { selected in
-                  guard let selected, available.contains(where: { $0.id == selected }),
-                    snapshot?.target == value.target else { return }
-                  selection = selected
-                  store.rememberAntigravityConversation(selected, for: value.target)
+                  controller.selectConversation(selected, available: available, for: value, store: store)
                 })) {
                 ForEach(available) { conversation in
                   Text(conversation.title?.isEmpty == false ? conversation.title ?? conversation.id : conversation.id)
@@ -1918,39 +1858,36 @@ struct AntigravityDesktopView: View {
                 }
               }
               .pickerStyle(.navigationLink)
-              .disabled(sending)
+              .disabled(controller.sending)
               .accessibilityIdentifier("antigravity-conversation-picker")
             }
           } else if let id = value.conversationId {
             Text(id).font(.footnote.monospaced()).textSelection(.enabled)
           }
-          if let conversation = conversationID(value) {
-            let ready = canSend(value, conversation, directory: directory)
-            Text(!value.ready ? L10n.tr("连接中") :
-              ready ? L10n.tr("空闲") :
-              value.phase == "unknown" ? L10n.tr("结果未知") : L10n.tr("运行中"))
+          if let conversation = controller.conversationID(value) {
+            Text(L10n.tr(LocalizedText(stringLiteral: controller.statusKey(for: value, conversation: conversation))))
           }
         }
-        if let conversation = conversationID(value) {
-          let key = waitingKey(value, conversation)
-          let message = drafts[key, default: ""]
-          let displayedReceipts = receipts(value, conversation)
+        if let conversation = controller.conversationID(value) {
+          let key = controller.waitingKey(value, conversation)
+          let message = controller.drafts[key, default: ""]
+          let displayedReceipts = controller.receipts(value, conversation)
           Section {
             TextField(L10n.tr("输入消息"), text: Binding(
-              get: { drafts[key, default: ""] },
-              set: { drafts[key] = $0; sendFailure = nil }), axis: .vertical)
+              get: { controller.drafts[key, default: ""] },
+              set: { controller.drafts[key] = $0; controller.sendFailure = nil }), axis: .vertical)
               .accessibilityIdentifier("antigravity-message")
-            Button(L10n.tr("发送系统消息")) { Task { await send(to: value, conversation: conversation) } }
+            Button(L10n.tr("发送系统消息")) {
+              Task { await controller.send(to: value, conversation: conversation, store: store) }
+            }
               .accessibilityIdentifier("antigravity-send")
-              .disabled(sending || connectionFailure != nil || !canSend(value, conversation, directory: directory)
-                || UserDefaults.standard.object(forKey: key) != nil
-                || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || message.utf16.count > 4000)
-            if let id = waitingID(key), !displayedReceipts.contains(where: { $0.id == id }) {
+              .disabled(!controller.canSubmit(value: value, conversation: conversation, message: message))
+            if let id = controller.waitingID(key), !displayedReceipts.contains(where: { $0.id == id }) {
               Text(L10n.tr("结果未知"))
               Button(L10n.tr("结束等待"), role: .cancel) {
-                endWaiting(key, id)
-                Task { await refresh() }
-              }.disabled(sending)
+                controller.endWaiting(key, id)
+                Task { await controller.refresh(store: store) }
+              }.disabled(controller.sending)
             }
           }
           Section(L10n.tr("发送记录")) {
@@ -1965,120 +1902,25 @@ struct AntigravityDesktopView: View {
             }
           }
         }
-      } else if connectionFailure == nil {
+      } else if controller.connectionFailure == nil {
         ProgressView(L10n.tr("连接中"))
       }
-      if let sendFailure { Text(sendFailure).foregroundStyle(.secondary) }
-      if let connectionFailure { Text(connectionFailure).foregroundStyle(.secondary) }
+      if let sendFailure = controller.sendFailure { Text(sendFailure).foregroundStyle(.secondary) }
+      if let connectionFailure = controller.connectionFailure { Text(connectionFailure).foregroundStyle(.secondary) }
     }
     .navigationTitle("Antigravity")
-    .onChange(of: selection) { _, _ in sendFailure = nil }
-    .sheet(item: $sharingRequest) { request in
+    .onChange(of: controller.selection) { _, _ in controller.sendFailure = nil }
+    .sheet(item: $controller.sharingRequest) { request in
       AISharingConsentView(request: request, allow: {
-        if let snapshot, store.client?.id == host.id, request.scope == scope(snapshot) {
-          store.recordAISharingGrant(request)
-        }
-        sharingRequest = nil
-      }, dismiss: { sharingRequest = nil })
+        controller.allowAISharing(request, store: store)
+      }, dismiss: { controller.sharingRequest = nil })
     }
-    .refreshable { await refresh() }
+    .refreshable { await controller.refresh(store: store) }
     .task {
       while !Task.isCancelled {
-        await refresh()
+        await controller.refresh(store: store)
         try? await Task.sleep(for: .seconds(2))
       }
     }
-  }
-
-  private func refresh() async {
-    guard !refreshing else { return }
-    refreshing = true
-    defer { refreshing = false }
-    do {
-      let value = try await HostService.antigravitySnapshot(host)
-      let catalog = value.connectionMode == .machine
-        ? try await HostService.antigravityDirectory(host) : nil
-      try Task.checkCancellation()
-      if let previous = snapshot, previous.target != value.target || previous.connectionMode != value.connectionMode {
-        selection = nil
-        recovered = [:]
-      }
-      if let catalog, catalog.ready {
-        selection = catalog.preferredConversation(
-          current: selection, remembered: store.lastAntigravityConversation(for: value.target))
-        if let selection { store.rememberAntigravityConversation(selection, for: value.target) }
-      }
-      directory = catalog
-      snapshot = value
-      if let conversation = conversationID(value) {
-        let key = waitingKey(value, conversation)
-        if let id = waitingID(key) {
-          let record = try await HostService.antigravitySnapshot(host, operationId: id)
-          guard record.target == value.target, record.connectionMode == value.connectionMode,
-            record.conversationId == value.conversationId else { throw HostServiceError.wrongHost }
-          guard record.operations.count <= 1,
-            record.operations.allSatisfy({ $0.id == id && $0.conversationId == conversation })
-          else { throw HostServiceError.invalidResponse }
-          if let receipt = record.operations.first, waitingID(key) == id {
-            recovered[id] = receipt
-            if receipt.completion != nil { UserDefaults.standard.removeObject(forKey: key) }
-          }
-        }
-      }
-      connectionFailure = nil
-    } catch is CancellationError {
-      return
-    } catch {
-      connectionFailure = error.localizedDescription
-    }
-  }
-
-  private func send(to value: AntigravityDesktopSnapshot, conversation: String) async {
-    let key = waitingKey(value, conversation)
-    let message = drafts[key, default: ""]
-    let sharingScope = scope(value)
-    guard !sending, store.client?.id == host.id, conversationID(value) == conversation,
-      canSend(value, conversation, directory: directory), UserDefaults.standard.object(forKey: key) == nil,
-      !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, message.utf16.count <= 4000
-    else { return }
-    if store.saved.aiSharingGrants?.contains(where: { $0.scope == sharingScope }) != true {
-      sharingRequest = AISharingRequest(scope: sharingScope, targetKey: key,
-        computerName: host.displayName, agentName: "Antigravity", modelName: L10n.tr("跟随电脑端配置"))
-      return
-    }
-
-    sending = true
-    defer { sending = false }
-    sendFailure = nil
-    do {
-      let fresh = try await HostService.antigravitySnapshot(host)
-      guard fresh.target == value.target, fresh.connectionMode == value.connectionMode,
-        fresh.conversationId == value.conversationId else { throw HostServiceError.wrongHost }
-      let catalog = fresh.connectionMode == .machine
-        ? try await HostService.antigravityDirectory(host) : nil
-      try Task.checkCancellation()
-      guard store.client?.id == host.id, snapshot?.target == value.target,
-        snapshot?.connectionMode == value.connectionMode, conversationID(value) == conversation,
-        UserDefaults.standard.object(forKey: key) == nil,
-        store.saved.aiSharingGrants?.contains(where: { $0.scope == sharingScope }) == true
-      else { throw HostServiceError.wrongHost }
-      guard canSend(fresh, conversation, directory: catalog) else {
-        throw HostServiceError.message(L10n.tr("Antigravity 会话暂不可发送，请刷新后重试。"))
-      }
-      let operation = AntigravityDesktopSend(operationId: UUID().uuidString.lowercased(),
-        target: value.target, mode: value.connectionMode, conversationId: conversation, text: message)
-      let payload = try operation.payload()
-      UserDefaults.standard.set(try JSONEncoder().encode(operation), forKey: key)
-      let receipt: AntigravityDesktopReceipt = try await HostService.post(host, "v1/antigravity", payload)
-      guard receipt.id == operation.operationId, receipt.conversationId == conversation else {
-        throw HostServiceError.invalidResponse
-      }
-      recovered[receipt.id] = receipt
-      if drafts[key] == message { drafts.removeValue(forKey: key) }
-      if receipt.completion != nil { UserDefaults.standard.removeObject(forKey: key) }
-    } catch {
-      sendFailure = error.localizedDescription
-    }
-    await refresh()
   }
 }

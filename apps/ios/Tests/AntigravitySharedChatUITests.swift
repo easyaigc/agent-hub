@@ -212,6 +212,39 @@ final class AntigravitySharedChatUITests: XCTestCase {
     XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Existing alpha sys notice")).firstMatch.waitForExistence(timeout: 15))
     screenshot(app, "03-antigravity-alpha-history")
 
+    // 3a. Load earlier history pages (local window + intermediate remote page + oldest page)
+    // and confirm neither stale-history errors nor host disconnects occur.
+    let historyScroll = app.scrollViews.firstMatch
+    let oldestMessage = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Alpha history item 0")).firstMatch
+    let historyStart = app.staticTexts["history-start"]
+    for _ in 0..<24 {
+      if historyStart.exists || oldestMessage.exists { break }
+      let remoteMore = app.buttons["history-more"]
+      if remoteMore.exists && remoteMore.isHittable {
+        remoteMore.tap()
+        Thread.sleep(forTimeInterval: 0.9)
+        XCTAssertFalse(app.alerts["无法完成操作"].exists, "Unexpected error alert while loading earlier Antigravity history")
+        continue
+      }
+      let localMore = app.buttons["history-local-more"]
+      if localMore.exists && localMore.isHittable {
+        localMore.tap()
+        Thread.sleep(forTimeInterval: 0.4)
+        continue
+      }
+      if historyScroll.exists {
+        historyScroll.swipeDown(velocity: .fast)
+      } else {
+        app.swipeDown(velocity: .fast)
+      }
+      Thread.sleep(forTimeInterval: 0.25)
+    }
+    XCTAssertFalse(app.alerts["无法完成操作"].exists, "Error alert appeared after loading earlier Antigravity history")
+    XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "聊天历史已变化")).firstMatch.exists, "Stale history error must not appear")
+    XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "等待重新连接")).firstMatch.exists, "Host disconnected after loading earlier Antigravity history")
+    XCTAssertTrue(oldestMessage.waitForExistence(timeout: 15) || historyStart.waitForExistence(timeout: 5), "Expected oldest Antigravity message after paging to top")
+    screenshot(app, "03a-antigravity-alpha-oldest-history")
+
     // 3b. Verify in-chat history search (/v1/antigravity/search-history)
     openChatMenuItem(app, id: "chat-search", label: "在聊天中查找").tap()
     let searchField = app.descendants(matching: .any).matching(identifier: "chat-search-query").firstMatch

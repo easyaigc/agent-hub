@@ -14,99 +14,20 @@ struct ParsedAccessGrantShare: Equatable, Sendable {
 
 enum AccessGrantShareParser {
   static func isAccessGrantCode(_ raw: String) -> Bool {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard (20...512).contains(trimmed.count), !trimmed.contains(where: \.isWhitespace) else { return false }
-    return trimmed.hasPrefix("aht_") || trimmed.hasPrefix("ahp_")
+    AccessGrantRules.shared.isAccessGrantCode(raw: raw)
   }
 
   static func extractCode(from raw: String) -> String? {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    if isAccessGrantCode(trimmed) { return trimmed }
-    for line in trimmed.components(separatedBy: .newlines) {
-      let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
-      if let value = labeledValue(clean, prefixes: ["授权码", "临时授权码", "永久授权码", "访问口令", "code", "grant", "host key", "key"]) {
-        let token = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !token.isEmpty, !token.contains(where: \.isWhitespace) { return token }
-      }
-    }
-    if let range = trimmed.range(of: "\\b(aht|ahp)_[A-Za-z0-9_-]{16,}\\b", options: .regularExpression) {
-      return String(trimmed[range])
-    }
-    return nil
+    AccessGrantRules.shared.extractCode(raw: raw)
   }
 
   static func parse(_ raw: String) -> ParsedAccessGrantShare? {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return nil }
-    var name: String?
-    var endpoints: [String] = []
-    var fingerprintPrefix: String?
-    var code: String?
-    var sawBundleLabel = false
-
-    for line in trimmed.components(separatedBy: .newlines) {
-      let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !clean.isEmpty else { continue }
-      if let value = labeledValue(clean, prefixes: ["电脑", "设备", "主机", "名称", "host", "computer", "name"]) {
-        sawBundleLabel = true
-        if !value.isEmpty { name = value }
-        continue
-      }
-      if let value = labeledValue(clean, prefixes: ["地址", "主地址", "连接地址", "备用地址", "备用", "address", "endpoint", "backup"]) {
-        sawBundleLabel = true
-        for part in value.components(separatedBy: CharacterSet(charactersIn: " ,，;；")) {
-          let candidate = part.trimmingCharacters(in: .whitespacesAndNewlines)
-          if candidate.lowercased().hasPrefix("https://") || candidate.lowercased().hasPrefix("http://") {
-            if !endpoints.contains(candidate) { endpoints.append(candidate) }
-          }
-        }
-        continue
-      }
-      if let value = labeledValue(clean, prefixes: ["指纹前 8 位", "指纹前8位", "证书指纹", "指纹", "fingerprint"]) {
-        sawBundleLabel = true
-        let hex = value.lowercased().filter { "0123456789abcdef".contains($0) }
-        if hex.count >= 6 { fingerprintPrefix = hex }
-        continue
-      }
-      if let value = labeledValue(clean, prefixes: ["授权码", "临时授权码", "永久授权码", "访问口令", "code", "grant", "host key", "key"]) {
-        sawBundleLabel = true
-        let token = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !token.isEmpty, !token.contains(where: \.isWhitespace) { code = token }
-        continue
-      }
-    }
-
-    if code == nil {
-      code = extractCode(from: trimmed)
-    }
-    if endpoints.isEmpty {
-      let pattern = "https?://[^\\s\\u{FF0C},;；）)]+"
-      var searchRange = trimmed.startIndex..<trimmed.endIndex
-      while let range = trimmed.range(of: pattern, options: .regularExpression, range: searchRange) {
-        let candidate = String(trimmed[range])
-        if !endpoints.contains(candidate) { endpoints.append(candidate) }
-        searchRange = range.upperBound..<trimmed.endIndex
-      }
-    }
-    guard sawBundleLabel || (code != nil && (!endpoints.isEmpty || isAccessGrantCode(trimmed))) else {
-      return nil
-    }
-    return ParsedAccessGrantShare(name: name, endpoints: endpoints, fingerprintPrefix: fingerprintPrefix, code: code)
-  }
-
-  private static func labeledValue(_ line: String, prefixes: [String]) -> String? {
-    let lower = line.lowercased()
-    for prefix in prefixes {
-      let p = prefix.lowercased()
-      for sep in ["：", ":"] {
-        let full = p + sep
-        if lower.hasPrefix(full) {
-          let idx = line.index(line.startIndex, offsetBy: full.count)
-          return String(line[idx...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-      }
-    }
-    return nil
+    guard let parsed = AccessGrantRules.shared.parse(raw: raw) else { return nil }
+    return ParsedAccessGrantShare(
+      name: parsed.name,
+      endpoints: parsed.endpoints,
+      fingerprintPrefix: parsed.fingerprintPrefix,
+      code: parsed.code)
   }
 }
 

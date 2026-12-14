@@ -1,4 +1,5 @@
 import Foundation
+import MobileCore
 import UniformTypeIdentifiers
 
 private actor AntigravityClientState {
@@ -81,48 +82,11 @@ struct AntigravityAgentClient: AgentClient {
   }
 
   static func mapReceiptState(_ raw: String) -> String {
-    switch raw {
-    case "accepted", "running":
-      return "submitted"
-    case "queued", "completed", "interrupted", "failed", "cancelled", "submitting", "uncertain":
-      return raw
-    default:
-      return "uncertain"
-    }
+    AntigravityPolicy.shared.mapReceiptState(raw: raw)
   }
 
   func normalizedCapabilities(_ capabilities: [String], connectionMode: String?) -> [String] {
-    var result: [String] = []
-    func appendUnique(_ cap: String) {
-      if !result.contains(cap) { result.append(cap) }
-    }
-    for cap in capabilities { appendUnique(cap) }
-    appendUnique("antigravity:desktop:v1")
-    if connectionMode == AntigravityDesktopMode.machine.rawValue ||
-      result.contains("antigravity:desktop:v2")
-    {
-      appendUnique("antigravity:desktop:v2")
-    }
-    if result.contains("antigravity:desktop:v1") || result.contains("antigravity:desktop:v2") {
-      appendUnique("reply")
-    }
-    if result.contains("antigravity:history:v1") {
-      appendUnique("events")
-    }
-    if result.contains("antigravity:queue:v1") {
-      appendUnique("queue")
-    }
-    if result.contains("antigravity:steer:v1") {
-      appendUnique("steer")
-      appendUnique("queue:execute")
-    }
-    if result.contains("antigravity:stop:v1") {
-      appendUnique("stop")
-    }
-    if result.contains("subagents:history") {
-      appendUnique("subagents:history:read:v1")
-    }
-    return result
+    AntigravityPolicy.shared.normalizedCapabilities(capabilities: capabilities, connectionMode: connectionMode)
   }
 
   func connectionTitle(_ client: Client) async -> String? {
@@ -256,6 +220,13 @@ struct AntigravityAgentClient: AgentClient {
           id: threadId, hostId: client.id, projectId: nil, title: "",
           state: Self.mapRunState(remote.runState), readState: $0)
       }
+      let windowSpec = HistoryWindowPolicy.shared.antigravityWindow(
+        hasNextCursor: remote.nextCursor != nil,
+        requestedCursor: cursor)
+      let historyWindow = windowSpec.kind.map { HistoryWindow(version: 1, kind: $0) }
+      let historyRevision = windowSpec.revision == HistoryWindowPolicy.shared.ABSENT_REVISION
+        ? nil
+        : Int(windowSpec.revision)
       return HistorySnapshot(
         readTarget: remote.target,
         hostId: client.id,
@@ -266,7 +237,9 @@ struct AntigravityAgentClient: AgentClient {
         runtime: runtime,
         epoch: epoch,
         cursor: seq,
-        historyWindow: remote.nextCursor != nil ? HistoryWindow(version: 1, kind: "latest") : nil)
+        historyWindow: historyWindow,
+        synchronization: nil,
+        historyRevision: historyRevision)
     } catch HostServiceError.rejected(404, _) {
       // Backward-compatible fallback for Hosts without /v1/antigravity/history
       let snapshot = try await HostService.antigravitySnapshot(client)
@@ -339,7 +312,9 @@ struct AntigravityAgentClient: AgentClient {
         runtime: snapshot.runtime,
         epoch: expectedEpoch,
         cursor: nextSeq,
-        historyWindow: snapshot.historyWindow)
+        historyWindow: snapshot.historyWindow,
+        synchronization: snapshot.synchronization,
+        historyRevision: snapshot.historyRevision)
       events.append(HostEvent(threadId: threadId, snapshot: alignedSnapshot))
     }
     let caps = await state.capabilities(for: client.id)

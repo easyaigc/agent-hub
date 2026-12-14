@@ -1,6 +1,5 @@
 package com.agenthub.android
 
-import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -27,92 +26,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import java.util.UUID
+import com.agenthub.core.AntigravityPolicy
 
 /** Coordination & legacy compatibility sheet for bound-v1 and fallback receipts (always omits `asUser`). */
 @Composable internal fun AntigravityDesktopPage(session: MobileSession, host: MobileClient) {
     val t = currentProductText()
     val context = LocalContext.current
-    val prefs = remember(context) { context.getSharedPreferences("antigravity-desktop", Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
-    var snapshot by remember(host.id) { mutableStateOf<AntigravityDesktopSnapshot?>(null) }
-    var directory by remember(host.id) { mutableStateOf<AntigravityDesktopDirectory?>(null) }
-    var selectedConversationId by remember(host.id) {
-        mutableStateOf(
-            if (session.selectedClient.id == host.id && session.isAntigravityActive && session.selectedThread.isNotBlank()) {
-                session.selectedThread
-            } else {
-                null
-            },
-        )
+    val controller = remember(host.id, context, scope) {
+        AntigravityCoordinationController(context, session, host, scope)
     }
     var conversationPickerOpen by remember(host.id) { mutableStateOf(false) }
-    var message by remember(host.id) { mutableStateOf("") }
-    var pendingId by remember(host.id) { mutableStateOf<String?>(null) }
-    var sending by remember(host.id) { mutableStateOf(false) }
-    var failure by remember(host.id) { mutableStateOf<String?>(null) }
 
-    suspend fun refresh() {
-        try {
-            val token = session.credential(host.id)
-            val reads = NativeHostReads { token }
-            val value = reads.antigravitySnapshot(host)
-            val dir = if (value.mode == AntigravityDesktopMode.MACHINE) {
-                runCatching { reads.antigravityDirectory(host) }.getOrNull()
-            } else {
-                null
-            }
-            val waitingKey = AntigravityDesktopSnapshot(
-                target = value.target,
-                mode = value.mode,
-                capabilities = value.capabilities,
-                conversationId = value.conversationId ?: selectedConversationId,
-                ready = value.ready,
-                phase = value.phase,
-                pending = value.pending,
-                operations = value.operations,
-            ).waitingKey
-            val id = prefs.getString(waitingKey, null) ?: prefs.getString(value.waitingKey, null)
-            if (id != null) {
-                val queried = reads.antigravitySnapshot(host, id)
-                require(sameScope(queried.target, value.target))
-                if (queried.operations.any { it.operationId.equals(id, ignoreCase = true) }) {
-                    prefs.edit().remove(waitingKey).remove(value.waitingKey).apply()
-                }
-            }
-            pendingId = prefs.getString(waitingKey, null) ?: prefs.getString(value.waitingKey, null)
-            snapshot = value
-            directory = dir
-            if (selectedConversationId == null || (dir != null && dir.activeConversations.none { it.id == selectedConversationId })) {
-                selectedConversationId = value.conversationId ?: dir?.activeConversations?.firstOrNull()?.id
-            }
-            failure = null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            failure = error.localizedMessage
-        }
-    }
-
-    LaunchedEffect(host.id) {
-        while (isActive) {
-            refresh()
-            delay(2000)
-        }
-    }
+    LaunchedEffect(controller) { controller.poll() }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).testTag("antigravity-coordination-sheet"),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(t.tr("当前仅展示兼容模式，发普通对话请回到共享聊天页。"))
-        snapshot?.let { value ->
-            val conversations = directory?.activeConversations.orEmpty()
-            val activeConversationId = value.conversationId ?: selectedConversationId ?: conversations.firstOrNull()?.id
+        controller.snapshot?.let { value ->
+            val conversations = controller.directory?.activeConversations.orEmpty()
+            val activeConversationId = controller.activeConversationId(value)
             if (value.mode == AntigravityDesktopMode.MACHINE && conversations.isNotEmpty()) {
                 val current = conversations.firstOrNull { it.id == activeConversationId }
                 Text(t.tr("选择 Antigravity 会话"))
@@ -131,7 +66,7 @@ import java.util.UUID
                             DropdownMenuItem(
                                 text = { Text(item.displayTitle) },
                                 onClick = {
-                                    selectedConversationId = item.id
+                                    controller.selectConversation(item.id)
                                     conversationPickerOpen = false
                                 },
                             )
@@ -142,72 +77,36 @@ import java.util.UUID
                 Text(activeConversationId ?: t.tr("未选择"))
             }
 
+            val readyToSend = controller.canSend(value, activeConversationId, controller.directory)
             Text(
                 t.tr(
-                    when {
-                        !value.ready -> "连接中"
-                        value.phase == "idle" -> "空闲"
-                        value.phase == "running" -> "运行中"
-                        else -> "结果未知"
-                    },
+                    AntigravityPolicy.coordinationStatusKey(
+                        ready = value.ready,
+                        canSend = readyToSend,
+                        phase = value.phase,
+                    ),
                 ),
             )
             OutlinedTextField(
-                value = message,
-                onValueChange = { message = it },
+                value = controller.message,
+                onValueChange = { controller.message = it },
                 label = { Text(t.tr("输入消息")) },
                 modifier = Modifier.fillMaxWidth().testTag("antigravity-message"),
             )
-            val effectiveWaitingKey = value.copy(conversationId = activeConversationId).waitingKey
             Button(
                 onClick = {
                     val targetConversation = activeConversationId ?: return@Button
-                    if (sending || prefs.getString(effectiveWaitingKey, null) != null) return@Button
-                    val id = UUID.randomUUID().toString()
-                    if (!prefs.edit().putString(effectiveWaitingKey, id).commit()) return@Button
-                    val original = message
-                    pendingId = id
-                    sending = true
-                    scope.launch {
-                        try {
-                            val token = session.credential(host.id)
-                            // Coordination form explicitly omits `asUser` per Host v1/v2 contract.
-                            val receipt = NativeCodexCommands { token }.antigravitySend(
-                                host,
-                                AntigravityDesktopSend(
-                                    operationId = id,
-                                    target = value.target,
-                                    mode = value.mode,
-                                    conversationId = targetConversation,
-                                    text = original,
-                                    asUser = null,
-                                ),
-                            )
-                            require(receipt.operationId.equals(id, ignoreCase = true))
-                            if (message == original) message = ""
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            failure = error.localizedMessage
-                        } finally {
-                            sending = false
-                        }
-                        refresh()
-                    }
+                    controller.send(value, targetConversation)
                 },
-                enabled = !sending && pendingId == null && value.ready && value.phase == "idle" &&
-                    !value.pending && activeConversationId != null && message.isNotBlank() && message.length <= 4000,
+                enabled = controller.canSubmit(value, readyToSend),
                 modifier = Modifier.testTag("antigravity-send"),
             ) {
                 Text(t.tr("发送系统消息"))
             }
-            val pending = pendingId
-            if (pending != null && value.operations.none { it.operationId.equals(pending, ignoreCase = true) }) {
-                TextButton(onClick = {
-                    prefs.edit().remove(effectiveWaitingKey).remove(value.waitingKey).apply()
-                    pendingId = null
-                    scope.launch { refresh() }
-                }) { Text(t.tr("结束等待")) }
+            if (controller.showsEndWaiting(value)) {
+                TextButton(onClick = { controller.endWaiting(value, activeConversationId) }) {
+                    Text(t.tr("结束等待"))
+                }
             }
             Text(t.tr("发送记录"))
             value.operations.forEach { receipt ->
@@ -227,6 +126,6 @@ import java.util.UUID
                 }
             }
         }
-        failure?.let { Text(it) }
+        controller.failure?.let { Text(it) }
     }
 }

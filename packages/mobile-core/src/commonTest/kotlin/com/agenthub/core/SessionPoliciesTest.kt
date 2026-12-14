@@ -224,4 +224,26 @@ class SessionPoliciesTest {
         }
     }
 
+    @Test fun sharedComposeStopAndRecoveryRulesEnforceAntigravityAndSelectionGuards() {
+        val accessNoSelection = SessionAccess(demo = false, online = true, runtimeConnected = true,
+            capabilities = listOf("reply"), threadSelected = false, hasProject = false,
+            projectlessDraft = false, canControl = true, testing = false)
+        assertFalse(SessionPolicies.canComposeChat(accessNoSelection, archived = false, hasStorageConflict = false, localReady = true))
+        val accessThread = SessionAccess(demo = false, online = true, runtimeConnected = true,
+            capabilities = listOf("reply"), threadSelected = true, hasProject = false,
+            projectlessDraft = false, canControl = true, testing = false)
+        assertTrue(SessionPolicies.canComposeChat(accessThread, archived = false, hasStorageConflict = false, localReady = true))
+        assertFalse(SessionPolicies.canComposeChat(accessThread, archived = true, hasStorageConflict = false, localReady = true))
+        assertFalse(SessionPolicies.canComposeChat(accessThread, archived = false, hasStorageConflict = true, localReady = true))
+
+        assertTrue(SessionPolicies.canStopTask(running = true, writable = true, online = true, stopping = false, isAntigravity = false, supportsStop = false))
+        assertFalse(SessionPolicies.canStopTask(running = true, writable = true, online = true, stopping = false, isAntigravity = true, supportsStop = false))
+        assertTrue(SessionPolicies.canStopTask(running = true, writable = true, online = true, stopping = false, isAntigravity = true, supportsStop = true))
+
+        assertTrue(SessionPolicies.canRunAgainTask(threadSelected = true, running = false, runtimeState = "interrupted",
+            runtimePresent = true, isAntigravity = false, hasUserMessage = true, canSubmitRecoveryText = true))
+        assertFalse(SessionPolicies.canRunAgainTask(threadSelected = true, running = false, runtimeState = "interrupted",
+            runtimePresent = true, isAntigravity = true, hasUserMessage = true, canSubmitRecoveryText = true))
+    }
+
 }

@@ -1,5 +1,6 @@
 package com.agenthub.android
 
+import com.agenthub.core.AccessGrantRules
 import com.agenthub.core.CodexDiscoveryContract
 import com.agenthub.core.PrivateConnectionRules
 import com.agenthub.core.TargetScope
@@ -33,87 +34,17 @@ internal data class ParsedAccessGrantShare(
 )
 
 internal object AccessGrantShareParser {
-    private val grantCodeRegex = Regex("\\b(aht|ahp)_[A-Za-z0-9_-]{16,}\\b")
-    private val urlRegex = Regex("https?://[^\\s\\uFF0C,;；）)]+")
+    fun isAccessGrantCode(raw: String): Boolean = AccessGrantRules.isAccessGrantCode(raw)
 
-    fun isAccessGrantCode(raw: String): Boolean {
-        val trimmed = raw.trim()
-        return trimmed.length in 20..512 && trimmed.none(Char::isWhitespace) &&
-            (trimmed.startsWith("aht_") || trimmed.startsWith("ahp_"))
-    }
+    fun extractCode(raw: String): String? = AccessGrantRules.extractCode(raw)
 
-    fun extractCode(raw: String): String? {
-        val trimmed = raw.trim()
-        if (isAccessGrantCode(trimmed)) return trimmed
-        for (line in trimmed.lines()) {
-            val value = labeledValue(line.trim(), listOf("授权码", "临时授权码", "永久授权码", "访问口令", "code", "grant", "host key", "key"))
-            if (!value.isNullOrEmpty() && value.none(Char::isWhitespace)) return value
-        }
-        return grantCodeRegex.find(trimmed)?.value
-    }
-
-    fun parse(raw: String): ParsedAccessGrantShare? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        var name: String? = null
-        val endpoints = mutableListOf<String>()
-        var fingerprintPrefix: String? = null
-        var code: String? = null
-        var sawLabel = false
-
-        for (line in trimmed.lines()) {
-            val clean = line.trim()
-            if (clean.isEmpty()) continue
-            labeledValue(clean, listOf("电脑", "设备", "主机", "名称", "host", "computer", "name"))?.let { value ->
-                sawLabel = true
-                if (value.isNotEmpty()) name = value
-                continue
-            }
-            labeledValue(clean, listOf("地址", "主地址", "连接地址", "备用地址", "备用", "address", "endpoint", "backup"))?.let { value ->
-                sawLabel = true
-                value.split(' ', ',', '，', ';', '；').map { it.trim() }.forEach { candidate ->
-                    if ((candidate.startsWith("https://", true) || candidate.startsWith("http://", true)) && candidate !in endpoints) {
-                        endpoints.add(candidate)
-                    }
-                }
-                continue
-            }
-            labeledValue(clean, listOf("指纹前 8 位", "指纹前8位", "证书指纹", "指纹", "fingerprint"))?.let { value ->
-                sawLabel = true
-                val hex = value.lowercase().filter { it in '0'..'9' || it in 'a'..'f' }
-                if (hex.length >= 6) fingerprintPrefix = hex
-                continue
-            }
-            labeledValue(clean, listOf("授权码", "临时授权码", "永久授权码", "访问口令", "code", "grant", "host key", "key"))?.let { value ->
-                sawLabel = true
-                if (value.isNotEmpty() && value.none(Char::isWhitespace)) code = value
-                continue
-            }
-        }
-        if (code == null) code = extractCode(trimmed)
-        if (endpoints.isEmpty()) {
-            urlRegex.findAll(trimmed).forEach { match ->
-                if (match.value !in endpoints) endpoints.add(match.value)
-            }
-        }
-        if (!sawLabel && !(code != null && (endpoints.isNotEmpty() || isAccessGrantCode(trimmed)))) {
-            return null
-        }
-        return ParsedAccessGrantShare(name = name, endpoints = endpoints, fingerprintPrefix = fingerprintPrefix, code = code)
-    }
-
-    private fun labeledValue(line: String, prefixes: List<String>): String? {
-        val lower = line.lowercase()
-        for (prefix in prefixes) {
-            val p = prefix.lowercase()
-            for (sep in listOf("：", ":")) {
-                val full = p + sep
-                if (lower.startsWith(full)) {
-                    return line.substring(full.length).trim()
-                }
-            }
-        }
-        return null
+    fun parse(raw: String): ParsedAccessGrantShare? = AccessGrantRules.parse(raw)?.let {
+        ParsedAccessGrantShare(
+            name = it.name,
+            endpoints = it.endpoints,
+            fingerprintPrefix = it.fingerprintPrefix,
+            code = it.code,
+        )
     }
 }
 

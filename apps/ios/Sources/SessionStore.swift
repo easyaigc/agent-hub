@@ -323,6 +323,15 @@ private var userRequestedWorkspaceGeneration: UUID?
   private var pagedHistoryGeneration: UUID?
   private var restoredPagingKeys: [String: UUID] = [:]
   private var historyWindowRevisions: [String: Int] = [:]
+  private var historyWindowPages: [String: HistoryWindowPage] = [:]
+  private func historyWindowPage(_ snapshot: HistorySnapshot) -> HistoryWindowPage {
+    HistoryWindowPage(
+      hostId: snapshot.hostId, threadId: snapshot.threadId, epoch: snapshot.epoch,
+      windowed: snapshot.historyWindow?.isWindowed == true,
+      kind: snapshot.historyWindow?.kind,
+      revision: Int64(snapshot.historyRevision ?? -1),
+      hasSynchronization: snapshot.synchronization != nil)
+  }
   private var snapshotFence: (generation: UUID, key: String, value: ConversationSnapshotFence)?
   private func currentSnapshotFence() -> ConversationSnapshotFence {
     if let fence = snapshotFence, fence.generation == historyGeneration, fence.key == targetKey { return fence.value }
@@ -1429,6 +1438,10 @@ private var userRequestedWorkspaceGeneration: UUID?
     pagedHistoryGeneration = historyGeneration
     historyCursor = cached.nextCursor
     historyWindowRevisions[key] = cached.revision
+    historyWindowPages[key] = HistoryWindowPage(
+      hostId: snapshot.hostId, threadId: snapshot.threadId, epoch: snapshot.epoch,
+      windowed: cached.windowed, kind: snapshot.historyWindow?.kind,
+      revision: Int64(cached.revision ?? -1), hasSynchronization: snapshot.synchronization != nil)
   }
   private func recordConnectionSuccess(_ host: Client) {
     connectionFailures.removeValue(forKey: host.id)
@@ -2004,9 +2017,11 @@ private var userRequestedWorkspaceGeneration: UUID?
       && SessionPolicies.shared.writable(access: accessPolicy)
   }
   var canCompose: Bool {
-    client?.migrationNeedsVerification != true && conversation?.archived != true && codexStorageConflictMessage == nil
-      && (client?.isDemo == true || client.flatMap { currentWorkspace(for: $0) }?.capabilities?.contains("reply") == true)
-      && (selectedThreadId != nil || project != nil || isProjectlessDraft)
+    SessionPolicies.shared.canComposeChat(
+      access: accessPolicy,
+      archived: conversation?.archived == true,
+      hasStorageConflict: codexStorageConflictMessage != nil,
+      localReady: client?.migrationNeedsVerification != true)
   }
   var canCreateThread: Bool { client.map { workspaceReady($0) } == true && SessionPolicies.shared.createThread(access: accessPolicy) }
   var canCreateProject: Bool {
@@ -2045,6 +2060,10 @@ private var userRequestedWorkspaceGeneration: UUID?
       capabilities: workspace?.capabilities ?? [], online: host?.online == true)
     return reason.map { L10n.tr(LocalizedText(stringLiteral: $0)) }
   }
+  var usesNativeEasyWorkUI: Bool { client?.isEasyWorkAgent == true }
+  var liveComposerDecisionForPresentation: (action: ComposerAction, enabled: Bool)? { usesNativeEasyWorkUI ? composerDecision : nil }
+  func showsWorktreeForkFooter(source: ThreadForkSource?) -> Bool { source?.target.agentId != "easywork" }
+
   func forkReason(source: ThreadForkSource?, turnId: String?, environment: ThreadForkEnvironment) -> String? {
     let options = source.flatMap { forkOptionsBySource[$0.key] }
     let availability = options.map { ForkAvailability(sameDirectory: $0.sameDirectoryAvailable, worktree: $0.worktreeAvailable,
@@ -2517,15 +2536,19 @@ private var userRequestedWorkspaceGeneration: UUID?
       text: content.text, attachmentCount: Int32(content.attachments.count))
   }
   var canStop: Bool {
-    (!isAntigravityActive || SessionPolicies.shared.supports(access: accessPolicy, capability: "stop"))
-      && SessionPolicies.shared.stop(running: isRunning, writable: isWritable,
-        online: client?.online == true, stopping: stoppingKeys.contains(targetKey))
+    SessionPolicies.shared.canStopTask(
+      running: isRunning, writable: isWritable,
+      online: client?.online == true, stopping: stoppingKeys.contains(targetKey),
+      isAntigravity: isAntigravityActive,
+      supportsStop: SessionPolicies.shared.supports(access: accessPolicy, capability: "stop"))
   }
   var canRunAgain: Bool {
-    guard SessionPolicies.shared.recoveryPrerequisites(threadSelected: selectedThreadId != nil,
-      running: isRunning, runtimeState: runtime?.state, runtimePresent: runtime != nil) else { return false }
-    return messages.contains(where: { $0.role == "user" })
-      && canSubmit(Draft(text: L10n.tr(LocalizedText(stringLiteral: SharedMobileRules.runAgainText(restart: false)))))
+    SessionPolicies.shared.canRunAgainTask(
+      threadSelected: selectedThreadId != nil,
+      running: isRunning, runtimeState: runtime?.state, runtimePresent: runtime != nil,
+      isAntigravity: isAntigravityActive,
+      hasUserMessage: messages.contains(where: { $0.role == "user" }),
+      canSubmitRecoveryText: canSubmit(Draft(text: L10n.tr(LocalizedText(stringLiteral: SharedMobileRules.runAgainText(restart: false))))))
   }
   var composerDecision: (action: ComposerAction, enabled: Bool) {
     return SharedMobileRules.composer(stopping: stoppingKeys.contains(targetKey), running: isRunning,
@@ -4534,33 +4557,30 @@ private var userRequestedWorkspaceGeneration: UUID?
       recordConnectionSuccess(host)
       if !more { restoreHistoryPaging(result, key: key) }
       let windowed = result.historyWindow?.isWindowed == true
-      let knownRevisionMatches = result.historyRevision.map { historyWindowRevisions[key] == $0 } ?? false
-      let legacyV9Page = windowed && result.historyRevision == nil
-        && result.synchronization != nil && loadedHistoryGeneration == generation
-        && result.historyWindow?.kind == "earlier"
-      if more, windowed, !knownRevisionMatches {
-        // A revision appearing/disappearing is stale too. Only the pre-revision
-        // V9 anchored earlier-page protocol retains its explicit compatibility path.
-        guard historyWindowRevisions[key] == nil, legacyV9Page else {
-          throw HostServiceError.message(L10n.tr("聊天历史已变化，请刷新后重试。"))
-        }
+      let incomingWindow = historyWindowPage(result)
+      let previousWindow = historyWindowPages[key]
+      let sameReadGeneration = loadedHistoryGeneration == generation
+      if more, !HistoryWindowPolicy.shared.acceptsEarlierPage(
+        previous: previousWindow, incoming: incomingWindow, sameReadGeneration: sameReadGeneration) {
+        throw HostServiceError.staleHistoryWindow(L10n.tr("聊天历史已变化，请刷新后重试。"))
       }
+      let resultMessageIds = Set(result.messages.map(\.id))
+      let hasOverlap = (saved.history[key] ?? []).contains { resultMessageIds.contains($0.id) }
+      let compatiblePrefix = HistoryWindowPolicy.shared.compatiblePrefix(
+        previous: previousWindow, incoming: incomingWindow,
+        hasMessageOverlap: hasOverlap, sameReadGeneration: sameReadGeneration)
       let preservePolicy = SharedReadingPolicy.preserveHistoryPrefix(
         windowed: result.runtime == nil || windowed,
         hasPaged: pagedHistoryGeneration != nil, sameGeneration: pagedHistoryGeneration == generation,
         // Plain historical paging has no live-window revision contract.
-        sameRevision: !windowed || knownRevisionMatches)
-      let resultMessageIds = Set(result.messages.map(\.id))
+        sameRevision: !windowed || compatiblePrefix)
       // A valid non-windowed paging checkpoint also protects a read prefix when
       // the latest page carries runtime metadata. Runtime presence is not a
       // change to the server's paging mode or an exhausted cursor.
       let preservePlainPaging = !windowed && saved.historyPaging?[key]?.windowed == false
         && pagedHistoryGeneration == generation
-        && (saved.history[key] ?? []).contains { resultMessageIds.contains($0.id) }
+        && hasOverlap
       let preserve = preservePolicy || preservePlainPaging
-      let preserveLegacyV9 = windowed && result.historyRevision == nil && historyWindowRevisions[key] == nil && result.synchronization != nil
-        && pagedHistoryGeneration == generation
-        && (saved.history[key] ?? []).contains { resultMessageIds.contains($0.id) }
       if more {
         // Prefix paging cannot replace the current live runtime or overlapping rows.
         let existing = saved.history[key] ?? []
@@ -4571,6 +4591,10 @@ private var userRequestedWorkspaceGeneration: UUID?
         unverifiedRecoveryKeys.remove(key);readingRecoveryFence.changed(key)
         dirtyHistoryKeys.insert(key)
         pagedHistoryGeneration = generation
+        if windowed {
+          historyWindowRevisions[key] = result.historyRevision
+          historyWindowPages[key] = incomingWindow
+        }
       } else if !more, preserve, result.historyWindow?.isWindowed != true {
         // A foreground/latest-page read must not discard earlier pages or
         // rearm an exhausted cursor while this same reading session is open.
@@ -4589,10 +4613,10 @@ private var userRequestedWorkspaceGeneration: UUID?
       observedHistoryPaging[key] = HistoryPagingCheckpoint(nextCursor: result.nextCursor,
         windowed: result.historyWindow?.isWindowed == true, revision: result.historyRevision)
       if !more, result.runtime != nil { confirmForegroundThread(host, threadId: id, revision: foregroundRevision) }
-      if more || !(preserve || preserveLegacyV9) {
+      if more || !preserve {
         historyCursor = result.nextCursor
       }
-      if more || preserve || preserveLegacyV9 {
+      if more || preserve {
         if saved.historyPaging == nil { saved.historyPaging = [:] }
         saved.historyPaging?[key] = HistoryPagingCheckpoint(nextCursor: historyCursor,
           windowed: result.historyWindow?.isWindowed == true, revision: result.historyRevision)
@@ -4609,7 +4633,23 @@ private var userRequestedWorkspaceGeneration: UUID?
     } catch {
       guard !isReadCancellation(error), historyGeneration == generation,
         client?.id == host.id, selectedThreadId == id else { return false }
-      recordConnectionFailure(error, host: host, startedAt: startedAt)
+      let staleHistoryWindow: Bool
+      let httpStatus: Int32
+      if case HostServiceError.staleHistoryWindow = error {
+        staleHistoryWindow = true
+        httpStatus = -1
+      } else if case HostServiceError.rejected(let status, _) = error {
+        staleHistoryWindow = false
+        httpStatus = Int32(status)
+      } else {
+        staleHistoryWindow = false
+        httpStatus = -1
+      }
+      if HistoryWindowPolicy.shared.shouldRecordConnectionFailureForHistoryRead(
+        more: more, staleHistoryWindow: staleHistoryWindow,
+        httpStatus: httpStatus, errorCode: nil) {
+        recordConnectionFailure(error, host: host, startedAt: startedAt)
+      }
       // Keep connection/authentication failure classification above this fence.
       // An older automatic read must not replace a newer accepted snapshot's UI.
       if !more, !userInitiated, acceptedConversationSnapshot?.revision != snapshotAtStart { return false }
@@ -4967,28 +5007,29 @@ private var userRequestedWorkspaceGeneration: UUID?
     let isWindow = snapshot.historyWindow?.isWindowed == true
     let earlier = isWindow && (historyPage || snapshot.historyWindow?.kind == "earlier")
     let previous = saved.history[key] ?? []
-    let knownRevisionMatches = snapshot.historyRevision.map { historyWindowRevisions[key] == $0 } ?? false
+    let incomingWindow = historyWindowPage(snapshot)
+    let incomingIds = Set(snapshot.messages.map(\.id))
+    let hasOverlap = previous.contains { incomingIds.contains($0.id) }
+    let sameTargetSelection = client?.id == snapshot.hostId && selectedThreadId == snapshot.threadId
+    let sameReadGeneration = loadedHistoryGeneration == historyGeneration && sameTargetSelection
+    let compatiblePrefix = HistoryWindowPolicy.shared.compatiblePrefix(
+      previous: historyWindowPages[key], incoming: incomingWindow,
+      hasMessageOverlap: hasOverlap, sameReadGeneration: sameReadGeneration)
     let preserve = SharedReadingPolicy.preserveHistoryPrefix(windowed: isWindow,
       hasPaged: pagedHistoryGeneration != nil,
-      sameGeneration: pagedHistoryGeneration == historyGeneration && client?.id == snapshot.hostId && selectedThreadId == snapshot.threadId,
-      sameRevision: knownRevisionMatches)
-    // Legacy V9 has no revision guarantee. Preserve only a positively anchored
-    // prefix loaded in this reading generation, never treat nil == nil as a revision match.
-    let incomingIds = Set(snapshot.messages.map(\.id))
+      sameGeneration: pagedHistoryGeneration == historyGeneration && sameTargetSelection,
+      sameRevision: compatiblePrefix)
     let preservePlainPaging = !isWindow && saved.historyPaging?[key]?.windowed == false
-      && pagedHistoryGeneration == historyGeneration && client?.id == snapshot.hostId && selectedThreadId == snapshot.threadId
-      && previous.contains { incomingIds.contains($0.id) }
-    let preserveLegacyV9 = isWindow && snapshot.historyRevision == nil && historyWindowRevisions[key] == nil && snapshot.synchronization != nil
-      && pagedHistoryGeneration == historyGeneration && client?.id == snapshot.hostId && selectedThreadId == snapshot.threadId
-      && previous.contains { incomingIds.contains($0.id) }
+      && pagedHistoryGeneration == historyGeneration && sameTargetSelection
+      && hasOverlap
     if isWindow {
-      if historyWindowRevisions[key] != snapshot.historyRevision,
-        client?.id == snapshot.hostId, selectedThreadId == snapshot.threadId {
+      if historyWindowRevisions[key] != snapshot.historyRevision, sameTargetSelection {
         pagedHistoryGeneration = nil
         historyCursor = snapshot.nextCursor
       }
       historyWindowRevisions[key] = snapshot.historyRevision
     }
+    historyWindowPages[key] = incomingWindow
     let updatedMessages: [ChatMessage]
     if earlier {
       let existingIds = Set(previous.map(\.id))
@@ -4997,7 +5038,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       beforePrepend?(prefix.count)
       updatedMessages = prefix
         + previous.map { replacements[$0.id] ?? $0 }
-    } else if preserve || preserveLegacyV9 || preservePlainPaging {
+    } else if preserve || preservePlainPaging {
       let ids = Set(snapshot.messages.map(\.id))
       let boundary = previous.firstIndex { ids.contains($0.id) } ?? previous.endIndex
       updatedMessages = Array(previous[..<boundary]) + snapshot.messages

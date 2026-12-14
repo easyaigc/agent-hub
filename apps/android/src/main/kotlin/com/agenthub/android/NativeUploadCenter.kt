@@ -125,6 +125,8 @@ internal class NativeUploadCenter(private val journal:NativeUploadJournal,privat
                     change(row.key,owner){it.copy(phase="completed",legacyResultWire=value.toString())};owner.result.complete(value);return@launch
                 }
                 var readSource=source // Status/cancel do not require reopening a missing original.
+                var transientChunkFailures=0
+                var chunkLimit=com.agenthub.core.UploadPolicy.DEFAULT_CHUNK_LIMIT
                 while(isActive) {
                     val saved=rows.getValue(row.key)
                     if(!current()||(origin?.current?.invoke()==false)) {
@@ -136,6 +138,7 @@ internal class NativeUploadCenter(private val journal:NativeUploadJournal,privat
                     if(saved.paused||saved.stop) {owner.signal.receive();continue}
                     val generation=owner.generation
                     var diagnosticStage="upload-status"
+                    var performingComplete=false
                     try {
                         // Any earlier mutation (including pause/restart) is reconciled first.
                         val receipt=if(owner.queryOnly||saved.pending!=null||saved.receipt!=null) request(port,client,saved,NativeUploadAction.STATUS,null,owner,generation,current)
@@ -160,7 +163,12 @@ internal class NativeUploadCenter(private val journal:NativeUploadJournal,privat
                         val offset=receipt.committedBytes
                         if(offset<saved.manifest.file.sizeBytes) {
                             diagnosticStage="upload-source"
-                            val n=minOf(receipt.maxChunkBytes.toLong(),checkNotNull(saved.capability).maxChunkBytes.toLong(),saved.manifest.file.sizeBytes-offset).toInt()
+                            val n=com.agenthub.core.UploadPolicy.nextChunkSize(
+                                receipt.maxChunkBytes,
+                                checkNotNull(saved.capability).maxChunkBytes,
+                                chunkLimit,
+                                saved.manifest.file.sizeBytes-offset,
+                            )
                             val reader=readSource?:resolveSource(client,accepted).also {readSource=it}
                             val chunk=withContext(Dispatchers.IO){reader(offset,n)}
                             try {
@@ -169,19 +177,34 @@ internal class NativeUploadCenter(private val journal:NativeUploadJournal,privat
                                 val next=request(port,client,accepted,NativeUploadAction.CHUNK,chunk,owner,generation,current)
                                 require(next.committedBytes>=offset+n)
                                 accept(row.key,owner,generation,next)
+                                transientChunkFailures=0
                             } finally {chunk.fill(0)}
                         } else {
+                            performingComplete=true
                             diagnosticStage="upload-complete"
                             val done=request(port,client,accepted,NativeUploadAction.COMPLETE,null,owner,generation,current)
                             accept(row.key,owner,generation,done)
+                            transientChunkFailures=0
                         }
                     } catch(cancel:CancellationException) {
                         currentCoroutineContext().ensureActive() // Pause cancels only its bounded request child.
                     } catch(failure:Exception) {
                         if(owner.generation==generation) {
                             ComputerFileFailureDiagnostic.record(diagnosticStage,failure)
-                            change(row.key,owner,generation){it.copy(phase=if(it.cancelRequested)"cancel-pending" else "waiting",error="连接或原回执待确认；保留原ID和文件，继续前先查询。",rate=0.0,sample=0)}
-                            owner.signal.receive() // No polling/retry loop on a failed network path.
+                            val readErr=failure as? HostReadError
+                            val cmdErr=failure as? CodexCommandError
+                            val httpStatus=readErr?.status ?: cmdErr?.status
+                            val isTransport=readErr?.transient==true || failure is java.io.IOException
+                            if(com.agenthub.core.UploadPolicy.canRetryTransientChunk(isTransport,httpStatus,transientChunkFailures,performingComplete)) {
+                                chunkLimit=com.agenthub.core.UploadPolicy.reducedChunkLimit(chunkLimit)
+                                transientChunkFailures++
+                                change(row.key,owner,generation){it.copy(phase="waiting",error="连接或原回执待确认；正在自动重试。",rate=0.0,sample=0)}
+                                delay(com.agenthub.core.UploadPolicy.retryDelayMillis(transientChunkFailures))
+                            } else {
+                                val nextPhase=com.agenthub.core.UploadPolicy.failurePhase(rows[row.key]?.cancelRequested==true,false,isTransport,allowFailedPhase=false)
+                                change(row.key,owner,generation){it.copy(phase=nextPhase,error="连接或原回执待确认；保留原ID和文件，继续前先查询。",rate=0.0,sample=0)}
+                                owner.signal.receive() // No polling/retry loop on a non-retryable/complete path.
+                            }
                         }
                     }
                 }

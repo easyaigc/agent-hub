@@ -117,6 +117,14 @@ const conversations = [
 
 const histories = {
   [convAlpha]: [
+    ...Array.from({ length: 177 }, (_, index) => ({
+      id: `alpha-hist-${index}`,
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      kind: index % 2 === 0 ? 'userMessage' : 'agentMessage',
+      text: `Alpha history item ${index}`,
+      status: 'completed',
+      files: [],
+    })),
     {
       id: 'alpha-sys-0',
       role: 'assistant',
@@ -390,7 +398,18 @@ const hostServer = createServer(async (req, res) => {
     );
     const convId = url.searchParams.get('conversationId') ?? '';
     const conv = conversations.find((c) => c.id === convId);
-    const messages = histories[convId] ?? [];
+    const allMessages = histories[convId] ?? [];
+    const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') ?? '80') || 80));
+    const cursorParam = url.searchParams.get('cursor');
+    const end = cursorParam
+      ? Math.max(0, Math.min(allMessages.length, Number(cursorParam) || 0))
+      : allMessages.length;
+    const start = Math.max(0, end - limit);
+    const messages = allMessages.slice(start, end);
+    const nextCursor = start > 0 ? String(start) : null;
+    if (cursorParam && convId === convAlpha) {
+      recorded.earlierHistoryPages = (recorded.earlierHistoryPages ?? 0) + 1;
+    }
     const receipts = (queuedByConv[convId] ?? []).map((item) => ({
       hostId,
       threadId: convId,
@@ -412,7 +431,7 @@ const hostServer = createServer(async (req, res) => {
         target: agyTarget,
         conversationId: convId,
         messages,
-        nextCursor: null,
+        nextCursor,
         turnInProgress: conv?.runState === 'RUN_STATE_RUNNING',
         activeTurnId: conv?.runState === 'RUN_STATE_RUNNING' ? (activeTurns[convId] ?? null) : null,
         receipts,
@@ -812,8 +831,14 @@ try {
     recorded.stops.some((s) => s.threadId === convGamma),
     'Expected /v1/antigravity/stop on convGamma',
   );
+  assert(
+    (recorded.earlierHistoryPages ?? 0) >= 2,
+    `Expected at least 2 remote earlier-history pages for convAlpha, got ${recorded.earlierHistoryPages ?? 0}`,
+  );
   assert(recorded.legacyHistory404Count >= 1, 'Expected legacy 404 history fallback to run');
-  console.log('\nPASS: Android Antigravity shared chat + queue/steer/stop acceptance verified.');
+  console.log('\nPASS: Android Antigravity shared chat + queue/steer/stop acceptance verified.', {
+    earlierHistoryPages: recorded.earlierHistoryPages,
+  });
 } finally {
   if (port1) {
     try {

@@ -133,26 +133,19 @@ data class MobileHistory(val hostId: String, val threadId: String, val messages:
     val readState: ThreadReadState? = null)
 data class MobileHistorySynchronization(val state: String, val checkedAt: String? = null)
 
-/** Bounded pre-revision V9 compatibility only; it is not a history stability proof. */
-internal object MobileHistoryWindowPolicy {
-    fun knownRevisionMatches(previous: MobileHistory?, incoming: MobileHistory): Boolean =
-        incoming.historyRevision!=null && previous?.historyRevision==incoming.historyRevision
-    private fun legacyWindow(page: MobileHistory): Boolean = page.windowed && page.historyRevision==null &&
-        page.historyWindowKind in listOf("latest","earlier") && page.synchronization!=null
-    private fun sameLegacyWindow(previous: MobileHistory?, incoming: MobileHistory, sameReadGeneration: Boolean): Boolean =
-        sameReadGeneration && previous!=null && legacyWindow(previous) && legacyWindow(incoming) &&
-        previous.hostId==incoming.hostId && previous.threadId==incoming.threadId && previous.epoch==incoming.epoch
-    fun acceptsEarlierPage(previous: MobileHistory?, incoming: MobileHistory, sameReadGeneration: Boolean): Boolean =
-        !incoming.windowed || knownRevisionMatches(previous,incoming) ||
-        sameLegacyWindow(previous,incoming,sameReadGeneration) && incoming.historyWindowKind=="earlier"
-    fun compatiblePrefix(previous: MobileHistory?, incoming: MobileHistory,
-        previousMessages: List<MobileMessage>, sameReadGeneration: Boolean): Boolean {
-        if(knownRevisionMatches(previous,incoming))return true
-        if(!sameLegacyWindow(previous,incoming,sameReadGeneration) || incoming.historyWindowKind!="latest")return false
-        val incomingIds=incoming.messages.map { it.id }.toSet()
-        return previousMessages.any { it.id in incomingIds }
-    }
-}
+/** Conversation-scoped history-window conflict; must not mark the Host offline. */
+class StaleHistoryWindowException(message: String = "聊天历史已变化，请刷新后重试。") : IllegalStateException(message)
+
+internal fun MobileHistory.toWindowPage(): com.agenthub.core.HistoryWindowPage =
+    com.agenthub.core.HistoryWindowPage(
+        hostId = hostId,
+        threadId = threadId,
+        epoch = epoch,
+        windowed = windowed,
+        kind = historyWindowKind,
+        revision = historyRevision ?: com.agenthub.core.HistoryWindowPolicy.ABSENT_REVISION,
+        hasSynchronization = synchronization != null,
+    )
 
 
 /** HTTP wire decoding stays at the provider boundary; shared schema validates before decoding. */

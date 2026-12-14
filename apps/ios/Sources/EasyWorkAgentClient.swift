@@ -874,7 +874,7 @@ struct EasyWorkAgentClient: AgentClient {
     if let cursor {
       value = try object(await channel.request("thread/history", ["threadId": threadId, "before": cursor, "limit": 60])); snapshot = [:]
       let after = try object(await channel.synchronizedThread(threadId))
-      guard after["branchRevision"] as? Int == revision else { throw HostServiceError.message("聊天历史已变化，请刷新后重试。") }
+      guard after["branchRevision"] as? Int == revision else { throw HostServiceError.staleHistoryWindow(L10n.tr("聊天历史已变化，请刷新后重试。")) }
     } else {
       value = latestPage; snapshot = try object(value["snapshot"] ?? [:])
     }

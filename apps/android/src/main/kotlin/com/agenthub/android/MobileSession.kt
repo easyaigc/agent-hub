@@ -242,6 +242,12 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
             when(captured.model) { "codex-dictation"->"Codex 语音转写";"antigravity-dictation"->"Antigravity 语音转写";"follow-computer"->"跟随电脑端配置";else->models.firstOrNull { it.id==captured.model }?.name ?: captured.model })
         return null
     }
+    internal fun requireAntigravityCoordinationSharing(target: TargetScope, computerName: String): Boolean {
+        val scope = AISharingScope(target, "follow-computer")
+        if (aiSharing.permits(scope)) return true
+        aiSharingRequest = AISharingRequest(scope, targetKey, computerName, "Antigravity", "跟随电脑端配置")
+        return false
+    }
     fun dismissAISharing() { if(!aiSharing.busy) aiSharingRequest=null }
     fun allowAISharing() {
         val request=aiSharingRequest ?: return
@@ -1943,7 +1949,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         replaceClient(chosen);select(chosen);persistMetadata()
     }
     val isWritable get() = currentChat?.archived!=true && SessionPolicies.writable(access)
-    val canCompose get() = localReady && currentChat?.archived!=true && codexStorageConflictMessage == null && (selectedClient.isDemo || "reply" in workspace?.capabilities.orEmpty())
+    val canCompose get() = SessionPolicies.canComposeChat(access, currentChat?.archived == true, codexStorageConflictMessage != null, localReady)
     private val creationAccess get()=SessionAccess(selectedClient.isDemo,selectedClient.online && workspaceReady(selectedClient),
         if(workspaceReady(selectedClient))workspace?.runtimeConnected else false,workspace?.capabilities.orEmpty(),false,false,true,false,false)
     val canCreateThread get() = codexStorageConflictMessage == null && SessionPolicies.createThread(creationAccess) && workspaceReady(selectedClient) && selectedClient.online
@@ -1970,9 +1976,9 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     private val timelineCache=NativeTimelineCache()
     val timeline get() = timelineCache.project(targetKey,messages,visibleMessageLimit,historyPages[targetKey]?.turnId,
         running||runtimeState=="paused",chatSearchJump?.message?.id)
-    val canStop get() = (!isAntigravityActive || SessionPolicies.supports(access,"stop")) && SessionPolicies.stop(running,isWritable,access.online,submission.stopping)
-    val canRunAgain get() = !isAntigravityActive && SessionPolicies.recoveryPrerequisites(selectedThread.isNotEmpty(),running,runtimeState,runtime!=null) &&
-        messages.any { it.role=="user" } && submitAllowed(MobileRules.runAgainText(false),0)
+    val canStop get() = SessionPolicies.canStopTask(running, isWritable, access.online, submission.stopping, isAntigravityActive, SessionPolicies.supports(access, "stop"))
+    val canRunAgain get() = SessionPolicies.canRunAgainTask(selectedThread.isNotEmpty(), running, runtimeState, runtime!=null, isAntigravityActive, messages.any { it.role=="user" }, submitAllowed(MobileRules.runAgainText(false),0))
+    val clearsAsyncQuestionTextOnChoice get() = selectedClient.scope?.agentId != "easywork"
     private val controlTaskUserMessageId get()=messages.lastOrNull { it.role=="user" }?.id
     private val controlTaskRunId get()=messages.lastOrNull { it.runId!=null }?.runId
     fun composerActionContext()=ComposerActionContext(targetKey,selectedClient,selectedThread,selectionRevision,
@@ -2435,9 +2441,9 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                 val previous = histories[key].orEmpty()
                 val previousPage=historyPages[key]
                 val sameReadGeneration=loadedHistorySelections[key]==(selection to revision)
-                if(more)require(MobileHistoryWindowPolicy.acceptsEarlierPage(previousPage,result,sameReadGeneration)) { "聊天历史已变化，请刷新后重试。" }
-                val compatiblePrefix=MobileHistoryWindowPolicy.compatiblePrefix(previousPage,result,previous,sameReadGeneration)
+                if(more && !com.agenthub.core.HistoryWindowPolicy.acceptsEarlierPage(previousPage?.toWindowPage(),result.toWindowPage(),sameReadGeneration)) throw StaleHistoryWindowException()
                 val incomingIds=result.messages.map { it.id }.toSet()
+                val compatiblePrefix=com.agenthub.core.HistoryWindowPolicy.compatiblePrefix(previousPage?.toWindowPage(),result.toWindowPage(),previous.any { it.id in incomingIds },sameReadGeneration)
                 val plainPaging=!result.windowed&&historyPaging[key]?.windowed==false&&pagedSelections[key]==selection&&
                     sameReadGeneration&&previous.any {it.id in incomingIds}
                 val paged = com.agenthub.core.ReadingPolicy.preserveHistoryPrefix(!result.runtimePresent||result.windowed,
@@ -2482,7 +2488,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                 if(more) {protectedReadingKeys.add(key);checkpointReading(key,true)}
                 startEvents()
             } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { if (targetKey == key && selectionRevision == selection && (revisions[client.id] ?: 0)==revision && historyTargets[key]===owner) { recordConnectionFailure(client,failure,failureStage,successAtStart); if(more) readError(failure,"加载更早消息失败，请重试。\n",true) else { if((failure as? HostReadError)?.transient!=true || userInitiated || (conversationSnapshotRevisions[key] ?: 0)==snapshotAtStart)conversationSyncIssues[key]=ConversationSyncIssue(conversationReadFailure(failure));if(userInitiated) readError(failure,"加载历史失败，请重试。\n",true) } } }
+            catch (failure: Exception) { if (targetKey == key && selectionRevision == selection && (revisions[client.id] ?: 0)==revision && historyTargets[key]===owner) { val readFailure=failure as? HostReadError; if(com.agenthub.core.HistoryWindowPolicy.shouldRecordConnectionFailureForHistoryRead(more,failure is StaleHistoryWindowException,readFailure?.status ?: -1,readFailure?.errorCode)) recordConnectionFailure(client,failure,failureStage,successAtStart); if(more) readError(failure,"加载更早消息失败，请重试。\n",true) else { if(readFailure?.transient!=true || userInitiated || (conversationSnapshotRevisions[key] ?: 0)==snapshotAtStart)conversationSyncIssues[key]=ConversationSyncIssue(conversationReadFailure(failure));if(userInitiated) readError(failure,"加载历史失败，请重试。\n",true) } } }
             finally { if(historyTargets[key]===owner)historyTargets.remove(key) }
         }
         return historyJob
@@ -3310,8 +3316,8 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
                             failureStage="events-snapshot-apply"
                             val prior=historyPages[key]
                             val sameReadGeneration=loadedHistorySelections[key]==(selection to revision)
-                            val compatiblePrefix=MobileHistoryWindowPolicy.compatiblePrefix(prior,page,histories[key].orEmpty(),sameReadGeneration)
                             val incomingIds=page.messages.map { it.id }.toSet()
+                            val compatiblePrefix=com.agenthub.core.HistoryWindowPolicy.compatiblePrefix(prior?.toWindowPage(),page.toWindowPage(),histories[key].orEmpty().any { it.id in incomingIds },sameReadGeneration)
                             val plainPaging=!page.windowed && historyPaging[key]?.windowed==false && pagedSelections[key]==selection &&
                                 histories[key].orEmpty().any { it.id in incomingIds }
                             val retain=com.agenthub.core.ReadingPolicy.preserveHistoryPrefix(page.windowed,pagedSelections.containsKey(key),

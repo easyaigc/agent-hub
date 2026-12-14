@@ -205,7 +205,7 @@ class EasyWorkAgentClient(private val sessions: EasyWorkChannels): AgentReads,Ag
         val revision=latestPage.getLong("branchRevision").also { require(it>=0) }
         val value=if(cursor==null)latestPage else {
             val page=c.request("thread/history",JSONObject().put("threadId",threadId).put("before",cursor).put("limit",60))
-            require(c.synchronizedThread(threadId).getLong("branchRevision")==revision) { "聊天历史已变化，请刷新后重试。" }
+            if (c.synchronizedThread(threadId).getLong("branchRevision") != revision) throw StaleHistoryWindowException()
             page
         }
         val snapshot=value.optJSONObject("snapshot")?:JSONObject();val thread=snapshot.optJSONObject("thread")?:JSONObject().put("id",threadId);require(thread.getString("id")==threadId)
@@ -249,7 +249,7 @@ class EasyWorkAgentClient(private val sessions: EasyWorkChannels): AgentReads,Ag
         val runtime=if(cursor!=null)null else JSONObject().put("state",state).put("suggestionSourceTurnId",if(state=="idle")snapshot.optional("suggestionSourceTurnId")else null).put("turnId",active?.optional("runId")?:active?.optional("id")?:control?.optional("runId")?.takeIf { control.optString("phase") in listOf("paused","pausing","resuming") }).put("plan",JSONArray(plan?.optJSONArray("steps")?.objects()?.map { JSONObject().put("step",it.optString("title")).put("status",if(it.optString("status")=="in_progress")"inProgress" else it.optString("status","pending")) }.orEmpty())).put("error",if(active==null)latest?.optional("error") else null).put("approvals",approvals).put("receipts",JSONArray(receipts)).put("canControl",true).put("collaborationMode",if((active?.optional("agentRunMode")?:preferences?.optional("agentRunMode"))=="plan")"plan" else "default").put("generationSettings",settings).put("generationSpeed",EasyWorkTaskSpeed.project(latest)?.json()).apply {
             if(plan!=null&&plan.optString("status") in listOf("ready","saved"))put("proposedPlan",JSONObject().put("id","easywork-plan."+easyBase64(easyCanonical(JSONObject().put("id",plan.getString("planId")).put("version",plan.getInt("version"))).toByteArray())).put("turnId",plan.optString("createdRunId")).put("text",plan.optString("markdown")))
         }
-        val wire=MobileSnapshotCodec.header(client).put("threadId",threadId).put("messages",JSONArray(messages.map(::encodeMessage))).put("nextCursor",if(value.optBoolean("hasEarlier"))value.optional("before") else null).put("runtime",runtime).put("epoch",c.epoch).put("historyWindow",true).put("historyRevision",revision)
+        val wire=MobileSnapshotCodec.header(client).put("threadId",threadId).put("messages",JSONArray(messages.map(::encodeMessage))).put("nextCursor",if(value.optBoolean("hasEarlier"))value.optional("before") else null).put("runtime",runtime).put("epoch",c.epoch).put("historyWindow",JSONObject().put("version",1).put("kind",if(cursor==null)"latest" else "earlier")).put("historyRevision",revision)
         return MobileSnapshotCodec.history(wire.toString())
     }
     override suspend fun events(client: MobileClient,threadId: String,epoch: String,cursor: Long): EventBatch {

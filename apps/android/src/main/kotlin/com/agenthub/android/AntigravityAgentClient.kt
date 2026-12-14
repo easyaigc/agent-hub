@@ -1,5 +1,7 @@
 package com.agenthub.android
 
+import com.agenthub.core.AntigravityPolicy
+import com.agenthub.core.HistoryWindowPolicy
 import com.agenthub.core.TargetScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -503,42 +505,10 @@ class AntigravityAgentClient(
             else -> "unknown"
         }
 
-        fun mapReceiptState(raw: String): String = when (raw) {
-            "accepted", "running" -> "submitted"
-            "queued", "completed", "interrupted", "failed", "cancelled", "submitting", "uncertain" -> raw
-            else -> "uncertain"
-        }
+        fun mapReceiptState(raw: String): String = AntigravityPolicy.mapReceiptState(raw)
 
-        fun normalizedCapabilities(capabilities: List<String>, connectionMode: String?): List<String> {
-            val result = ArrayList<String>()
-            fun appendUnique(cap: String) {
-                if (cap !in result) result.add(cap)
-            }
-            for (cap in capabilities) appendUnique(cap)
-            if ("subagents:history" in result) appendUnique("subagents:history:read:v1")
-            appendUnique("antigravity:desktop:v1")
-            if (connectionMode == AntigravityDesktopMode.MACHINE.wire || "antigravity:desktop:v2" in result) {
-                appendUnique("antigravity:desktop:v2")
-            }
-            if ("antigravity:desktop:v1" in result || "antigravity:desktop:v2" in result) {
-                appendUnique("reply")
-            }
-            if ("antigravity:history:v1" in result) {
-                appendUnique("events")
-            }
-            if ("antigravity:queue:v1" in result) {
-                appendUnique("queue")
-            }
-            if ("antigravity:steer:v1" in result) {
-                appendUnique("steer")
-                appendUnique("queue:execute")
-            }
-            if ("antigravity:stop:v1" in result) {
-                appendUnique("stop")
-            }
-            appendUnique("commands:target-bound:v1")
-            return result
-        }
+        fun normalizedCapabilities(capabilities: List<String>, connectionMode: String?): List<String> =
+            AntigravityPolicy.normalizedCapabilities(capabilities, connectionMode)
     }
 
     override fun agentTitle(client: MobileClient): String = "Antigravity"
@@ -708,11 +678,10 @@ class AntigravityAgentClient(
                         put("generationSettings", JSONObject().put("model", model))
                     }
                 }
-            val windowKind = if (remote.nextCursor != null || cursor != null) {
-                if (cursor != null) "earlier" else "latest"
-            } else {
-                null
-            }
+            val windowSpec = HistoryWindowPolicy.antigravityWindow(
+                hasNextCursor = remote.nextCursor != null,
+                requestedCursor = cursor,
+            )
             val wire = buildHistoryWire(
                 hostId = client.id,
                 threadId = threadId,
@@ -721,7 +690,8 @@ class AntigravityAgentClient(
                 epoch = epoch,
                 cursor = seq,
                 runtimeJson = runtimeJson,
-                windowKind = windowKind,
+                windowKind = windowSpec.kind,
+                historyRevision = windowSpec.revision.takeIf { it != HistoryWindowPolicy.ABSENT_REVISION },
                 readState = remote.readState,
             )
             return HostReadCodec.history(wire.toString()).copy(messages = remote.messages)
@@ -790,6 +760,7 @@ class AntigravityAgentClient(
         cursor: Long,
         runtimeJson: JSONObject,
         windowKind: String?,
+        historyRevision: Long? = null,
         readState: JSONObject? = null,
     ): JSONObject = JSONObject()
         .put("hostId", hostId)
@@ -803,7 +774,7 @@ class AntigravityAgentClient(
         .apply {
             if (windowKind != null) {
                 put("historyWindow", JSONObject().put("version", 1).put("kind", windowKind))
-                put("historyRevision", 1L)
+                put("historyRevision", historyRevision ?: 1L)
             }
             if (readState != null) {
                 put(

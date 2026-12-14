@@ -65,10 +65,11 @@ import kotlinx.coroutines.delay
                     else if(n>0) {
                         val confirmed=if(row.legacy&&row.phase=="completed")n else row.committed
                         LinearProgressIndicator(progress={confirmed.toFloat()/n},modifier=Modifier.fillMaxWidth().testTag("upload-confirmed-${row.key}"))
-                        Text("${(confirmed*100.0/n).toInt()}% · ${size(confirmed)} / ${size(n)}",style=MaterialTheme.typography.bodySmall)
+                        Text("${com.agenthub.core.UploadPolicy.progressPercent(confirmed,n)}% · ${size(confirmed)} / ${size(n)}",style=MaterialTheme.typography.bodySmall)
                         if(row.sample>0&&!row.paused&&!row.stop&&!row.terminal&&row.phase=="uploading") {
                             val speed=if(clock-row.sample>=1500)0.0 else row.rate
-                            Text(size(speed.toLong())+"/s"+(if(speed>0)" · "+productText("剩余")+" ${((n-confirmed)/speed).toLong()}s" else ""),style=MaterialTheme.typography.bodySmall)
+                            val eta=com.agenthub.core.UploadPolicy.etaSeconds(confirmed,n,speed)
+                            Text(size(speed.toLong())+"/s"+(eta?.let {" · "+productText("剩余")+" ${it}s"} ?: ""),style=MaterialTheme.typography.bodySmall)
                         }
                     }
                     row.error?.let {Text(productText(it),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.error)}

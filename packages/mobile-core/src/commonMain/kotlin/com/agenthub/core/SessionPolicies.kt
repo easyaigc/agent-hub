@@ -67,6 +67,16 @@ object SessionPolicies {
     fun compose(access: SessionAccess): Boolean = (writable(access) || connectForReply(access)) &&
         (access.hasProject || access.projectlessDraft || access.threadSelected)
 
+    fun canComposeChat(
+        access: SessionAccess,
+        archived: Boolean,
+        hasStorageConflict: Boolean,
+        localReady: Boolean,
+    ): Boolean =
+        localReady && !archived && !hasStorageConflict &&
+            (access.demo || supports(access, "reply")) &&
+            (access.threadSelected || access.hasProject || access.projectlessDraft)
+
     fun createThread(access: SessionAccess): Boolean = supports(access, "threads:create") || desktop(access, "desktop:creations")
     fun createProjectless(access: SessionAccess): Boolean = supports(access, "threads:create:projectless") || desktop(access, "desktop:creations:projectless")
     fun replyModes(access: SessionAccess): List<String> = listOf("queue", "steer").filter { supports(access, it) }
@@ -96,8 +106,31 @@ object SessionPolicies {
     fun stop(running: Boolean, writable: Boolean, online: Boolean, stopping: Boolean): Boolean =
         running && writable && online && !stopping
 
+    fun canStopTask(
+        running: Boolean,
+        writable: Boolean,
+        online: Boolean,
+        stopping: Boolean,
+        isAntigravity: Boolean,
+        supportsStop: Boolean = false,
+    ): Boolean = (!isAntigravity || supportsStop) && stop(running, writable, online, stopping)
+
     fun recoveryPrerequisites(threadSelected: Boolean, running: Boolean, runtimeState: String?, runtimePresent: Boolean): Boolean =
         threadSelected && !running && runtimePresent && runtimeState != "unknown"
+
+    fun canRunAgainTask(
+        threadSelected: Boolean,
+        running: Boolean,
+        runtimeState: String?,
+        runtimePresent: Boolean,
+        isAntigravity: Boolean,
+        hasUserMessage: Boolean,
+        canSubmitRecoveryText: Boolean,
+    ): Boolean =
+        !isAntigravity &&
+            recoveryPrerequisites(threadSelected, running, runtimeState, runtimePresent) &&
+            hasUserMessage &&
+            canSubmitRecoveryText
 
     fun respondToPlan(currentPlanId: String?, expectedPlanId: String, running: Boolean,
         supportsPlan: Boolean, threadSelected: Boolean, submittable: Boolean): Boolean =

@@ -1165,6 +1165,15 @@ function stripOperationTag(raw: string): { text: string; operationId?: string } 
 
 function stripVerifiedAttachmentBlock(text: string, command: Command | undefined): string {
   if (!command?.attachmentBlock || !command.operationId) return text;
+  const normalizedText = text.replace(/\r\n?/g, '\n').trimEnd();
+  const normalizedBlock = command.attachmentBlock.replace(/\r\n?/g, '\n').trim();
+  if (normalizedBlock) {
+    if (normalizedText === normalizedBlock) return '';
+    const suffix = `\n\n${normalizedBlock}`;
+    if (normalizedText.endsWith(suffix)) {
+      return normalizedText.slice(0, normalizedText.length - suffix.length).trimEnd();
+    }
+  }
   const startMarker = `[Agent Hub attachments ${command.operationId}]`;
   const endMarker = '[/Agent Hub attachments]';
   const start = text.lastIndexOf(startMarker);

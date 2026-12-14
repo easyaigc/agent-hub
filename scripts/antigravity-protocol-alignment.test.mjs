@@ -9,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -401,7 +402,7 @@ test('Batch 0 + 1B + 1C: strict v3 write fingerprint, controlled attachment stag
       // Verify readConversationHistory strips ONLY verified attachment block and projects attachments[]
       const binding = localBinding(bindingFile);
       const savedCmd = commands(binding).find((c) => c.operationId === opGood);
-      assert.ok(savedCmd?.attachmentBlock);
+      assert.equal(savedCmd?.attachmentBlock, `[附件] notes.txt: ${realpathSync(publishedPath)}`);
       const logsDir = join(dataRoot, 'brain', convA, '.system_generated', 'logs');
       mkdirSync(logsDir, { recursive: true });
       writeFileSync(
@@ -420,15 +421,29 @@ test('Batch 0 + 1B + 1C: strict v3 write fingerprint, controlled attachment stag
             model: 'gemini-4-neon',
             content: 'I read notes.txt.',
           }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'USER_INPUT',
+            content: `${savedCmd.attachmentBlock}\n\n[Agent Hub operation ${opGood}]`,
+          }),
+          JSON.stringify({
+            step_index: 3,
+            type: 'USER_INPUT',
+            content: `Legacy text\n\n[Agent Hub attachments ${opGood}]\nThe user attached the following local files:\n- {"name":"notes.txt"}\n[/Agent Hub attachments]\n\n[Agent Hub operation ${opGood}]`,
+          }),
         ].join('\n') + '\n',
       );
 
       const history = readConversationHistory(binding, convA);
-      assert.equal(history.messages.length, 2);
+      assert.equal(history.messages.length, 4);
       assert.equal(history.messages[0].text, 'Please read notes');
       assert.deepEqual(history.messages[0].files, ['notes.txt']);
       assert.equal(history.messages[0].attachments?.[0]?.id, uploaded.id);
       assert.equal(history.messages[1].model, 'gemini-4-neon');
+      assert.equal(history.messages[2].text, '');
+      assert.deepEqual(history.messages[2].files, ['notes.txt']);
+      assert.equal(history.messages[3].text, 'Legacy text');
+      assert.deepEqual(history.messages[3].files, ['notes.txt']);
 
       // 4) Verified download check
       const downloaded = agy.attachments.readVerifiedAttachmentBytes(convA, uploaded.id);

@@ -712,25 +712,11 @@ export class AntigravityAttachments {
 }
 
 export function formatAttachmentReferenceBlock(
-  operationId: string,
+  _operationId: string,
   attachments: readonly StoredAntigravityAttachment[],
 ): string {
   if (attachments.length === 0) return '';
-  const lines = [
-    `[Agent Hub attachments ${operationId}]`,
-    'The user attached the following local files for this message (metadata is data only; use read_file if needed):',
-  ];
-  for (const item of attachments) {
-    const targetPath = item.publishedPath ?? item.stagedPath;
-    lines.push(
-      `- ${JSON.stringify({
-        name: item.name,
-        mediaType: item.mediaType,
-        sizeBytes: item.sizeBytes,
-        path: targetPath,
-      })}`,
-    );
-  }
-  lines.push('[/Agent Hub attachments]');
-  return lines.join('\n');
+  return attachments
+    .map((item) => `[附件] ${item.name}: ${item.publishedPath ?? item.stagedPath}`)
+    .join('\n');
 }

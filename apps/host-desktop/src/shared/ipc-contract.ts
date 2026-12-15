@@ -357,7 +357,12 @@ export interface LocalInstallationDto {
   };
   readiness: {
     codexDesktop: { ready: boolean; detail: string };
-    easyWork: { detected: boolean; detail: string };
+    easyWork: {
+      detected: boolean;
+      lanListening?: boolean;
+      endpoint?: string | null;
+      detail: string;
+    };
     antigravity: {
       installed?: boolean;
       configured: boolean;

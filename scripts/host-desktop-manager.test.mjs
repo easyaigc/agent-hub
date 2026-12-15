@@ -60,7 +60,13 @@ function makeTempPrivateDir(prefix) {
 function makeSelfSignedCert(dir, cn = 'Agent Hub Test Host') {
   const keyPath = join(dir, 'key.pem');
   const certPath = join(dir, 'cert.pem');
-  execFileSync('/usr/bin/openssl', [
+  const opensslBin =
+    process.platform === 'win32'
+      ? existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe')
+        ? 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'
+        : 'openssl'
+      : '/usr/bin/openssl';
+  execFileSync(opensslBin, [
     'req',
     '-x509',
     '-newkey',
@@ -1395,5 +1401,158 @@ test('Windows Host inspection detects windows-host-v1 current.json, Scheduled Ta
     assert.equal(snap.readiness.antigravity.sidecarReady, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows schtasks parser handles localized Running/Disabled/Ready outputs and inspectHostInstallationAsync resolves non-blockingly', async () => {
+  const {
+    inspectHostInstallationAsync,
+    parseWindowsSchtasksListBuffer,
+    parseWindowsSchtasksListOutput,
+  } = await import('../packages/service-runtime/dist/host-lifecycle.js');
+
+  assert.deepEqual(
+    parseWindowsSchtasksListOutput('TaskName: \\CodexManage Host Agent\nStatus: Running\n'),
+    { recognized: true, running: true, enabled: true },
+  );
+  assert.deepEqual(
+    parseWindowsSchtasksListOutput('任务名: \\CodexManage Host Agent\n模式: 正在运行\n'),
+    { recognized: true, running: true, enabled: true },
+  );
+  assert.deepEqual(
+    parseWindowsSchtasksListOutput('任务名: \\CodexManage Host Agent\n状态: 已禁用\n'),
+    { recognized: true, running: false, enabled: false },
+  );
+  assert.deepEqual(
+    parseWindowsSchtasksListBuffer(Buffer.from('TaskName: \\Test\nStatus: Ready\n', 'utf8')),
+    { recognized: true, running: false, enabled: true },
+  );
+
+  const root = makeTempPrivateDir('win-async-inspect-');
+  try {
+    const snap = await inspectHostInstallationAsync({
+      stateDir: join(root, 'state'),
+      platform: 'win32',
+      homeDir: root,
+      localAppDataDir: join(root, 'localappdata'),
+      windowsTaskInspector: () => ({ installed: true, running: true, enabled: true }),
+    });
+    assert.equal(snap.installed, true);
+    assert.equal(snap.running, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('EasyWork local LAN direct probe marks Manager readiness & setup guide as ready instead of needs_config', async () => {
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const storeDir = makeTempPrivateDir('host-desktop-ew-store-');
+  const unifiedDir = makeTempPrivateDir('host-desktop-ew-unified-');
+  const hostStateDir = makeTempPrivateDir('host-desktop-ew-host-');
+  try {
+    const store = new DesktopManagerStore(storeDir, { allowPlaintextFallback: true });
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir,
+      unifiedConfigDir: unifiedDir,
+      probeLocalEasyWork: async () => ({
+        listening: true,
+        endpoint: 'https://192.168.8.126:4319',
+        name: 'EasyWork Test PC',
+      }),
+    });
+
+    const install = await controller.inspectInstallation(true);
+    assert.equal(install.readiness.easyWork.detected, true);
+    assert.equal(install.readiness.easyWork.lanListening, true);
+    assert.equal(install.readiness.easyWork.endpoint, 'https://192.168.8.126:4319');
+    assert.ok(install.readiness.easyWork.detail.includes('192.168.8.126:4319'));
+
+    const guide = await controller.getAgentSetupGuide('easywork');
+    assert.equal(guide.installed, true);
+    assert.equal(guide.configured, true);
+    assert.equal(guide.ready, true);
+    assert.equal(guide.stage, 'ready');
+    assert.equal(guide.statusLabel, '已开启直连');
+    assert.equal(guide.checks[1]?.ok, true);
+  } finally {
+    rmSync(storeDir, { recursive: true, force: true });
+    rmSync(unifiedDir, { recursive: true, force: true });
+    rmSync(hostStateDir, { recursive: true, force: true });
+  }
+});
+
+test('PeerConnectionManager preserves easywork agentId/connectionMode on automatic pairing and verifies via /host', async () => {
+  const dir = makeTempPrivateDir('host-desktop-ew-pair-');
+  const certInfo = makeSelfSignedCert(dir, 'EasyWork Local Test');
+  const desktopDeviceId = `device-${randomUUID()}`;
+  const workspaceId = 'workspace-test-001';
+  let workspaceHits = 0;
+  let hostHits = 0;
+  const server = createHttpsServer({ key: certInfo.key, cert: certInfo.cert }, (req, res) => {
+    if (req.url === '/host') {
+      hostHits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          version: 1,
+          name: 'EasyWork Test Machine',
+          target: {
+            desktopDeviceId,
+            workspaceId,
+            runtimeId: 'local',
+          },
+          fingerprint: certInfo.fingerprint,
+          endpoints: [],
+          connectionMode: 'automatic',
+        }),
+      );
+      return;
+    }
+    if (req.url === '/v1/workspace') {
+      workspaceHits += 1;
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const endpoint = `https://127.0.0.1:${port}`;
+    const store = new DesktopManagerStore(join(dir, 'store'), {
+      allowPlaintextFallback: true,
+    });
+    const manager = new PeerConnectionManager(store, { allowLoopback: true });
+
+    const desc = await probeHttpsHostDescriptor(endpoint, { allowLoopback: true });
+    assert.equal(desc.agentId, 'easywork');
+    assert.equal(desc.connectionMode, 'easywork-native');
+
+    const paired = await manager.pairHost({
+      peerId: JSON.stringify(['easywork', desktopDeviceId, workspaceId, 'local']),
+      endpoint,
+      expectedFingerprint: certInfo.fingerprint,
+      outOfBandVerified: true,
+      mode: 'automatic',
+    });
+    assert.equal(paired.agentId, 'easywork');
+    assert.equal(paired.target.agentId, 'easywork');
+    assert.equal(paired.connectionMode, 'easywork-native');
+    assert.equal(paired.authorizationStatus, 'authorized');
+    assert.equal(paired.connectionStatus, 'connected');
+
+    const verified = await manager.verifyPeer(paired.id);
+    assert.equal(verified.agentId, 'easywork');
+    assert.equal(verified.connectionStatus, 'connected');
+    assert.equal(verified.reachabilityStatus, 'reachable');
+    assert.equal(workspaceHits, 0);
+    assert.ok(hostHits >= 3);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
   }
 });

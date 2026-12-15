@@ -1,5 +1,5 @@
 import { createHash, randomUUID, X509Certificate } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -402,7 +402,12 @@ export interface HostInstallationSnapshot {
   };
   readiness: {
     codexDesktop: { ready: boolean; detail: string };
-    easyWork: { detected: boolean; detail: string };
+    easyWork: {
+      detected: boolean;
+      lanListening?: boolean;
+      endpoint?: string | null;
+      detail: string;
+    };
     antigravity: {
       installed?: boolean;
       configured: boolean;
@@ -515,54 +520,264 @@ export function detectExistingWindowsHostStateDir(homeDir = homedir()): string |
   return null;
 }
 
-function defaultWindowsTaskInspector(taskName: string): WindowsScheduledTaskStatus {
-  const escaped = taskName.replaceAll("'", "''");
-  try {
-    const psOut = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `$t = Get-ScheduledTask -TaskName '${escaped}' -ErrorAction SilentlyContinue; if ($null -eq $t) { '{"installed":false}' } else { @{ installed = $true; state = [int]$t.State; enabled = [bool]$t.Settings.Enabled } | ConvertTo-Json -Compress }`,
-      ],
-      {
-        encoding: 'utf8',
-        timeout: 4_000,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    ).trim();
-    if (psOut) {
-      const parsed = JSON.parse(psOut) as {
-        installed?: boolean;
-        state?: number;
-        enabled?: boolean;
-      };
-      if (!parsed.installed) {
-        return { installed: false, running: false, enabled: false };
-      }
-      // Windows ScheduledTask State enum: 0=Unknown, 1=Disabled, 2=Queued, 3=Ready, 4=Running
-      return {
-        installed: true,
-        running: parsed.state === 4,
-        enabled: parsed.enabled !== false && parsed.state !== 1,
-      };
-    }
-  } catch {
-    /* Fall back to schtasks.exe when PowerShell ScheduledTasks module is unavailable. */
+export function parseWindowsSchtasksListOutput(out: string): {
+  recognized: boolean;
+  running: boolean;
+  enabled: boolean;
+} {
+  // Match localized Status field line (note: zh-CN Windows schtasks translates "Status:" as "模式:")
+  const statusLine = out.match(/^(?:Status|模式|状态|狀態|状態|상태|Statut|Estado)\s*:\s*(.+)$/im);
+  const statusValue = statusLine?.[1]?.trim() ?? '';
+  if (!statusValue) {
+    return { recognized: false, running: false, enabled: true };
   }
-  try {
-    const out = execFileSync('schtasks.exe', ['/Query', '/TN', taskName, '/FO', 'LIST'], {
-      encoding: 'utf8',
-      timeout: 2_500,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const running = /(?:Status|状态)\s*:\s*(?:Running|正在运行)/i.test(out);
-    const disabled = /(?:Status|状态)\s*:\s*(?:Disabled|已禁用)/i.test(out);
-    return { installed: true, running, enabled: !disabled };
-  } catch {
+  const running =
+    /^(?:Running|正在运行|运行中|執行中|実行中|실행 중|Wird ausgeführt|En cours|En ejecución)$/i.test(
+      statusValue,
+    );
+  const disabled =
+    /^(?:Disabled|已禁用|已停用|無効|사용 안 함|Deaktiviert|Désactivé|Deshabilitado)$/i.test(
+      statusValue,
+    );
+  const ready =
+    /^(?:Ready|就绪|准备就绪|準備就緒|準備完了|준비|Bereit|Prêt|Listo|Queued|已排队|已排隊)$/i.test(
+      statusValue,
+    );
+  return {
+    recognized: running || disabled || ready,
+    running,
+    enabled: !disabled,
+  };
+}
+
+function decodeWindowsCommandOutputCandidates(raw: Buffer): string[] {
+  const candidates: string[] = [];
+  const utf8 = raw.toString('utf8');
+  if (!utf8.includes('\uFFFD')) {
+    candidates.push(utf8);
+  }
+  for (const encoding of ['gb18030', 'big5', 'shift-jis', 'euc-kr']) {
+    try {
+      const decoded = new TextDecoder(encoding).decode(raw);
+      if (decoded && !candidates.includes(decoded)) {
+        candidates.push(decoded);
+      }
+    } catch {
+      /* Ignore unsupported codec in minimal ICU builds. */
+    }
+  }
+  if (!candidates.includes(utf8)) {
+    candidates.push(utf8);
+  }
+  return candidates;
+}
+
+export function parseWindowsSchtasksListBuffer(raw: Buffer): {
+  recognized: boolean;
+  running: boolean;
+  enabled: boolean;
+} {
+  for (const text of decodeWindowsCommandOutputCandidates(raw)) {
+    const parsed = parseWindowsSchtasksListOutput(text);
+    if (parsed.recognized) return parsed;
+  }
+  return { recognized: false, running: false, enabled: true };
+}
+
+function parseWindowsTaskXmlEnabled(xml: string): boolean | null {
+  const settingsMatch = /<Settings\b[^>]*>([\s\S]*?)<\/Settings>/i.exec(xml);
+  if (!settingsMatch) return null;
+  const enabledMatch = /<Enabled>\s*(true|false)\s*<\/Enabled>/i.exec(settingsMatch[1] ?? '');
+  if (!enabledMatch?.[1]) {
+    return true;
+  }
+  return enabledMatch[1].toLowerCase() === 'true';
+}
+
+function parsePowerShellTaskJson(psOut: string): WindowsScheduledTaskStatus | null {
+  const trimmed = psOut.trim();
+  if (!trimmed) return null;
+  const parsed = JSON.parse(trimmed) as {
+    installed?: boolean;
+    state?: number;
+    enabled?: boolean;
+  };
+  if (!parsed.installed) {
     return { installed: false, running: false, enabled: false };
   }
+  // Windows ScheduledTask State enum: 0=Unknown, 1=Disabled, 2=Queued, 3=Ready, 4=Running
+  return {
+    installed: true,
+    running: parsed.state === 4,
+    enabled: parsed.enabled !== false && parsed.state !== 1,
+  };
+}
+
+function buildPowerShellTaskQueryArgs(taskName: string): string[] {
+  const escaped = taskName.replaceAll("'", "''");
+  return [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    `$t = Get-ScheduledTask -TaskName '${escaped}' -ErrorAction SilentlyContinue; if ($null -eq $t) { '{"installed":false}' } else { @{ installed = $true; state = [int]$t.State; enabled = [bool]$t.Settings.Enabled } | ConvertTo-Json -Compress }`,
+  ];
+}
+
+function defaultWindowsTaskInspector(taskName: string): WindowsScheduledTaskStatus {
+  // Fast path (~40-60ms): schtasks.exe avoids PowerShell's 3-4s startup/CIM overhead.
+  try {
+    const outBuf = execFileSync('schtasks.exe', ['/Query', '/TN', taskName, '/FO', 'LIST'], {
+      timeout: 2_500,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const parsed = parseWindowsSchtasksListBuffer(outBuf);
+    if (parsed.recognized) {
+      return { installed: true, running: parsed.running, enabled: parsed.enabled };
+    }
+    try {
+      const xml = execFileSync('schtasks.exe', ['/Query', '/TN', taskName, '/XML'], {
+        encoding: 'utf8',
+        timeout: 2_500,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const xmlEnabled = parseWindowsTaskXmlEnabled(xml);
+      if (xmlEnabled !== null) {
+        return { installed: true, running: false, enabled: xmlEnabled };
+      }
+    } catch {
+      /* Fall through to PowerShell fallback below. */
+    }
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & { status?: number | null };
+    if (typeof err.status === 'number' && err.status !== 0) {
+      return { installed: false, running: false, enabled: false };
+    }
+  }
+  try {
+    const psOut = execFileSync('powershell.exe', buildPowerShellTaskQueryArgs(taskName), {
+      encoding: 'utf8',
+      timeout: 4_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const parsed = parsePowerShellTaskJson(psOut);
+    if (parsed) return parsed;
+  } catch {
+    /* PowerShell fallback unavailable. */
+  }
+  return { installed: false, running: false, enabled: false };
+}
+
+function execFileBufferAsync(
+  file: string,
+  args: readonly string[],
+  timeout: number,
+): Promise<Buffer> {
+  return new Promise((resolveOut, rejectOut) => {
+    execFile(
+      file,
+      [...args],
+      {
+        encoding: 'buffer',
+        timeout,
+        windowsHide: true,
+      },
+      (err, stdout) => {
+        if (err) rejectOut(err);
+        else resolveOut(stdout);
+      },
+    );
+  });
+}
+
+function execFileTextAsync(
+  file: string,
+  args: readonly string[],
+  timeout: number,
+): Promise<string> {
+  return new Promise((resolveOut, rejectOut) => {
+    execFile(
+      file,
+      [...args],
+      {
+        encoding: 'utf8',
+        timeout,
+        windowsHide: true,
+      },
+      (err, stdout) => {
+        if (err) rejectOut(err);
+        else resolveOut(stdout);
+      },
+    );
+  });
+}
+
+export async function inspectWindowsScheduledTaskAsync(
+  taskName: string,
+): Promise<WindowsScheduledTaskStatus> {
+  try {
+    const outBuf = await execFileBufferAsync(
+      'schtasks.exe',
+      ['/Query', '/TN', taskName, '/FO', 'LIST'],
+      2_500,
+    );
+    const parsed = parseWindowsSchtasksListBuffer(outBuf);
+    if (parsed.recognized) {
+      return { installed: true, running: parsed.running, enabled: parsed.enabled };
+    }
+    try {
+      const xml = await execFileTextAsync(
+        'schtasks.exe',
+        ['/Query', '/TN', taskName, '/XML'],
+        2_500,
+      );
+      const xmlEnabled = parseWindowsTaskXmlEnabled(xml);
+      if (xmlEnabled !== null) {
+        return { installed: true, running: false, enabled: xmlEnabled };
+      }
+    } catch {
+      /* Fall through to PowerShell fallback. */
+    }
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & { code?: string | number };
+    if (typeof err.code === 'number' && err.code !== 0) {
+      return { installed: false, running: false, enabled: false };
+    }
+  }
+  try {
+    const psOut = await execFileTextAsync(
+      'powershell.exe',
+      buildPowerShellTaskQueryArgs(taskName),
+      4_000,
+    );
+    const parsed = parsePowerShellTaskJson(psOut);
+    if (parsed) return parsed;
+  } catch {
+    /* PowerShell fallback unavailable. */
+  }
+  return { installed: false, running: false, enabled: false };
+}
+
+/**
+ * Non-blocking host installation inspection for desktop/UI processes:
+ * resolves Windows Scheduled Task status asynchronously so the Electron main thread never stalls.
+ */
+export async function inspectHostInstallationAsync(
+  options: InspectHostOptions,
+): Promise<HostInstallationSnapshot> {
+  const platform = options.platform ?? process.platform;
+  if (platform === 'win32' && !options.windowsTaskInspector) {
+    const taskName = options.windowsTaskName ?? DEFAULT_WINDOWS_HOST_TASK_NAME;
+    const taskStatus = await inspectWindowsScheduledTaskAsync(taskName);
+    return inspectHostInstallation({
+      ...options,
+      platform,
+      windowsTaskInspector: () => taskStatus,
+    });
+  }
+  return inspectHostInstallation(options);
 }
 
 function detectWindowsCodexInstalled(

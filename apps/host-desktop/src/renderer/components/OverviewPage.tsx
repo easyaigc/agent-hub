@@ -180,14 +180,15 @@ export function OverviewPage({
     installation?.readiness.antigravity.sidecarReady,
   );
   const agyReady = Boolean(agyInstalled && installation?.readiness.antigravity.sidecarReady);
-  const ewInstalled = Boolean(installation?.readiness.easyWork.detected);
+  const ewLanListening = Boolean(installation?.readiness.easyWork.lanListening);
+  const ewInstalled = Boolean(installation?.readiness.easyWork.detected || ewLanListening);
   const ewConnected = peers.some(
     (p) =>
       p.agentId === 'easywork' &&
       p.authorizationStatus === 'authorized' &&
       p.connectionStatus === 'connected',
   );
-  const ewReady = Boolean(ewInstalled && ewConnected);
+  const ewReady = Boolean(ewInstalled && (ewLanListening || ewConnected));
   const codexDl = agentInstallStates?.codex;
   const agyDl = agentInstallStates?.antigravity;
   const ewDl = agentInstallStates?.easywork;
@@ -505,11 +506,13 @@ export function OverviewPage({
                     ? '检测中...'
                     : ewDl?.phase === 'downloading'
                       ? `下载中 ${ewDl.percent}%`
-                      : ewReady
+                      : ewConnected
                         ? '已接入'
-                        : ewInstalled
-                          ? '待配置'
-                          : '未安装'}
+                        : ewLanListening
+                          ? '已开启直连'
+                          : ewInstalled
+                            ? '待配置'
+                            : '未安装'}
                 </div>
               </div>
             </div>

@@ -762,7 +762,17 @@ export function LocalServicePage({
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              {installation.readiness.easyWork.detected ? (
+              <span
+                className={`pill ${installation.readiness.easyWork.lanListening ? 'pill-success' : 'pill-neutral'}`}
+              >
+                {installation.readiness.easyWork.lanListening
+                  ? '已开启直连'
+                  : installation.readiness.easyWork.detected
+                    ? '待配置'
+                    : '未安装'}
+              </span>
+              {installation.readiness.easyWork.detected ||
+              installation.readiness.easyWork.lanListening ? (
                 <>
                   <button
                     type="button"

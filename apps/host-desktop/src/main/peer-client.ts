@@ -256,10 +256,16 @@ export class PeerConnectionManager {
     const now = new Date().toISOString();
 
     if (input.mode === 'automatic') {
-      // Explicit legacy automatic compatibility path without transmitting any Host Key
+      // Explicit legacy automatic / easywork-native compatibility path without transmitting any Host Key
+      const resolvedAgentId: 'codex' | 'easywork' =
+        fresh.agentId === 'easywork' ? 'easywork' : 'codex';
+      const resolvedConnectionMode: 'automatic' | 'easywork-native' =
+        fresh.connectionMode === 'easywork-native' || resolvedAgentId === 'easywork'
+          ? 'easywork-native'
+          : 'automatic';
       const record: StoredPeerRecord = {
         id: machineId,
-        agentId: 'codex',
+        agentId: resolvedAgentId,
         name: fresh.name,
         ...(input.alias
           ? { alias: input.alias }
@@ -267,12 +273,12 @@ export class PeerConnectionManager {
             ? { alias: existing.alias }
             : {}),
         target: {
-          agentId: 'codex',
+          agentId: resolvedAgentId,
           hostId: fresh.target.hostId,
           workspaceId: fresh.target.workspaceId,
           runtimeId: fresh.target.runtimeId,
         },
-        connectionMode: 'automatic',
+        connectionMode: resolvedConnectionMode,
         fingerprint: fresh.tlsPeerFingerprint,
         trustedFingerprint: fresh.tlsPeerFingerprint,
         certificateChanged: false,
@@ -917,13 +923,16 @@ export class PeerConnectionManager {
           };
         }
       } else {
+        const isEasyWorkPeer =
+          existing.agentId === 'easywork' || existing.connectionMode === 'easywork-native';
+        const verifyPath = isEasyWorkPeer ? '/host' : '/v1/workspace';
         try {
           res = await pinnedHttpsJsonRequest({
             endpointUrl: activeRoute.endpoint,
-            path: '/v1/workspace',
+            path: verifyPath,
             method: 'GET',
             expectedFingerprint: expectedFp,
-            ...(deviceToken ? { authorization: `Bearer ${deviceToken}` } : {}),
+            ...(!isEasyWorkPeer && deviceToken ? { authorization: `Bearer ${deviceToken}` } : {}),
             timeoutMs: 5_000,
           });
         } catch (directErr) {
@@ -954,6 +963,36 @@ export class PeerConnectionManager {
 
       const now = new Date().toISOString();
       if (res.statusCode === 200) {
+        const isEasyWorkPeer =
+          existing.agentId === 'easywork' || existing.connectionMode === 'easywork-native';
+        if (isEasyWorkPeer) {
+          const parsedEasyWork = JSON.parse(res.bodyText) as {
+            version?: unknown;
+            fingerprint?: unknown;
+            target?: { desktopDeviceId?: unknown; hostId?: unknown };
+          };
+          const declaredFp =
+            typeof parsedEasyWork.fingerprint === 'string'
+              ? parsedEasyWork.fingerprint.toLowerCase()
+              : '';
+          const declaredHostId = String(
+            parsedEasyWork.target?.desktopDeviceId ?? parsedEasyWork.target?.hostId ?? '',
+          );
+          if (
+            parsedEasyWork.version !== 1 ||
+            declaredFp !== expectedFp ||
+            (declaredHostId && declaredHostId !== existing.target.hostId)
+          ) {
+            existing.reachabilityStatus = 'target_mismatch';
+            existing.connectionStatus = 'error';
+            existing.lastVerifiedAt = now;
+            existing.lastError = 'EasyWork 目标身份或证书指纹校验不匹配';
+            existing.lastErrorCode = 'TARGET_MISMATCH';
+            this.store.upsertPeer(existing);
+            this.options.onUpdate?.();
+            return this.store.toPeerDto(existing);
+          }
+        }
         let caps: string[] = existing.capabilities;
         let authMeta = existing.authorizationMeta;
         try {

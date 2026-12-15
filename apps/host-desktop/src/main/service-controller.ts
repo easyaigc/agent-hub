@@ -27,7 +27,7 @@ import {
   HostLocalAdminClient,
   inspectCompanionStatus,
   installCompanionAssets,
-  inspectHostInstallation,
+  inspectHostInstallationAsync,
   installMacOsHostRuntime,
   LegacyHostAdminUnavailableError,
   listPeerAntigravityConversations,
@@ -79,7 +79,11 @@ import type {
   UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
 import { AgentInstallerManager } from './agent-installer.js';
-import { inferPeerPlatform, LanDiscoveryController } from './discovery.js';
+import {
+  inferPeerPlatform,
+  LanDiscoveryController,
+  probeHttpsHostDescriptor,
+} from './discovery.js';
 import { PeerConnectionManager } from './peer-client.js';
 import {
   buildTrustedReleasePageUrl,
@@ -90,10 +94,18 @@ import {
 import type { DesktopManagerStore } from './store.js';
 import { HostDesktopUpdater } from './updater.js';
 
+export interface LocalEasyWorkProbeResult {
+  listening: boolean;
+  endpoint: string | null;
+  name?: string;
+}
+
 export interface ServiceControllerOptions {
   hostStateDir?: string;
   /** Unified `~/.config/agent-hub` directory shared between Desktop Manager and agent-hub CLI. */
   unifiedConfigDir?: string;
+  /** Optional override for local EasyWork :4319 LAN-direct readiness probing (for deterministic tests). */
+  probeLocalEasyWork?: () => Promise<LocalEasyWorkProbeResult | null>;
   serviceLabel?: string;
   loginAgentsDir?: string;
   localAdminEndpointOverride?: string;
@@ -324,6 +336,27 @@ export class HostDesktopServiceController {
   private readonly allowTestOverrides: boolean;
   private readonly allowedReleaseHostnames: Set<string>;
   private readonly allowedTrustedUrls = new Set<string>();
+  private rawSnapshotCache: { value: HostInstallationSnapshot; expiresAt: number } | null = null;
+  private rawSnapshotInFlight: Promise<HostInstallationSnapshot> | null = null;
+  private installSnapshotCache: { value: LocalInstallationDto; expiresAt: number } | null = null;
+  private installSnapshotInFlight: Promise<LocalInstallationDto> | null = null;
+  private localAdminHealthCache: {
+    endpoint: string;
+    pid: number;
+    hostId: string;
+    target: HostLocalAdminMachineTarget;
+    capabilities: readonly string[];
+    expiresAt: number;
+  } | null = null;
+  private localAdminHealthInFlight: Promise<{
+    endpoint: string;
+    pid: number;
+    hostId: string;
+    target: HostLocalAdminMachineTarget;
+    capabilities: readonly string[];
+  }> | null = null;
+  private localEasyWorkCache: { value: LocalEasyWorkProbeResult; expiresAt: number } | null = null;
+  private localEasyWorkInFlight: Promise<LocalEasyWorkProbeResult> | null = null;
 
   constructor(
     private readonly store: DesktopManagerStore,
@@ -362,7 +395,7 @@ export class HostDesktopServiceController {
 
     this.discovery = new LanDiscoveryController({
       allowLoopback,
-      getLocalHostId: () => this.inspectRaw().hostId,
+      getLocalHostId: () => this.getCachedLocalHostId(),
       extraProbeEndpoints: () => {
         const endpoints = new Set<string>();
         for (const p of this.store.listPeers()) {
@@ -525,52 +558,241 @@ export class HostDesktopServiceController {
     return await this.updater.installDownloadedUpdate();
   }
 
-  private inspectRaw(): HostInstallationSnapshot {
-    const snap = inspectHostInstallation({
-      stateDir: this.hostStateDir,
-      serviceLabel: this.serviceLabel,
-      loginAgentsDir: this.loginAgentsDir,
-    });
+  invalidateInstallationCache(): void {
+    this.rawSnapshotCache = null;
+    this.installSnapshotCache = null;
+    this.localAdminHealthCache = null;
+    this.localEasyWorkCache = null;
+  }
+
+  private getCachedLocalHostId(): string | null {
+    if (this.rawSnapshotCache?.value.hostId) {
+      return this.rawSnapshotCache.value.hostId;
+    }
+    const runtimeJsonPath = join(this.hostStateDir, 'runtime.json');
+    if (existsSync(runtimeJsonPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(runtimeJsonPath, 'utf8')) as { hostId?: unknown };
+        if (typeof parsed.hostId === 'string' && parsed.hostId.trim().length > 0) {
+          return parsed.hostId.trim();
+        }
+      } catch {
+        /* Ignore unreadable runtime.json during discovery hint lookup. */
+      }
+    }
+    return null;
+  }
+
+  private applyLocalAdminOverride(snap: HostInstallationSnapshot): HostInstallationSnapshot {
     if (this.options.localAdminEndpointOverride) {
+      const available = existsSync(this.options.localAdminEndpointOverride);
       return {
         ...snap,
         localAdminEndpoint: this.options.localAdminEndpointOverride,
-        localAdminAvailable: existsSync(this.options.localAdminEndpointOverride),
-        running: existsSync(this.options.localAdminEndpointOverride) ? true : snap.running,
-        state: existsSync(this.options.localAdminEndpointOverride) ? 'listening' : snap.state,
+        localAdminAvailable: available,
+        running: available ? true : snap.running,
+        state: available ? 'listening' : snap.state,
       };
     }
     return snap;
   }
 
-  async inspectInstallation(): Promise<LocalInstallationDto> {
-    const snap = this.inspectRaw();
-    // On macOS, probe when Unix socket exists; on Windows, Named Pipes cannot be detected via existsSync
-    // and localized schtasks output may fail to report Running, so always probe live Named Pipe health().
-    const shouldProbeAdmin =
-      Boolean(snap.localAdminEndpoint) && (snap.localAdminAvailable || snap.platform === 'win32');
-    if (shouldProbeAdmin && snap.localAdminEndpoint) {
-      try {
-        const client = new HostLocalAdminClient(snap.localAdminEndpoint, 2_500);
-        const health = await client.health();
-        const cleanedWarnings = snap.warnings.filter(
-          (w) => w !== '监听意图为开启，但 Host 进程当前未运行',
-        );
-        return toLocalInstallationDto({
-          ...snap,
-          installed: true,
-          running: true,
-          state: snap.certificateStatus === 'incomplete' ? 'needs_attention' : 'listening',
+  private async inspectRawAsync(force = false): Promise<HostInstallationSnapshot> {
+    const now = Date.now();
+    if (!force && this.rawSnapshotCache && this.rawSnapshotCache.expiresAt > now) {
+      return this.rawSnapshotCache.value;
+    }
+    if (!force && this.rawSnapshotInFlight) {
+      return await this.rawSnapshotInFlight;
+    }
+    const task = inspectHostInstallationAsync({
+      stateDir: this.hostStateDir,
+      serviceLabel: this.serviceLabel,
+      loginAgentsDir: this.loginAgentsDir,
+    })
+      .then((snap) => {
+        const resolvedSnap = this.applyLocalAdminOverride(snap);
+        this.rawSnapshotCache = { value: resolvedSnap, expiresAt: Date.now() + 2_500 };
+        return resolvedSnap;
+      })
+      .finally(() => {
+        if (this.rawSnapshotInFlight === task) {
+          this.rawSnapshotInFlight = null;
+        }
+      });
+    this.rawSnapshotInFlight = task;
+    return await task;
+  }
+
+  private async probeLocalAdminHealth(
+    endpoint: string,
+    timeoutMs: number,
+    force = false,
+  ): Promise<{
+    endpoint: string;
+    pid: number;
+    hostId: string;
+    target: HostLocalAdminMachineTarget;
+    capabilities: readonly string[];
+  }> {
+    const now = Date.now();
+    if (
+      !force &&
+      this.localAdminHealthCache &&
+      this.localAdminHealthCache.endpoint === endpoint &&
+      this.localAdminHealthCache.expiresAt > now
+    ) {
+      return this.localAdminHealthCache;
+    }
+    if (!force && this.localAdminHealthInFlight) {
+      return await this.localAdminHealthInFlight;
+    }
+    const task = new HostLocalAdminClient(endpoint, timeoutMs)
+      .health()
+      .then((health) => {
+        const entry = {
+          endpoint,
           pid: health.pid,
           hostId: health.hostId,
-          localAdminAvailable: true,
-          warnings: cleanedWarnings,
-        });
-      } catch {
-        /* Socket/pipe might be stale or transitioning; keep raw inspection. */
-      }
+          target: health.target,
+          capabilities: health.capabilities,
+          expiresAt: Date.now() + 2_500,
+        };
+        this.localAdminHealthCache = entry;
+        return entry;
+      })
+      .finally(() => {
+        if (this.localAdminHealthInFlight === task) {
+          this.localAdminHealthInFlight = null;
+        }
+      });
+    this.localAdminHealthInFlight = task;
+    return await task;
+  }
+
+  private async probeLocalEasyWorkListening(force = false): Promise<LocalEasyWorkProbeResult> {
+    const now = Date.now();
+    if (!force && this.localEasyWorkCache && this.localEasyWorkCache.expiresAt > now) {
+      return this.localEasyWorkCache.value;
     }
-    return toLocalInstallationDto(snap);
+    if (!force && this.localEasyWorkInFlight) {
+      return await this.localEasyWorkInFlight;
+    }
+    const task = (async (): Promise<LocalEasyWorkProbeResult> => {
+      try {
+        if (this.options.probeLocalEasyWork) {
+          const custom = await this.options.probeLocalEasyWork();
+          return custom ?? { listening: false, endpoint: null };
+        }
+        if (
+          this.options.localAdminEndpointOverride ||
+          process.env.HOST_DESKTOP_DISABLE_LOCAL_EASYWORK_PROBE === '1'
+        ) {
+          return { listening: false, endpoint: null };
+        }
+        const desc = await probeHttpsHostDescriptor('https://127.0.0.1:4319', {
+          allowLoopback: true,
+          timeoutMs: 800,
+        });
+        if (desc.agentId !== 'easywork') {
+          return { listening: false, endpoint: null };
+        }
+        const preferredEndpoint =
+          desc.endpoints.find((ep) => ep.startsWith('https://') && !ep.includes('127.0.0.1')) ??
+          desc.endpoints.find((ep) => ep.startsWith('https://')) ??
+          'https://127.0.0.1:4319';
+        return {
+          listening: true,
+          endpoint: preferredEndpoint,
+          name: desc.name,
+        };
+      } catch {
+        return { listening: false, endpoint: null };
+      }
+    })()
+      .then((res) => {
+        this.localEasyWorkCache = { value: res, expiresAt: Date.now() + 2_500 };
+        return res;
+      })
+      .finally(() => {
+        if (this.localEasyWorkInFlight === task) {
+          this.localEasyWorkInFlight = null;
+        }
+      });
+    this.localEasyWorkInFlight = task;
+    return await task;
+  }
+
+  async inspectInstallation(force = false): Promise<LocalInstallationDto> {
+    const now = Date.now();
+    if (!force && this.installSnapshotCache && this.installSnapshotCache.expiresAt > now) {
+      return this.installSnapshotCache.value;
+    }
+    if (!force && this.installSnapshotInFlight) {
+      return await this.installSnapshotInFlight;
+    }
+    const task = (async (): Promise<LocalInstallationDto> => {
+      const [snap, ewProbe] = await Promise.all([
+        this.inspectRawAsync(force),
+        this.probeLocalEasyWorkListening(force),
+      ]);
+      const easyWorkDetected = Boolean(snap.readiness.easyWork.detected || ewProbe.listening);
+      const enrichedReadiness = {
+        ...snap.readiness,
+        easyWork: {
+          detected: easyWorkDetected,
+          lanListening: ewProbe.listening,
+          endpoint: ewProbe.endpoint,
+          detail: ewProbe.listening
+            ? ewProbe.endpoint
+              ? `局域网直连已开启（${ewProbe.endpoint}）`
+              : '局域网直连已开启（端口 4319）'
+            : easyWorkDetected
+              ? '已检测到 EasyWork，尚未开启局域网直连（端口 4319 未监听）'
+              : snap.readiness.easyWork.detail,
+        },
+      };
+      // On macOS, probe when Unix socket exists; on Windows, Named Pipes cannot be detected via existsSync
+      // and localized schtasks output may fail to report Running, so always probe live Named Pipe health().
+      const shouldProbeAdmin =
+        Boolean(snap.localAdminEndpoint) && (snap.localAdminAvailable || snap.platform === 'win32');
+      if (shouldProbeAdmin && snap.localAdminEndpoint) {
+        try {
+          const health = await this.probeLocalAdminHealth(snap.localAdminEndpoint, 2_500, force);
+          const cleanedWarnings = snap.warnings.filter(
+            (w) => w !== '监听意图为开启，但 Host 进程当前未运行',
+          );
+          return toLocalInstallationDto({
+            ...snap,
+            installed: true,
+            running: true,
+            state: snap.certificateStatus === 'incomplete' ? 'needs_attention' : 'listening',
+            pid: health.pid,
+            hostId: health.hostId,
+            localAdminAvailable: true,
+            warnings: cleanedWarnings,
+            readiness: enrichedReadiness,
+          });
+        } catch {
+          /* Socket/pipe might be stale or transitioning; keep raw inspection. */
+        }
+      }
+      return toLocalInstallationDto({
+        ...snap,
+        readiness: enrichedReadiness,
+      });
+    })()
+      .then((dto) => {
+        this.installSnapshotCache = { value: dto, expiresAt: Date.now() + 2_500 };
+        return dto;
+      })
+      .finally(() => {
+        if (this.installSnapshotInFlight === task) {
+          this.installSnapshotInFlight = null;
+        }
+      });
+    this.installSnapshotInFlight = task;
+    return await task;
   }
 
   private resolveHostRuntimeSourceDirs(): string[] {
@@ -588,10 +810,11 @@ export class HostDesktopServiceController {
     timeoutMs = 10_000,
   ): Promise<LocalInstallationDto> {
     const deadline = Date.now() + timeoutMs;
-    let latest = await this.inspectInstallation();
+    this.invalidateInstallationCache();
+    let latest = await this.inspectInstallation(true);
     while (!predicate(latest) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 280));
-      latest = await this.inspectInstallation();
+      latest = await this.inspectInstallation(true);
     }
     return latest;
   }
@@ -702,8 +925,9 @@ export class HostDesktopServiceController {
       message: `已保存安装与接管意图（登录自启=${options.loginAutostartPreference ? '开启' : '关闭'}）`,
       operationId: receipt.operationId,
     });
+    this.invalidateInstallationCache();
     this.options.onStateChanged?.();
-    return { installation: await this.inspectInstallation(), receipt };
+    return { installation: await this.inspectInstallation(true), receipt };
   }
 
   async uninstallHost(options: {
@@ -745,14 +969,15 @@ export class HostDesktopServiceController {
       desiredListening: false,
       loginAutostartPreference: false,
     };
+    this.invalidateInstallationCache();
     this.options.onStateChanged?.();
-    return { installation: await this.inspectInstallation(), receipt };
+    return { installation: await this.inspectInstallation(true), receipt };
   }
 
   async setListening(
     enabled: boolean,
   ): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
-    const current = this.inspectRaw();
+    const current = await this.inspectRawAsync(true);
     const loginPref = current.intent.loginAutostartPreference;
     if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
       const { receipt } = applyMacOsHostLifecycle({
@@ -802,14 +1027,15 @@ export class HostDesktopServiceController {
       message: `监听意图已更新为 ${enabled ? '开启' : '停止'}（模式：${plan.mode}）`,
       operationId: receipt.operationId,
     });
+    this.invalidateInstallationCache();
     this.options.onStateChanged?.();
-    return { installation: await this.inspectInstallation(), receipt };
+    return { installation: await this.inspectInstallation(true), receipt };
   }
 
   async setLoginAutostart(
     enabled: boolean,
   ): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
-    const current = this.inspectRaw();
+    const current = await this.inspectRawAsync(true);
     const desiredListening = current.intent.desiredListening;
     if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
       const { receipt } = applyMacOsHostLifecycle({
@@ -827,8 +1053,9 @@ export class HostDesktopServiceController {
         message: `登录自启偏好已切换为 ${enabled ? '开启' : '关闭'}`,
         operationId: receipt.operationId,
       });
+      this.invalidateInstallationCache();
       this.options.onStateChanged?.();
-      return { installation: await this.inspectInstallation(), receipt };
+      return { installation: await this.inspectInstallation(true), receipt };
     }
     const intent = writeHostLifecycleIntent(this.hostStateDir, {
       desiredListening,
@@ -853,8 +1080,9 @@ export class HostDesktopServiceController {
       message: `登录自启偏好已更新为 ${enabled ? '开启' : '关闭'}`,
       operationId: receipt.operationId,
     });
+    this.invalidateInstallationCache();
     this.options.onStateChanged?.();
-    return { installation: await this.inspectInstallation(), receipt };
+    return { installation: await this.inspectInstallation(true), receipt };
   }
 
   async getOperation(operationId: string): Promise<HostLifecycleOperationReceipt | null> {
@@ -876,7 +1104,7 @@ export class HostDesktopServiceController {
   async getNetworkModeSnapshot(): Promise<NetworkModeSnapshotDto> {
     const cfg = this.networkConfigStore.read();
     const summary = summarizeNetworkConfig(cfg);
-    const raw = this.inspectRaw();
+    const raw = await this.inspectRawAsync();
     const shouldProbeAdmin =
       Boolean(raw.localAdminEndpoint) && (raw.localAdminAvailable || raw.platform === 'win32');
 
@@ -982,7 +1210,7 @@ export class HostDesktopServiceController {
       allowPrivateHttps,
     };
 
-    const raw = this.inspectRaw();
+    const raw = await this.inspectRawAsync();
     const shouldProbeAdmin =
       Boolean(raw.localAdminEndpoint) && (raw.localAdminAvailable || raw.platform === 'win32');
 
@@ -1322,7 +1550,7 @@ export class HostDesktopServiceController {
 
   async discoverHosts(options?: { durationMs?: number }): Promise<DiscoverySessionDto> {
     const cfg = this.networkConfigStore.read();
-    const rawLocal = this.inspectRaw();
+    const rawLocal = await this.inspectRawAsync();
     const localHostId = rawLocal.hostId;
     const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
     const durationMs = options?.durationMs ?? 6_000;
@@ -1505,7 +1733,7 @@ export class HostDesktopServiceController {
     discovery: DiscoverySessionDto;
     peers: readonly PeerComputerDto[];
   }> {
-    const rawLocal = this.inspectRaw();
+    const rawLocal = await this.inspectRawAsync();
     const localHostId = rawLocal.hostId;
     const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
     const disc = this.buildMergedDiscoverySession(this.discovery.snapshot());
@@ -1900,12 +2128,12 @@ export class HostDesktopServiceController {
     target: HostLocalAdminMachineTarget;
     capabilities: readonly string[];
   }> {
-    const snap = this.inspectRaw();
+    const snap = await this.inspectRawAsync();
     if (!snap.localAdminEndpoint) {
       throw new LegacyHostAdminUnavailableError();
     }
     const client = new HostLocalAdminClient(snap.localAdminEndpoint, 5_000);
-    const health = await client.health();
+    const health = await this.probeLocalAdminHealth(snap.localAdminEndpoint, 5_000);
     return { client, target: health.target, capabilities: health.capabilities };
   }
 
@@ -2137,7 +2365,7 @@ export class HostDesktopServiceController {
     const policy = this.store.getManifestPolicy();
     const currentPlatform = process.platform;
     const currentArch = process.arch;
-    const rawSnap = this.inspectRaw();
+    const rawSnap = await this.inspectRawAsync();
     const installedHostVersion = readInstalledHostVersion(rawSnap.programPath);
     const hostBundleStatus = {
       installed: existsSync(join(this.hostStateDir, 'runtime.json')),
@@ -2410,7 +2638,7 @@ export class HostDesktopServiceController {
   }
 
   async getAgentSetupGuide(agentId: InstallableAgentId): Promise<AgentSetupGuideDto> {
-    const snap = await this.inspectInstallation();
+    const snap = await this.inspectInstallation(true);
     const companion = await this.getCompanionStatus();
 
     if (agentId === 'codex') {
@@ -2567,14 +2795,16 @@ export class HostDesktopServiceController {
     }
 
     // easywork
-    const installed = Boolean(snap.readiness.easyWork.detected);
+    const easyWorkLanListening = Boolean(snap.readiness.easyWork.lanListening);
+    const easyWorkEndpoint = snap.readiness.easyWork.endpoint ?? null;
+    const installed = Boolean(snap.readiness.easyWork.detected || easyWorkLanListening);
     const easyWorkPeers = this.store.listPeers().filter((p) => p.agentId === 'easywork');
     const easyWorkPaired = easyWorkPeers.some((p) => p.authorizationStatus === 'authorized');
     const easyWorkConnected = easyWorkPeers.some(
       (p) => p.authorizationStatus === 'authorized' && p.connectionStatus === 'connected',
     );
-    const configured = installed && easyWorkPaired;
-    const ready = installed && easyWorkConnected;
+    const configured = installed && (easyWorkLanListening || easyWorkPaired);
+    const ready = installed && (easyWorkLanListening || easyWorkConnected);
     const stage = !installed ? 'not_installed' : ready ? 'ready' : 'needs_config';
     const checks: AgentSetupCheckDto[] = [
       {
@@ -2585,13 +2815,19 @@ export class HostDesktopServiceController {
           : '未检测到本机 EasyWork 安装，请先下载安装',
       },
       {
-        label: 'EasyWork 局域网发现与配对接入',
-        ok: easyWorkConnected,
+        label: 'EasyWork 局域网直连服务（:4319）',
+        ok: easyWorkLanListening || easyWorkConnected,
         detail: easyWorkConnected
-          ? '已配对并实时在线，可在总览与手机端直接使用'
-          : easyWorkPaired
-            ? '已完成配对，等待 EasyWork 保持前台或后台运行在线'
-            : '请打开 EasyWork 开启局域网/远程连接，并在总览点击「扫描局域网」完成配对',
+          ? easyWorkEndpoint
+            ? `已开启局域网直连并完成配对在线（${easyWorkEndpoint}）`
+            : '已配对并实时在线，可在总览与手机端直接使用'
+          : easyWorkLanListening
+            ? easyWorkEndpoint
+              ? `本机局域网直连已开启并监听中（${easyWorkEndpoint}），可直接在手机端或局域网发现中接入`
+              : '本机局域网直连已开启并监听中（端口 4319），可直接在手机端或局域网发现中接入'
+            : easyWorkPaired
+              ? '已完成配对，等待 EasyWork 开启局域网直连并保持运行'
+              : '请打开 EasyWork 开启局域网直连服务，随后点击「刷新检测」或在总览扫描局域网',
       },
     ];
     const agentPrompt = [
@@ -2602,9 +2838,11 @@ export class HostDesktopServiceController {
     ].join('\n');
     const summary = !installed
       ? '未检测到本机 EasyWork：先一键下载安装，安装后再按引导完成局域网开启与配对接入。'
-      : ready
+      : easyWorkConnected
         ? 'EasyWork 已安装并在线接入，可直接快速打开或通过手机端访问。'
-        : '已检测到 EasyWork：一键复制下方配置提示词并打开 EasyWork（或粘贴给 Codex），完成局域网开启与配对接入。';
+        : easyWorkLanListening
+          ? `本机 EasyWork 局域网直连已开启${easyWorkEndpoint ? `（${easyWorkEndpoint}）` : ''}，可直接在手机端扫码/局域网发现或快速打开 EasyWork。`
+          : '已检测到 EasyWork：一键复制下方配置提示词并打开 EasyWork（或粘贴给 Codex），完成局域网开启与配对接入。';
     return {
       agentId: 'easywork',
       displayName: 'EasyWork',
@@ -2612,7 +2850,13 @@ export class HostDesktopServiceController {
       configured,
       ready,
       stage,
-      statusLabel: !installed ? '未安装' : ready ? '已接入' : '待配置',
+      statusLabel: !installed
+        ? '未安装'
+        : easyWorkConnected
+          ? '已接入'
+          : easyWorkLanListening
+            ? '已开启直连'
+            : '待配置',
       summary,
       targetAppName: 'EasyWork',
       promptTitle: '复制给 EasyWork / Codex 的一键配置提示词',

@@ -252,18 +252,38 @@ function createPrivateFileSecretProtector(storeDir: string): SecretProtector {
   };
 }
 
-/** Crisp 16x16 monochrome template PNG for macOS menu bar / Windows tray (no external file dependency). */
+/** Crisp tray icon: template SVG on macOS; brand icon (or fallback SVG) on Windows. */
 function createTrayIcon(): Electron.NativeImage {
+  if (process.platform === 'win32') {
+    const iconPath = resolveWindowIconPath();
+    if (iconPath) {
+      const img = nativeImage.createFromPath(iconPath);
+      if (!img.isEmpty()) return img;
+    }
+  }
+  const stroke = process.platform === 'darwin' ? 'black' : '#0071e3';
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
-    <rect x="2" y="2.5" width="14" height="10" rx="2.2" fill="none" stroke="black" stroke-width="1.6"/>
-    <circle cx="6.2" cy="7.5" r="1.4" fill="black"/>
-    <path d="M9.5 7.5h3.5M6 15.5h6" stroke="black" stroke-width="1.6" stroke-linecap="round"/>
+    <rect x="2" y="2.5" width="14" height="10" rx="2.2" fill="none" stroke="${stroke}" stroke-width="1.6"/>
+    <circle cx="6.2" cy="7.5" r="1.4" fill="${stroke}"/>
+    <path d="M9.5 7.5h3.5M6 15.5h6" stroke="${stroke}" stroke-width="1.6" stroke-linecap="round"/>
   </svg>`;
   const img = nativeImage.createFromDataURL(
     `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`,
   );
   if (process.platform === 'darwin') img.setTemplateImage(true);
   return img;
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  if (process.platform === 'win32') {
+    // Ensure Windows foreground lock does not silently suppress restoring from tray or second-instance.
+    mainWindow.setAlwaysOnTop(true);
+    mainWindow.setAlwaysOnTop(false);
+  }
 }
 
 function resolveWindowIconPath(): string | undefined {
@@ -612,8 +632,7 @@ async function updateTrayMenu(
       label: `新版本 v${updateState.available.version} 已就绪`,
       click: () => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
-        mainWindow.show();
-        mainWindow.focus();
+        showMainWindow();
         mainWindow.webContents.send(IPC_CHANNELS.onOpenDownloadsFocus);
       },
     });
@@ -624,8 +643,7 @@ async function updateTrayMenu(
     {
       label: '打开 Agent Hub Host Manager',
       click: () => {
-        mainWindow?.show();
-        mainWindow?.focus();
+        showMainWindow();
       },
     },
     {
@@ -1079,11 +1097,7 @@ if (!squirrelEvent.handled) {
     app.quit();
   } else {
     app.on('second-instance', () => {
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
-      }
+      showMainWindow();
     });
 
     app.on('before-quit', () => {
@@ -1108,6 +1122,23 @@ if (!squirrelEvent.handled) {
             ? process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
             : resolveAgentHubConfigDir();
       let lastTrayUpdateReady = false;
+      let stateChangeTimer: ReturnType<typeof setTimeout> | null = null;
+      const scheduleStateChangedBroadcast = () => {
+        if (stateChangeTimer) return;
+        stateChangeTimer = setTimeout(() => {
+          stateChangeTimer = null;
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC_CHANNELS.onStateChanged);
+          }
+          void updateTrayMenu(controller).catch(() => {});
+        }, 120);
+      };
+      app.once('before-quit', () => {
+        if (stateChangeTimer) {
+          clearTimeout(stateChangeTimer);
+          stateChangeTimer = null;
+        }
+      });
       const controller = new HostDesktopServiceController(store, {
         appVersion: app.getVersion(),
         unifiedConfigDir,
@@ -1322,10 +1353,7 @@ if (!squirrelEvent.handled) {
           }
         },
         onStateChanged: () => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send(IPC_CHANNELS.onStateChanged);
-          }
-          void updateTrayMenu(controller);
+          scheduleStateChangedBroadcast();
         },
       });
 
@@ -1379,17 +1407,13 @@ if (!squirrelEvent.handled) {
           });
         tray = new Tray(createTrayIcon());
         tray.on('click', () => {
-          mainWindow?.show();
-          mainWindow?.focus();
+          showMainWindow();
         });
-        await updateTrayMenu(controller);
+        void updateTrayMenu(controller).catch(() => {});
       }
 
       app.on('activate', () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-        }
+        showMainWindow();
       });
     });
   }

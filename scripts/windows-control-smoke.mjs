@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -27,10 +28,12 @@ const identity = {
   sameSession: true,
 };
 const version = '26.928.20755';
-const archive = () => {
+const archive = (shared = false) => {
   const info = Buffer.from(JSON.stringify({ version }));
   const module = Buffer.from(
-    'win32 codex-ipc ipc.sock {"thread-stream-state-changed":11,"thread-follower-start-turn":2,"thread-follower-interrupt-turn":4}',
+    shared
+      ? 'CODEX_APP_SERVER_WS_URL'
+      : 'win32 codex-ipc ipc.sock {"thread-stream-state-changed":11,"thread-follower-start-turn":2,"thread-follower-interrupt-turn":4}',
   );
   const tree = {
     files: {
@@ -206,6 +209,12 @@ export { inspectDesktopResponseConfigToml } from './desktop-response-config.js';
 `,
   );
   // Exercise preload URL escaping as well as Windows drive-letter handling.
+  const appRoot = join(directory, 'shared');
+  const sharedExe = join(appRoot, 'app/ChatGPT.exe');
+  const cli = join(appRoot, 'app/resources/codex.exe');
+  const sharedArchive = join(appRoot, 'app/resources/app.asar');
+  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const cliHash = digest('fixture cli');
   const mock = join(directory, 'native fixture #%.mjs');
   const mockURL = pathToFileURL(mock).href;
   await writeFile(
@@ -240,7 +249,15 @@ if(process.env.FIXTURE_MSIX_REDIRECT==='1')fs.realpathSync.native=(path,...optio
   }
   return native(path,...options);
 };
+childProcess.execFile = () => {throw Error('Unexpected async native call')};
+childProcess.execFile[Symbol.for('nodejs.util.promisify.custom')] = async (file,args) => {
+  assert(args.includes('verify-service'));
+  return { stdout: JSON.stringify({executorPid:111,proxyPid:222,executorPath:${JSON.stringify(cli)},proxyPath:'proxy.exe',executorStartedAtUnixMs:123456,proxyStartedAtUnixMs:123457,userSid:'fixture',sameUser:true,sameSession:process.env.FIXTURE_WRONG_SESSION !== '1'}) };
+};
 childProcess.execFileSync = (file, args, options) => {
+  if(args.some(v=>v.includes('Get-AppxPackage'))) return ${JSON.stringify(appRoot)};
+  if(process.env.FIXTURE_SHARED && args.includes('inspect')) throw Error('Unexpected legacy IPC');
+  if(process.env.FIXTURE_SHARED && args.some(v=>v.endsWith('desktop-cli.ps1'))) return JSON.stringify({sha256:${JSON.stringify(cliHash)}});
   assert.equal(options.windowsHide, true, 'Native background helper allocated a console');
   if (file.endsWith('csc.exe')) {
     assert.fail('Compiler must stay inside the Native preparation lease');
@@ -347,6 +364,71 @@ syncBuiltinESMExports();
   assert.equal(saved.validationThreadId, undefined);
   const jobPath = join(directory, '.local/desktop-runtime/windows-host.json');
   const before = JSON.parse(await readFile(jobPath, 'utf8'));
+  await mkdir(join(appRoot, 'app/resources'), { recursive: true });
+  await writeFile(sharedExe, 'fixture desktop');
+  await writeFile(cli, 'fixture cli');
+  const asar = archive(true);
+  await writeFile(sharedArchive, asar);
+  const sharedConfig = join(directory, 'shared-config.json');
+  const ownerFile = join(directory, 'shared-owner.json');
+  const tokenFilePath = join(directory, 'synthetic-token');
+  const config = {
+    schemaVersion: 1,
+    proxyUrl: 'ws://127.0.0.1:18794',
+    upstreamUrl: 'ws://127.0.0.1:18795',
+    ownerFile,
+    tokenFile: tokenFilePath,
+  };
+  const owner = {
+    ...config,
+    executorPid: 111,
+    proxyPid: 222,
+    executorStartedAtUnixMs: 123456,
+    proxyStartedAtUnixMs: 123457,
+    executorPath: cli,
+    executorSha256: cliHash,
+    desktopExecutable: sharedExe,
+    desktopSha256: digest('fixture desktop'),
+    archivePath: sharedArchive,
+    asarSha256: digest(asar),
+    desktopVersion: version,
+  };
+  await writeFile(sharedConfig, JSON.stringify(config));
+  await writeFile(ownerFile, JSON.stringify(owner));
+  await writeFile(tokenFilePath, 'fixture');
+  const sharedJob = JSON.stringify({
+    ...before,
+    environment: {
+      ...before.environment,
+      CODEX_SHARED_SERVER_URL: config.upstreamUrl,
+      CODEX_WINDOWS_SHARED_SERVICE_CONFIG: sharedConfig,
+      CODEX_SHARED_SERVER_TOKEN_FILE: tokenFilePath,
+    },
+  });
+  await writeFile(jobPath, sharedJob);
+  const sharedEnv = { ...nativeChildEnvironment, FIXTURE_SHARED: '1' };
+  const preflight = () =>
+    childProcess.spawnSync(
+      process.execPath,
+      ['--import', mockURL, join(directory, 'scripts/windows-desktop-service.mjs'), 'preflight'],
+      { encoding: 'utf8', cwd: directory, env: sharedEnv, timeout: 10000 },
+    );
+  const checked = preflight();
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(checked.stdout).cli, cli);
+  assert.equal(await readFile(jobPath, 'utf8'), sharedJob);
+  sharedEnv.FIXTURE_WRONG_SESSION = '1';
+  assert.match(preflight().stderr, /ownership rejected/);
+  delete sharedEnv.FIXTURE_WRONG_SESSION;
+  await writeFile(ownerFile, JSON.stringify({ ...owner, asarSha256: 'a'.repeat(64) }));
+  assert.match(preflight().stderr, /installation identity changed/);
+  assert.equal(await readFile(jobPath, 'utf8'), sharedJob);
+  await writeFile(ownerFile, JSON.stringify(owner));
+  run('restart', sharedEnv);
+  const restarted = JSON.parse(await readFile(jobPath, 'utf8'));
+  assert.equal(restarted.environment.CODEX_EXECUTABLE, cli);
+  assert.equal(restarted.environment.CODEX_SHARED_SERVER_URL, config.upstreamUrl);
+  await writeFile(jobPath, JSON.stringify(before));
   await writeFile(
     savedPath,
     JSON.stringify({

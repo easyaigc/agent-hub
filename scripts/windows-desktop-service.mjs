@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assertPrivateFile,
+  inspectWindowsCli,
   windowsPowerShellEnvironment,
   makePrivateDirectorySync,
   writePrivateFileSync,
@@ -13,6 +14,10 @@ import {
 } from '../packages/codex-adapter/dist/desktop-platform.js';
 import { withWindowsProcessCreation } from '../packages/codex-adapter/dist/windows-process.js';
 
+import {
+  discoverInstalledWindowsCodex,
+  verifyWindowsDesktopSharedService,
+} from '../packages/codex-adapter/dist/windows-shared-service.js';
 import { inspectWindowsInstallation } from './windows-desktop-recovery.mjs';
 import { applyProtectedHostEnvironment } from './windows-host-regular-layout.mjs';
 import { routeRegularService } from './windows-host-regular-installed.mjs';
@@ -47,13 +52,44 @@ const powershell = join(
   process.env.SystemRoot ?? 'C:\\Windows',
   'System32/WindowsPowerShell/v1.0/powershell.exe',
 );
-if (['preflight', 'start', 'restart'].includes(action)) {
-  let configuredCli = process.env.CODEX_EXECUTABLE;
-  if (!configuredCli && existsSync(jobConfig)) {
+// Management must verify the configured transport before changing files or the Task.
+// A shared executor does not own the legacy desktop IPC pipe.
+async function inspectServiceInstallation() {
+  let saved = {};
+  if (existsSync(jobConfig)) {
     assertPrivateFile(jobConfig);
-    configuredCli = JSON.parse(readFileSync(jobConfig, 'utf8')).environment?.CODEX_EXECUTABLE;
+    saved = JSON.parse(readFileSync(jobConfig, 'utf8')).environment ?? {};
   }
-  const { identity, archivePath, archive, executable } = inspectWindowsInstallation(configuredCli);
+  if (!Object.hasOwn(saved, 'CODEX_SHARED_SERVER_URL'))
+    return inspectWindowsInstallation(process.env.CODEX_EXECUTABLE || saved.CODEX_EXECUTABLE);
+  if (saved.CODEX_RUNTIME_MODE !== 'desktop-runtime' || !saved.CODEX_SHARED_SERVER_URL)
+    throw new Error('Invalid shared desktop mode');
+  const shared = await verifyWindowsDesktopSharedService(
+    saved.CODEX_SHARED_SERVER_URL,
+    saved.CODEX_WINDOWS_SHARED_SERVICE_CONFIG,
+  );
+  const installed = discoverInstalledWindowsCodex();
+  const same = (a, b) => resolve(a).toLowerCase() === resolve(b).toLowerCase();
+  if (
+    !same(installed.desktopExecutable, shared.desktopIdentity.executable) ||
+    !same(installed.cliExecutable, shared.executable) ||
+    !same(installed.archivePath, shared.archivePath) ||
+    installed.desktopSha256 !== shared.desktopIdentity.executableSha256 ||
+    installed.cliSha256 !== shared.owner.executorSha256 ||
+    inspectWindowsCli(shared.executable).sha256 !== installed.cliSha256 ||
+    installed.asarSha256 !== shared.asarSha256 ||
+    !same(saved.CODEX_SHARED_SERVER_TOKEN_FILE, shared.tokenFile)
+  )
+    throw new Error('Shared desktop installation identity changed');
+  return {
+    identity: shared.desktopIdentity,
+    archivePath: installed.archivePath,
+    archive: { version: installed.desktopVersion },
+    executable: shared.executable,
+  };
+}
+if (['preflight', 'start', 'restart'].includes(action)) {
+  const { identity, archivePath, archive, executable } = await inspectServiceInstallation();
   if (action === 'preflight') {
     console.log(
       JSON.stringify(

@@ -27426,6 +27426,16 @@
       "files": {
         "scripts/mobile/easywork-subagent-history-native.mjs": "6e8a7c7edf9d948bf04a5160d19d997e9f8ac558fd3b0db744007414182a1448"
       }
+    },
+    {
+      "id": "windows-shared-host-restart-20261215",
+      "baseCommit": "49fbe898e79ee558355febc44e52a7773a0035f9",
+      "features": ["F03", "F05"],
+      "summary": "Windows 独立 Host 启动和重启按已配置的共享服务核验进程、安装包和私有配置，保留旧管道校验。",
+      "files": {
+        "scripts/windows-desktop-service.mjs": "a45e350af201491f2d9f51b7745c55a35479742ca83bb77ae286096f4a74a2ab",
+        "scripts/windows-control-smoke.mjs": "098be8dc61f134430fac872af6068c1c0c23c5811fb170cb968c3838bb6cbf82"
+      }
     }
   ]
 }

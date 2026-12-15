@@ -298,7 +298,7 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
     assert.equal(paired.capabilities.includes('antigravity:desktop:v1'), true);
 
     // 2. Verify single source of truth on disk:
-    //    - peers-v2.json, credentials-v2.json, certs/<hostId>.pem exist with 0600 permissions
+    //    - peers-v2.json, credentials-v2.json, certs/<SHA256>.pem exist with 0600 permissions
     //    - Host Key is NEVER persisted anywhere on disk!
     const peersRaw = readFileSync(unifiedRegistry.peersPath, 'utf8');
     const credsRaw = readFileSync(unifiedRegistry.credentialsPath, 'utf8');
@@ -312,7 +312,8 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
       false,
       'Host Key must never be stored in credentials-v2.json',
     );
-    assert.equal(existsSync(join(unifiedRegistry.certsDir, `${target.hostId}.pem`)), true);
+    const savedCert = join(unifiedRegistry.certsDir, `${cert1.fingerprint}.pem`);
+    assert.equal(readFileSync(savedCert, 'utf8').trim(), cert1.cert.trim());
     if (process.platform !== 'win32') {
       assert.equal(lstatSync(unifiedRegistry.peersPath).mode & 0o077, 0);
       assert.equal(lstatSync(unifiedRegistry.credentialsPath).mode & 0o077, 0);
@@ -347,6 +348,18 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
 
     // 4. Send Antigravity message directly via CLI (no re-auth!), test idempotent re-entry & conflict rejection
     const agyOpId = randomUUID();
+    const unavailable = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'mac64',
+      '--mode',
+      'queue',
+      '--text',
+      'queue on v1',
+    ]);
+    assert.equal(unavailable.json.error, 'ANTIGRAVITY_QUEUE_UNAVAILABLE');
+    assert.equal(agyPostCount, 0);
     const agySend1 = await runCli([
       'antigravity',
       'send',

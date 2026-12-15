@@ -125,7 +125,7 @@ agent-hub antigravity list --peer <peer> [--limit 50]
 agent-hub antigravity status --peer <peer> [--operation-id <uuid>]
 
 # 向指定会话异步发送消息（v2 下 --conversation-id 必填，先通过 antigravity list 或回传坐标获取；默认以用户消息提交，需系统消息时显式加 --as-system；--model 仅在用户消息模式下生效；仅用户明确要求等待时才加 --wait）
-agent-hub antigravity send --peer <peer> \
+agent-hub antigravity send --peer <peer> [--mode auto|queue|next-turn] \
   --conversation-id <uuid> \
   [--operation-id <uuid>] \
   [--title "..."] [--model <modelId>] [--as-system | --as-user] \
@@ -139,6 +139,8 @@ agent-hub antigravity create --peer <peer> \
   (--text "..." | --text-file /path/to/msg.txt) \
   [--wait] [--timeout-ms 90000]
 ```
+
+默认 `auto` 在 v2 对端声明 `antigravity:queue:v1` 时使用队列，其他对端沿用原投递方式。显式 `queue` 要求队列能力，`next-turn` 保留单条在途限制。`queued` 表示已受理，运行中的会话（含 swarm_wait）可能要等到空闲才会投递。用原 ID 查状态，只有明确 `ANTIGRAVITY_REJECTED_BUSY` 且核对无远端回执、本地 `localOutcome=rejected-busy` 时，可在就绪后用完全相同的参数和 ID 重试。未知结果、旧账本无回执或 ID 冲突均不得重放。
 
 > 说明：`antigravity send` 默认以用户消息方式提交（等价于 `--as-user`，在目标 Antigravity 界面中显示为可见用户消息气泡，且 `--model` 生效）；仅当明确需要以系统消息提交时传入 `--as-system`（不显示用户气泡且 `--model` 不生效；`--as-user` 保留为向后兼容参数，不可与 `--as-system` 同时传入）；`--timeout-ms` 仅与 `--wait` 搭配生效，默认 `90000`（90 秒），最小 `2000`。
 

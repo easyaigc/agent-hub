@@ -732,6 +732,8 @@ export interface AntigravityConversationsResponse {
 }
 
 export interface AntigravityStatusResponse {
+  capabilities?: string[];
+  localOutcome?: 'rejected-busy' | 'unknown';
   version: 1;
   mode?: 'machine-v2' | 'bound-v1';
   target: RuntimeTarget;
@@ -879,6 +881,26 @@ export async function fetchPeerAntigravityStatus(
     });
   }
   const status = JSON.parse(result.bodyText) as AntigravityStatusResponse;
+  delete status.localOutcome;
+  if (
+    operationId &&
+    !status.operations.some((op) => op.operationId === operationId.toLowerCase())
+  ) {
+    const file = join(registry.operationsDir, `antigravity-${operationId.toLowerCase()}.json`);
+    if (existsSync(file)) {
+      assertSafePrivateRead(file);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as AntigravityLedgerRecord;
+      if (
+        record.hostId === peer.target.hostId &&
+        record.operationId === operationId.toLowerCase()
+      ) {
+        status.localOutcome =
+          record.lastState === 'rejected-busy' && record.payloadSha256
+            ? 'rejected-busy'
+            : 'unknown';
+      }
+    }
+  }
   return {
     peerId: peer.id,
     hostId: peer.target.hostId,
@@ -931,7 +953,25 @@ export async function listPeerAntigravityConversations(
   };
 }
 
+// Only these Host guards precede intake. An incomplete intake or ID collision
+// can belong to an already dispatched command, even if GET has no receipt yet.
+function isBusyRejection(body: string): boolean {
+  try {
+    const { error } = JSON.parse(body);
+    return (
+      error === 'An earlier operation on this Antigravity conversation is pending' ||
+      error === 'An earlier Antigravity operation is still pending' ||
+      error === 'Antigravity desktop is not ready for a new message' ||
+      error === 'Antigravity sidecar is not ready'
+    );
+  } catch {
+    return false;
+  }
+}
+
 interface AntigravityLedgerRecord {
+  intentSha256?: string;
+  payloadSha256?: string;
   version: 1;
   kind: 'antigravity-send';
   operationId: string;
@@ -950,6 +990,7 @@ export async function sendPeerAntigravityMessage(
   selector: string,
   options: {
     operationId?: string;
+    mode?: 'auto' | 'next-turn' | 'queue';
     action?: 'send' | 'create';
     conversationId?: string;
     title?: string;
@@ -990,11 +1031,26 @@ export async function sendPeerAntigravityMessage(
   ensurePrivateDirectory(registry.operationsDir);
   const ledgerPath = join(registry.operationsDir, `antigravity-${operationId}.json`);
 
+  const mode = options.mode ?? 'auto';
+  const intentSha256 = sha256Hex(
+    JSON.stringify([
+      options.action,
+      requestedConversationId,
+      options.title,
+      options.model,
+      options.projectId,
+      options.action === 'send' ? (options.asUser ?? true) : options.asUser,
+      mode,
+      textSha,
+    ]),
+  );
   let ledger: AntigravityLedgerRecord | undefined;
   if (existsSync(ledgerPath)) {
     assertSafePrivateRead(ledgerPath);
     ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as AntigravityLedgerRecord;
     if (
+      ledger.operationId !== operationId ||
+      (ledger.intentSha256 !== undefined && ledger.intentSha256 !== intentSha256) ||
       ledger.hostId !== peer.target.hostId ||
       ledger.textSha256 !== textSha ||
       (options.action && ledger.action && ledger.action !== options.action) ||
@@ -1046,7 +1102,7 @@ export async function sendPeerAntigravityMessage(
         receipt: existingReceipt,
       };
     }
-    if (ledger.submitted) {
+    if (ledger.lastState !== 'rejected-busy' || !ledger.payloadSha256 || !ledger.intentSha256) {
       throw Object.assign(new Error('ANTIGRAVITY_OPERATION_OUTCOME_UNKNOWN'), {
         code: 'OPERATION_OUTCOME_UNKNOWN',
       });
@@ -1063,6 +1119,12 @@ export async function sendPeerAntigravityMessage(
   }
 
   const isV2 = fresh.status.mode === 'machine-v2';
+  const canQueue = isV2 && fresh.status.capabilities?.includes('antigravity:queue:v1');
+  if (mode === 'queue' && !canQueue) {
+    throw Object.assign(new Error('ANTIGRAVITY_QUEUE_UNAVAILABLE'), {
+      code: 'ANTIGRAVITY_QUEUE_UNAVAILABLE',
+    });
+  }
   let resolvedAction: 'send' | 'create';
   let targetConversationId: string | null;
   let payload: string;
@@ -1087,6 +1149,7 @@ export async function sendPeerAntigravityMessage(
       version: 2,
       hostId: peer.target.hostId,
       action: resolvedAction,
+      ...(resolvedAction === 'send' && canQueue && mode !== 'next-turn' ? { mode: 'queue' } : {}),
       ...(targetConversationId ? { conversationId: targetConversationId } : {}),
       ...(options.title ? { title: options.title } : {}),
       ...(options.model ? { model: options.model } : {}),
@@ -1124,7 +1187,20 @@ export async function sendPeerAntigravityMessage(
     });
   }
 
+  const payloadSha256 = sha256Hex(payload);
+  if (
+    ledger &&
+    (ledger.payloadSha256 !== payloadSha256 ||
+      ledger.target.runtimeId !== fresh.status.target.runtimeId ||
+      ledger.target.workspaceId !== fresh.status.target.workspaceId ||
+      ledger.target.agentId !== fresh.status.target.agentId ||
+      ledger.target.hostId !== fresh.status.target.hostId)
+  ) {
+    throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
+  }
   const nextLedger: AntigravityLedgerRecord = {
+    intentSha256,
+    payloadSha256,
     version: 1,
     kind: 'antigravity-send',
     operationId,
@@ -1133,10 +1209,26 @@ export async function sendPeerAntigravityMessage(
     conversationId: targetConversationId,
     target: fresh.status.target,
     textSha256: textSha,
-    createdAt: new Date().toISOString(),
+    createdAt: ledger?.createdAt ?? new Date().toISOString(),
     submitted: true,
   };
-  writeAtomicPrivateFile(ledgerPath, JSON.stringify(nextLedger, null, 2) + '\n');
+  // Serialize the local read/replace across CLI processes after the async GETs.
+  const lock = ledgerPath + '.lock';
+  const fd = openSync(lock, 'wx', 0o600);
+  try {
+    const current = existsSync(ledgerPath)
+      ? JSON.parse(readFileSync(ledgerPath, 'utf8'))
+      : undefined;
+    if (JSON.stringify(current) !== JSON.stringify(ledger)) {
+      throw Object.assign(new Error('ANTIGRAVITY_OPERATION_OUTCOME_UNKNOWN'), {
+        code: 'OPERATION_OUTCOME_UNKNOWN',
+      });
+    }
+    writeAtomicPrivateFile(ledgerPath, JSON.stringify(nextLedger, null, 2) + '\n');
+  } finally {
+    closeSync(fd);
+    rmSync(lock);
+  }
 
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
     path: `/v1/antigravity?hostId=${encodeURIComponent(peer.target.hostId)}`,
@@ -1147,6 +1239,16 @@ export async function sendPeerAntigravityMessage(
   });
 
   if (result.statusCode !== 200) {
+    if (result.statusCode === 409 && isBusyRejection(result.bodyText)) {
+      writeAtomicPrivateFile(
+        ledgerPath,
+        // Keep submitted=true as the replay fence for older CLI versions.
+        JSON.stringify({ ...nextLedger, lastState: 'rejected-busy' }, null, 2) + '\n',
+      );
+      throw Object.assign(new Error(`ANTIGRAVITY_REJECTED_BUSY operationId=${operationId}`), {
+        code: 'ANTIGRAVITY_REJECTED_BUSY',
+      });
+    }
     throw Object.assign(new Error(`ANTIGRAVITY_POST_HTTP_${result.statusCode}`), {
       code: `ANTIGRAVITY_HTTP_${result.statusCode}`,
     });

@@ -94,6 +94,8 @@ test('Antigravity v2 machine-level mode: zero-UUID binding, dynamic list/create/
   ]);
 
   let createCallCount = 0;
+  let incompletePosts = 0;
+  let incomplete = false;
 
   // 1. Mock Antigravity Language Server ConversationService (Connect HTTP+JSON)
   const lsServer = createHttpServer((req, res) => {
@@ -263,6 +265,12 @@ process.exit(1);
     }
     if (url.pathname === '/v1/antigravity' || url.pathname === '/v1/antigravity/conversations') {
       try {
+        if (incomplete && req.method === 'POST') {
+          incompletePosts++;
+          res.writeHead(409);
+          res.end(JSON.stringify({ error: 'The original Antigravity intake is incomplete' }));
+          return;
+        }
         const result = await agyRouter.respond(req, url, readBody);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(result));
@@ -514,6 +522,57 @@ process.exit(1);
     assert.equal(loggedSends[1].convId, createdConvId);
     assert.equal(loggedSends[2].asUser, true);
     assert.equal(loggedSends[2].convId, createdConvId);
+
+    // A swarm_wait coordinator is still RUNNING to ConversationService.
+    const state = conversations.get(existingConvId).state;
+    state.runState = 'RUN_STATE_RUNNING';
+    const send = (id, ...flags) =>
+      runCli([
+        'antigravity',
+        'send',
+        '--peer',
+        'v2-host',
+        '--conversation-id',
+        existingConvId,
+        '--operation-id',
+        id,
+        '--text',
+        'swarm_wait feedback',
+        ...flags,
+      ]);
+    const status = (id) =>
+      runCli(['antigravity', 'status', '--peer', 'v2-host', '--operation-id', id]);
+    const first = randomUUID();
+    const busy = randomUUID();
+    const queued = randomUUID();
+    assert.equal((await send(first, '--mode', 'next-turn')).json.receipt.state, 'accepted');
+    assert.equal((await send(busy, '--mode', 'next-turn')).json.error, 'ANTIGRAVITY_REJECTED_BUSY');
+    assert.equal((await status(busy)).json.status.localOutcome, 'rejected-busy');
+    assert.equal(
+      (await send(busy, '--mode', 'next-turn', '--as-system')).json.error,
+      'OPERATION_ID_CONFLICT',
+    );
+    assert.equal((await send(queued)).json.receipt.state, 'queued');
+    assert.equal((await send(queued)).json.reusedExisting, true);
+    const count = () => readFileSync(sendLogFile, 'utf8').trim().split('\n').length;
+    assert.equal(count(), 3);
+    incomplete = true;
+    const unknown = randomUUID();
+    assert.equal((await send(unknown)).json.error, 'ANTIGRAVITY_HTTP_409');
+    assert.equal((await status(unknown)).json.status.localOutcome, 'unknown');
+    assert.equal((await send(unknown)).json.error, 'OPERATION_OUTCOME_UNKNOWN');
+    assert.equal(incompletePosts, 1);
+    incomplete = false;
+    state.runState = 'RUN_STATE_IDLE';
+    await waitFor(async () => (await status(queued)).json.status.operations[0]?.completion, 15000);
+    assert.equal(count(), 5);
+    const recovered = await send(busy, '--mode', 'next-turn', '--wait', '--timeout-ms', '12000');
+    assert.equal(
+      recovered.json.receipt?.completion?.outcome,
+      'completed',
+      JSON.stringify(recovered.json),
+    );
+    assert.equal(count(), 6);
 
     // H. List conversations now reflects both conversations!
     await waitFor(async () => {

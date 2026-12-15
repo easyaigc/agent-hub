@@ -33,7 +33,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.3.0';
+export const AGENT_HUB_CLI_VERSION = '0.3.1';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
@@ -117,7 +117,7 @@ const USAGE = [
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
   '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
   '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id>] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
-  '  agent-hub antigravity send --peer <name|alias|hostId> [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
+  '  agent-hub antigravity send --peer <name|alias|hostId> [--mode auto|queue|next-turn] [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
   '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]  (default permissionMode: full-access)',
@@ -536,6 +536,12 @@ export async function runAgentHubCli(
         }
         const text = readMessageInput(values.text, values['text-file']);
         const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
+        const mode = values.mode ?? 'auto';
+        if (mode !== 'auto' && mode !== 'queue' && mode !== 'next-turn') {
+          throw Object.assign(new Error('Expected auto, queue or next-turn'), {
+            code: 'INVALID_ARGUMENT',
+          });
+        }
         const asUser = !values['as-system'];
         const res = await sendPeerAntigravityMessage(activeRegistry, peerSelector, {
           action: 'send',
@@ -544,6 +550,7 @@ export async function runAgentHubCli(
           ...(values.title ? { title: values.title } : {}),
           ...(values.model ? { model: values.model } : {}),
           asUser,
+          mode,
           text,
           waitForCompletion: values.wait === true,
           ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),

@@ -160,6 +160,10 @@ try {
       'packages/codex-adapter/dist/desktop-response-config.js',
     ],
     [
+      '../packages/codex-adapter/dist/windows-shared-service.js',
+      'packages/codex-adapter/dist/windows-shared-service.js',
+    ],
+    [
       '../packages/codex-adapter/dist/windows-process.js',
       'packages/codex-adapter/dist/windows-process.js',
     ],

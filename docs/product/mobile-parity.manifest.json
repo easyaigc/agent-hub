@@ -27228,6 +27228,204 @@
         "apps/host-agent/src/antigravity/bridge.ts": "d4b432edaa5d888868c91f3e8ec23662c61c592afdf904d06f8d060f7541424e",
         "scripts/antigravity-queue-steer-stop.test.mjs": "efbb87aa7a999bc69bf0ea8e2b25267295006d74b2bf592bb167d4c8d80df92e"
       }
+    },
+    {
+      "id": "windows-resumable-private-creation-20261214",
+      "baseCommit": "513c0ca7a3e6eb63faca878ebf14ff7936a8ed07",
+      "features": ["F31", "F59"],
+      "summary": "Windows Host 为 Codex 和 Antigravity 按当前用户私有创建上传作用域、暂存目录、回执和分块，保留原传输路径与操作 ID，拒绝接管异常属主。",
+      "files": {
+        "apps/host-agent/src/resumable-uploads.ts": "b4d59ab3fca7b5660ca81ee066d27f4d51242db2435dbde86b7f5606d62c92a8",
+        "apps/host-agent/src/runtime-server.ts": "2b8642e8fbd306977906cbc2b5c752a4fb364520f87cd38731fb7786266fecd0",
+        "packages/codex-adapter/src/desktop-platform.ts": "465c0fdac3c3615e2dbeb53c9e51767169a86e4d562d31ea9e756a33af7462b5",
+        "packages/codex-adapter/src/index.ts": "9371a7d654a5b195dd6a1d7be67e84a645e16f55236774f733c2aaf80cc31fbd",
+        "scripts/windows-private-state-native.test.mjs": "9f5a277ecae4360315b168a7383173640b56bae0d05dbf738a5170bacc72ec04",
+        "scripts/windows-private-state-preflight.mjs": "4f673fe7320d18de5127fed2cd7b07224b8da821d6c8902dbd732c0b72a234db"
+      }
+    },
+    {
+      "id": "source-sync-24146017",
+      "baseCommit": "081fc261f0c62685ffa5c940cafc027c67035133",
+      "features": ["F29", "F31"],
+      "summary": "24146017 refactor(antigravity): 精简聊天附件引用文案为单行路径格式并兼容旧历史剥离（仅补录主线源码来源）",
+      "files": {
+        "apps/host-agent/src/antigravity/bridge.ts": "ea14b0096c89fdc6dd62f295130cce5cea821f86145039fb49417bbc8d1a27d3"
+      }
+    },
+    {
+      "id": "source-sync-5cdb00e6",
+      "baseCommit": "d6f0176893b5a647a410d0d715b69466dc0ea72d",
+      "features": ["F10", "F17", "F24", "F31", "F37", "F47", "F59"],
+      "summary": "5cdb00e6 fix(mobile,kmp): 修复 Antigravity 长历史向上分页报错断连并完成移动架构 P0-P2 共享下沉与 UI 边界收口（仅补录主线源码来源）",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/AntigravitySharedChatAcceptanceTest.kt": "47569f614997433b5598b99307a8ca687b101e08d95691ff17c280652b65809a",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "0761caa136ca90bfdf1cbf4a92cd556d5b1502f360537d55fc78512a5ce247ec",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityCoordinationController.kt": "c87872ea0a4eee4ecc9015bd0cc69cbdfb613a0c060349e98150d95c8a76ff1a",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityDesktopPage.kt": "8e8bbe5102e7ae2418d755a644006311a219d5f3488441e7b69e34d1cc2d6cb8",
+        "apps/android/src/main/kotlin/com/agenthub/android/CodexPrivateConnection.kt": "53113c91f1bd5a7a302ce10656412c6ca5cd11cada4b9c464b8d2fff7f46abf4",
+        "apps/android/src/main/kotlin/com/agenthub/android/EasyWorkAgentClient.kt": "39763c253e63c359a0d4f10bc0fd6a0930f08fbfb7551ef8836c0085a5f8f0f7",
+        "apps/android/src/main/kotlin/com/agenthub/android/ExecutionPanels.kt": "35b8d81949e8cbb8cfa2eb20c975d935df74692c17a22f9627ce98c955277e4c",
+        "apps/android/src/main/kotlin/com/agenthub/android/HostReads.kt": "07411050a1d488b3487caa937426460aee01f6347b4a9581d9e7419fa518eaee",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "7d40f306935d50cb511553f3746e2c8a7134de2903552a95666b0794dbc01861",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeUploadCenter.kt": "0a2925643b46d95694e6dd35150619b0b6f4cb756ab123a4da0e16bc8f03e2be",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeUploadJobs.kt": "b198a496a901ef24133928c6a624aa933f2d9455ec4fd590f70769b41e43e016",
+        "apps/ios/CodexManage.xcodeproj/project.pbxproj": "0d4b303d9b133d7b0ebd2bdd0fe4728f14dc52d3e4ccf84ee449a273e13f13ad",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "f79bf44d3950d0473bbdd48c76f3766b68925b7ace91daad0d5b94f4021efb08",
+        "apps/ios/Sources/AntigravityCoordinationController.swift": "697fe0412d278cb36cbc97578a681f28d6a42e258996aa4b43796955c8cde05d",
+        "apps/ios/Sources/CodexDiscovery.swift": "2c1035feba524aaa365d1467690556aaee825e073ec7334363310c34663849e4",
+        "apps/ios/Sources/EasyWorkAgentClient.swift": "fbce2071e2576980c2d3110bec9402f681fa2d3770ca5c320718fd4662c84848",
+        "apps/ios/Sources/HostService.swift": "b98da9ad67ec96f4edd0e9acd92cb285b57a8f96406c2f2a924b3cb30ace2e05",
+        "apps/ios/Sources/ResourceSnapshotSupport.swift": "d8cfa7db5cc0d6ff4552a144bf64afce234b2feb8fa3e5f354f1e860da15ed41",
+        "apps/ios/Sources/RootView.swift": "6bf27e0ae2ddd83e431110314cc57db25a23e140a0b328bc26efee6f4ee4ee39",
+        "apps/ios/Sources/SessionStore.swift": "2dde1c37d4cddb90b9c27dcea117fb628d6c13a10593b4ee2c277b244e524f0f",
+        "apps/ios/Sources/Sheets.swift": "98977e8e0504be68fa13e80f41707d0bd7408e59b5cf3b1a70ab8c7542c9d81d",
+        "apps/ios/Sources/UploadProgressView.swift": "45752476dcec23e19fae4128da076f42351b2cee0f2fc88928ff76916f164032",
+        "apps/ios/Sources/Uploads.swift": "bd206844538174b6f2e52d4d5c1e0e0f9231727c7237c317f2370adf4d041044",
+        "apps/ios/Sources/UsageStore.swift": "4e77c23f4b16aa2164786e5a74e84940be243db96c24c6bb244e370123eda92d",
+        "apps/ios/Sources/UsageViews.swift": "1cc2145d606c49813525c97cebdbb5ad0565eb952d23af45aae265d475e3d830",
+        "apps/ios/Tests/AntigravitySharedChatUITests.swift": "ae022afa1b26169b358ac110e25e4011b8e3a019b0e089f4674000959027b8ad",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/AccessGrantRules.kt": "18ef29bf5cedc25c440b94fcb029a5b8ee800dad1e4e819c3c38c7e2a6d518e2",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/AntigravityPolicy.kt": "d05160053367d7f6959eac469199818374a807432ac7c26fd9968fa7e844a77a",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/HistoryWindowPolicy.kt": "038b0dbf1c3979b10ced2ef0f18d4a986ea819ac64d3fcbd4645b303de43b0c9",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/SessionPolicies.kt": "0d9edfa14b1d4a505ebec54fae7abb00f46ee6aacd35447ed3bb1d320c034d11",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/UploadPolicy.kt": "412f200049241fbf44bf57f93842b3cf277f069273a86a703a72163bfa877872",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/AccessGrantRulesTest.kt": "33c9c4083291243fbb94cadee5b6caca2e2b67ed5c698a4fdb155c85265d7b36",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/AntigravityPolicyTest.kt": "4805f94f057d5d897da91b0687b971d072b76047ecaaf1026d678907ec02fbf8",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/HistoryWindowPolicyTest.kt": "fb8953e606bded776921ef20236ba196ef6b2d7119ffafab8a557cf8d70c46ae",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/SessionPoliciesTest.kt": "42bb498d0f3a4b5d969fbb2aacc76683f854f3d7339afbf90c74dcb5a5027e89",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/UploadPolicyTest.kt": "2de77792db808be065f7f8b742eb67c01c8dc23ca8133c61c4deba88ab2d7ae8"
+      }
+    },
+    {
+      "id": "source-sync-d6f01768",
+      "baseCommit": "22478c73a852d1f33bb276ef5baf6c3592e1f246",
+      "features": ["F03", "F04", "F08", "F44", "F60"],
+      "summary": "d6f01768 feat(relay): implement standalone Relay Mode v1 across gateway, host, desktop, iOS, and Android（仅补录主线源码来源）",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/RelayModePublicAcceptanceTest.kt": "23377aebf89ab42f9d05991f07874fba30aa1ff95fdf5ffc44a507cc7d6eb4d3",
+        "apps/android/src/main/kotlin/com/agenthub/android/CodexDiscovery.kt": "2cfb8b8af99d653f49edd692af1a203ce5757ae514e05d9ff2f3b3ff7077d149",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeCodexCommands.kt": "cebbb8edbca8c2f35177b5787f111a0e6785b518bdfd19cc35e98aca79ccfbc4",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeSheets.kt": "ea98f6c3f3534b3030c271525ff9d35c1812736ecb5bd1e3462aa952d79c624d",
+        "apps/android/src/main/kotlin/com/agenthub/android/RelayCrypto.kt": "fe8c4bd1c1e177941982f106dc75aa700eb52918c6b2c1ae8c8c3573dbb0c598",
+        "apps/android/src/main/kotlin/com/agenthub/android/RelaySettingsPage.kt": "e003b00859b3a55108d4af5ff8154d26e3fb7389603abf66d41187d4cc239e6c",
+        "apps/android/src/main/kotlin/com/agenthub/android/RelayTransport.kt": "d99a10d56ad90d955cb80598d17dfc714498a3536f4cd5c140cd8f0d1751a4b0",
+        "apps/host-agent/src/direct-discovery.ts": "4cf71cf899149a04e46040277283dcc6eeaa68315f769f59fb3cb230aefaf06d",
+        "apps/host-agent/src/host-identity-tls.ts": "a8a425497932be45b012c212fc525932d3054530fde89555f3b44f98c0b7ba86",
+        "apps/host-agent/src/local-admin-ipc.ts": "ae5bc0594786dfaf0fda5cb480f01f8387432fe677daa7eeb0c70473b4ef04d3",
+        "apps/host-agent/src/read-json.ts": "69561b95262e52ed25471fcc7c8be44402e1b8b7743034cfcd50b5da66aaa455",
+        "apps/host-agent/src/relay-config.ts": "1226f38fab326831a1d269bd6fd0abaef8a4d6726cfe82023266fc52d5b55187",
+        "apps/host-agent/src/relay-connector.ts": "e44af2729cc7090d343bacbdeba3a4159e407b4fa240763e5bb7952cb6cacf03",
+        "apps/host-agent/src/relay-http-bridge.ts": "eba9677c4ad7ba2036386536662317aee77ea9466ff4a49e1210afa3d79be68c",
+        "apps/ios/Sources/CodexManageApp.swift": "11da69daf0f004da863985dfcd48892e300990fa3962756868a2266b117db707",
+        "apps/ios/Sources/Models.swift": "7e64cb7a9f7370dca0db269d1821e4cb2cadf4968260a409f851d79a8a22463f",
+        "apps/ios/Sources/RelayCrypto.swift": "b07bc9588f9ca166f509ae5790874f7c2e3ccfe70cc8e3a215a28547a3e758ae",
+        "apps/ios/Sources/RelaySettingsView.swift": "8616cabfda8ced51e42e9188bb21601e179c0907cecd29f5bf2e621cb94401d7",
+        "apps/ios/Sources/RelayTransport.swift": "b4c77f00d6459bff270611920222439a11487f41528a1537a7be14b0dc90828f",
+        "apps/ios/Tests/RelayModeUITests.swift": "111765e7cfd4ca8f8e4937e6882ec6fc6500f6653118ccea5c6db8ca360ebcff",
+        "packages/codex-adapter/src/runtime-session.ts": "832a17bdec9e7366859b17101f13b1b035e2fe57463c13a8b80328485db0a239",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/RelayProtocolCore.kt": "192c99826ccf9f2da5c1b6aab47f39d401dea6edd356e0b349eb6cea1e38398f",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/RelayProtocolCoreTest.kt": "b6cd1ea7611eb36bf71c6287517119844ca79e4358c450e89fe3102c2c66fed5",
+        "packages/protocol/src/host-local-admin.ts": "614c103fee7cb2e4f069e2c9df2b97b363b9d0b2b884d2f96625d7919b905d82",
+        "packages/protocol/src/index.ts": "ec3b952af53a1e07e86c514258979ceb3fb23843f9803e4ec435e5d6aff2cd95",
+        "packages/protocol/src/relay-transport.ts": "5277a9de6123b7787790a2cdcabedd75249e1815f034b93be0b2b4a0cb9f52de",
+        "scripts/package-host-connect.mjs": "b834657e53b8afaf55648bca85f40a262918ede089d93543040e4a00eeeac735"
+      }
+    },
+    {
+      "id": "source-sync-dbf915d5",
+      "baseCommit": "24146017010d3015e77b05d81f7dc611a070c515",
+      "features": ["F29", "F32", "F72"],
+      "summary": "dbf915d5 fix(antigravity): 统一消息与文档文件链接归一化解析，兼容中文/空格百分号编码与相对路径（仅补录主线源码来源）",
+      "files": {
+        "apps/host-agent/src/antigravity/attachments.ts": "f16efb8157bd5435b146e1e18de05c43b2adf852f6bce180273aff82643f5d0b"
+      }
+    },
+    {
+      "id": "source-sync-6fa7ee1d",
+      "baseCommit": "e816ebd03bd97105899b9a32232dd3469ad3b9fb",
+      "features": ["F02", "F06", "F10", "F56"],
+      "summary": "6fa7ee1d feat(ios): 优化 Antigravity 发现入口、客户端品牌图标并同步文档（仅补录主线源码来源）",
+      "files": {
+        "apps/ios/Resources/en.lproj/Localizable.strings": "0aad78209ca02e35284c803d6fa7b422b873a596d4fb4a122bf09eaeb15d5c78",
+        "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "0b25c1d033642456adc41b06c3e1e6983c871d080308eea6fc10f52b1bbccdb9",
+        "apps/ios/Sources/EasyWorkPairing.swift": "71dd89ef8c6c4ca01cfe53c08b76db8f8738e0121073a72cc305de156d0c9736"
+      }
+    },
+    {
+      "id": "source-sync-f73fcc1b",
+      "baseCommit": "6fa7ee1d678ef73f9d0aa90d8d1919e0a0b23892",
+      "features": ["F49", "F50", "F51", "F52", "F67"],
+      "summary": "f73fcc1b perf(ios): 修复通知归档全量扫描、空轮询写盘风暴与校验异常导致的发热问题（仅补录主线源码来源）",
+      "files": {
+        "apps/ios/Sources/MobileUnreadBadge.swift": "d42d03d68cfedeb4797916ace0dbb482222223b34631b79b01e73f328caef7bd",
+        "apps/ios/Sources/NotificationModels.swift": "e8a489c60b610ab9d99527d5697d6c88e222ab84b1ef5d0f2585457217c8c93f",
+        "apps/ios/Sources/TaskNotifications.swift": "cdfd72b1926962ee55048b98c6a36d43e1cbfe4791399a8258408e41dea8c60f",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/DomainContract.kt": "61be314dae64d427ff3c3fe31a23df12d09c72d0ae29f3ca663897d400896d6b",
+        "scripts/mobile/check-ios-publication.mjs": "5c699260914750e8a1e8d41997596b7193e6e47b6138dc719c1ee5946ebabd76"
+      }
+    },
+    {
+      "id": "source-sync-b7948eee",
+      "baseCommit": "47b1068b1ddffa0c8a1b5e8020c58ab263f8b905",
+      "features": ["F12", "F17", "F50"],
+      "summary": "b7948eee fix(codex-adapter): prevent lazy history hydration on workspace refresh and optimize notification scans (#320)（仅补录主线源码来源）",
+      "files": {
+        "packages/codex-adapter/src/desktop-workspace-view.ts": "62f16754d91e6dccf607526dcd7fef9b10db7f288a94a69a384160a22b92780c"
+      }
+    },
+    {
+      "id": "source-sync-5bb21d9b",
+      "baseCommit": "e55c4ecaeb5154bd7a96c494987fa058e4abe629",
+      "features": ["F32"],
+      "summary": "5bb21d9b fix(ci): 补齐附件下载原生夹具的授权协议（仅补录主线源码来源）",
+      "files": {
+        "scripts/attachment-download-native-smoke.mjs": "975223bad9bb1ae4b11afdb0f300bd213f28cb76c12c4df347145afc6dcbab6a"
+      }
+    },
+    {
+      "id": "source-sync-b037997a",
+      "baseCommit": "98b01e98b24a198e85033e69141beef9ec499dd2",
+      "features": ["F17", "F24"],
+      "summary": "b037997a fix(codex-adapter): on-demand history body loading, conversation sync fix, and memory diagnostics (#313)（仅补录主线源码来源）",
+      "files": {
+        "scripts/large-conversation-sync-smoke.mjs": "e7c56861cc57abc32909542de7bedc4a432da07be6e605bbac83ecaeef62ad5d"
+      }
+    },
+    {
+      "id": "source-sync-b81aebb1",
+      "baseCommit": "f3040068c049e1d6530dd8097923379e584ef291",
+      "features": ["F03", "F10"],
+      "summary": "b81aebb1 refactor(skills): 将 codex-host-connect 更名为 cross-host-agent-coordination 并更新全仓引用（仅补录主线源码来源）",
+      "files": {
+        "scripts/package-host-connect.test.mjs": "55b63fa030536d4d6beec368f8f896342757c7a6fd14c11cc69f6f407c9c9d79"
+      }
+    },
+    {
+      "id": "attachment-download-host-boundary-20261215",
+      "baseCommit": "3ef09b306ffec6c859c03554266192087e31831d",
+      "features": ["F32"],
+      "summary": "附件下载原生检查仅截取 HostService 内的生产下载方法，避免引入后续独立会话模型。",
+      "files": {
+        "scripts/attachment-download-native-smoke.mjs": "4f208366529a3abd3c92dec8c4a548af0969d21ecac72314959d790c987f4ee5"
+      }
+    },
+    {
+      "id": "windows-control-runtime-closure-20261215",
+      "baseCommit": "6070d112a74c494948af6469ec467a54db8cdc60",
+      "features": ["F03", "F05"],
+      "summary": "Windows 服务控制隔离测试复制当前共享服务模块，在真实依赖闭包下验证超时拒绝与原安装恢复。",
+      "files": {
+        "scripts/windows-control-smoke.mjs": "c820ba2884a522a05fcabe8617c58963bd50a645f52551eca6636bf297ce5e73"
+      }
+    },
+    {
+      "id": "history-active-workspace-20261215",
+      "baseCommit": "4f25eb9f1f069c20defe56adacda9081717cb994",
+      "features": ["F10", "F20"],
+      "summary": "子会话历史检查覆盖生产入口的当前客户端、对应工作区与 EasyWork 能力判断。",
+      "files": {
+        "scripts/mobile/easywork-subagent-history-native.mjs": "6e8a7c7edf9d948bf04a5160d19d997e9f8ac558fd3b0db744007414182a1448"
+      }
     }
   ]
 }

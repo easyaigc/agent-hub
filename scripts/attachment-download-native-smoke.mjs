@@ -53,7 +53,11 @@ const resolutions = source.slice(
   source.indexOf('  static func resolveMessageFile('),
   source.indexOf('  static func download('),
 );
-const downloads = source.slice(source.indexOf('  static func download('), source.lastIndexOf('}'));
+// End at HostService's closing brace. Later top-level DTOs have independent dependencies.
+const downloadStart = source.indexOf('  static func download(');
+const downloadEnd = source.indexOf('\n}', downloadStart);
+assert(downloadStart >= 0 && downloadEnd > downloadStart, 'Missing HostService download methods');
+const downloads = source.slice(downloadStart, downloadEnd);
 const failureSource = await readFile('apps/ios/Sources/OperationFailure.swift', 'utf8');
 const authorizationFailure = failureSource.match(
   /^protocol ConnectionAuthorizationFailure:[^\n]*\{[\s\S]*?^\}/m,

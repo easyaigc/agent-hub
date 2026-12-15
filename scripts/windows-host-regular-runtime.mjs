@@ -156,6 +156,7 @@ export function collectRegularRuntime(repository, nodeExecutable) {
         (component === 'apps/host-agent' &&
           ['bonjour-service', 'qrcode', 'ws'].includes(dependency)) ||
         (component === 'packages/dev-preview' && dependency === 'ws') ||
+        (component === 'packages/service-runtime' && dependency === 'ws' && version === '8.18.3') ||
         (component === 'packages/codex-adapter' && dependency === 'smol-toml')
       ) {
         copyDependency(dependency, join(repository, component, 'package.json'));

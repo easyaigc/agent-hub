@@ -87,3 +87,64 @@ test('private-state refusal leaves a transfer retryable without publishing or st
   assert.equal(await readFile(receiptPath, 'utf8'), original);
   assert.deepEqual(await readFile(completed.destinationPath), bytes);
 });
+
+test('scoped staging refuses owner failures before writing and uses private creation on recovery', async (t) => {
+  const real = await import('../packages/codex-adapter/dist/index.js');
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'scoped-private-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const scope = 'a'.repeat(64);
+  const scopes = join(directory, 'upload-scopes');
+  const parent = join(scopes, scope);
+  const staging = join(parent, 'resumable-uploads');
+  let refused = parent;
+  const files = [];
+  const adapter = t.mock.module('../packages/codex-adapter/dist/index.js', {
+    namedExports: {
+      ...real,
+      makePrivateDirectorySync(path) {
+        if (path === refused)
+          throw Object.assign(new Error('Owner refused'), { code: 'UNSAFE_WINDOWS_PRIVATE_STATE' });
+        real.makePrivateDirectorySync(path);
+      },
+      openPrivateFile(path, ...args) {
+        files.push(path);
+        return real.openPrivateFile(path, ...args);
+      },
+    },
+  });
+  t.after(() => adapter.restore());
+  const { ResumableUploads } = await import('../apps/host-agent/dist/resumable-uploads.js');
+  const hostId = randomUUID();
+  const store = new ResumableUploads(hostId, { directory, scope }, { async validate() {} });
+  const bytes = Buffer.from('retry');
+  const manifest = {
+    version: 1,
+    hostId,
+    id: randomUUID(),
+    name: 'test.bin',
+    mediaType: 'application/octet-stream',
+    sizeBytes: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    purpose: 'file-transfer',
+    threadId: null,
+    creationId: null,
+    attachmentId: null,
+  };
+  await assert.rejects(store.prepare(manifest), { code: 'UNSAFE_WINDOWS_PRIVATE_STATE' });
+  assert.deepEqual(await readdir(scopes), []);
+  refused = staging;
+  await assert.rejects(store.prepare(manifest), { code: 'UNSAFE_WINDOWS_PRIVATE_STATE' });
+  assert.deepEqual(await readdir(parent), []);
+  assert.deepEqual(files, []);
+  refused = undefined;
+  await store.prepare(manifest);
+  const partial = join(staging, manifest.id + '.partial');
+  await rm(partial);
+  await store.chunk(manifest.id, 0, manifest.sha256, bytes);
+  assert.equal(files.filter((path) => path === partial).length, 2);
+  assert.equal(
+    files.filter((path) => path.startsWith(join(staging, manifest.id + '.json.'))).length,
+    2,
+  );
+  assert.deepEqual(await readFile(partial), bytes);
+});

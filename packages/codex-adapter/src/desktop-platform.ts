@@ -387,6 +387,14 @@ export function assertPrivateFile(path: string): void {
     throw new Error('Unsafe private file');
 }
 
+export function assertPrivateDirectory(path: string): void {
+  const stat = lstatSync(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe private directory');
+  if (process.platform === 'win32') privateState('check', path);
+  else if (stat.uid !== process.getuid?.() || stat.mode & 0o077)
+    throw new Error('Unsafe private directory');
+}
+
 export function protectWindowsStateDirectory(path: string): void {
   if (process.platform === 'win32') privateState('protect', path);
 }

@@ -1696,6 +1696,17 @@ test('fixed preflight rejects custom entries and advertises only its real comman
   const entry = join(repository, 'scripts/windows-private-state-preflight.mjs');
   const help = await run(process.execPath, [entry, '--help']);
   assert.match(help.stdout, /--file/);
+  assert.match(help.stdout, /--upload-directory/);
+  const invalid = await run(process.execPath, [
+    entry,
+    '--upload-directory',
+    join('upload-scopes', 'secret-scope', 'resumable-uploads'),
+  ]).then(
+    () => assert.fail('Invalid scope accepted'),
+    (error) => error,
+  );
+  assert.equal(JSON.parse(invalid.stdout).failure.code, 'INVALID_PREFLIGHT_INPUT');
+  assert(!invalid.stdout.includes('secret-scope'));
   const failure = await run(process.execPath, [entry, '--entry', 'secret-input-path']).then(
     () => assert.fail('Custom module entries must be rejected'),
     (error) => error,

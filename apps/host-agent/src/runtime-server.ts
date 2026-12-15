@@ -274,7 +274,7 @@ export async function startRuntimeServer() {
   };
   const uploads = new ResumableUploads(
     session.hostId,
-    join(directory, 'upload-scopes', uploadScope),
+    { directory, scope: uploadScope },
     {
       async validate(manifest) {
         verifyUploadRuntime();
@@ -463,7 +463,7 @@ export async function startRuntimeServer() {
       const agyTransfers = antigravityFileTransfers;
       antigravityUploads = new ResumableUploads(
         session.hostId,
-        join(directory, 'upload-scopes', agyUploadScope),
+        { directory, scope: agyUploadScope },
         {
           async validate(manifest) {
             if (manifest.purpose === 'file-transfer') return;

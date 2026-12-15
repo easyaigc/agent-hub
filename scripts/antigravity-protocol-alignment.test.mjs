@@ -694,7 +694,7 @@ test('Regression: mid-turn internal runtime <SYSTEM_MESSAGE> does NOT truncate A
 
     const bindingFile = join(dir, 'binding.json');
     writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
-    const binding = localBinding(bindingFile);
+    localBinding(bindingFile);
 
     const opDir = join(bridgeDir, 'operations', opId);
     mkdirSync(join(opDir, 'claim'), { recursive: true, mode: 0o700 });
@@ -1164,7 +1164,7 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
 
     const bindingFile = join(dir, 'binding.json');
     writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
-    const binding = localBinding(bindingFile);
+    localBinding(bindingFile);
     putObject(join(bridgeDir, 'heartbeat.json'), {
       mode: 'machine-v2',
       startedAt: Date.now(),

@@ -18,7 +18,7 @@ import { validateWindowsHostEnvironment } from './windows-host-environment.mjs';
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-test('frozen runtime includes dev-preview and its pinned ws dependency from a clean source', () => {
+test('frozen runtime includes dev-preview and service-runtime with their pinned ws dependency from a clean source', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'regular-runtime-closure-')));
   const repository = join(root, 'source');
   mkdirSync(repository);
@@ -51,7 +51,7 @@ test('frozen runtime includes dev-preview and its pinned ws dependency from a cl
         Object.assign(dependencies, { 'bonjour-service': '1.4.4', qrcode: '1.5.4', ws: '8.18.3' });
       } else if (component === 'codex-adapter') {
         dependencies = { 'smol-toml': 'catalog:' };
-      } else if (component === 'dev-preview') {
+      } else if (component === 'dev-preview' || component === 'service-runtime') {
         dependencies = { '@codex-manage/protocol': 'workspace:*', ws: '8.18.3' };
       }
       write(directory + '/package.json', {
@@ -93,6 +93,11 @@ test('frozen runtime includes dev-preview and its pinned ws dependency from a cl
     assert(collected.files.has('packages/dev-preview/dist/index.js'));
     assert(collected.files.has('node_modules/@codex-manage/dev-preview/dist/index.js'));
     assert(collected.files.has('node_modules/ws/index.js'));
+    assert.equal(
+      JSON.parse(collected.files.get('node_modules/@codex-manage/service-runtime/package.json'))
+        .dependencies.ws,
+      '8.18.3',
+    );
     assert.equal(collected.manifest.dependencies.ws, '8.18.3');
     write('node_modules/ws/package.json', { name: 'ws', version: '8.18.4', main: 'index.js' });
     assert.throws(() => collectRegularRuntime(repository, node), {

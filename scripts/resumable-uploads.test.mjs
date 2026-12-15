@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { assertPrivateDirectory, assertPrivateFile } from '../packages/codex-adapter/dist/index.js';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -11,6 +13,7 @@ import {
   rename,
   rm,
   stat,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
@@ -318,3 +321,69 @@ test('unknown publication result is reconciled idempotently before completion', 
   assert.equal(publications, 1);
   assert.deepEqual(await readdir(f.outputs), [m.id]);
 });
+
+test('scoped uploads keep receipts and recovered partials private and reject redirected parents', async (t) => {
+  const f = await fixture(t);
+  const scope = digest(Buffer.from('test-scope'));
+  const scopes = join(f.dir, 'upload-scopes');
+  const parent = join(scopes, scope);
+  const staging = join(parent, 'resumable-uploads');
+  const store = () => new ResumableUploads(hostId, { directory: f.dir, scope }, f.hooks);
+  const bytes = Buffer.from('recover zero offset');
+  const m = manifest(bytes.length, digest(bytes));
+  await store().prepare(m);
+  for (const path of [scopes, parent, staging]) assertPrivateDirectory(path);
+  const record = join(staging, m.id + '.json');
+  const partial = join(staging, m.id + '.partial');
+  assertPrivateFile(record);
+  assertPrivateFile(partial);
+  await rm(partial);
+  await store().chunk(m.id, 0, m.sha256, bytes);
+  assertPrivateFile(record);
+  assertPrivateFile(partial);
+  assert.equal((await store().complete(m.id)).phase, 'completed');
+  await rename(parent, parent + '-saved');
+  await symlink(f.outputs, parent, 'junction');
+  await assert.rejects(store().prune());
+  assert.deepEqual(await readdir(f.outputs), [m.id]);
+});
+
+test(
+  'Windows elevated default owner cannot be adopted by scoped upload preparation',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const scope = digest(Buffer.from('windows-scope'));
+    const parent = join(f.dir, 'upload-scopes', scope);
+    const staging = join(parent, 'resumable-uploads');
+    const store = new ResumableUploads(hostId, { directory: f.dir, scope }, f.hooks);
+    await store.prune();
+    const inspect = () =>
+      JSON.parse(
+        execFileSync(
+          join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            "$ErrorActionPreference='Stop'; $i=[Security.Principal.WindowsIdentity]::GetCurrent(); $a=Get-Acl -LiteralPath $env:UPLOAD_TEST_PATH; " +
+              '@{user=$a.GetOwner([Security.Principal.SecurityIdentifier]).Equals($i.User);protected=$a.AreAccessRulesProtected;sddl=$a.Sddl}|ConvertTo-Json -Compress',
+          ],
+          { encoding: 'utf8', timeout: 10000, env: { ...process.env, UPLOAD_TEST_PATH: staging } },
+        ),
+      );
+    const created = inspect();
+    assert.equal(created.user, true);
+    assert.equal(created.protected, true);
+    await rm(staging, { recursive: true });
+    await mkdir(staging);
+    const before = inspect();
+    if (before.user) return t.skip('Requires a token with non-user default owner');
+    const marker = join(staging, 'retained');
+    await writeFile(marker, 'unchanged');
+    assert.throws(() => assertPrivateDirectory(staging), { code: 'UNSAFE_WINDOWS_PRIVATE_STATE' });
+    await assert.rejects(store.prune(), { code: 'UNSAFE_WINDOWS_PRIVATE_STATE' });
+    assert.deepEqual(inspect(), before);
+    assert.equal(await readFile(marker, 'utf8'), 'unchanged');
+  },
+);

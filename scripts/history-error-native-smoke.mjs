@@ -12,17 +12,17 @@ if (process.platform !== 'darwin') {
 // Compile the actual native gateway and continuation against the actual shared
 // HistoryRequests implementation. The provider injects errors; no user data/model.
 const source = await readFile('apps/ios/Sources/SharedMobileRules.swift', 'utf8');
-function block(marker) {
-  const start = source.indexOf(marker);
+function block(marker, sourceText = source) {
+  const start = sourceText.indexOf(marker);
   assert(start >= 0, marker);
   let depth = 0,
     opened = false;
-  for (let i = start; i < source.length; i++) {
-    if (source[i] === '{') {
+  for (let i = start; i < sourceText.length; i++) {
+    if (sourceText[i] === '{') {
       depth++;
       opened = true;
     }
-    if (source[i] === '}' && --depth === 0 && opened) return source.slice(start, i + 1);
+    if (sourceText[i] === '}' && --depth === 0 && opened) return sourceText.slice(start, i + 1);
   }
   throw Error('Unclosed source declaration');
 }
@@ -34,12 +34,9 @@ struct AgentRuntimeTarget: Codable, Equatable { var hostId: String }
 struct AgentConnection { var target: AgentRuntimeTarget }
 struct Client { var id = "native-host"; var readingTarget: AgentRuntimeTarget? = nil; var agentConnection: AgentConnection? = nil }
 struct HistorySnapshot: Codable { var hostId: String; var threadId: String; var readTarget: AgentRuntimeTarget? = nil }
-enum HostServiceError: LocalizedError {
-  case wrongHost, invalidResponse, rejected(Int, String), message(String)
-  var errorDescription: String? {
-    switch self { case .rejected(_, let text), .message(let text): return text; default: return "native-failure" }
-  }
-}
+enum L10n { static func tr(_ text: String) -> String { text } }
+${block('protocol ConnectionAuthorizationFailure:', await readFile('apps/ios/Sources/OperationFailure.swift', 'utf8'))}
+${block('enum HostServiceError:', await readFile('apps/ios/Sources/HostService.swift', 'utf8'))}
 @MainActor enum AgentClients {
   static var injected: Error?; static var reads = 0
   static func resolve(_ client: Client) throws -> Provider { Provider() }
@@ -79,11 +76,14 @@ ${block('  @MainActor static func history(')}
     AgentClients.injected = URLError(.cancelled)
     do { _ = try await SharedMobileRules.history(Client(), targetKey: "target", threadId: "thread", cursor: nil); fatalError("Expected cancellation") }
     catch is CancellationError {}
+    AgentClients.injected = HostServiceError.authorizationExpired("original-expiry")
+    do { _ = try await SharedMobileRules.history(Client(), targetKey: "target", threadId: "thread", cursor: nil); fatalError("Expected expired grant") }
+    catch HostServiceError.authorizationExpired(let message) { precondition(message == "original-expiry") }
     AgentClients.injected = nil
     let snapshot = try await SharedMobileRules.history(Client(), targetKey: "target", threadId: "thread", cursor: nil)
     precondition(snapshot.hostId == "native-host" && snapshot.threadId == "thread")
-    precondition(AgentClients.reads == 13, "Failure recovery must not replay a read or write")
-    print("13 native/shared delivery checks passed: six URL failures, three HTTP statuses, identity, protocol, cancellation and subsequent success; exactly one provider read each")
+    precondition(AgentClients.reads == 14, "Failure recovery must not replay a read or write")
+    print("14 native/shared delivery checks passed: six URL failures, three HTTP statuses, identity, protocol, cancellation, expired grant and subsequent success; exactly one provider read each")
   }
 }`;
 const input = directory + '/check.swift',
@@ -110,7 +110,7 @@ execFileSync(
   { stdio: 'inherit' },
 );
 const output = execFileSync(binary, { encoding: 'utf8' });
-assert(output.includes('13 native/shared delivery checks passed'));
+assert(output.includes('14 native/shared delivery checks passed'));
 await writeFile(
   directory + '/report.json',
   JSON.stringify(

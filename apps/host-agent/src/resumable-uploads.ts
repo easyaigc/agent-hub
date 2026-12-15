@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, lstat, open, readFile, readdir, rename, rm, statfs } from 'node:fs/promises';
+import { lstat, open, readFile, readdir, rm, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   parseUploadManifest,
@@ -10,24 +10,38 @@ import {
 } from '@codex-manage/protocol';
 import {
   RuntimeError,
+  assertPrivateDirectory,
   assertPrivateFile,
+  makePrivateDirectorySync,
+  openPrivateFile,
+  renamePrivateFileSync,
   protectWindowsStateDirectory,
   protectWindowsStateFile,
 } from '@codex-manage/codex-adapter';
 
 /** Owns bytes only. Publication callbacks are idempotent; never execute model input. */
 export class ResumableUploads {
+  private readonly directories: string[];
   private readonly root: string;
   private readonly active = new Set<string>();
   constructor(
     private readonly hostId: string,
-    stateDirectory: string,
+    stateDirectory: string | { directory: string; scope: string },
     private readonly destination: {
       validate(manifest: UploadManifest): Promise<void>;
       complete(manifest: UploadManifest, path: string): Promise<Record<string, unknown>>;
     },
   ) {
-    this.root = join(stateDirectory, 'resumable-uploads');
+    if (typeof stateDirectory === 'string') {
+      this.root = join(stateDirectory, 'resumable-uploads');
+      this.directories = [this.root];
+    } else {
+      if (!/^[a-f0-9]{64}$/.test(stateDirectory.scope)) throw new Error('Invalid upload scope');
+      const scopes = join(stateDirectory.directory, 'upload-scopes');
+      const scope = join(scopes, stateDirectory.scope);
+      this.root = join(scope, 'resumable-uploads');
+      this.directories = [scopes, scope, this.root];
+    }
   }
   private paths(id: string) {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))
@@ -35,11 +49,15 @@ export class ResumableUploads {
     return { record: join(this.root, id + '.json'), bytes: join(this.root, id + '.partial') };
   }
   private async directory() {
-    await mkdir(this.root, { recursive: true, mode: 0o700 });
-    const value = await lstat(this.root);
-    if (!value.isDirectory() || value.isSymbolicLink())
-      throw new RuntimeError(409, '上传暂存目录无效');
-    protectWindowsStateDirectory(this.root);
+    // Native recursive creation treats existing ancestors as namespace only.
+    // Validate each owned component before descending into it.
+    for (const path of this.directories) {
+      makePrivateDirectorySync(path);
+      const value = await lstat(path);
+      if (!value.isDirectory() || value.isSymbolicLink())
+        throw new RuntimeError(409, '上传暂存目录无效');
+      protectWindowsStateDirectory(path);
+    }
   }
   private async syncDirectory() {
     if (process.platform === 'win32') return;
@@ -53,16 +71,16 @@ export class ResumableUploads {
   private async save(receipt: UploadReceipt) {
     const path = this.paths(receipt.manifest.id).record;
     const temporary = path + '.' + randomUUID();
-    const file = await open(temporary, 'wx', 0o600);
+    const file = await openPrivateFile(temporary, 'wx', 0o600);
     try {
-      await file.writeFile(JSON.stringify(receipt));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    protectWindowsStateFile(temporary);
-    try {
-      await rename(temporary, path);
+      try {
+        await file.writeFile(JSON.stringify(receipt));
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      protectWindowsStateFile(temporary);
+      renamePrivateFileSync(temporary, path);
       await this.syncDirectory();
     } finally {
       await rm(temporary, { force: true });
@@ -71,6 +89,8 @@ export class ResumableUploads {
   private async read(id: string): Promise<UploadReceipt> {
     const path = this.paths(id).record;
     try {
+      if (process.platform === 'win32')
+        for (const directory of this.directories) assertPrivateDirectory(directory);
       assertPrivateFile(path);
       const value = JSON.parse(await readFile(path, 'utf8')) as UploadReceipt;
       const manifest = parseUploadManifest(value.manifest);
@@ -91,7 +111,11 @@ export class ResumableUploads {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT')
         throw new RuntimeError(404, '上传记录不存在');
-      if (error instanceof RuntimeError) throw error;
+      if (
+        error instanceof RuntimeError ||
+        (error as NodeJS.ErrnoException).code === 'UNSAFE_WINDOWS_PRIVATE_STATE'
+      )
+        throw error;
       throw new RuntimeError(409, '上传记录无法读取，请保留原文件');
     }
   }
@@ -196,7 +220,7 @@ export class ResumableUploads {
       };
       // Persist identity before creating bytes; a zero-offset record can recover a missing empty file.
       await this.save(receipt);
-      const file = await open(this.paths(manifest.id).bytes, 'wx', 0o600);
+      const file = await openPrivateFile(this.paths(manifest.id).bytes, 'wx', 0o600);
       try {
         await file.sync();
       } finally {
@@ -233,7 +257,7 @@ export class ResumableUploads {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || receipt.committedBytes !== 0)
           throw error;
-        const empty = await open(path, 'wx', 0o600);
+        const empty = await openPrivateFile(path, 'wx', 0o600);
         try {
           await empty.sync();
         } finally {

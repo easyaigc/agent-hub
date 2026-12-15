@@ -1,5 +1,21 @@
 # Host 诊断与只读恢复
 
+## Windows 续传暂存目录自检与恢复
+
+当探测和工作区读取正常、上传准备却返回 `UNSAFE_WINDOWS_PRIVATE_STATE` 时，先核对原传输操作 ID、实际监听进程、运行身份、状态根和运行包指纹。管理器安装版本不能证明独立 Host 已切换。0.1.11 源码仍使用普通递归建目录，管理员令牌可能把目录和文件的所有者设为 Administrators。修复版使用原生当前用户所有者和私有 DACL 创建各级上传目录、回执及分块文件，不接管旧对象。
+
+在 Windows 上使用原 Host 身份，从含修复的统一接入包运行只读检查。目标为实际状态根下的 `upload-scopes/<64位小写十六进制摘要>/resumable-uploads`。
+
+```powershell
+node scripts/windows-private-state-preflight.mjs --upload-directory "<既有续传目录>" --bundle "<同一接入包的 bundle.json>"
+```
+
+脚本验证包指纹，逐层运行原生 check，输出 component（scopes、scope、staging 或全部通过的 all）和脱敏错误。它不修改权限、不枚举回执，也不证明业务上传已恢复。先处理运行包不匹配、路径重定向或自检期间元数据变化。不要使用 takeown、重置 ACL、删除目录或重新提交传输。
+
+1. 记录旧版本、原操作回执和回退入口。核实原进程已停写且没有在途任务后，逐级检查实际路径、所有者和目录项。若有重解析点、未知内容、回执、分块、其他作用域或无法核实的占用，保留现场，停止重建并按原操作对账。
+2. 仅在确认故障分支只有空目录、上级可信且可恢复时，由现场维护者在同一父目录下将最高异常层改为唯一隔离名，不覆盖、不改所有者。保留原路径与隔离名。若无法安全隔离，保持拒绝。通过正式升级入口切换已验证的修复版，保留原身份、密钥和状态。受保护安装见 [Windows 增量升级](windows-host-regular-upgrade.md)。
+3. 先用独立合成文件验证首次创建，复跑自检并检查当前用户 SID、受保护 DACL、分块中断后按原 ID 续传、重启后的回执和接收端 SHA-256。原业务仅按原操作查询，未知结果不重放。若失败，停写后按原升级回执回退，确认没有新状态且原路径为空缺才可原位恢复隔离目录。保留未对账的两侧资料。
+
 ## 2026-12-10 目录刷新惰性历史水合与通知扫描修复
 
 `DesktopWorkspaceView.refresh()` 在保留未列入最新目录但仍有原桌面 owner 的会话时，先前通过 `session.history(thread.id).runtime.canControl === true` 判断归属。在开启桌面按需历史加载后，该调用会触发未列举会话的惰性 `thread.messages` getter，在 10 秒周期的通知刷新里同步反复 `readFileSync` + `JSON.parse` 冷历史文件，引起主线程事件循环长时间阻塞（数十秒至百秒级）与 JS 堆锯齿暴涨，并连带触发 TLS 握手超时与 `503 CODEX_RUNTIME_DISCONNECTED`。

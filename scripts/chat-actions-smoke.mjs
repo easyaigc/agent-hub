@@ -71,14 +71,17 @@ try {
     'Management must not probe, interrupt or wait for the execution owner',
   );
   await assert.rejects(session.guardChatAction('unknown-thread'), /不属于/);
+  session.desktopTerminalHistory = new Set();
   session.desktopSuggestionSources = new Map();
   session.completedDesktopSuggestionSource = () => undefined;
   for (const status of ['completed', 'interrupted', 'failed', 'inProgress']) {
     const thread = { id: request.threadId };
+    session.desktopTerminalHistory.add(thread.id);
     session.desktopSummary(thread, {
       turns: [{ turnId: 'latest-turn', status }],
       threadRuntimeStatus: { type: status === 'inProgress' ? 'active' : 'idle' },
     });
+    assert.equal(session.desktopTerminalHistory.has(thread.id), false);
     assert.equal(thread.lastTurnStatus, status, 'Task outcome comes from the original turn');
     assert.equal(
       thread.state,

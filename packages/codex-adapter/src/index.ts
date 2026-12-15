@@ -15,6 +15,7 @@ export {
 } from '@codex-manage/notification-runtime';
 export { CreationError } from './desktop-creation.js';
 export {
+  assertPrivateDirectory,
   assertPrivateFile,
   protectWindowsStateDirectory,
   protectWindowsStateFile,

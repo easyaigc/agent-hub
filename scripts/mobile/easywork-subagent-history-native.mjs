@@ -63,9 +63,23 @@ assert(
     '  func subagentHistory(_ client: Client, parentThreadId: String, messageId: String, childId: String?, cursor: String?) async throws -> SubagentHistorySnapshot',
   ),
 );
+const capability = between(
+  store,
+  '  var supportsSubagentHistory: Bool {',
+  '\n  var supportsPlanMode:',
+);
+assert(capability.includes('let scoped = scopedClient(client)'));
+assert(capability.includes('AgentClients.resolve(scoped)'));
 assert(
-  store.includes(
-    'provider.supportsSubagentHistory(client, workspace: saved.workspaces[client.id])',
+  capability.includes(
+    'provider.supportsSubagentHistory(scoped, workspace: currentWorkspace(for: client))',
+  ),
+);
+const workspace = between(store, '  func currentWorkspace(', '\n  private func setWorkspace(');
+assert(workspace.includes('explicitAgentId ?? activeAgentId(for: host)'));
+assert(
+  workspace.includes(
+    'agent == "antigravity" ? saved.antigravityWorkspaces?[host.id] : saved.workspaces[host.id]',
   ),
 );
 assert(source.includes('projectMessages(value["messages"] as? [[String: Any]] ?? []'));

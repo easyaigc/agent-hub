@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile, lstat } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
 import { verifyHostRuntime } from './verify-host-runtime.mjs';
@@ -100,20 +100,31 @@ if (['--host-config', '--prepare-startup-probe'].includes(process.argv[2])) {
     if (args.length === 1 && args[0] === '--help') {
       help = true;
       console.log(
-        'node scripts/windows-private-state-preflight.mjs --file <existing-private-config> [--bundle <same-skill/bundle.json>]',
+        'node scripts/windows-private-state-preflight.mjs (--file <existing-private-config> | --upload-directory <upload-scopes/scope/resumable-uploads>) [--bundle <same-skill/bundle.json>]',
       );
     } else {
       if (
         ![2, 4].includes(args.length) ||
-        args[0] !== '--file' ||
+        !['--file', '--upload-directory'].includes(args[0]) ||
         !args[1] ||
         (args.length === 4 && (args[2] !== '--bundle' || !args[3]))
       )
         fail('INVALID_PREFLIGHT_INPUT');
-      if (process.platform !== 'win32' || !isMainThread) fail('WINDOWS_REQUIRED');
       file = resolve(args[1]);
+      const upload = args[0] === '--upload-directory';
+      const scope = dirname(file);
+      const scopes = dirname(scope);
+      if (
+        upload &&
+        (basename(file) !== 'resumable-uploads' ||
+          !/^[a-f0-9]{64}$/.test(basename(scope)) ||
+          basename(scopes) !== 'upload-scopes')
+      )
+        fail('INVALID_PREFLIGHT_INPUT');
+      if (process.platform !== 'win32' || !isMainThread) fail('WINDOWS_REQUIRED');
       const target = await lstat(file, { bigint: true });
-      if (!target.isFile() || target.isSymbolicLink()) fail('INVALID_PREFLIGHT_INPUT');
+      if (!(upload ? target.isDirectory() : target.isFile()) || target.isSymbolicLink())
+        fail('INVALID_PREFLIGHT_INPUT');
       before = stamp(target);
       const repository = fileURLToPath(new URL('../', import.meta.url));
       const bundle = args[3]
@@ -141,7 +152,17 @@ if (['--host-config', '--prepare-startup-probe'].includes(process.argv[2])) {
         await import(pathToFileURL(join(adapter.root, 'dist/desktop-private-state-native.js')).href)
       ).privateStateNativeDiagnostics;
       platform = await import(pathToFileURL(join(adapter.root, 'dist/desktop-platform.js')).href);
-      platform.assertPrivateFile(file);
+      if (upload) {
+        for (const [component, path] of [
+          ['scopes', scopes],
+          ['scope', scope],
+          ['staging', file],
+        ]) {
+          report.component = component;
+          platform.assertPrivateDirectory(path);
+        }
+        report.component = 'all';
+      } else platform.assertPrivateFile(file);
       report.passed = true;
     }
   } catch (error) {

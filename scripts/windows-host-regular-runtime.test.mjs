@@ -5,10 +5,13 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { NtExecutable, NtExecutableResource, Resource } from 'resedit';
 import {
   collectRegularRuntime,
   regularCompiledFiles,
+  verifyManagerRuntime,
   verifyRegularRuntime,
+  windowsNodeVersion,
 } from './windows-host-regular-runtime.mjs';
 import {
   applyProtectedHostEnvironment,
@@ -17,6 +20,50 @@ import {
 import { validateWindowsHostEnvironment } from './windows-host-environment.mjs';
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+function nodeImage(version, { product = version, x86 = false, strings = {} } = {}) {
+  const image = NtExecutable.createEmpty(x86, false);
+  const resources = NtExecutableResource.from(image);
+  const info = Resource.VersionInfo.createEmpty();
+  info.setFileVersion(version, 1033);
+  info.setProductVersion(product, 1033);
+  info.setStringValues(
+    { lang: 1033, codepage: 1200 },
+    { ProductName: 'Node.js', OriginalFilename: 'node.exe', ...strings },
+  );
+  info.outputToResourceEntries(resources.entries);
+  resources.outputResource(image);
+  return Buffer.from(image.generate());
+}
+
+test('Manager requires a Windows x64 Node matching the builder down to the patch', () => {
+  const version = process.versions.node;
+  assert.equal(windowsNodeVersion(nodeImage(version), true), process.version);
+  const [major, minor, patch] = version.split('.');
+  for (const wrong of ['22.22.0', [major, minor, Number(patch) + 1].join('.')]) {
+    assert.throws(() => windowsNodeVersion(nodeImage(wrong), true), {
+      code: 'HOST_RUNTIME_NODE_VERSION_MISMATCH',
+    });
+  }
+  assert.throws(() => windowsNodeVersion(nodeImage(version, { x86: true }), true), {
+    code: 'HOST_RUNTIME_NODE_X64_REQUIRED',
+  });
+});
+
+test('rejects a malformed image and inconsistent fixed or displayed PE versions', () => {
+  assert.throws(() => windowsNodeVersion(Buffer.from('MZ')), {
+    code: 'HOST_RUNTIME_NODE_IMAGE_INVALID',
+  });
+  for (const options of [
+    { product: '22.22.0' },
+    { strings: { FileVersion: '22.22.0' } },
+    { strings: { ProductName: 'Other program' } },
+  ]) {
+    assert.throws(() => windowsNodeVersion(nodeImage('24.19.0', options)), {
+      code: 'HOST_RUNTIME_NODE_VERSION_INVALID',
+    });
+  }
+});
 
 test('frozen runtime includes dev-preview and service-runtime with their pinned ws dependency from a clean source', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'regular-runtime-closure-')));
@@ -88,8 +135,14 @@ test('frozen runtime includes dev-preview and service-runtime with their pinned 
       'Synthetic runtime closure',
     );
     const node = join(root, 'node.exe');
-    writeFileSync(node, 'Synthetic executable input.\n');
+    const target = nodeImage('22.22.0');
+    writeFileSync(node, target);
+    assert.throws(() => collectRegularRuntime(repository, node, '0.1.15'), {
+      code: 'HOST_RUNTIME_NODE_VERSION_MISMATCH',
+    });
     const collected = collectRegularRuntime(repository, node);
+    assert.equal(collected.manifest.node, 'v22.22.0');
+    assert.equal(collected.manifest.files['bin/node.exe'].sha256, sha(target));
     assert(collected.files.has('packages/dev-preview/dist/index.js'));
     assert(collected.files.has('node_modules/@codex-manage/dev-preview/dist/index.js'));
     assert(collected.files.has('node_modules/ws/index.js'));
@@ -187,7 +240,7 @@ test('protected deployment selects Host-only environment before config; ordinary
   );
 });
 
-test('runtime inventory rejects a substituted binary, extra executable input, hardlink and unsafe names', () => {
+test('only the Manager candidate must match the running Node, while all inventories reject substitutions', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'regular-runtime-')));
   const names = [
     'bin/node.exe',
@@ -203,6 +256,7 @@ test('runtime inventory rejects a substituted binary, extra executable input, ha
     const value = {
       format: 'windows-host-regular-runtime-v1',
       sourceCommit: 'a'.repeat(40),
+      node: 'v22.22.0',
       files: Object.fromEntries(
         names.map((name) => [name, { bytes: content.length, sha256: sha(content) }]),
       ),
@@ -214,6 +268,12 @@ test('runtime inventory rejects a substituted binary, extra executable input, ha
     };
     let expected = publish();
     assert.equal(verifyRegularRuntime(root, expected).sourceCommit, value.sourceCommit);
+    assert.throws(() => verifyManagerRuntime(root, expected), {
+      code: 'HOST_RUNTIME_NODE_VERSION_MISMATCH',
+    });
+    value.node = process.version;
+    expected = publish();
+    assert.equal(verifyManagerRuntime(root, expected).node, process.version);
     writeFileSync(join(root, 'unlisted.cjs'), 'unexpected');
     assert.throws(() => verifyRegularRuntime(root, expected));
     rmSync(join(root, 'unlisted.cjs'));

@@ -46,17 +46,7 @@ try {
   if (platform === 'win32') {
     const nodeExe =
       process.platform === 'win32' ? process.execPath : process.env.HOST_DESKTOP_WINDOWS_NODE;
-    const image = nodeExe ? readFileSync(nodeExe) : undefined;
-    const pe = image && image.length >= 64 ? image.readUInt32LE(60) : 0;
-    if (
-      !nodeExe ||
-      !image ||
-      image.toString('ascii', 0, 2) !== 'MZ' ||
-      !pe ||
-      pe + 6 > image.length ||
-      image.readUInt32LE(pe) !== 0x4550 ||
-      image.readUInt16LE(pe + 4) !== 0x8664
-    ) {
+    if (!nodeExe) {
       throw new Error(
         'Windows 发布需要原生 Windows Node 24 x64 或 HOST_DESKTOP_WINDOWS_NODE 指向同版本 node.exe',
       );

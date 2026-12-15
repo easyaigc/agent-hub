@@ -44,6 +44,67 @@ function regularBytes(path, maximum = 128 * 1024 * 1024, allowSourceHardlinks = 
   return bytes;
 }
 
+// Only the build needs the PE reader. Installed Hosts verify their existing
+// inventory without loading build dependencies or rewriting old manifests.
+export function windowsNodeVersion(bytes, managed = false) {
+  const { NtExecutable, NtExecutableResource, Resource } = createRequire(import.meta.url)(
+    'resedit',
+  );
+  let image, versions;
+  try {
+    // Read signed images without generating a new executable. Authenticode
+    // validation remains a separate release check.
+    image = NtExecutable.from(bytes, { ignoreCert: true });
+    versions = Resource.VersionInfo.fromEntries(NtExecutableResource.from(image).entries);
+  } catch {
+    fail('HOST_RUNTIME_NODE_IMAGE_INVALID');
+  }
+  if (managed && (image.is32bit() || image.newHeader.fileHeader.machine !== 0x8664))
+    fail('HOST_RUNTIME_NODE_X64_REQUIRED');
+  if (!versions.length) fail('HOST_RUNTIME_NODE_VERSION_INVALID');
+  const { fileVersionMS: ms, fileVersionLS: ls } = versions[0].fixedInfo;
+  const version = [ms >>> 16, ms & 0xffff, ls >>> 16].join('.');
+  for (const info of versions) {
+    const fixed = info.fixedInfo;
+    const languages = info.getAllLanguagesForStringValues();
+    if (
+      !languages.length ||
+      (ls & 0xffff) !== 0 ||
+      fixed.fileVersionMS !== ms ||
+      fixed.fileVersionLS !== ls ||
+      fixed.productVersionMS !== ms ||
+      fixed.productVersionLS !== ls
+    )
+      fail('HOST_RUNTIME_NODE_VERSION_INVALID');
+    for (const lang of languages) {
+      const strings = info.getStringValues(lang);
+      const matches = (value) => value === version || value === version + '.0';
+      if (
+        strings.ProductName !== 'Node.js' ||
+        strings.OriginalFilename?.toLowerCase() !== 'node.exe' ||
+        !matches(strings.FileVersion) ||
+        !matches(strings.ProductVersion)
+      )
+        fail('HOST_RUNTIME_NODE_VERSION_INVALID');
+    }
+  }
+  const node = 'v' + version;
+  if (managed && !matchesManagerNode(node)) {
+    const code = 'HOST_RUNTIME_NODE_VERSION_MISMATCH';
+    throw Object.assign(
+      new Error(
+        `${code} (bin/node.exe ${node}, builder ${process.version}, expected matching Node 24 x64)`,
+      ),
+      { code },
+    );
+  }
+  return node;
+}
+
+function matchesManagerNode(version) {
+  return process.version.startsWith('v24.') && version === process.version;
+}
+
 function walk(directory, prefix = '') {
   const result = [];
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -81,6 +142,8 @@ export function collectRegularRuntime(repository, nodeExecutable, managerVersion
     fail('HOST_RUNTIME_SOURCE_DIRTY');
   const sourceCommit = git('rev-parse', 'HEAD').trim();
   if (!/^[a-f0-9]{40}$/.test(sourceCommit)) fail('HOST_RUNTIME_SOURCE_REJECTED');
+  const nodeBytes = regularBytes(nodeExecutable);
+  const node = windowsNodeVersion(nodeBytes, Boolean(managerVersion));
   const files = new Map();
   const add = (name, bytes) => {
     if (!safeName(name) || files.has(name)) fail('HOST_RUNTIME_NAME_REJECTED');
@@ -198,7 +261,7 @@ export function collectRegularRuntime(repository, nodeExecutable, managerVersion
     versions.get('smol-toml') !== '1.9.1'
   )
     fail('HOST_RUNTIME_DEPENDENCY_VERSION_CHANGED');
-  add('bin/node.exe', regularBytes(nodeExecutable));
+  add('bin/node.exe', nodeBytes);
   const inventory = Object.fromEntries(
     [...files]
       .sort(([a], [b]) => a.localeCompare(b, 'en'))
@@ -207,7 +270,7 @@ export function collectRegularRuntime(repository, nodeExecutable, managerVersion
   const manifest = {
     format: 'windows-host-regular-runtime-v1',
     sourceCommit,
-    node: process.version,
+    node,
     dependencies: Object.fromEntries([...versions].sort()),
     files: inventory,
   };
@@ -243,6 +306,14 @@ export function verifyRegularRuntime(directory, expectedSha256) {
     if (actual.length !== entry.bytes || digest(actual) !== entry.sha256)
       fail('HOST_RUNTIME_FILE_CHANGED');
   }
+  return manifest;
+}
+
+// The Manager runs this check inside the candidate's own bin/node.exe.
+// Never compare the old installation or a rollback target to the new process.
+export function verifyManagerRuntime(directory, expectedSha256) {
+  const manifest = verifyRegularRuntime(directory, expectedSha256);
+  if (!matchesManagerNode(manifest.node)) fail('HOST_RUNTIME_NODE_VERSION_MISMATCH');
   return manifest;
 }
 

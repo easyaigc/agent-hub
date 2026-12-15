@@ -144,7 +144,8 @@ Main 对每条连接或操作保留目标、稳定 ID、阶段、请求 ID 与�
 
 - 发布包的运行清单绑定管理器版本、平台、归档摘要和解包后的程序摘要。macOS 首装、接管、更新和回退使用同一份随包程序。既有安装保留原 Host ID、状态目录、证书、端口、设备授权和监听偏好。升级停止中的服务只更新注册。运行中的服务切换后核对本机管理通道返回的 Host ID、进程和程序目录，失败时在注册未被并发修改的条件下恢复原程序。
 - 同步已配置的 Codex 共享启动器、建议采集程序和 Antigravity 机器模式 Sidecar、匹配的 Hook。已打开的桌面可能需要在当前工作完成后正常重开。管理器不会强退桌面。macOS 保留数据卸载时停用匹配的 Sidecar 和 Hook，保留原服务配置供重新安装使用。独立共享桌面服务按原生命周期运行。
-- Windows 使用已有受保护安装的正式升级流程。原生打包使用 Windows Node，跨平台打包需将 HOST_DESKTOP_WINDOWS_NODE 指向匹配的 Windows x64 node.exe。启动器不兼容、服务已停止或缺少受保护安装时提示处理，保留原任务和数据。Windows 服务首次注册和移除仍由独立安装流程负责。
+- Windows 原生打包使用当前 Node，跨平台打包将 `HOST_DESKTOP_WINDOWS_NODE` 指向同版本 Windows x64 `node.exe`。从仓库构建进程确定 Node 24 的完整版本，按该版本核对官方 `SHASUMS256.txt` 中的 `win-x64/node.exe`。冻结时读取实际入包文件的 PE 架构、文件版本和产品版本，版本与构建进程不一致即中止。签名后从最终 Setup 解出 `bin/node.exe`，再次核对官方摘要和运行清单。
+- Windows 使用已有受保护安装的正式升级流程。随包 Node 在切换服务和桥接前对照清单核验自身版本。旧安装和回退目标仍按自身清单验证。启动器不兼容、服务已停止或缺少受保护安装时提示处理，保留原任务和数据。Windows 服务首次注册和移除仍由独立安装流程负责。
 
 1. **极简更新交互**：
    - 状态机精简为 `idle → checking → up_to_date | available → downloading（可取消） → canceling | verifying → downloaded → installing | error`。

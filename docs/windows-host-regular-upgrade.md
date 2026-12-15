@@ -1,5 +1,7 @@
 # Windows 受保护 Host 增量升级
 
+冻结时从实际写入的 `bin/node.exe` 读取 PE 文件版本和产品版本，两者一致后才将目标版本写入 `runtime-manifest.json`。解析工具仅在构建时加载。Host Manager 的 Windows x64 发布还要求目标与构建进程使用同一完整 Node 24 版本，见[管理器分发与回退](design/host-desktop-manager.md#63-分发与回退)。
+
 此入口适用于已有 `windows-host-regular-installation-v1` 安装。它使用本仓库从干净提交冻结的 Windows 运行闭包，不是 macOS `ditto` 生成的完整跨平台 Skill ZIP；原跨平台打包及 macOS 安装入口保持不变。部署记录必须同时保存 source commit、runtime manifest SHA-256 和本机验收回执，不能把 Windows 结果复制到其他电脑。
 
 先执行构建与相关检查，从干净提交运行 `node scripts/windows-host-regular-runtime.mjs freeze <node.exe> <私有操作目录>`。冻结包包含同一提交的程序、Node 和依赖闭包，不包含身份、密钥或聊天。安装先验证完整清单，在同卷私有 staging 创建全部文件、再次验证后发布到按摘要命名的目录；已有目标必须完整匹配，不能覆盖未知部分。

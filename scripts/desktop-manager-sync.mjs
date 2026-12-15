@@ -380,6 +380,8 @@ export async function macSync(
 }
 
 async function windowsSync(options, source, snap) {
+  const { verifyManagerRuntime } = await import('./windows-host-regular-runtime.mjs');
+  verifyManagerRuntime(source, options.windowsRuntimeSha256);
   const { readRegularServiceRoute } = await import('./windows-host-regular-installed.mjs');
   const readCurrent = () => {
     const installation = readRegularServiceRoute(source);
@@ -403,8 +405,6 @@ async function windowsSync(options, source, snap) {
     resolve(current.state) !== resolve(options.stateDir)
   )
     throw new Error('HOST_REGISTRATION_CONFLICT');
-  const { verifyRegularRuntime } = await import('./windows-host-regular-runtime.mjs');
-  verifyRegularRuntime(source, options.windowsRuntimeSha256);
   if (current.runtimeSha256 !== options.windowsRuntimeSha256) {
     if (!snap.running || !snap.intent.desiredListening) throw new Error('WINDOWS_HOST_STOPPED');
     const { prepareRegularUpgrade, applyRegularUpgrade } =

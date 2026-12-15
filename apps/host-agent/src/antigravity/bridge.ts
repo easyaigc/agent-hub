@@ -416,7 +416,8 @@ export function ensureAntigravityHookConfigured(
     } else {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
-    const existing = existsSync(file) ? (readObject<Record<string, unknown>>(file) ?? {}) : {};
+    const existing = existsSync(file) ? readObject<Record<string, unknown>>(file) : {};
+    if (!existing || Array.isArray(existing)) return false;
     const command = `"${process.execPath}" "${resolve(hookEntryPath)}" "${resolve(configPath)}"`;
     const desired = {
       enabled: true,
@@ -425,6 +426,8 @@ export function ensureAntigravityHookConfigured(
       Stop: [{ type: 'command', command, timeout: 5 }],
     };
     const current = existing[ANTIGRAVITY_HOOK_NAME];
+    if (current && typeof current === 'object' && 'enabled' in current && current.enabled === false)
+      return false;
     if (JSON.stringify(current) === JSON.stringify(desired)) return true;
     const merged: Record<string, unknown> = {
       ...existing,
@@ -777,6 +780,8 @@ export interface HeartbeatRecord {
   conversationId?: string;
   startedAt: number;
   hasConversationService?: boolean;
+  entryPath?: string;
+  handlers?: string[];
 }
 
 export function readHeartbeat(binding: Binding): HeartbeatRecord | undefined {
@@ -794,6 +799,30 @@ export function readHeartbeat(binding: Binding): HeartbeatRecord | undefined {
 }
 
 export const sidecarReady = (binding: Binding) => readHeartbeat(binding) !== undefined;
+
+export function supportsSidecarHandler(
+  live: HeartbeatRecord | undefined,
+  handler: 'thread-creations' | 'chat-actions',
+): boolean {
+  return (
+    live?.mode === 'machine-v2' &&
+    live.hasConversationService === true &&
+    Array.isArray(live.handlers) &&
+    live.handlers.includes(handler)
+  );
+}
+
+function requireSidecarHandler(binding: Binding, handler: 'thread-creations' | 'chat-actions') {
+  const live = readHeartbeat(binding);
+  if (!supportsSidecarHandler(live, handler)) {
+    throw new BridgeError(
+      409,
+      live
+        ? '当前 Antigravity 桥接程序未就绪，请打开最新版 Host Manager 同步后重启 Antigravity。'
+        : 'Antigravity sidecar is not ready',
+    );
+  }
+}
 
 export function observation(binding: Binding): Observation | undefined {
   const live = readHeartbeat(binding);
@@ -1728,6 +1757,11 @@ export function readThreadCreationResult(
   const dir = threadCreationPath(binding, clientOperationId);
   const result = readObject<AntigravityThreadCreationResult>(join(dir, 'result.json'));
   if (result) return result;
+  if (existsSync(join(dir, 'migration-hold')))
+    return {
+      phase: 'outcome-unknown',
+      error: '旧桥接未确认新建结果，升级未自动重发，请核对原操作',
+    };
   const claim = join(dir, 'claim');
   if (existsSync(claim)) {
     const expired = Date.now() - statSync(claim).mtimeMs > 30_000;
@@ -1763,9 +1797,7 @@ export function acceptThreadCreation(
     }
     return readThreadCreationResult(binding, input.clientOperationId);
   }
-  if (!sidecarReady(binding)) {
-    throw new BridgeError(409, 'Antigravity sidecar is not ready');
-  }
+  requireSidecarHandler(binding, 'thread-creations');
   makePrivateDirectorySync(dir);
   protectWindowsStateDirectory(dir);
   const record: AntigravityThreadCreationRequest = {
@@ -1802,7 +1834,10 @@ export function readChatActionReceipt(binding: Binding, record: AntigravityChatA
   const result = readObject<AntigravityChatActionResult>(join(dir, 'result.json'));
   let phase: AntigravityChatActionResult['phase'] = result?.phase ?? 'submitted';
   let error: string | null = result?.error ?? null;
-  if (!result) {
+  if (!result && existsSync(join(dir, 'migration-hold'))) {
+    phase = 'outcome-unknown';
+    error = '旧桥接未确认管理结果，升级未自动重发，请核对原操作';
+  } else if (!result) {
     const claim = join(dir, 'claim');
     if (existsSync(claim)) {
       const expired = Date.now() - statSync(claim).mtimeMs > 30_000;
@@ -1849,9 +1884,7 @@ export function acceptChatAction(
     }
     return readChatActionReceipt(binding, existing);
   }
-  if (!sidecarReady(binding)) {
-    throw new BridgeError(409, 'Antigravity sidecar is not ready');
-  }
+  requireSidecarHandler(binding, 'chat-actions');
   makePrivateDirectorySync(dir);
   protectWindowsStateDirectory(dir);
   const record: AntigravityChatActionRecord = {

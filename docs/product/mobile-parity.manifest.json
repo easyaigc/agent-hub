@@ -27446,6 +27446,19 @@
         "apps/host-agent/src/antigravity/attachments.ts": "52f78eafac5ed48648110469bab2c3163b2dfd0680cdac722c1687e9a66f3779",
         "apps/host-agent/src/antigravity/routes.ts": "a46d35999dcc26c64572b39d9fab9fbf1f021f92b77711156cff5d192468ba14"
       }
+    },
+    {
+      "id": "manager-host-bridge-sync-20261215",
+      "baseCommit": "efcebab77c44611c2f0cefecd3560f2ec33de819",
+      "features": ["F10"],
+      "summary": "按实际运行的 Antigravity 桥接能力开放新建与会话管理，保留原操作。管理器通过本机健康接口核对随包 Host 程序。",
+      "files": {
+        "apps/host-agent/src/antigravity/bridge.ts": "03d674025a891f46ed921c91096686ce2b35053d97282f31d82a9b2c7008b7fe",
+        "apps/host-agent/src/antigravity/routes.ts": "39a1265105fe1ba380361e5244ea6573664e3fe3106a9c1c2b4811643fe2948d",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "a4ef9dd0d5a68d27ae08cfa04b3492fb958aefb73524ff963908e3da7dcf6a4f",
+        "apps/host-agent/src/local-admin-ipc.ts": "049be5fd3d8125a906ff712d06cf52fe2594ddb3e0ad2c78d83b4c666f2f82a6",
+        "packages/protocol/src/host-local-admin.ts": "4c0b4a4c95760daf367cfc0b1bd9d506074ec80cdb30278ff7d5c7d011628d10"
+      }
     }
   ]
 }

@@ -766,6 +766,8 @@ HTTPS/WSS 提供传输保护；内容端到端加密另行设计与验证。选�
 
 ## Antigravity 原桌面
 
+[桌面管理器](design/host-desktop-manager.md#64-桌面端自动更新链路与安装包边界)按随包程序摘要同步 Host 与已配置的桌面桥接。Host 本机管理健康响应的可选字段 `runtimeDirectory` 说明实际加载的目录。Antigravity 机器模式按实时心跳分别确认新建和会话管理能力。升级前未获旧桥接处理的操作保留原记录，等待核对。
+
 Host 的固定模式（v1）使用私有配置绑定原 Antigravity App 会话和工作区。机器模式（v2）向已授权客户端提供原桌面会话与可选项目元数据目录，并按 `antigravity:history:v1` 能力提供只读历史投影（`/v1/antigravity/history`）与签名长轮询事件（`/v1/antigravity/events`）。iOS 通过注册的 `AntigravityAgentClient` 适配器接入共用对话页，支持标准对话输入（`asUser: true`）并按同机 `agentId` 隔离 Codex 与 Antigravity 的工作区、选区及本地缓存，同时保留独立协调消息表单；Android 仍使用固定模式。两端沿用已认证电脑连接和通知订阅，Host 保存不可变操作，原桌面 Sidecar 唯一提交，Hooks 按准确会话读取日志和终态。见 [接入和验收](integrations/antigravity-desktop-v1.md)。
 
 iOS 自动发现从现有 `/host` 探测响应的 `X-Agent-Hub-Antigravity` 标头读取展示提示，保持 v1 描述、证书和目标验证契约。任何发现标记只用于展示。已配对设备按鉴权后的工作区能力决定是否在客户端列表开放 Antigravity。

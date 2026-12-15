@@ -187,6 +187,48 @@ export async function windowsSharedDesktopEnvironment({
   }
 
   return {
+    // Change only the foreground user's existing shared-service action. Retain its
+    // principal, triggers, launcher, user environment, ports and running owner.
+    retargetProgram(program) {
+      if (!readConfig()) return { installed: false };
+      const task = getTaskStatus(taskName);
+      if (!task.installed) return { installed: false };
+      const script = join(program, 'scripts/windows-shared-desktop-service.mjs');
+      const node = join(program, 'bin/node.exe');
+      const args = /^("[^"]+" )?"([^"]+)" "([^"]+)"$/.exec(task.arguments ?? '');
+      if (
+        !args ||
+        !/[\\/]scripts[\\/]windows-shared-desktop-service\.mjs$/i.test(args[2]) ||
+        resolve(args[3]).toLowerCase() !== configFile.toLowerCase() ||
+        !existsSync(script) ||
+        !existsSync(node)
+      )
+        throw new Error('SHARED_TASK_CONFLICT');
+      const execute = args[1] ? task.execute : node;
+      const argumentsString =
+        (args[1] ? '"' + node + '" ' : '') + '"' + script + '" "' + configFile + '"';
+      if (task.execute === execute && task.arguments === argumentsString)
+        return { installed: true, changed: false };
+      const q = (v) => v.replaceAll("'", "''");
+      runPowerShell(`
+$ErrorActionPreference = 'Stop'
+$task = Get-ScheduledTask -TaskPath '\\' -TaskName '${q(taskName)}'
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$owner = $task.Principal.UserId
+if ($owner -ne $sid) { $owner = ([System.Security.Principal.NTAccount]$owner).Translate([System.Security.Principal.SecurityIdentifier]).Value }
+if ($owner -ne $sid -or $task.Principal.RunLevel -ne 'Limited' -or $task.Actions.Count -ne 1 -or $task.Actions[0].Execute -cne '${q(task.execute)}' -or $task.Actions[0].Arguments -cne '${q(task.arguments)}') { throw 'SHARED_TASK_CONFLICT' }
+$action = New-ScheduledTaskAction -Execute '${q(execute)}' -Argument '${q(argumentsString)}' -WorkingDirectory '${q(join(program, 'scripts'))}'
+$null = Set-ScheduledTask -TaskPath '\\' -TaskName '${q(taskName)}' -Action $action
+`);
+      const after = getTaskStatus(taskName);
+      if (
+        after.execute !== execute ||
+        after.arguments !== argumentsString ||
+        after.enabled !== task.enabled
+      )
+        throw new Error('SHARED_TASK_NOT_CONFIRMED');
+      return { installed: true, changed: true };
+    },
     install({
       program = fileURLToPath(new URL('..', import.meta.url)),
       node,

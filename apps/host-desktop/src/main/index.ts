@@ -1144,6 +1144,9 @@ if (!squirrelEvent.handled) {
         unifiedConfigDir,
         allowTestOverrides,
         requireSignedUpdateBundle: prereleaseE2eConfig ? false : app.isPackaged,
+        ...(app.isPackaged && !acceptanceCaptureDir && !prereleaseE2eConfig
+          ? { managedRuntimeSource: join(process.resourcesPath, 'host-runtime') }
+          : {}),
         deferUpdateReconciliation: true,
         ...(process.platform === 'darwin' && app.isPackaged
           ? { appBundlePath: resolve(process.execPath, '../../..') }
@@ -1372,6 +1375,10 @@ if (!squirrelEvent.handled) {
       });
 
       if (!acceptanceCaptureDir && !prereleaseE2eConfig) {
+        // Reconcile after a normal launch, including the first launch after an updater swap.
+        void controller.reconcileInstalledProgram().catch(() => {
+          /* Reported in Local Service. */
+        });
         controller.startBackgroundUpdateChecks();
         const onResume = () => controller.resumeBackgroundUpdateChecks();
         powerMonitor.on('resume', onResume);

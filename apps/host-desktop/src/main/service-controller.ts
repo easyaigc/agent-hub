@@ -92,6 +92,7 @@ import {
   PRODUCTION_TRUST_ANCHORS,
 } from './release-trust-config.js';
 import type { DesktopManagerStore } from './store.js';
+import { runManagedProgram } from './managed-runtime.js';
 import { HostDesktopUpdater } from './updater.js';
 
 export interface LocalEasyWorkProbeResult {
@@ -121,6 +122,7 @@ export interface ServiceControllerOptions {
   companionSourceDir?: string;
   companionHomeDir?: string;
   hostRuntimeSourceDir?: string;
+  managedRuntimeSource?: string;
   updateFeedUrl?: string;
   updateAllowedHostnames?: readonly string[];
   updateTestCaCertPem?: string | Buffer;
@@ -140,7 +142,11 @@ export interface ServiceControllerOptions {
   onAgentInstallStateChanged?: (state: AgentInstallStateDto) => void;
 }
 
-function detectExistingHostStateDir(serviceLabel: string, loginAgentsDir: string): string {
+function detectExistingHostStateDir(
+  serviceLabel: string,
+  loginAgentsDir: string,
+  remembered?: string,
+): string {
   const loginPlist = join(loginAgentsDir, `${serviceLabel}.plist`);
   if (process.platform === 'darwin' && existsSync(loginPlist)) {
     try {
@@ -159,6 +165,8 @@ function detectExistingHostStateDir(serviceLabel: string, loginAgentsDir: string
     const winStateDir = detectExistingWindowsHostStateDir();
     if (winStateDir) return winStateDir;
   }
+  if (process.platform === 'darwin' && remembered && existsSync(join(remembered, 'runtime.json')))
+    return remembered;
   return join(homedir(), '.local/share/agent-hub/host-runtime');
 }
 
@@ -374,7 +382,11 @@ export class HostDesktopServiceController {
     this.hostStateDir = resolve(
       options.hostStateDir ??
         (this.allowTestOverrides ? process.env.HOST_DESKTOP_STATE_DIR : undefined) ??
-        detectExistingHostStateDir(this.serviceLabel, this.loginAgentsDir),
+        detectExistingHostStateDir(
+          this.serviceLabel,
+          this.loginAgentsDir,
+          options.managedRuntimeSource ? store.getHostStateDir() : undefined,
+        ),
     );
     this.appVersion = options.appVersion ?? '0.1.0';
     const allowLoopback =
@@ -736,6 +748,9 @@ export class HostDesktopServiceController {
         this.inspectRawAsync(force),
         this.probeLocalEasyWorkListening(force),
       ]);
+      const warnings = this.programWarning
+        ? [...snap.warnings, this.programWarning]
+        : snap.warnings;
       const easyWorkDetected = Boolean(snap.readiness.easyWork.detected || ewProbe.listening);
       const enrichedReadiness = {
         ...snap.readiness,
@@ -759,7 +774,7 @@ export class HostDesktopServiceController {
       if (shouldProbeAdmin && snap.localAdminEndpoint) {
         try {
           const health = await this.probeLocalAdminHealth(snap.localAdminEndpoint, 2_500, force);
-          const cleanedWarnings = snap.warnings.filter(
+          const cleanedWarnings = warnings.filter(
             (w) => w !== '监听意图为开启，但 Host 进程当前未运行',
           );
           return toLocalInstallationDto({
@@ -779,6 +794,7 @@ export class HostDesktopServiceController {
       }
       return toLocalInstallationDto({
         ...snap,
+        warnings,
         readiness: enrichedReadiness,
       });
     })()
@@ -793,6 +809,62 @@ export class HostDesktopServiceController {
       });
     this.installSnapshotInFlight = task;
     return await task;
+  }
+
+  private programSync: Promise<HostLifecycleOperationReceipt | undefined> | undefined;
+  private programWarning: string | undefined;
+
+  private async synchronizeProgram(action: Parameters<typeof runManagedProgram>[4]) {
+    if (this.programSync) {
+      if (action.action === 'sync') return this.programSync;
+      throw new Error('Host 正在同步运行程序，请稍后再试');
+    }
+    const source = this.options.managedRuntimeSource;
+    if (!source) return;
+    let reopenCodex = false;
+    const task = (async () => {
+      const snap = await this.inspectRawAsync(true);
+      if (action.action === 'sync' && !snap.installed) return;
+      if (snap.hostId && process.platform === 'darwin')
+        this.store.rememberHostStateDir(this.hostStateDir);
+      return runManagedProgram(
+        source,
+        this.appVersion,
+        this.hostStateDir,
+        snap.nodePath,
+        action,
+        () => {
+          reopenCodex = true;
+        },
+      );
+    })();
+    this.programSync = task;
+    try {
+      const receipt = await task;
+      this.programWarning = reopenCodex
+        ? 'Codex 桥接配置已更新，建议采集程序尚未就绪，请在当前任务结束后正常重开 Codex'
+        : undefined;
+      return receipt;
+    } catch (error) {
+      this.programWarning = error instanceof Error ? error.message : 'Host 运行包同步失败';
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: 'program-sync',
+        level: 'warn',
+        message: this.programWarning,
+      });
+      throw error;
+    } finally {
+      this.programSync = undefined;
+      this.installSnapshotCache = null;
+      this.rawSnapshotCache = null;
+      this.localAdminHealthCache = null;
+      this.options.onStateChanged?.();
+    }
+  }
+
+  async reconcileInstalledProgram() {
+    await this.synchronizeProgram({ action: 'sync' });
   }
 
   private resolveHostRuntimeSourceDirs(): string[] {
@@ -826,7 +898,7 @@ export class HostDesktopServiceController {
         action: 'takeover',
         platform: snap.platform,
         arch: snap.arch,
-        summary: `检测到已有本机 Host 安装（${snap.hostName}），将原样接管并保留既有身份、证书与设备授权。`,
+        summary: `检测到已有本机 Host 安装（${snap.hostName}），将同步随包程序并保留既有身份、证书与设备授权。`,
         steps: [
           '核对既有服务注册、实际 PID、端口与 runtime.json 中的 Host ID',
           '保留原 TLS 证书、私钥与已授权手机绑定记录，不重建身份',
@@ -871,15 +943,20 @@ export class HostDesktopServiceController {
     loginAutostartPreference: boolean;
   }): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
     if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
-      const { action, receipt } = installMacOsHostRuntime({
-        stateDir: this.hostStateDir,
-        serviceLabel: this.serviceLabel,
-        loginAgentsDir: this.loginAgentsDir,
-        ...(options.hostName ? { hostName: options.hostName } : {}),
-        loginAutostartPreference: options.loginAutostartPreference,
-        candidateSourceDirs: this.resolveHostRuntimeSourceDirs(),
-        updatedBy: 'desktop-manager',
-      });
+      const managed = this.options.managedRuntimeSource
+        ? await this.synchronizeProgram({ ...options, action: 'install' })
+        : undefined;
+      const { action, receipt } = managed
+        ? { action: managed.kind === 'install' ? 'fresh-install' : 'takeover', receipt: managed }
+        : installMacOsHostRuntime({
+            stateDir: this.hostStateDir,
+            serviceLabel: this.serviceLabel,
+            loginAgentsDir: this.loginAgentsDir,
+            ...(options.hostName ? { hostName: options.hostName } : {}),
+            loginAutostartPreference: options.loginAutostartPreference,
+            candidateSourceDirs: this.resolveHostRuntimeSourceDirs(),
+            updatedBy: 'desktop-manager',
+          });
       const installation = await this.waitForHostInstallationState(
         (snap) =>
           snap.running &&
@@ -901,6 +978,11 @@ export class HostDesktopServiceController {
       });
       this.options.onStateChanged?.();
       return { installation, receipt };
+    }
+    if (process.platform === 'win32' && this.options.managedRuntimeSource) {
+      const win = await this.inspectRawAsync(true);
+      if (!win.installed) throw new Error('请先通过 Windows 受保护安装流程完成 Host 注册');
+      await this.synchronizeProgram({ action: 'sync' });
     }
     const intent = writeHostLifecycleIntent(this.hostStateDir, {
       desiredListening: true,
@@ -934,13 +1016,18 @@ export class HostDesktopServiceController {
     purgeState: boolean;
   }): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
     if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
-      const { receipt } = uninstallMacOsHostLifecycle({
-        stateDir: this.hostStateDir,
-        serviceLabel: this.serviceLabel,
-        loginAgentsDir: this.loginAgentsDir,
-        purgeState: Boolean(options.purgeState),
-        updatedBy: 'desktop-manager',
-      });
+      const managed = this.options.managedRuntimeSource
+        ? await this.synchronizeProgram({ action: 'uninstall', purgeState: options.purgeState })
+        : undefined;
+      const { receipt } = managed
+        ? { receipt: managed }
+        : uninstallMacOsHostLifecycle({
+            stateDir: this.hostStateDir,
+            serviceLabel: this.serviceLabel,
+            loginAgentsDir: this.loginAgentsDir,
+            purgeState: Boolean(options.purgeState),
+            updatedBy: 'desktop-manager',
+          });
       const installation = await this.waitForHostInstallationState(
         (snap) => !snap.installed && !snap.running,
         4_000,
@@ -956,6 +1043,9 @@ export class HostDesktopServiceController {
       });
       this.options.onStateChanged?.();
       return { installation, receipt };
+    }
+    if (process.platform === 'win32' && this.options.managedRuntimeSource) {
+      throw new Error('请通过 Windows 受保护服务卸载流程移除 Host，管理器已保留当前服务和绑定');
     }
     const now = new Date().toISOString();
     const receipt: HostLifecycleOperationReceipt = {
@@ -978,6 +1068,7 @@ export class HostDesktopServiceController {
     enabled: boolean,
   ): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
     const current = await this.inspectRawAsync(true);
+    if (this.programSync) throw new Error('Host 正在同步运行程序，请稍后再试');
     const loginPref = current.intent.loginAutostartPreference;
     if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
       const { receipt } = applyMacOsHostLifecycle({
@@ -1038,6 +1129,7 @@ export class HostDesktopServiceController {
     const current = await this.inspectRawAsync(true);
     const desiredListening = current.intent.desiredListening;
     if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
+      if (this.programSync) throw new Error('Host 正在同步运行程序，请稍后再试');
       const { receipt } = applyMacOsHostLifecycle({
         stateDir: this.hostStateDir,
         serviceLabel: this.serviceLabel,

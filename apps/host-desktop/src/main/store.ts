@@ -55,6 +55,7 @@ export interface StoredPeerRecord {
 }
 
 export interface DesktopManagerPersistedState {
+  hostStateDir?: string;
   version: 1;
   peers: Record<string, StoredPeerRecord>;
   inboundAliases: Record<string, string>;
@@ -140,6 +141,7 @@ export class DesktopManagerStore {
     }
     return {
       version: 1,
+      ...(typeof parsed.hostStateDir === 'string' ? { hostStateDir: parsed.hostStateDir } : {}),
       peers: parsed.peers,
       inboundAliases: parsed.inboundAliases ?? {},
       lastInboundSnapshot: parsed.lastInboundSnapshot ?? { checkedAt: null, bindings: [] },
@@ -189,6 +191,16 @@ export class DesktopManagerStore {
       throw new Error('防重放序号落盘状态待确认，已暂停全量写入以避免覆盖更高的已落盘下限');
     }
     writeAtomicPrivateFile(this.filePath, JSON.stringify(this.state, null, 2) + '\n');
+  }
+
+  getHostStateDir() {
+    return this.state.hostStateDir;
+  }
+
+  rememberHostStateDir(directory: string) {
+    if (this.state.hostStateDir === directory) return;
+    this.state.hostStateDir = directory;
+    this.persist();
   }
 
   getCorruptedNote(): string | undefined {

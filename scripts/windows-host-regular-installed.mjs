@@ -8,7 +8,7 @@ import { protectedHostProgram } from './windows-host-regular-layout.mjs';
 import { regularPowerShellEnvironment } from './windows-host-regular-recovery.mjs';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-export function routeRegularService(repository, action) {
+export function readRegularServiceRoute(repository) {
   const pointer = join(homedir(), '.config/agent-hub/windows-host-v1/current.json');
   if (!existsSync(pointer)) return undefined;
   const route = JSON.parse(
@@ -40,6 +40,13 @@ export function routeRegularService(repository, action) {
   )
     throw new Error('Invalid regular Host installation');
   verifyRegularRuntime(route.program, route.runtimeSha256);
+  return { route, pointer };
+}
+
+export function routeRegularService(repository, action) {
+  const installation = readRegularServiceRoute(repository);
+  if (!installation) return undefined;
+  const { route, pointer } = installation;
   if (resolve(route.program).toLowerCase() === resolve(repository).toLowerCase())
     return JSON.parse(readFileSync(pointer, 'utf8'));
   if (hash(readFileSync(pointer)) !== route.pointerSha256)

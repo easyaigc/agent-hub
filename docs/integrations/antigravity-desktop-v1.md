@@ -2,6 +2,8 @@
 
 首版绑定一个已经存在的 Antigravity App 会话。电脑端指定并核对桌面会话 UUID 和工作区。已配对的手机在 Agent Hub 设置里打开 Antigravity，查看绑定，发送文字，回读回复和完成状态。已有的任务通知订阅按用户设置接收完成、失败或中断提醒。
 
+机器模式（v2）的 Sidecar 通过心跳报告实际入口和处理能力。新建和会话管理分别要求 `thread-creations` 和 `chat-actions`。旧桥接仍可处理其支持的消息。若管理器提示正在运行旧桥接，完成手头工作后正常重开 Antigravity。对升级前旧程序无法处理、且没有领取记录和结果的请求，按原操作 ID 核对，升级不会重新提交。
+
 ## 本机绑定
 
 1. 在原 Antigravity App 的目标工作区创建专用会话并取得真实 UUID。配置写入由当前系统用户持有的私有 JSON 文件。conversationId 是会话 UUID，workspace 是工作区绝对路径，directory 是桥接状态目录的绝对路径。可选 dataRoot 指定 Antigravity App 数据根，默认 ~/.gemini/antigravity。

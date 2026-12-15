@@ -279,6 +279,38 @@ test('Batch 0 + 1B + 1C: strict v3 write fingerprint, controlled attachment stag
     };
     const agy = antigravityDesktop(bindingFile, parentTarget, fakeNotifications);
     try {
+      // Legacy Sidecars can list chats and send messages but do not drain the new queues.
+      assert.equal(agy.ready(), true);
+      assert.ok(!agy.capabilities.includes('threads:create'));
+      assert.ok(!agy.capabilities.includes('threads:manage'));
+      const clientOperationId = randomUUID();
+      await assert.rejects(
+        agy.respond(
+          { method: 'POST', headers: {} },
+          new URL('http://localhost/v1/antigravity/threads'),
+          async () =>
+            Buffer.from(JSON.stringify({ hostId, projectId: emptyProjId, clientOperationId })),
+        ),
+        /Host Manager/,
+      );
+      assert.ok(!existsSync(join(bridgeDir, 'thread-creations', clientOperationId)));
+      const hb = {
+        mode: 'machine-v2',
+        startedAt: Date.now(),
+        hasConversationService: true,
+        handlers: ['thread-creations'],
+      };
+      putObject(join(bridgeDir, 'heartbeat.json'), hb);
+      assert.ok(agy.capabilities.includes('threads:create'));
+      assert.ok(!agy.capabilities.includes('threads:manage'));
+      putObject(join(bridgeDir, 'heartbeat.json'), { ...hb, hasConversationService: false });
+      assert.ok(!agy.capabilities.includes('threads:create'));
+      putObject(join(bridgeDir, 'heartbeat.json'), {
+        ...hb,
+        handlers: ['thread-creations', 'chat-actions'],
+      });
+      assert.ok(agy.capabilities.includes('threads:manage'));
+
       // 1) GET /v1/antigravity/conversations pagination + projects + sidebar
       const page1 = await agy.respond(
         { method: 'GET', headers: {} },

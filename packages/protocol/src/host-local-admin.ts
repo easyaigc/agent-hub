@@ -76,6 +76,7 @@ export interface HostLocalAdminHealthResult {
   protocolVersion: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
   hostId: string;
   pid: number;
+  runtimeDirectory?: string;
   generation: string;
   target: HostLocalAdminMachineTarget;
   capabilities: readonly string[];

@@ -154,6 +154,7 @@ export async function startHostLocalAdminServer(options: {
           protocolVersion: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
           hostId: currentTarget.hostId,
           pid: process.pid,
+          runtimeDirectory: import.meta.dirname,
           generation,
           target: machineTarget,
           capabilities: caps,

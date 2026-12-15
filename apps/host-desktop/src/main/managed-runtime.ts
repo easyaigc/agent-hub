@@ -1,0 +1,97 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import type { HostLifecycleOperationReceipt } from '@codex-manage/protocol';
+import { managedProgramDigest, resolveNodeBinaryForHost } from '@codex-manage/service-runtime';
+
+type ManagedAction =
+  | { action: 'sync' }
+  | { action: 'install'; loginAutostartPreference: boolean; hostName?: string }
+  | { action: 'uninstall'; purgeState: boolean };
+
+export async function stageManagerProgram(source: string, version: string, root: string) {
+  const manifest = JSON.parse(await readFile(join(source, 'manifest.json'), 'utf8'));
+  const archive = join(source, 'host-runtime.tar.gz');
+  const bytes = await readFile(archive);
+  if (
+    manifest.schemaVersion !== 2 ||
+    manifest.managerVersion !== version ||
+    manifest.platform !== process.platform ||
+    manifest.entry !== 'apps/host-agent/dist/runtime-entry.js' ||
+    manifest.archive !== 'host-runtime.tar.gz' ||
+    manifest.sizeBytes !== bytes.length ||
+    !/^[0-9a-f]{64}$/.test(manifest.programSha256) ||
+    (process.platform === 'win32' && !/^[0-9a-f]{64}$/.test(manifest.windowsRuntimeSha256)) ||
+    createHash('sha256').update(bytes).digest('hex') !== manifest.sha256
+  ) {
+    throw new Error('Host Manager 与内置运行包的版本或摘要不匹配');
+  }
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const directory = await realpath(root);
+  const program = join(directory, manifest.programSha256);
+  if (!existsSync(program)) {
+    const tmp = await mkdtemp(join(directory, '.stage-'));
+    try {
+      const tar =
+        process.platform === 'win32'
+          ? join(process.env.SystemRoot!, 'System32/tar.exe')
+          : '/usr/bin/tar';
+      await promisify(execFile)(tar, ['-xzf', archive, '-C', tmp], { windowsHide: true });
+      if ((await managedProgramDigest(tmp)) !== manifest.programSha256)
+        throw new Error('Host 解包校验失败');
+      await rename(tmp, program);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  } else if ((await managedProgramDigest(program)) !== manifest.programSha256) {
+    throw new Error('本机 Host 程序文件与安装包不一致，请检查程序目录');
+  }
+  return { program, windowsRuntimeSha256: manifest.windowsRuntimeSha256 as string | undefined };
+}
+
+export async function runManagedProgram(
+  source: string,
+  version: string,
+  stateDir: string,
+  nodePath: string | null,
+  action: ManagedAction,
+  onReopenCodex: () => void,
+) {
+  const { program, windowsRuntimeSha256 } = await stageManagerProgram(
+    source,
+    version,
+    join(homedir(), '.local/share/agent-hub/manager-runtimes'),
+  );
+  const node =
+    process.platform === 'win32'
+      ? join(program, 'bin/node.exe')
+      : resolveNodeBinaryForHost(nodePath ?? undefined);
+  return new Promise<HostLifecycleOperationReceipt | undefined>((resolve, reject) => {
+    const child = execFile(
+      node,
+      [join(program, 'scripts/desktop-manager-sync.mjs')],
+      { cwd: program, windowsHide: true, encoding: 'utf8' },
+      (error, stdout) => {
+        let result;
+        try {
+          result = JSON.parse(stdout.trim());
+        } catch {
+          reject(new Error('Host 程序同步未返回有效回执，请核对本机服务'));
+          return;
+        }
+        if (error || !result.ok) {
+          reject(new Error('Host 程序同步未完成（' + result.code + '）'));
+          return;
+        }
+        if (result.reopenCodex) onReopenCodex();
+        resolve(result.receipt);
+      },
+    );
+    child.stdin?.on('error', () => reject(new Error('无法提交 Host 程序同步请求')));
+    child.stdin?.end(JSON.stringify({ ...action, stateDir, windowsRuntimeSha256 }));
+  });
+}

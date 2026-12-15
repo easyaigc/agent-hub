@@ -73,7 +73,7 @@ export function regularCompiledFiles(repository, component) {
 }
 
 /** Collect the actual compiled closure; never include configuration or state. */
-export function collectRegularRuntime(repository, nodeExecutable) {
+export function collectRegularRuntime(repository, nodeExecutable, managerVersion) {
   repository = resolve(repository);
   const git = (...args) =>
     execFileSync('git', args, { cwd: repository, encoding: 'utf8', windowsHide: true });
@@ -145,7 +145,16 @@ export function collectRegularRuntime(repository, nodeExecutable) {
   for (const component of components) {
     const manifestBytes = regularBytes(join(repository, component, 'package.json'));
     const manifest = JSON.parse(manifestBytes);
-    add(component + '/package.json', manifestBytes);
+    if (component === 'apps/host-agent' && managerVersion) {
+      add(
+        component + '/package.json',
+        Buffer.from(JSON.stringify({ ...manifest, version: managerVersion })),
+      );
+      add(
+        component + '/dist/manager-version.json',
+        Buffer.from(JSON.stringify({ managerVersion })),
+      );
+    } else add(component + '/package.json', manifestBytes);
     const compiled = regularCompiledFiles(repository, component);
     if (!compiled.includes(component === 'apps/host-agent' ? 'runtime-entry.js' : 'index.js'))
       fail('HOST_RUNTIME_BUILD_MISSING');
@@ -240,7 +249,12 @@ export function verifyRegularRuntime(directory, expectedSha256) {
 // Creation is confined to a new runtime child of an existing private operation
 // directory. Formal activation separately checks native handles, ACLs and the
 // exact manifest. This command never changes the installed service or identity.
-export function freezeRegularRuntime(repository, nodeExecutable, operationDirectory) {
+export function freezeRegularRuntime(
+  repository,
+  nodeExecutable,
+  operationDirectory,
+  managerVersion,
+) {
   const relativePath = relative(
     resolve(operationDirectory),
     resolve(operationDirectory, 'runtime'),
@@ -249,7 +263,7 @@ export function freezeRegularRuntime(repository, nodeExecutable, operationDirect
   const target = join(operationDirectory, 'runtime');
   if (!lstatSync(operationDirectory).isDirectory() || existsSync(target))
     fail('HOST_RUNTIME_DESTINATION_EXISTS');
-  const collected = collectRegularRuntime(repository, nodeExecutable);
+  const collected = collectRegularRuntime(repository, nodeExecutable, managerVersion);
   mkdirSync(target);
   for (const [name, bytes] of collected.files) {
     const path = join(target, ...name.split('/'));

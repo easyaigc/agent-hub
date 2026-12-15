@@ -879,7 +879,7 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
       }
       if (typeof current.program === 'string' && current.program.trim()) {
         const nodeBin = join(current.program, 'bin', 'node.exe');
-        const hostEntry = join(current.program, 'apps', 'host-agent', 'dist', 'index.js');
+        const hostEntry = join(current.program, 'apps', 'host-agent', 'dist', 'runtime-entry.js');
         programArgs = [existsSync(nodeBin) ? nodeBin : process.execPath, hostEntry];
       }
     }
@@ -1099,9 +1099,10 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
   );
   const agyBindingPath =
     env.HOST_ANTIGRAVITY_BINDING_FILE ??
-    (existsSync(defaultWinAgyV2Binding)
-      ? defaultWinAgyV2Binding
-      : join(stateDir, 'antigravity-binding.json'));
+    [join(homeDir, '.config/agent-hub/antigravity-machine-v2.json'), defaultWinAgyV2Binding].find(
+      (p) => existsSync(p),
+    ) ??
+    join(stateDir, 'antigravity-binding.json');
   const agyAppInstalled =
     platform === 'darwin'
       ? existsSync('/Applications/Antigravity.app') ||
@@ -1117,31 +1118,24 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
         : existsSync(join(homeDir, '.gemini/antigravity/bin/agentapi'));
 
   let agySidecarRunning = false;
+  let agyNeedsReopen = false;
   if (existsSync(agyBindingPath)) {
     try {
       const parsed = JSON.parse(readFileSync(agyBindingPath, 'utf8')) as { directory?: string };
       if (parsed.directory) {
         const hb = join(parsed.directory, 'heartbeat.json');
-        if (existsSync(hb)) {
-          const stat = lstatSync(hb);
-          if (Date.now() - stat.mtimeMs < 15_000) agySidecarRunning = true;
+        if (existsSync(hb) && Date.now() - lstatSync(hb).mtimeMs < 10_000) {
+          const live = readJsonRecordSafe(hb);
+          const entry = programArgs[1];
+          const managed = entry && existsSync(join(dirname(entry), 'manager-version.json'));
+          agyNeedsReopen = Boolean(
+            managed && live?.entryPath !== join(dirname(entry!), 'antigravity/sidecar-entry.js'),
+          );
+          agySidecarRunning = Boolean(live && !agyNeedsReopen);
         }
       }
     } catch {
       /* Ignore unreadable binding file. */
-    }
-  }
-  if (!agySidecarRunning && platform === 'darwin') {
-    try {
-      const psOut = execFileSync('/bin/ps', ['-axww', '-o', 'command='], {
-        encoding: 'utf8',
-        timeout: 1_500,
-      });
-      if (/antigravity\/sidecar-entry\.js\b/.test(psOut)) {
-        agySidecarRunning = true;
-      }
-    } catch {
-      /* Best-effort process detection. */
     }
   }
   const agyConfigured = existsSync(agyBindingPath) || agySidecarRunning;
@@ -1188,13 +1182,15 @@ export function inspectHostInstallation(options: InspectHostOptions): HostInstal
         installed: agyAppInstalled,
         configured: agyConfigured,
         sidecarReady: agySidecarRunning,
-        detail: agySidecarRunning
-          ? '检测到本机 Antigravity Sidecar 正在运行'
-          : agyConfigured
-            ? '已检测到绑定文件，等待 Antigravity 启动 Sidecar'
-            : agyAppInstalled
-              ? '已安装 Antigravity，可一键复制配置提示词交由 Agent 自动完成配置'
-              : '未检测到 Antigravity 客户端，安装后可交由 Agent 一键配置',
+        detail: agyNeedsReopen
+          ? 'Antigravity 仍在运行旧桥接程序，完成当前任务后请重启 Antigravity'
+          : agySidecarRunning
+            ? '检测到本机 Antigravity Sidecar 正在运行'
+            : agyConfigured
+              ? '已检测到绑定文件，等待 Antigravity 启动 Sidecar'
+              : agyAppInstalled
+                ? '已安装 Antigravity，可一键复制配置提示词交由 Agent 自动完成配置'
+                : '未检测到 Antigravity 客户端，安装后可交由 Agent 一键配置',
       },
     },
     bonjourPhase,
@@ -1212,6 +1208,9 @@ export interface ApplyMacOsLifecycleOptions {
   operationId?: string;
   updatedBy?: 'desktop-manager' | 'cli';
   plistContent?: string;
+  /** A changed program requires launchd to reload the registration, even when already loaded. */
+  reloadProgram?: boolean;
+  expectedConfigDigest?: string;
   launchctl?: LaunchctlExecutor;
 }
 
@@ -1251,6 +1250,11 @@ export function applyMacOsHostLifecycle(options: ApplyMacOsLifecycleOptions): {
   });
 
   try {
+    if (options.expectedConfigDigest && options.expectedConfigDigest !== beforeDigest) {
+      throw Object.assign(new Error('Host 服务配置已变化，请重新核对'), {
+        code: 'LIFECYCLE_CONFLICT',
+      });
+    }
     const plan = resolveHostAutostartPlan(
       options.desiredListening,
       options.loginAutostartPreference,
@@ -1280,6 +1284,9 @@ export function applyMacOsHostLifecycle(options: ApplyMacOsLifecycleOptions): {
       }
     };
 
+    if (options.reloadProgram && isLoaded()) {
+      launchctl.run(['bootout', target]);
+    }
     if (!plan.sessionRunning) {
       // Stop: suppress autostart registration first, then bootout active job.
       if (existsSync(loginPlist)) {
@@ -1513,6 +1520,8 @@ export interface InstallMacOsHostOptions {
   loginAutostartPreference: boolean;
   runtimeBundleSourceDir?: string;
   candidateSourceDirs?: readonly string[];
+  /** Already checked and extracted by the signed Manager. */
+  managedProgramDir?: string;
   nodePath?: string;
   homeDir?: string;
   operationId?: string;
@@ -1555,54 +1564,62 @@ export function installMacOsHostRuntime(options: InstallMacOsHostOptions): {
     plistContent = readFileSync(existingPlistPath, 'utf8');
   } else {
     action = 'fresh-install';
-    const bundleSource = resolveHostRuntimeBundleDir({
-      ...(options.runtimeBundleSourceDir
-        ? { runtimeBundleSourceDir: options.runtimeBundleSourceDir }
-        : {}),
-      ...(options.candidateSourceDirs ? { candidateSourceDirs: options.candidateSourceDirs } : {}),
-    });
-    if (!bundleSource) {
-      throw Object.assign(
-        new Error('当前应用未包含内置 Host 运行包（host-runtime），请重新构建或安装完整版桌面应用'),
-        { code: 'HOST_RUNTIME_BUNDLE_MISSING' },
-      );
-    }
+    const installedBundleDir = options.managedProgramDir ?? join(stateDir, 'runtime-bundle');
+    if (options.managedProgramDir) {
+      if (!existsSync(join(installedBundleDir, 'apps/host-agent/dist/runtime-entry.js')))
+        throw new Error('Host 运行包不完整');
+    } else {
+      const bundleSource = resolveHostRuntimeBundleDir({
+        ...(options.runtimeBundleSourceDir
+          ? { runtimeBundleSourceDir: options.runtimeBundleSourceDir }
+          : {}),
+        ...(options.candidateSourceDirs
+          ? { candidateSourceDirs: options.candidateSourceDirs }
+          : {}),
+      });
+      if (!bundleSource) {
+        throw Object.assign(
+          new Error(
+            '当前应用未包含内置 Host 运行包（host-runtime），请重新构建或安装完整版桌面应用',
+          ),
+          { code: 'HOST_RUNTIME_BUNDLE_MISSING' },
+        );
+      }
 
-    const installedBundleDir = join(stateDir, 'runtime-bundle');
-    const stageBundleDir = join(stateDir, `.runtime-bundle.stage-${randomUUID()}`);
-    const backupBundleDir = join(stateDir, `.runtime-bundle.bak-${randomUUID()}`);
-    try {
-      const archivePath = join(bundleSource, 'host-runtime.tar.gz');
-      if (existsSync(archivePath)) {
-        mkdirSync(stageBundleDir, { recursive: true, mode: 0o700 });
-        execFileSync('/usr/bin/tar', ['-xzf', archivePath, '-C', stageBundleDir], {
-          stdio: 'pipe',
-        });
-      } else {
-        cpSync(bundleSource, stageBundleDir, { recursive: true });
-      }
-      if (!existsSync(join(stageBundleDir, 'dist', 'runtime-entry.js'))) {
-        throw Object.assign(new Error('Host 运行包缺少 dist/runtime-entry.js'), {
-          code: 'HOST_RUNTIME_BUNDLE_INVALID',
-        });
-      }
-      const hadExisting = existsSync(installedBundleDir);
-      if (hadExisting) renameSync(installedBundleDir, backupBundleDir);
+      const stageBundleDir = join(stateDir, `.runtime-bundle.stage-${randomUUID()}`);
+      const backupBundleDir = join(stateDir, `.runtime-bundle.bak-${randomUUID()}`);
       try {
-        renameSync(stageBundleDir, installedBundleDir);
-      } catch (err) {
-        if (hadExisting && existsSync(backupBundleDir) && !existsSync(installedBundleDir)) {
-          renameSync(backupBundleDir, installedBundleDir);
+        const archivePath = join(bundleSource, 'host-runtime.tar.gz');
+        if (existsSync(archivePath)) {
+          mkdirSync(stageBundleDir, { recursive: true, mode: 0o700 });
+          execFileSync('/usr/bin/tar', ['-xzf', archivePath, '-C', stageBundleDir], {
+            stdio: 'pipe',
+          });
+        } else {
+          cpSync(bundleSource, stageBundleDir, { recursive: true });
         }
-        throw err;
+        if (!existsSync(join(stageBundleDir, 'dist', 'runtime-entry.js'))) {
+          throw Object.assign(new Error('Host 运行包缺少 dist/runtime-entry.js'), {
+            code: 'HOST_RUNTIME_BUNDLE_INVALID',
+          });
+        }
+        const hadExisting = existsSync(installedBundleDir);
+        if (hadExisting) renameSync(installedBundleDir, backupBundleDir);
+        try {
+          renameSync(stageBundleDir, installedBundleDir);
+        } catch (err) {
+          if (hadExisting && existsSync(backupBundleDir) && !existsSync(installedBundleDir)) {
+            renameSync(backupBundleDir, installedBundleDir);
+          }
+          throw err;
+        }
+        if (hadExisting && existsSync(backupBundleDir)) {
+          rmSync(backupBundleDir, { recursive: true, force: true });
+        }
+      } finally {
+        if (existsSync(stageBundleDir)) rmSync(stageBundleDir, { recursive: true, force: true });
       }
-      if (hadExisting && existsSync(backupBundleDir)) {
-        rmSync(backupBundleDir, { recursive: true, force: true });
-      }
-    } finally {
-      if (existsSync(stageBundleDir)) rmSync(stageBundleDir, { recursive: true, force: true });
     }
-
     const nodePath = resolveNodeBinaryForHost(options.nodePath);
     let sharedServerUrl: string | undefined;
     let sharedCodexExecutable: string | undefined;
@@ -1696,7 +1713,11 @@ export function installMacOsHostRuntime(options: InstallMacOsHostOptions): {
     plistContent = buildMacOsHostPlist({
       serviceLabel,
       nodePath,
-      entryPath: join(installedBundleDir, 'dist', 'runtime-entry.js'),
+      entryPath: join(
+        installedBundleDir,
+        options.managedProgramDir ? 'apps/host-agent/dist' : 'dist',
+        'runtime-entry.js',
+      ),
       workingDirectory: installedBundleDir,
       stateDir,
       hostName: options.hostName?.trim() || hostname().replace(/\.local$/i, '') || 'Mac Host',

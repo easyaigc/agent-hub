@@ -168,6 +168,8 @@ const heartbeat = () =>
     ...(binding.conversationId ? { conversationId: binding.conversationId } : {}),
     startedAt,
     hasConversationService,
+    entryPath: fileURLToPath(import.meta.url),
+    handlers: hasConversationService ? ['thread-creations', 'chat-actions'] : [],
   });
 
 const projectCacheFile = join(binding.directory, 'projects-cache.json');
@@ -553,7 +555,12 @@ async function dispatchThreadCreations() {
   try {
     for (const req of threadCreations(binding)) {
       const dir = threadCreationPath(binding, req.clientOperationId);
-      if (existsSync(join(dir, 'result.json')) || existsSync(join(dir, 'claim'))) continue;
+      if (
+        existsSync(join(dir, 'migration-hold')) ||
+        existsSync(join(dir, 'result.json')) ||
+        existsSync(join(dir, 'claim'))
+      )
+        continue;
       mkdirSync(join(dir, 'claim'), { mode: 0o700 });
       try {
         const res = await callConversationService<{ conversation?: RawConversation }>(
@@ -620,7 +627,12 @@ async function dispatchChatActions() {
   try {
     for (const record of chatActionRecords(binding)) {
       const dir = chatActionPath(binding, record.clientOperationId);
-      if (existsSync(join(dir, 'result.json')) || existsSync(join(dir, 'claim'))) continue;
+      if (
+        existsSync(join(dir, 'migration-hold')) ||
+        existsSync(join(dir, 'result.json')) ||
+        existsSync(join(dir, 'claim'))
+      )
+        continue;
       mkdirSync(join(dir, 'claim'), { mode: 0o700 });
       const annotations: Record<string, unknown> =
         record.action === 'pin'

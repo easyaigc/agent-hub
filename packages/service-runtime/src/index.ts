@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { PROTOCOL_VERSION, type HealthResponse, type ServiceName } from '@codex-manage/protocol';
 
 export * from './host-lifecycle.js';
+export * from './managed-program.js';
 export * from './host-local-admin-client.js';
 export * from './peer-registry.js';
 export * from './peer-transport.js';

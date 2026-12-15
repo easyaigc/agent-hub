@@ -44,6 +44,8 @@ import {
   receipt,
   requestStop,
   sidecarReady,
+  readHeartbeat,
+  supportsSidecarHandler,
   threadCreations,
   transcriptSignature,
   uuid,
@@ -150,6 +152,7 @@ export function antigravityDesktop(
 
   const currentCapabilities = () => {
     const hookReady = isAntigravityHookConfigured(binding);
+    const live = readHeartbeat(binding);
     return [
       ANTIGRAVITY_CAPABILITY,
       ...(binding.mode === 'machine-v2'
@@ -160,10 +163,12 @@ export function antigravityDesktop(
             ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
             ANTIGRAVITY_QUEUE_CAPABILITY,
             ...(hookReady ? [ANTIGRAVITY_STEER_CAPABILITY, ANTIGRAVITY_STOP_CAPABILITY] : []),
-            'threads:create',
-            'threads:create:projectless',
-            'threads:manage',
-            'threads:rename',
+            ...(supportsSidecarHandler(live, 'thread-creations')
+              ? ['threads:create', 'threads:create:projectless']
+              : []),
+            ...(supportsSidecarHandler(live, 'chat-actions')
+              ? ['threads:manage', 'threads:rename']
+              : []),
             'threads:read-state',
             'generation-settings',
           ]

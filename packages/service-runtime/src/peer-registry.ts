@@ -34,7 +34,33 @@ export type UnifiedAuthorizationStatus =
   | 'revoked'
   | 'forbidden';
 
-export type UnifiedAuthKind = 'device-token-v1' | 'legacy-client-key' | 'none';
+export type UnifiedAuthKind =
+  'device-token-v1' | 'legacy-client-key' | 'easywork-binding-v1' | 'none';
+
+export interface EasyWorkAccountRecord {
+  authority: string;
+  subject: string;
+}
+
+export interface EasyWorkTargetRecord {
+  account: EasyWorkAccountRecord;
+  desktopDeviceId: string;
+  workspaceId: string;
+  runtimeId: string;
+}
+
+export interface EasyWorkBindingRecord {
+  bindingId: string;
+  account: EasyWorkAccountRecord;
+  desktopDeviceId: string;
+  mobileDeviceId: string;
+  desktopPublicKey: string;
+  mobilePublicKey: string;
+  target: EasyWorkTargetRecord;
+  status: string;
+  createdAt: string;
+  confirmedAt?: string;
+}
 
 export interface UnifiedPeerEntry {
   id: string;
@@ -64,10 +90,13 @@ export interface UnifiedPeerEntry {
 export interface UnifiedPeerCredential {
   peerId: string;
   hostId: string;
-  authKind: 'device-token-v1' | 'legacy-client-key';
+  authKind: 'device-token-v1' | 'legacy-client-key' | 'easywork-binding-v1';
   deviceToken?: string;
   x25519PrivateKeyPem?: string;
   x25519PublicKeyBase64Url?: string;
+  easyWorkBinding?: EasyWorkBindingRecord;
+  easyWorkPrivateKeyBase64Url?: string;
+  easyWorkPublicKeyBase64Url?: string;
   updatedAt: string;
 }
 
@@ -385,14 +414,18 @@ export class UnifiedPeerRegistry {
    * Resolves a peer by exact `id` (full machineRuntimeTargetKey) first, then unique `hostId`,
    * exact `alias`/`name`, or unique case-insensitive substring. Multiple matches throw AMBIGUOUS_PEER_SELECTOR.
    */
-  resolvePeer(selector: string): UnifiedPeerEntry {
+  resolvePeer(selector: string, options?: { agentId?: 'codex' | 'easywork' }): UnifiedPeerEntry {
     const trimmed = selector.trim();
     if (!trimmed) {
       throw Object.assign(new Error('PEER_SELECTOR_REQUIRED'), { code: 'PEER_SELECTOR_REQUIRED' });
     }
-    const peers = this.listPeers();
-    const exactId = peers.find((p) => p.id === trimmed);
+    const allPeers = this.listPeers();
+    const exactId = allPeers.find((p) => p.id === trimmed);
     if (exactId) return exactId;
+
+    const peers = options?.agentId
+      ? allPeers.filter((p) => p.agentId === options.agentId)
+      : allPeers;
 
     const byHostId = peers.filter((p) => p.target.hostId === trimmed);
     if (byHostId.length === 1) return byHostId[0]!;
@@ -471,6 +504,27 @@ export class UnifiedPeerRegistry {
     return null;
   }
 
+  resolveEasyWorkCredential(peer: UnifiedPeerEntry): {
+    binding: EasyWorkBindingRecord;
+    privateKeyBase64Url: string;
+    publicKeyBase64Url: string;
+  } | null {
+    const creds = this.readV2Credentials();
+    const direct = creds.credentials[peer.id];
+    if (
+      direct?.easyWorkBinding &&
+      direct.easyWorkPrivateKeyBase64Url &&
+      direct.easyWorkPublicKeyBase64Url
+    ) {
+      return {
+        binding: direct.easyWorkBinding,
+        privateKeyBase64Url: direct.easyWorkPrivateKeyBase64Url,
+        publicKeyBase64Url: direct.easyWorkPublicKeyBase64Url,
+      };
+    }
+    return null;
+  }
+
   /**
    * Returns all known secret strings so callers/CLI can guarantee redaction in output.
    */
@@ -481,6 +535,7 @@ export class UnifiedPeerRegistry {
       for (const c of Object.values(creds.credentials)) {
         if (c.deviceToken) secrets.add(c.deviceToken);
         if (c.x25519PrivateKeyPem) secrets.add(c.x25519PrivateKeyPem);
+        if (c.easyWorkPrivateKeyBase64Url) secrets.add(c.easyWorkPrivateKeyBase64Url);
       }
     } catch {
       /* ignore */
@@ -515,6 +570,9 @@ export class UnifiedPeerRegistry {
       deviceToken?: string;
       x25519PrivateKeyPem?: string;
       x25519PublicKeyBase64Url?: string;
+      easyWorkBinding?: EasyWorkBindingRecord;
+      easyWorkPrivateKeyBase64Url?: string;
+      easyWorkPublicKeyBase64Url?: string;
       clearCredential?: boolean;
     },
   ): UnifiedPeerEntry {
@@ -540,7 +598,23 @@ export class UnifiedPeerRegistry {
         const nextDeviceToken = credentialUpdate.deviceToken ?? prev?.deviceToken;
         const nextPriv = credentialUpdate.x25519PrivateKeyPem ?? prev?.x25519PrivateKeyPem;
         const nextPub = credentialUpdate.x25519PublicKeyBase64Url ?? prev?.x25519PublicKeyBase64Url;
-        if (nextDeviceToken || nextPriv) {
+        const nextEwBinding = credentialUpdate.easyWorkBinding ?? prev?.easyWorkBinding;
+        const nextEwPriv =
+          credentialUpdate.easyWorkPrivateKeyBase64Url ?? prev?.easyWorkPrivateKeyBase64Url;
+        const nextEwPub =
+          credentialUpdate.easyWorkPublicKeyBase64Url ?? prev?.easyWorkPublicKeyBase64Url;
+        if (nextEwBinding && nextEwPriv && nextEwPub) {
+          creds.credentials[peer.id] = {
+            peerId: peer.id,
+            hostId: peer.target.hostId,
+            authKind: 'easywork-binding-v1',
+            easyWorkBinding: nextEwBinding,
+            easyWorkPrivateKeyBase64Url: nextEwPriv,
+            easyWorkPublicKeyBase64Url: nextEwPub,
+            updatedAt: now,
+          };
+          normalized.authKind = 'easywork-binding-v1';
+        } else if (nextDeviceToken || nextPriv) {
           creds.credentials[peer.id] = {
             peerId: peer.id,
             hostId: peer.target.hostId,

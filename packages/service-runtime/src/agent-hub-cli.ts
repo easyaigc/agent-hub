@@ -5,6 +5,18 @@ import { SharedNetworkConfigStore, summarizeNetworkConfig } from './network-conf
 import { UnifiedPeerRegistry } from './peer-registry.js';
 import { discoverRelayRoomPeers } from './relay-client.js';
 import {
+  createEasyWorkThread,
+  fetchEasyWorkHistory,
+  fetchEasyWorkModels,
+  fetchEasyWorkQueue,
+  fetchEasyWorkReceipt,
+  fetchEasyWorkWorkspace,
+  pairEasyWorkLanHost,
+  probeEasyWorkPeer,
+  sendEasyWorkMessage,
+  stopEasyWorkTurn,
+} from './easywork-client.js';
+import {
   createPeerCodexThread,
   executePeerCodexQueuedMessage,
   fetchPeerAntigravityStatus,
@@ -21,7 +33,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.2.2';
+export const AGENT_HUB_CLI_VERSION = '0.3.0';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
@@ -92,7 +104,16 @@ const USAGE = [
   '  agent-hub network status',
   '  agent-hub relay discover [--timeout-ms <ms>]',
   '  agent-hub peers',
-  '  agent-hub probe --peer <name|alias|hostId> [--network-mode direct|relay|hybrid]',
+  '  agent-hub probe --peer <name|alias|hostId> [--agent codex|easywork] [--network-mode direct|relay|hybrid]',
+  '  agent-hub easywork pair (--endpoint <https://host:4319> | --pairing-uri <easywork-host://pair?...>) [--code <6-digit>] [--alias <name>] [--allow-loopback] [--timeout-ms <ms>]',
+  '  agent-hub easywork workspace --peer <name|alias|hostId> [--limit <n>] [--cursor <str>]',
+  '  agent-hub easywork models --peer <name|alias|hostId>',
+  '  agent-hub easywork history --peer <name|alias|hostId> --thread-id <id> [--limit <n>] [--before <cursor>]',
+  '  agent-hub easywork create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] [--text <str> | --text-file <path>] [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] [--model <id>] [--effort <level>]  (default permissionMode: allow_all)',
+  '  agent-hub easywork send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] [--model <id>] [--effort <level>]',
+  '  agent-hub easywork stop --peer <name|alias|hostId> --thread-id <id> --turn-id <id>',
+  '  agent-hub easywork queue --peer <name|alias|hostId> --thread-id <id>',
+  '  agent-hub easywork receipt --peer <name|alias|hostId> --operation-id <uuid> [--thread-id <id>]',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
   '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
   '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id>] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
@@ -119,7 +140,7 @@ export async function runAgentHubCli(
 ): Promise<number> {
   const stdout = options.stdout ?? ((line: string) => console.log(line));
   const registry = new UnifiedPeerRegistry(options.configDir);
-  const secrets = registry.collectKnownSecrets();
+  let activeSecrets = registry.collectKnownSecrets();
   const prevEnvNetworkMode = process.env.AGENT_HUB_NETWORK_MODE;
   let envNetworkModeTouched = false;
 
@@ -130,8 +151,15 @@ export async function runAgentHubCli(
       strict: true,
       options: {
         peer: { type: 'string' },
+        agent: { type: 'string' },
         'host-id': { type: 'string' },
+        endpoint: { type: 'string' },
+        'pairing-uri': { type: 'string' },
+        code: { type: 'string' },
+        alias: { type: 'string' },
+        'allow-loopback': { type: 'boolean', default: false },
         'thread-id': { type: 'string' },
+        'turn-id': { type: 'string' },
         'conversation-id': { type: 'string' },
         'operation-id': { type: 'string' },
         'queued-message-id': { type: 'string' },
@@ -151,6 +179,8 @@ export async function runAgentHubCli(
         effort: { type: 'string' },
         limit: { type: 'string' },
         offset: { type: 'string' },
+        cursor: { type: 'string' },
+        before: { type: 'string' },
         wait: { type: 'boolean', default: false },
         'timeout-ms': { type: 'string' },
         'config-dir': { type: 'string' },
@@ -162,7 +192,7 @@ export async function runAgentHubCli(
       ? new UnifiedPeerRegistry(values['config-dir'])
       : registry;
     const netStore = new SharedNetworkConfigStore({ configDir: activeRegistry.configDir });
-    const activeSecrets = [
+    activeSecrets = [
       ...new Set([...activeRegistry.collectKnownSecrets(), ...netStore.collectKnownSecrets()]),
     ];
     if (values['network-mode']) {
@@ -259,10 +289,26 @@ export async function runAgentHubCli(
     if (cmd === 'probe') {
       if (!peerSelector)
         throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
-      const res = await probeUnifiedPeer(activeRegistry, peerSelector);
+      const agentFilter = values.agent?.trim().toLowerCase();
+      if (agentFilter && agentFilter !== 'codex' && agentFilter !== 'easywork') {
+        throw Object.assign(new Error('INVALID_AGENT_FILTER: expected codex or easywork'), {
+          code: 'INVALID_ARGUMENT',
+        });
+      }
+      const resolvedPeer = activeRegistry.resolvePeer(
+        peerSelector,
+        agentFilter ? { agentId: agentFilter as 'codex' | 'easywork' } : undefined,
+      );
+      if (resolvedPeer.agentId === 'easywork') {
+        const easyRes = await probeEasyWorkPeer(activeRegistry, resolvedPeer.id);
+        printBoundedJson(easyRes, activeSecrets, stdout);
+        return 0;
+      }
+      const res = await probeUnifiedPeer(activeRegistry, resolvedPeer.id);
       printBoundedJson(
         {
           operation: 'probe',
+          agentId: res.peer.agentId,
           hostId: res.peer.target.hostId,
           name: res.peer.name,
           endpointUsed: res.endpointUsed,
@@ -291,6 +337,151 @@ export async function runAgentHubCli(
         stdout,
       );
       return 0;
+    }
+
+    if (cmd === 'easywork') {
+      if (sub === 'pair') {
+        if (!values.endpoint && !values['pairing-uri']) {
+          throw Object.assign(new Error('Either --endpoint or --pairing-uri is required'), {
+            code: 'ENDPOINT_REQUIRED',
+          });
+        }
+        const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
+        const res = await pairEasyWorkLanHost(activeRegistry, {
+          ...(values.endpoint ? { endpoint: values.endpoint } : {}),
+          ...(values['pairing-uri'] ? { pairingUri: values['pairing-uri'] } : {}),
+          ...(values.code ? { code: values.code } : {}),
+          ...(values.alias ? { alias: values.alias } : {}),
+          allowLoopback: values['allow-loopback'] === true,
+          ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+        });
+        activeSecrets = [
+          ...new Set([...activeRegistry.collectKnownSecrets(), ...netStore.collectKnownSecrets()]),
+        ];
+        printBoundedJson(
+          {
+            operation: 'easywork:pair',
+            peerId: res.peer.id,
+            hostId: res.peer.target.hostId,
+            name: res.peer.name,
+            ...(res.peer.alias ? { alias: res.peer.alias } : {}),
+            endpointUsed: res.endpointUsed,
+            bindingId: res.binding.bindingId,
+            fingerprint: res.peer.fingerprint,
+            target: res.binding.target,
+            capabilityCount: res.capabilities.length,
+            capabilities: res.capabilities,
+            ...(res.state ? { state: res.state } : {}),
+          },
+          activeSecrets,
+          stdout,
+        );
+        return 0;
+      }
+      if (!peerSelector)
+        throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
+      if (sub === 'workspace') {
+        const res = await fetchEasyWorkWorkspace(activeRegistry, peerSelector, {
+          ...(values.limit ? { limit: Number(values.limit) } : {}),
+          ...(values.cursor ? { cursor: values.cursor } : {}),
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'models') {
+        const res = await fetchEasyWorkModels(activeRegistry, peerSelector);
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'history') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const res = await fetchEasyWorkHistory(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          ...(values.limit ? { limit: Number(values.limit) } : {}),
+          ...(values.before ? { before: values.before } : {}),
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'create') {
+        const hasText = values.text !== undefined || values['text-file'] !== undefined;
+        const text = hasText ? readMessageInput(values.text, values['text-file']) : undefined;
+        const res = await createEasyWorkThread(activeRegistry, peerSelector, {
+          ...(values['project-id'] ? { projectId: values['project-id'] } : {}),
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+          ...(text !== undefined ? { text } : {}),
+          ...(values['permission-mode'] ? { permissionMode: values['permission-mode'] } : {}),
+          ...(values.model ? { model: values.model } : {}),
+          ...(values.effort ? { effort: values.effort } : {}),
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'send') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const text = readMessageInput(values.text, values['text-file']);
+        const res = await sendEasyWorkMessage(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          text,
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+          ...(values.mode ? { mode: values.mode } : {}),
+          ...(values['expected-turn-id'] ? { expectedTurnId: values['expected-turn-id'] } : {}),
+          ...(values['permission-mode'] ? { permissionMode: values['permission-mode'] } : {}),
+          ...(values.model ? { model: values.model } : {}),
+          ...(values.effort ? { effort: values.effort } : {}),
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'stop') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        if (!values['turn-id']) {
+          throw Object.assign(new Error('--turn-id is required'), { code: 'TURN_ID_REQUIRED' });
+        }
+        const res = await stopEasyWorkTurn(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          turnId: values['turn-id'],
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'queue') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const res = await fetchEasyWorkQueue(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'receipt') {
+        if (!values['operation-id']) {
+          throw Object.assign(new Error('--operation-id is required'), {
+            code: 'OPERATION_ID_REQUIRED',
+          });
+        }
+        const res = await fetchEasyWorkReceipt(activeRegistry, peerSelector, {
+          operationId: values['operation-id'],
+          ...(values['thread-id'] ? { threadId: values['thread-id'] } : {}),
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      throw Object.assign(
+        new Error(
+          'Expected easywork subcommand: pair | workspace | models | history | create | send | stop | queue | receipt',
+        ),
+        {
+          code: 'UNKNOWN_SUBCOMMAND',
+        },
+      );
     }
 
     if (cmd === 'antigravity') {
@@ -530,7 +721,7 @@ export async function runAgentHubCli(
         message: err.message,
         ...(typeof err.hint === 'string' ? { hint: err.hint } : {}),
       },
-      secrets,
+      activeSecrets,
       stdout,
     );
     return 1;

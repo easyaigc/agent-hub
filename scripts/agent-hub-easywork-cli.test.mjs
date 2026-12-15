@@ -1,0 +1,752 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  hkdfSync,
+  randomBytes,
+  randomUUID,
+  X509Certificate,
+} from 'node:crypto';
+import { createRequire } from 'node:module';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer as createHttpsServer } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import {
+  EasyWorkEnvelopeCrypto,
+  generateEasyWorkX25519Keypair,
+  runAgentHubCli,
+  UnifiedPeerRegistry,
+} from '../packages/service-runtime/dist/index.js';
+import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
+import { PeerConnectionManager } from '../apps/host-desktop/dist/main/peer-client.js';
+
+const requireFromServiceRuntime = createRequire(
+  new URL('../packages/service-runtime/package.json', import.meta.url),
+);
+const { WebSocketServer } = requireFromServiceRuntime('ws');
+
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+
+function makeTempPrivateDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  chmodSync(dir, 0o700);
+  return dir;
+}
+
+function makeSelfSignedCert(dir, cn = 'EasyWork Mock Host') {
+  const keyPath = join(dir, 'key.pem');
+  const certPath = join(dir, 'cert.pem');
+  const opensslBin =
+    process.platform === 'win32'
+      ? existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe')
+        ? 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'
+        : 'openssl'
+      : '/usr/bin/openssl';
+  execFileSync(opensslBin, [
+    'req',
+    '-x509',
+    '-newkey',
+    'rsa:2048',
+    '-nodes',
+    '-keyout',
+    keyPath,
+    '-out',
+    certPath,
+    '-days',
+    '10',
+    '-subj',
+    `/CN=${cn}`,
+  ]);
+  const cert = readFileSync(certPath);
+  const key = readFileSync(keyPath);
+  const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase();
+  return { cert, key, fingerprint, certPath, keyPath };
+}
+
+function deriveDesktopKeys(desktopPrivateKeyB64, mobilePublicKeyB64, bindingId) {
+  const priv = createPrivateKey({
+    key: Buffer.concat([X25519_PKCS8_PREFIX, Buffer.from(desktopPrivateKeyB64, 'base64url')]),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const pub = createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(mobilePublicKeyB64, 'base64url')]),
+    format: 'der',
+    type: 'spki',
+  });
+  const shared = diffieHellman({ privateKey: priv, publicKey: pub });
+  const salt = Buffer.from(`easyai-remote:${bindingId}`, 'utf8');
+  return {
+    mobileToDesktopKey: Buffer.from(
+      hkdfSync('sha256', shared, salt, Buffer.from('v1:mobile-to-desktop'), 32),
+    ),
+    desktopToMobileKey: Buffer.from(
+      hkdfSync('sha256', shared, salt, Buffer.from('v1:desktop-to-mobile'), 32),
+    ),
+    confirmation: Buffer.from(
+      hkdfSync('sha256', shared, bindingId, 'easyai-remote:key-confirmation:v1', 16),
+    ).toString('base64url'),
+  };
+}
+
+function desktopAad(env) {
+  return Buffer.from(
+    JSON.stringify([
+      1,
+      env.bindingId,
+      env.senderDeviceId,
+      ...(env.senderSessionId ? [env.senderSessionId] : []),
+      env.recipientDeviceId,
+      env.sequence,
+      env.sentAt,
+    ]),
+    'utf8',
+  );
+}
+
+function desktopSeal(keys, binding, desktopSessionId, sequence, payload) {
+  const nonce = randomBytes(12);
+  const sentAt = new Date().toISOString();
+  const base = {
+    version: 1,
+    bindingId: binding.bindingId,
+    senderDeviceId: binding.desktopDeviceId,
+    senderSessionId: desktopSessionId,
+    recipientDeviceId: binding.mobileDeviceId,
+    sequence,
+    sentAt,
+  };
+  const cipher = createCipheriv('aes-256-gcm', keys.desktopToMobileKey, nonce);
+  cipher.setAAD(desktopAad(base));
+  const plain = Buffer.from(JSON.stringify(payload), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    ...base,
+    nonce: nonce.toString('base64url'),
+    ciphertext: Buffer.concat([ciphertext, tag]).toString('base64url'),
+  });
+}
+
+function desktopOpen(keys, rawText) {
+  const env = JSON.parse(rawText);
+  const nonce = Buffer.from(env.nonce, 'base64url');
+  const combined = Buffer.from(env.ciphertext, 'base64url');
+  const decipher = createDecipheriv('aes-256-gcm', keys.mobileToDesktopKey, nonce);
+  decipher.setAAD(desktopAad(env));
+  decipher.setAuthTag(combined.subarray(combined.length - 16));
+  const plain = Buffer.concat([
+    decipher.update(combined.subarray(0, combined.length - 16)),
+    decipher.final(),
+  ]);
+  return JSON.parse(plain.toString('utf8'));
+}
+
+async function startMockEasyWorkHost(dir, options = {}) {
+  const certInfo = makeSelfSignedCert(dir, options.name ?? 'EasyWork Mock PC');
+  const desktopKeys = generateEasyWorkX25519Keypair();
+  const desktopDeviceId = options.desktopDeviceId ?? `device-${randomUUID()}`;
+  const target = {
+    account: { authority: 'local', subject: 'local' },
+    desktopDeviceId,
+    workspaceId: 'workspace-test-1',
+    runtimeId: 'local',
+  };
+  const offerId = randomUUID();
+  const pairingCode = '482913';
+  const connectionMode = options.connectionMode ?? 'automatic';
+  const bindings = new Map();
+  const rpcCalls = [];
+  let wsUpgrades = 0;
+  let activeRunBusy = false;
+
+  const server = createHttpsServer({ cert: certInfo.cert, key: certInfo.key }, (req, res) => {
+    const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const addr = server.address();
+      const endpoint = `https://127.0.0.1:${addr.port}`;
+
+      if (req.method === 'GET' && url.pathname === '/host') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            version: 1,
+            name: options.name ?? 'EasyWork Mock PC',
+            computer: options.name ?? 'EasyWork Mock PC',
+            publicKey: desktopKeys.publicKeyBase64Url,
+            target,
+            fingerprint: certInfo.fingerprint,
+            endpoints: [endpoint],
+            connectionMode,
+            ...(connectionMode !== 'automatic'
+              ? { offerId, expiresAt: '2099-01-01T00:00:00Z' }
+              : {}),
+          }),
+        );
+        return;
+      }
+
+      if (
+        req.method === 'POST' &&
+        (url.pathname === '/connections' || url.pathname === '/pairing/claim')
+      ) {
+        const parsed = JSON.parse(bodyStr || '{}');
+        if (url.pathname === '/pairing/claim') {
+          if (parsed.offerId !== offerId || parsed.code !== pairingCode) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'INVALID_CODE' }));
+            return;
+          }
+        }
+        const bindingId = `binding-${randomUUID()}`;
+        const binding = {
+          bindingId,
+          account: target.account,
+          desktopDeviceId,
+          mobileDeviceId: parsed.mobileDeviceId,
+          desktopPublicKey: desktopKeys.publicKeyBase64Url,
+          mobilePublicKey: parsed.publicKey,
+          target,
+          status: 'active',
+          createdAt: new Date().toISOString(),
+          confirmedAt: new Date().toISOString(),
+        };
+        bindings.set(bindingId, binding);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ binding }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('not found');
+    });
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    wsUpgrades += 1;
+    const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+    const bindingId = url.searchParams.get('bindingId');
+    const binding = bindingId ? bindings.get(bindingId) : null;
+    if (url.pathname !== '/channel' || !binding) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const keys = deriveDesktopKeys(
+        desktopKeys.privateKeyBase64Url,
+        binding.mobilePublicKey,
+        binding.bindingId,
+      );
+      const desktopSessionId = `sess-${randomUUID()}`;
+      let seq = 1;
+      ws.on('message', (raw) => {
+        const msg = desktopOpen(keys, raw.toString('utf8'));
+        if (msg.kind === 'key-confirmation') {
+          assert.equal(msg.value, keys.confirmation);
+          ws.send(
+            desktopSeal(keys, binding, desktopSessionId, seq++, {
+              kind: 'key-confirmation',
+              value: keys.confirmation,
+            }),
+          );
+          return;
+        }
+        if (msg.kind === 'protocol' && msg.envelope?.kind === 'request') {
+          const { requestId, method, params } = msg.envelope;
+          rpcCalls.push({ method, params });
+          let result = {};
+          if (method === 'runtime/context') {
+            result = {
+              capabilities: [
+                'runtime/context',
+                'project/list',
+                'thread/list',
+                'model/list',
+                'thread/history',
+                'thread/create',
+                'turn/start',
+                'turn/steer',
+                'turn/cancel',
+                'queue/list',
+                'command/status',
+              ],
+              state: { online: true, workspaceReady: true },
+            };
+          } else if (method === 'project/list') {
+            result = {
+              projects: [{ id: 'proj-1', name: 'Demo Repo', workspacePath: '/workspace/demo' }],
+            };
+          } else if (method === 'thread/list') {
+            result = {
+              threads: [
+                {
+                  id: 'thread-1',
+                  title: 'Existing EasyWork Thread',
+                  projectId: 'proj-1',
+                  activeRun: activeRunBusy ? { id: 'turn-running-1', status: 'running' } : null,
+                },
+              ],
+            };
+          } else if (method === 'model/list') {
+            result = {
+              defaultModel: 'claude-sonnet-4-5',
+              models: [
+                { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', providerId: 'anthropic' },
+              ],
+            };
+          } else if (method === 'thread/history') {
+            result = {
+              snapshot: {
+                activeRun: activeRunBusy ? { id: 'turn-running-1', status: 'running' } : null,
+                messages: [
+                  {
+                    id: 'msg-1',
+                    role: 'assistant',
+                    status: 'completed',
+                    content: [{ type: 'text', data: { text: 'Hello from EasyWork!' } }],
+                  },
+                ],
+              },
+            };
+          } else if (method === 'thread/create') {
+            result = {
+              thread: { id: 'thread-new-1', projectId: params.projectId ?? null, title: 'New' },
+            };
+          } else if (method === 'turn/start') {
+            assert.ok(Array.isArray(params.parts) && params.parts.length > 0);
+            assert.equal(params.parts[0].type, 'text');
+            assert.equal(typeof params.parts[0].data?.text, 'string');
+            result = {
+              turnId: 'turn-started-1',
+              status: params.mode === 'queue' ? 'queued' : 'running',
+              acceptedMode: params.mode,
+              acceptedPermissionMode: params.settings?.permissionMode,
+            };
+          } else if (method === 'turn/steer') {
+            assert.ok(Array.isArray(params.parts) && params.parts.length > 0);
+            assert.equal(params.parts[0].type, 'text');
+            assert.equal(typeof params.parts[0].data?.text, 'string');
+            result = { steered: true, turnId: params.turnId };
+          } else if (method === 'turn/cancel') {
+            result = { cancelled: true, turnId: params.turnId };
+          } else if (method === 'queue/list') {
+            result = { items: [{ id: 'q-1', text: 'queued prompt' }] };
+          } else if (method === 'command/status') {
+            result = { commandId: params.commandId, state: 'completed' };
+          } else if (method === 'queue/status') {
+            result = { messageId: params.messageId, state: 'dispatched' };
+          }
+          ws.send(
+            desktopSeal(keys, binding, desktopSessionId, seq++, {
+              kind: 'protocol',
+              envelope: {
+                protocolVersion: 2,
+                kind: 'response',
+                requestId,
+                ok: true,
+                result,
+              },
+            }),
+          );
+        }
+      });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const endpoint = `https://127.0.0.1:${addr.port}`;
+
+  return {
+    endpoint,
+    certInfo,
+    target,
+    desktopKeys,
+    offerId,
+    pairingCode,
+    rpcCalls,
+    getWsUpgrades: () => wsUpgrades,
+    setBusy: (busy) => {
+      activeRunBusy = busy;
+    },
+    close: async () => {
+      for (const client of wss.clients) {
+        client.terminate();
+      }
+      wss.close();
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+async function runCliJson(args, configDir) {
+  const lines = [];
+  const exitCode = await runAgentHubCli(args, {
+    configDir,
+    stdout: (line) => lines.push(line),
+  });
+  const text = lines.join('\n');
+  return { exitCode, text, json: JSON.parse(text) };
+}
+
+test('EasyWorkEnvelopeCrypto matches desktop X25519 + HKDF-SHA256 + AES-256-GCM AAD contract', () => {
+  const desktop = generateEasyWorkX25519Keypair();
+  const mobile = generateEasyWorkX25519Keypair();
+  const binding = {
+    bindingId: 'binding-crypto-test',
+    account: { authority: 'local', subject: 'local' },
+    desktopDeviceId: 'desktop-1',
+    mobileDeviceId: 'cli-1',
+    desktopPublicKey: desktop.publicKeyBase64Url,
+    mobilePublicKey: mobile.publicKeyBase64Url,
+    target: {
+      account: { authority: 'local', subject: 'local' },
+      desktopDeviceId: 'desktop-1',
+      workspaceId: 'ws-1',
+      runtimeId: 'local',
+    },
+    status: 'active',
+    createdAt: '2026-12-15T00:00:00Z',
+  };
+  const clientCrypto = new EasyWorkEnvelopeCrypto(mobile.privateKeyBase64Url, binding);
+  const desktopKeys = deriveDesktopKeys(
+    desktop.privateKeyBase64Url,
+    mobile.publicKeyBase64Url,
+    binding.bindingId,
+  );
+  assert.equal(clientCrypto.confirmation, desktopKeys.confirmation);
+
+  const clientFrame = clientCrypto.seal({ kind: 'ping', value: 42 }, 1);
+  assert.deepEqual(desktopOpen(desktopKeys, clientFrame), { kind: 'ping', value: 42 });
+
+  const serverFrame = desktopSeal(desktopKeys, binding, 'desktop-sess-1', 1, {
+    kind: 'pong',
+    ok: true,
+  });
+  const opened = clientCrypto.open(serverFrame);
+  assert.deepEqual(opened.payload, { kind: 'pong', ok: true });
+  assert.equal(opened.sequence, 1);
+});
+
+test('agent-hub easywork CLI full workflow: pair, probe, workspace, models, create, send, history, queue, stop, receipt & redaction', async () => {
+  const dir = makeTempPrivateDir('ew-cli-test-');
+  const configDir = join(dir, 'config');
+  const host = await startMockEasyWorkHost(dir, { name: 'Studio-PC' });
+
+  try {
+    // 1. Pair via LAN automatic POST /connections
+    const paired = await runCliJson(
+      ['easywork', 'pair', '--endpoint', host.endpoint, '--alias', 'local-ew', '--allow-loopback'],
+      configDir,
+    );
+    assert.equal(paired.exitCode, 0);
+    assert.equal(paired.json.operation, 'easywork:pair');
+    assert.equal(paired.json.alias, 'local-ew');
+    assert.equal(paired.json.hostId, host.target.desktopDeviceId);
+    assert.ok(paired.json.capabilities.includes('turn/start'));
+
+    // Verify private key is saved in UnifiedPeerRegistry and NEVER leaked in CLI output
+    const reg = new UnifiedPeerRegistry(configDir);
+    const savedPeer = reg.resolvePeer('local-ew', { agentId: 'easywork' });
+    const cred = reg.resolveEasyWorkCredential(savedPeer);
+    assert.ok(cred?.privateKeyBase64Url);
+    assert.ok(!paired.text.includes(cred.privateKeyBase64Url));
+
+    // Also add a Codex peer with the SAME computer name ('Studio-PC') to verify agent disambiguation
+    reg.upsertPeer(
+      {
+        id: JSON.stringify(['codex', 'codex-host-1', 'codex-host-1', 'desktop-runtime']),
+        agentId: 'codex',
+        name: 'Studio-PC',
+        target: {
+          agentId: 'codex',
+          hostId: 'codex-host-1',
+          workspaceId: 'codex-host-1',
+          runtimeId: 'desktop-runtime',
+        },
+        connectionMode: 'host-key',
+        fingerprint: host.certInfo.fingerprint,
+        trustedFingerprint: host.certInfo.fingerprint,
+        certificateChanged: false,
+        routes: [{ kind: 'lan', endpoint: 'https://127.0.0.1:9999', active: true }],
+        capabilities: ['workspace:read'],
+        authorizationStatus: 'authorized',
+        authKind: 'device-token-v1',
+      },
+      { deviceToken: 'dummy-codex-token-1234567890' },
+    );
+
+    // 2. peers lists both without leaking secrets
+    const peersRes = await runCliJson(['peers'], configDir);
+    assert.equal(peersRes.exitCode, 0);
+    assert.equal(peersRes.json.count, 2);
+    assert.ok(!peersRes.text.includes(cred.privateKeyBase64Url));
+
+    // 3. probe disambiguates via --agent easywork when name collides
+    const probeRes = await runCliJson(
+      ['probe', '--peer', 'Studio-PC', '--agent', 'easywork'],
+      configDir,
+    );
+    assert.equal(probeRes.exitCode, 0);
+    assert.equal(probeRes.json.agentId, 'easywork');
+    assert.equal(probeRes.json.authKind, 'easywork-binding-v1');
+
+    // 4. workspace & models work using colliding computer name directly under `easywork` command
+    const wsRes = await runCliJson(['easywork', 'workspace', '--peer', 'Studio-PC'], configDir);
+    assert.equal(wsRes.exitCode, 0);
+    assert.equal(wsRes.json.projectCount, 1);
+    assert.equal(wsRes.json.threadCount, 1);
+
+    const modelsRes = await runCliJson(['easywork', 'models', '--peer', 'local-ew'], configDir);
+    assert.equal(modelsRes.exitCode, 0);
+    assert.equal(modelsRes.json.defaultModel, 'claude-sonnet-4-5');
+
+    // 5. create thread with text injects default permissionMode: allow_all
+    const createOpId = randomUUID();
+    const createRes = await runCliJson(
+      [
+        'easywork',
+        'create',
+        '--peer',
+        'local-ew',
+        '--project-id',
+        'proj-1',
+        '--operation-id',
+        createOpId,
+        '--text',
+        'Build release summary',
+      ],
+      configDir,
+    );
+    assert.equal(createRes.exitCode, 0);
+    assert.equal(createRes.json.threadId, 'thread-new-1');
+    assert.equal(createRes.json.turn.acceptedPermissionMode, 'allow_all');
+
+    // 6. send --mode auto detects busy thread and switches to queue
+    host.setBusy(true);
+    const autoSendRes = await runCliJson(
+      [
+        'easywork',
+        'send',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--mode',
+        'auto',
+        '--text',
+        'Follow up while busy',
+      ],
+      configDir,
+    );
+    assert.equal(autoSendRes.exitCode, 0);
+    assert.equal(autoSendRes.json.mode, 'queue');
+    assert.equal(autoSendRes.json.result.acceptedMode, 'queue');
+    assert.equal(autoSendRes.json.result.acceptedPermissionMode, 'allow_all');
+
+    // 7. steer rejects --permission-mode override and succeeds without override
+    const badSteer = await runCliJson(
+      [
+        'easywork',
+        'send',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--mode',
+        'steer',
+        '--expected-turn-id',
+        'turn-running-1',
+        '--permission-mode',
+        'allow_all',
+        '--text',
+        'Invalid steer',
+      ],
+      configDir,
+    );
+    assert.equal(badSteer.exitCode, 1);
+    assert.equal(badSteer.json.error, 'STEER_OVERRIDE_FORBIDDEN');
+
+    const steerRes = await runCliJson(
+      [
+        'easywork',
+        'send',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--mode',
+        'steer',
+        '--expected-turn-id',
+        'turn-running-1',
+        '--text',
+        'Focus on tests first',
+      ],
+      configDir,
+    );
+    assert.equal(steerRes.exitCode, 0);
+    assert.equal(steerRes.json.result.steered, true);
+
+    // 8. history, queue, stop, receipt
+    const histRes = await runCliJson(
+      ['easywork', 'history', '--peer', 'local-ew', '--thread-id', 'thread-1'],
+      configDir,
+    );
+    assert.equal(histRes.exitCode, 0);
+    assert.equal(histRes.json.messages[0].text, 'Hello from EasyWork!');
+
+    const queueRes = await runCliJson(
+      ['easywork', 'queue', '--peer', 'local-ew', '--thread-id', 'thread-1'],
+      configDir,
+    );
+    assert.equal(queueRes.exitCode, 0);
+    assert.equal(queueRes.json.result.items.length, 1);
+
+    const stopRes = await runCliJson(
+      [
+        'easywork',
+        'stop',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--turn-id',
+        'turn-running-1',
+      ],
+      configDir,
+    );
+    assert.equal(stopRes.exitCode, 0);
+    assert.equal(stopRes.json.result.cancelled, true);
+
+    const receiptRes = await runCliJson(
+      [
+        'easywork',
+        'receipt',
+        '--peer',
+        'local-ew',
+        '--operation-id',
+        createOpId,
+        '--thread-id',
+        'thread-new-1',
+      ],
+      configDir,
+    );
+    assert.equal(receiptRes.exitCode, 0);
+    assert.equal(receiptRes.json.command.state, 'completed');
+    assert.equal(receiptRes.json.queue.state, 'dispatched');
+
+    // 9. TLS fingerprint mismatch aborts BEFORE WebSocket Upgrade
+    const upgradesBefore = host.getWsUpgrades();
+    const tamperedReg = new UnifiedPeerRegistry(configDir);
+    const peerObj = tamperedReg.resolvePeer('local-ew', { agentId: 'easywork' });
+    tamperedReg.upsertPeer({
+      ...peerObj,
+      fingerprint: '0'.repeat(64),
+      trustedFingerprint: '0'.repeat(64),
+      certificatePath: undefined,
+    });
+    const mismatchRes = await runCliJson(['probe', '--peer', 'local-ew'], configDir);
+    assert.equal(mismatchRes.exitCode, 1);
+    assert.equal(mismatchRes.json.error, 'TLS_CERT_CHANGED');
+    assert.equal(host.getWsUpgrades(), upgradesBefore);
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agent-hub easywork pair supports easywork-host://pair URI + 6-digit code and Host Manager shared pairing', async () => {
+  const dir = makeTempPrivateDir('ew-uri-test-');
+  const configDir = join(dir, 'config');
+  const host = await startMockEasyWorkHost(dir, {
+    name: 'Code-Mode-PC',
+    connectionMode: 'code',
+  });
+
+  try {
+    const descriptorPayload = Buffer.from(
+      JSON.stringify({
+        endpoints: [host.endpoint],
+        fingerprint: host.certInfo.fingerprint,
+        publicKey: host.desktopKeys.publicKeyBase64Url,
+        target: host.target,
+        offerId: host.offerId,
+        pairingCode: host.pairingCode,
+        expiresAt: '2099-01-01T00:00:00Z',
+        connectionMode: 'code',
+      }),
+      'utf8',
+    ).toString('base64url');
+    const pairingUri = `easywork-host://pair?descriptor=${descriptorPayload}`;
+
+    const paired = await runCliJson(
+      ['easywork', 'pair', '--pairing-uri', pairingUri, '--alias', 'code-ew', '--allow-loopback'],
+      configDir,
+    );
+    assert.equal(paired.exitCode, 0);
+    assert.equal(paired.json.hostId, host.target.desktopDeviceId);
+
+    // Also verify Host Manager PeerConnectionManager shares EasyWork binding with UnifiedPeerRegistry
+    const autoDir = makeTempPrivateDir('ew-hm-shared-');
+    const autoHost = await startMockEasyWorkHost(autoDir, { name: 'HM-Shared-EW' });
+    try {
+      const store = new DesktopManagerStore(join(autoDir, 'manager-store'), {
+        isAvailable: () => true,
+        encrypt: (p) => Buffer.from(p, 'utf8').toString('base64'),
+        decrypt: (c) => Buffer.from(c, 'base64').toString('utf8'),
+      });
+      const sharedRegistry = new UnifiedPeerRegistry(join(autoDir, 'unified-config'));
+      const manager = new PeerConnectionManager(store, {
+        allowLoopback: true,
+        unifiedRegistry: sharedRegistry,
+      });
+      const peerId = JSON.stringify([
+        'easywork',
+        autoHost.target.desktopDeviceId,
+        autoHost.target.workspaceId,
+        autoHost.target.runtimeId,
+      ]);
+      const dto = await manager.pairHost({
+        peerId,
+        endpoint: autoHost.endpoint,
+        expectedFingerprint: autoHost.certInfo.fingerprint,
+        mode: 'automatic',
+      });
+      assert.equal(dto.agentId, 'easywork');
+      assert.ok(dto.capabilities.includes('turn/start'));
+
+      // Immediately usable by agent-hub CLI via the SAME UnifiedPeerRegistry!
+      const cliWs = await runCliJson(
+        ['easywork', 'workspace', '--peer', autoHost.target.desktopDeviceId],
+        sharedRegistry.configDir,
+      );
+      assert.equal(cliWs.exitCode, 0);
+      assert.equal(cliWs.json.projectCount, 1);
+
+      // Host Manager verifyPeer probes via live encrypted WSS /channel
+      const verified = await manager.verifyPeer(peerId);
+      assert.equal(verified.connectionStatus, 'connected');
+      assert.ok(verified.capabilities.includes('model/list'));
+    } finally {
+      await autoHost.close();
+      rmSync(autoDir, { recursive: true, force: true });
+    }
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

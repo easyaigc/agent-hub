@@ -1,11 +1,11 @@
 ---
 name: agent-hub
-description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在局域网或 Tailscale HTTPS 下发现、核验并与已配对电脑上的 Codex 和 Antigravity 协作：列出节点、探测能力、读写工作区/历史、新建或续聊会话、原生队列调度、跨机文件传输，以及处理永久/临时授权码状态。默认采用“异步派发 + 对端同通道主动回传”模式（非明确要求不持续轮询等待），并在已授权 Scope 内免重复确认授权。适用于跨电脑分派任务、同步进展、查询状态或协作联调。
+description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在局域网或 Tailscale HTTPS 下发现、核验并与已配对电脑上的 Codex、Antigravity 和 EasyWork 协作：列出节点、探测能力、配对 EasyWork、读写工作区/模型/历史、新建或续聊会话、原生队列调度、跨机文件传输，以及处理永久/临时授权码状态。默认采用“异步派发 + 对端同通道主动回传”模式（非明确要求不持续轮询等待），并在已授权 Scope 内免重复确认授权。适用于跨电脑分派任务、同步进展、查询状态或协作联调。
 ---
 
 # Agent Hub 跨机协作（统一 CLI）
 
-本技能面向已安装 **Agent Hub Host Manager** 桌面端的生产环境，通过随应用自动安装的零依赖命令 `agent-hub` 与局域网／Tailscale 上已配对的 **Codex** 和 **Antigravity** 节点协作（当前统一 CLI 不支持 EasyWork，EasyWork 请改看 `cross-host-agent-coordination` 的 `references/easywork-task-sdk.md`）。配对凭据存储在当前用户私有目录 `~/.config/agent-hub/`（`peers-v2.json`、`credentials-v2.json`），全程无 macOS Keychain 弹窗、免重复授权。
+本技能面向已安装 **Agent Hub Host Manager** 桌面端的生产环境，通过随应用自动安装的零依赖命令 `agent-hub` 与局域网／Tailscale 上已配对的 **Codex**、**Antigravity** 和 **EasyWork** 节点协作（EasyWork 走其原生 `:4319` EWDAP/1 + X25519/AES-256-GCM 加密 `WSS /channel` 协议，并统一复用 `~/.config/agent-hub/` 凭据存储）。配对凭据存储在当前用户私有目录 `~/.config/agent-hub/`（`peers-v2.json`、`credentials-v2.json`），全程无 macOS Keychain 弹窗、免重复授权。
 
 > 如需首次部署/升级本机或远端 Host 服务、排查系统自启与底层网络，改用 `cross-host-agent-coordination` 技能。若非登录子 Shell 提示 `agent-hub: command not found`，可直接调用绝对路径（macOS/Linux：`~/.local/bin/agent-hub` 或 `node ~/.local/share/agent-hub/companion/cli/agent-hub.mjs`；Windows：`%LOCALAPPDATA%\agent-hub\bin\agent-hub.cmd`）。
 
@@ -23,13 +23,20 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
    - 独立新任务优先新建专用会话：`agent-hub codex create --peer <peer> [--project-id <id>] --text "..."`
    - 续聊、排队或即时追加：`agent-hub codex send --peer <peer> --thread-id <id> --text "..." [--mode auto|next-turn|queue|steer]`
    - 按需查历史/队列/回执：`agent-hub codex history` / `codex queue` / `codex queue-execute` / `codex receipt`
-3. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
+3. **与对端 EasyWork 协作（原生 `:4319` 加密通道，默认异步派发）**
+   - 配对本机或局域网 EasyWork（免密直连模式直接传 `--endpoint`，配对码模式传 `--pairing-uri` 或 `--code`）：
+     `agent-hub easywork pair --endpoint https://<ip>:4319 [--alias <别名>]`
+   - 只读查询项目、会话与可用模型：`agent-hub easywork workspace --peer <peer>`、`agent-hub easywork models --peer <peer>`
+   - 新建会话并派发任务（默认自动注入 `permissionMode=allow_all`）：`agent-hub easywork create --peer <peer> [--project-id <id>] [--text "..."] [--model <id>]`
+   - 续聊、排队或即时追加：`agent-hub easywork send --peer <peer> --thread-id <id> --text "..." [--mode auto|next-turn|queue|steer]`
+   - 按需查历史 / 队列 / 回执 / 取消运行轮：`agent-hub easywork history` / `queue` / `receipt` / `stop`
+4. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
    - 列出现有会话：`agent-hub antigravity list --peer <peer>`
    - 按需查看状态或单次操作结果：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
    - 向已有会话异步发送（默认作为用户消息提交，需系统消息时显式加 `--as-system`）：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> --text "..."`
    - 创建新会话并异步派发：`agent-hub antigravity create --peer <peer> --text "..."`
    - 仅在用户**明确要求**“持续等待／等对方回复再继续”时，才附加 `--wait`（及可选 `--timeout-ms`）。
-4. **跨机文件传输（大文件、补丁、长日志、二进制）**
+5. **跨机文件传输（大文件、补丁、长日志、二进制）**
    - 发送：`agent-hub transfer send --peer <peer> --file <本地路径>`（仅在退出码为 `0` 且 `status: "completed"` 后，再发送引用该文件的协作消息）
    - 查询 / 断点续传：`agent-hub transfer status` / `agent-hub transfer resume --peer <peer> --operation-id <uuid>`
 
@@ -46,7 +53,7 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
   - **禁止默认阻塞与定时轮询**：不得在发送后默认附加 `--wait` 长时阻塞，也**不得**通过 `sleep`、定时器或循环隔一段时间反复调用 `status` / `history` / `receipt` 持续空等结果。
   - **随任务附带精确回传坐标**：每条跨机任务消息正文开头必须写明发送方的精确回传坐标（**必填精确 `hostId`**、来源电脑名、Agent 类型、项目与当前 `threadId`/`conversationId`，以及 `taskId`/`operationId`；本机 `hostId` 可从本机 Host 运行状态文件如 `~/.local/share/agent-hub/host-runtime/runtime.json` 获取），并明确约定：**对端在收到任务后有疑问／需澄清、执行中遇到阻塞或关键变化（方案、范围、依赖、风险变更），以及产出阶段结果或任务完成时，均使用同一 `agent-hub` 跨机通道主动发回发送方的原电脑与原会话**。
   - **接收方主动反馈闭环（疑问／阻塞／变化／完成）**：
-    - **按对方 Agent 类型选回传子命令**：优先使用消息头里的精确 `hostId` 作为 `--peer`；根据**发起方 Agent 类型**选择命令（发起方是 `codex` → `agent-hub codex send`；发起方是 `antigravity` → `agent-hub antigravity send`），而不是按接收方自身的类型选择。
+    - **按对方 Agent 类型选回传子命令**：优先使用消息头里的精确 `hostId` 作为 `--peer`；根据**发起方 Agent 类型**选择命令（发起方是 `codex` → `agent-hub codex send`；发起方是 `antigravity` → `agent-hub antigravity send`；发起方是 `easywork` → `agent-hub easywork send`），而不是按接收方自身的类型选择。
     - **有问题、有疑问或信息缺失时**：不要停留在接收方本地会话干等人类回复，直接沿同一 `agent-hub` 通道发回发起方消息中标明的原电脑与原会话提出澄清（注明原 `taskId`、`operationId`、具体疑问与建议选项），待对方沿同通道答复后继续。
     - **遇阻塞或任务发生关键变化时**：出现环境／权限／依赖阻塞，或方案、范围、风险、关键进度发生实质变化时，主动通过同一通道同步给原派发 Host 的原会话（普通中间进展可合并汇报，状态无变化不刷屏）。
     - **阶段结果与任务完成时**：主动沿同一通道回传结论、验收证据与文件传输回执，不等待发送方轮询拉取。

@@ -20,11 +20,57 @@ agent-hub version
 # 列出已配对节点、路由、Agent 能力与授权状态
 agent-hub peers
 
-# 实时探测节点 HTTPS/TLS Pin、能力列表及 Antigravity 运行状态
-agent-hub probe --peer <peer>
+# 实时探测节点 HTTPS/TLS Pin、能力列表及运行状态（同名多 Agent 时可用 --agent codex|easywork 区分）
+agent-hub probe --peer <peer> [--agent codex|easywork]
 ```
 
-## 2. Codex 协作命令
+## 2. EasyWork 协作命令（原生 `:4319` EWDAP/1 + 加密 WSS `/channel`）
+
+EasyWork 内置 Host 运行在 `:4319`，使用 `GET /host` + `POST /connections`（局域网直连）或 `POST /pairing/claim`（配对码）+ X25519/HKDF-SHA256/AES-256-GCM 加密 `WSS /channel` 协议。通过 `agent-hub easywork pair` 或桌面端 Host Manager 完成配对后，设备绑定与私钥统一保存在 `~/.config/agent-hub/credentials-v2.json` 中（输出自动脱敏）。
+
+```bash
+# 配对 EasyWork 局域网直连节点（或传 --pairing-uri <easywork-host://pair?...> / --code <6位码>）
+agent-hub easywork pair --endpoint https://<ip>:4319 [--alias <别名>] [--allow-loopback] [--timeout-ms 10000]
+
+# 查询 EasyWork 项目与会话列表（limit 1..100，支持 --cursor 翻页）
+agent-hub easywork workspace --peer <peer> [--limit 30] [--cursor <cursor>]
+
+# 查询 EasyWork 可用模型与推理档位列表
+agent-hub easywork models --peer <peer>
+
+# 读取指定 EasyWork 会话状态与最近消息（limit 1..60，支持 --before 翻页）
+agent-hub easywork history --peer <peer> --thread-id <threadId> [--limit 20] [--before <cursor>]
+
+# 新建 EasyWork 会话（传 --text/--text-file 时同时启动首轮任务；默认 permissionMode=allow_all）
+agent-hub easywork create --peer <peer> \
+  [--project-id <projectId>] \
+  [--operation-id <uuid>] \
+  [--text "..." | --text-file /path/to/msg.txt] \
+  [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] \
+  [--model <modelId>] [--effort <level>]
+
+# 向已有 EasyWork 会话发送消息（mode: next-turn|queue|auto|steer；steer 必须带 --expected-turn-id 且禁止改权限/effort）
+agent-hub easywork send --peer <peer> --thread-id <threadId> \
+  (--text "..." | --text-file /path/to/msg.txt) \
+  [--mode next-turn|queue|auto|steer] \
+  [--expected-turn-id <turnId>] \
+  [--operation-id <uuid>] \
+  [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] \
+  [--model <modelId>] [--effort <level>]
+
+# 取消正在执行的 EasyWork 运行轮
+agent-hub easywork stop --peer <peer> --thread-id <threadId> --turn-id <turnId>
+
+# 查看 EasyWork 会话排队项
+agent-hub easywork queue --peer <peer> --thread-id <threadId>
+
+# 查询 EasyWork 命令与排队回执
+agent-hub easywork receipt --peer <peer> --operation-id <uuid> [--thread-id <threadId>]
+```
+
+> 说明：`easywork create` 与 `easywork send`（非 `steer` 模式）未传 `--permission-mode` 时默认显式注入 `permissionMode: allow_all`，避免无人值守任务落入交互确认阻塞；`--mode steer` 必须携带匹配的 `--expected-turn-id` 且禁止传入 `--permission-mode` 或 `--effort`。
+
+## 3. Codex 协作命令
 
 ```bash
 # 查询项目列表与未归档会话（本地切片 limit 1..50；返回 totalProjects/totalThreads/projects/threads，不含 roots、next*Offset 或 --project-id 过滤）
@@ -67,7 +113,7 @@ agent-hub codex receipt --peer <peer> --operation-id <uuid>
 > 说明：`codex create` 与 `codex send`（`--mode auto` / `next-turn` / `queue`，含 `--mode auto` 遇忙转 `queue`）未指定权限时默认**均自动注入 `permissionMode: full-access`**，同时省略 `effort`/`model`/`speed` 以保留目标现有模型与速度设置；已获准的只读评审、核对与回传不得因“不改文件”自行传 `--permission-mode read-only`。仅在用户明确要求低权限时才显式传入 `--permission-mode read-only` 或 `guardian-approvals`（原样保留）。`--mode steer` 与 `codex queue-execute` **禁止**传入 `--effort` 或 `--permission-mode`（`steer` 必须传入匹配的 `--expected-turn-id`），保留当前轮或原队列项的设置与意图。兼容旧端与旧版本账本（不重放、不改写旧回执）；若运行中桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
 > 异步约定：`codex create` / `codex send` 确认受理并记录 `operationId` 与目标 `threadId`（异步新建时以受理回执为准）后即结束本轮等待，不在本地循环轮询 `history`/`receipt`；由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动发回发起方原会话（除非用户明确要求持续等待／持续跟进）。
 
-## 3. Antigravity 协作命令（原生 v2）
+## 4. Antigravity 协作命令（原生 v2）
 
 Antigravity v2 直接对接对端桌面本机服务，无需在目标机新建合成 UUID 占位会话。默认采用**异步发送（不加 `--wait`）**，投递受理后即返回，由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动反馈到发起方原会话；仅在用户明确要求“持续等待／持续跟进”时才传入 `--wait`。
 
@@ -96,7 +142,7 @@ agent-hub antigravity create --peer <peer> \
 
 > 说明：`antigravity send` 默认以用户消息方式提交（等价于 `--as-user`，在目标 Antigravity 界面中显示为可见用户消息气泡，且 `--model` 生效）；仅当明确需要以系统消息提交时传入 `--as-system`（不显示用户气泡且 `--model` 不生效；`--as-user` 保留为向后兼容参数，不可与 `--as-system` 同时传入）；`--timeout-ms` 仅与 `--wait` 搭配生效，默认 `90000`（90 秒），最小 `2000`。
 
-## 4. 跨机文件传输
+## 5. 跨机文件传输
 
 适用于大文件、完整 diff/补丁、长日志、图片或二进制产物。源文件必须为非空普通文件（禁止符号链接，文件名不超过 180 字节且不含非法字符／Windows 保留名）；发送时会在本地 `~/.config/agent-hub/file-transfers/<uuid>/` 暂存完整字节快照。
 
@@ -114,7 +160,7 @@ agent-hub transfer resume --peer <peer> --operation-id <uuid>
 
 **顺序与读取约定**：仅在 `transfer send` / `transfer resume` 返回退出码 `0` 且 `status: "completed"` 后，再发送引用该文件的协作消息，并在正文中注明 `operationId`、`receipt.destinationPath`、`receipt.sizeBytes` 与 `receipt.sha256`（返回退出码 `2` 表示尚未完成，不得提前发协作消息）。对端文件落盘在 Host 固定接收目录（文件名自动追加 ` (<uuid>)` 防覆盖），可能位于项目根目录之外，对端 Agent 可直接只读读取该绝对路径并核对 `sha256`。
 
-## 5. 常见错误码
+## 6. 常见错误码
 
 （仅部分认证／授权类错误码附带 `hint` 字段。）
 

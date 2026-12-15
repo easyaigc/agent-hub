@@ -14,7 +14,9 @@ import {
   type CodexPrivateConnectionReply,
 } from '@codex-manage/protocol';
 import {
+  pairEasyWorkLanHost,
   pinnedPeerHttpsRequest,
+  probeEasyWorkPeer,
   RelayRoomClient,
   type ResolvedNetworkConfig,
   type UnifiedPeerRegistry,
@@ -147,6 +149,15 @@ export class PeerConnectionManager {
           ? undefined
           : (this.store.revealSecret(record.secrets.x25519PrivateKeyPemEnc) ?? undefined));
       const pubKey = extras?.x25519PublicKeyBase64Url ?? record.secrets.x25519PublicKeyBase64Url;
+      const existingUnified = registry.listPeers().find((p) => p.id === record.id);
+      const preservedAuthKind =
+        !extras?.clearCredential &&
+        record.agentId === 'easywork' &&
+        existingUnified?.authKind === 'easywork-binding-v1'
+          ? ('easywork-binding-v1' as const)
+          : revealedToken
+            ? ('device-token-v1' as const)
+            : ('none' as const);
 
       registry.upsertPeer(
         {
@@ -167,7 +178,7 @@ export class PeerConnectionManager {
             : {}),
           capabilities: record.capabilities,
           authorizationStatus: record.authorizationStatus,
-          authKind: revealedToken ? 'device-token-v1' : 'none',
+          authKind: preservedAuthKind,
           ...(record.devicePublicKeySha256
             ? { devicePublicKeySha256: record.devicePublicKeySha256 }
             : {}),
@@ -263,6 +274,23 @@ export class PeerConnectionManager {
         fresh.connectionMode === 'easywork-native' || resolvedAgentId === 'easywork'
           ? 'easywork-native'
           : 'automatic';
+
+      let pairedCapabilities: string[] = [];
+      let pairedPubSha: string | undefined;
+      if (resolvedAgentId === 'easywork' && this.options.unifiedRegistry) {
+        const paired = await pairEasyWorkLanHost(this.options.unifiedRegistry, {
+          endpoint: fresh.endpointUsed,
+          ...(input.alias
+            ? { alias: input.alias }
+            : existing?.alias
+              ? { alias: existing.alias }
+              : {}),
+          allowLoopback: this.options.allowLoopback ?? false,
+        });
+        pairedCapabilities = paired.capabilities;
+        pairedPubSha = paired.peer.devicePublicKeySha256;
+      }
+
       const record: StoredPeerRecord = {
         id: machineId,
         agentId: resolvedAgentId,
@@ -299,7 +327,8 @@ export class PeerConnectionManager {
         reachabilityStatus: 'reachable',
         connectionStatus: 'connected',
         authorizationStatus: 'authorized',
-        capabilities: [],
+        ...(pairedPubSha ? { devicePublicKeySha256: pairedPubSha } : {}),
+        capabilities: pairedCapabilities,
         lastVerifiedAt: now,
         secrets: existing?.secrets ?? {},
       };
@@ -888,6 +917,60 @@ export class PeerConnectionManager {
       throw new Error('该目标缺少可用路由');
     }
     const expectedFp = existing.trustedFingerprint ?? existing.fingerprint;
+
+    if (
+      (existing.agentId === 'easywork' || existing.connectionMode === 'easywork-native') &&
+      this.options.unifiedRegistry
+    ) {
+      const unifiedPeer = this.options.unifiedRegistry
+        .listPeers()
+        .find((p) => p.id === existing.id);
+      const ewCred = unifiedPeer
+        ? this.options.unifiedRegistry.resolveEasyWorkCredential(unifiedPeer)
+        : null;
+      if (unifiedPeer && ewCred) {
+        const now = new Date().toISOString();
+        try {
+          const probe = await probeEasyWorkPeer(this.options.unifiedRegistry, existing.id);
+          existing.reachabilityStatus = 'reachable';
+          existing.connectionStatus = 'connected';
+          existing.authorizationStatus = 'authorized';
+          existing.certificateChanged = false;
+          existing.capabilities = probe.capabilities;
+          existing.lastVerifiedAt = now;
+          delete existing.lastError;
+          delete existing.lastErrorCode;
+        } catch (error) {
+          const err = error as NodeJS.ErrnoException;
+          if (err.code === 'TLS_CERT_CHANGED') {
+            existing.reachabilityStatus = 'tls_mismatch';
+            existing.connectionStatus = 'error';
+            existing.certificateChanged = true;
+            existing.lastError = '对端 EasyWork TLS 证书已变化，需重新核验指纹';
+            existing.lastErrorCode = 'TLS_CERT_CHANGED';
+          } else if (err.code === 'CREDENTIALS_REJECTED') {
+            existing.reachabilityStatus = 'reachable';
+            existing.connectionStatus = 'disconnected';
+            existing.authorizationStatus = 'credentials_rejected';
+            existing.lastError = 'EasyWork 设备绑定已失效或被撤销，请重新配对';
+            existing.lastErrorCode = 'CREDENTIALS_REJECTED';
+          } else if (err.code === 'TIMEOUT') {
+            existing.reachabilityStatus = 'timeout';
+            existing.connectionStatus = 'disconnected';
+            existing.lastError = '连接 EasyWork Host 超时';
+            existing.lastErrorCode = 'TIMEOUT';
+          } else {
+            existing.reachabilityStatus = 'unreachable';
+            existing.connectionStatus = 'disconnected';
+            existing.lastError = err.message;
+            existing.lastErrorCode = err.code ?? 'UNREACHABLE';
+          }
+        }
+        this.store.upsertPeer(existing);
+        this.options.onUpdate?.();
+        return this.store.toPeerDto(existing);
+      }
+    }
 
     let deviceToken: string | null = null;
     if (existing.connectionMode === 'host-key') {

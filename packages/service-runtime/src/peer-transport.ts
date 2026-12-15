@@ -765,7 +765,7 @@ export async function probeUnifiedPeer(
   capabilities: string[];
   antigravity?: AntigravityStatusResponse;
 }> {
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const { result, authKind } = await executeAuthenticatedPeerRequest(registry, peer, {
     path: '/v1/workspace',
     method: 'GET',
@@ -865,7 +865,7 @@ export async function fetchPeerAntigravityStatus(
   if (operationId !== undefined && !UUID_PATTERN.test(operationId)) {
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
   }
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const qs = new URLSearchParams({ hostId: peer.target.hostId });
   if (operationId) qs.set('operationId', operationId);
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
@@ -902,7 +902,7 @@ export async function listPeerAntigravityConversations(
   updatedAt: string | null;
   conversations: AntigravityConversationSummary[];
 }> {
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const qs = new URLSearchParams({ hostId: peer.target.hostId });
   if (options.limit !== undefined) {
     const clamped = Math.max(1, Math.min(100, Math.floor(options.limit)));
@@ -984,7 +984,7 @@ export async function sendPeerAntigravityMessage(
   }
   const normalizedText = validateMessageText(options.text, 'antigravity');
   const textSha = sha256Hex(normalizedText);
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
 
   ensurePrivateDirectory(registry.configDir);
   ensurePrivateDirectory(registry.operationsDir);
@@ -1224,7 +1224,7 @@ export async function fetchPeerCodexWorkspace(
   projects: Array<{ id: string; name: string }>;
   threads: Array<{ id: string; title: string; projectId: string | null; state: string }>;
 }> {
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
     path: '/v1/workspace',
     method: 'GET',
@@ -1282,7 +1282,7 @@ export async function fetchPeerCodexHistory(
   turnId: string | null;
   messages: Array<{ role: string; text: string }>;
 }> {
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const qs = new URLSearchParams({
     hostId: peer.target.hostId,
     threadId: options.threadId,
@@ -1366,7 +1366,7 @@ export async function sendPeerCodexMessage(
   }
   const normalizedText = validateMessageText(options.text, 'codex');
   const textSha = sha256Hex(normalizedText);
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
 
   ensurePrivateDirectory(registry.configDir);
   ensurePrivateDirectory(registry.operationsDir);
@@ -1516,7 +1516,7 @@ export async function createPeerCodexThread(
   const normalizedText = validateMessageText(options.text, 'codex');
   const textSha = sha256Hex(normalizedText);
   const projectId = options.projectId?.trim() ? options.projectId.trim() : null;
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
 
   ensurePrivateDirectory(registry.configDir);
   ensurePrivateDirectory(registry.operationsDir);
@@ -1650,7 +1650,7 @@ export async function fetchPeerCodexCreationStatus(
   if (!UUID_PATTERN.test(operationId)) {
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
   }
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const qs = new URLSearchParams({
     hostId: peer.target.hostId,
     id: operationId,
@@ -1692,7 +1692,7 @@ export async function fetchPeerCodexQueue(
     textSha256?: string;
   }>;
 }> {
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const qs = new URLSearchParams({
     hostId: peer.target.hostId,
     threadId: options.threadId,
@@ -1769,7 +1769,7 @@ export async function executePeerCodexQueuedMessage(
       code: 'INVALID_QUEUED_MESSAGE_ID',
     });
   }
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
     path: '/v1/queue/execute',
     method: 'POST',
@@ -1807,7 +1807,7 @@ export async function fetchPeerCodexReceipt(
   if (!UUID_PATTERN.test(operationId)) {
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
   }
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const qs = new URLSearchParams({
     hostId: peer.target.hostId,
     id: operationId,
@@ -1910,7 +1910,7 @@ export async function transferPeerFile(
       code: 'SOURCE_ONLY_ALLOWED_FOR_SEND',
     });
   }
-  const peer = registry.resolvePeer(selector);
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   ensurePrivateDirectory(registry.configDir);
   const transfersRoot = join(registry.configDir, 'file-transfers');
   ensurePrivateDirectory(transfersRoot);

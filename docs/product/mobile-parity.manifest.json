@@ -27436,6 +27436,16 @@
         "scripts/windows-desktop-service.mjs": "a45e350af201491f2d9f51b7745c55a35479742ca83bb77ae286096f4a74a2ab",
         "scripts/windows-control-smoke.mjs": "098be8dc61f134430fac872af6068c1c0c23c5811fb170cb968c3838bb6cbf82"
       }
+    },
+    {
+      "id": "antigravity-outside-message-links-20261215",
+      "baseCommit": "0f731445170fe3a08088bd29f7df6512008a24bf",
+      "features": ["F10", "F72"],
+      "summary": "Allow Antigravity assistant agentMessage explicit absolute/file:// links and verified Markdown document links to resolve ordinary files outside projectRoots/brain with canonical realpath pinning while continuing to block relative traversal, user/tool messages, symlinks, .system_generated, other conversations, .git, .env, and credential directories.",
+      "files": {
+        "apps/host-agent/src/antigravity/attachments.ts": "52f78eafac5ed48648110469bab2c3163b2dfd0680cdac722c1687e9a66f3779",
+        "apps/host-agent/src/antigravity/routes.ts": "a46d35999dcc26c64572b39d9fab9fbf1f021f92b77711156cff5d192468ba14"
+      }
     }
   ]
 }

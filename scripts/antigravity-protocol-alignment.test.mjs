@@ -1019,7 +1019,7 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
     const bridgeDir = join(dir, 'bridge');
     const dataRoot = join(dir, 'antigravity');
     const projectRoot = join(dir, 'my-project');
-    const outsideDir = join(dir, 'outside-secret');
+    const outsideDir = join(dir, 'outside-reports');
     mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
     mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
     mkdirSync(join(projectRoot, '.git'), { recursive: true, mode: 0o700 });
@@ -1036,7 +1036,11 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
     const projFile = join(projectRoot, 'README.md');
     const envFile = join(projectRoot, '.env');
     const gitConfigFile = join(projectRoot, '.git', 'config');
-    const outsideFile = join(outsideDir, 'outside-note.txt');
+    const outsideReportFile = join(outsideDir, 'outside-report.md');
+    const outsideDetailFile = join(outsideDir, 'outside-detail.txt');
+    const outsideUnmentionedFile = join(outsideDir, 'unmentioned-secret.txt');
+    const outsideSymlinkFile = join(outsideDir, 'symlink-note.txt');
+    const otherBrainFile = join(dataRoot, 'brain', unrelatedConvId, 'private.md');
     mkdirSync(join(dataRoot, 'brain', convId, '.system_generated', 'logs'), {
       recursive: true,
       mode: 0o700,
@@ -1054,7 +1058,11 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
     writeFileSync(projFile, '# Project README');
     writeFileSync(envFile, 'SECRET_KEY=do-not-expose');
     writeFileSync(gitConfigFile, '[core]');
-    writeFileSync(outsideFile, 'outside-secret');
+    writeFileSync(outsideDetailFile, 'outside-detail-payload');
+    writeFileSync(outsideReportFile, 'Outside report: [detail](./outside-detail.txt)\n');
+    writeFileSync(outsideUnmentionedFile, 'outside-secret');
+    symlinkSync(outsideUnmentionedFile, outsideSymlinkFile);
+    writeFileSync(otherBrainFile, '# Other Conversation Private');
 
     // Create a >2.2 MiB transcript to prove we read beyond the old 2 MiB tail wall
     const lines = [];
@@ -1065,8 +1073,15 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
         content: 'VERY_EARLY_NEEDLE_BEFORE_2MB',
       }),
     );
+    lines.push(
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        content: `User pasted file://${outsideUnmentionedFile}`,
+      }),
+    );
     const padChunk = 'x'.repeat(24 * 1024);
-    for (let i = 1; i <= 100; i += 1) {
+    for (let i = 2; i <= 101; i += 1) {
       lines.push(
         JSON.stringify({
           step_index: i,
@@ -1075,7 +1090,7 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
         }),
       );
     }
-    const baseStep = 101;
+    const baseStep = 102;
     lines.push(
       JSON.stringify({
         step_index: baseStep,
@@ -1131,7 +1146,7 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
       JSON.stringify({
         step_index: baseStep + 4,
         type: 'PLANNER_RESPONSE',
-        content: `Report ready: file://${artifactFile} and file://${projFile} (blocked refs: file://${envFile} file://${gitConfigFile} file://${outsideFile} file://${join(dataRoot, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')})`,
+        content: `Report ready: file://${artifactFile} and file://${projFile} and file://${outsideReportFile} (blocked refs: file://${envFile} file://${gitConfigFile} file://${outsideSymlinkFile} file://${otherBrainFile} file://${join(dataRoot, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')})`,
       }),
     );
     const transcriptPath = join(
@@ -1292,11 +1307,48 @@ test('Batch 3A: >2MiB transcript pagination, search-history, update_steps plan, 
       );
       assert.equal(resolvedDocLink.attachment.name, 'details.txt');
 
-      // Security denials: .env, .git/config, outside root, .system_generated logs
+      // Explicit assistant-message link to an ordinary file outside projectRoots & brain -> ALLOWED & pinned
+      const resolvedOutsideReport = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=${encodeURIComponent(finalMsg.id)}&reference=${encodeURIComponent('file://' + outsideReportFile)}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(resolvedOutsideReport.attachment.name, 'outside-report.md');
+
+      // Relative link inside the authorized outside markdown report -> ALLOWED within same dir
+      const resolvedOutsideDetail = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/attachments/resolve-document-link?hostId=${hostId}&threadId=${convId}&sourceAttachmentId=${resolvedOutsideReport.attachment.id}&sourceSha256=${resolvedOutsideReport.attachment.sha256}&reference=${encodeURIComponent('./outside-detail.txt')}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(resolvedOutsideDetail.attachment.name, 'outside-detail.txt');
+
+      // User message cannot authorize outside files
+      const userMsg = allMessages.find((m) => m.role === 'user' && m.text.includes('User pasted'));
+      assert.ok(userMsg);
+      await assert.rejects(
+        () =>
+          agy.respond(
+            { method: 'GET', headers: {} },
+            new URL(
+              `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=${encodeURIComponent(userMsg.id)}&reference=${encodeURIComponent('file://' + outsideUnmentionedFile)}`,
+            ),
+            async () => Buffer.alloc(0),
+          ),
+        (err) => err?.status === 403,
+      );
+
+      // Security denials: .env, .git/config, symlink, unmentioned file, other conversation brain, .system_generated logs
       for (const blockedPath of [
         envFile,
         gitConfigFile,
-        outsideFile,
+        outsideSymlinkFile,
+        outsideUnmentionedFile,
+        otherBrainFile,
         join(dataRoot, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
       ]) {
         await assert.rejects(
@@ -1470,6 +1522,47 @@ test('antigravity message & document links support encoded Chinese/spaces, plain
       await assert.rejects(
         () => resolveMsg('../outside/outside-note.txt'),
         (err) => err?.status === 403 && /受控目录/.test(err.message),
+      );
+
+      // 10) Explicit assistant link with spaces & Chinese outside projectRoots (e.g. external SSD) + canonical target pinning
+      const externalOutDir = join(dir, 'Samsung SSD', '自媒体项目产出');
+      mkdirSync(externalOutDir, { recursive: true, mode: 0o700 });
+      const externalPng = join(externalOutDir, 'readback-published-20261215.png');
+      const externalRedirectDir = join(dir, 'Samsung SSD', 'redirected');
+      mkdirSync(externalRedirectDir, { recursive: true, mode: 0o700 });
+      writeFileSync(externalPng, 'png-bytes-123');
+      const externalUrl = 'file://' + encodeURI(externalPng);
+      const externalText = `回读截图：[readback-published-20261215.png](${externalUrl})`;
+      writeFileSync(
+        join(brainDir, '.system_generated', 'logs', 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: messageContent }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: externalText }),
+        ].join('\n') + '\n',
+      );
+      const resolvedExternal = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=agy-msg-1&reference=${encodeURIComponent(externalUrl)}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(resolvedExternal.attachment.name, 'readback-published-20261215.png');
+
+      // Replacing canonical target directory via symlink after pinning must be rejected
+      rmSync(externalOutDir, { recursive: true, force: true });
+      symlinkSync(externalRedirectDir, externalOutDir);
+      writeFileSync(join(externalRedirectDir, 'readback-published-20261215.png'), 'tampered');
+      await assert.rejects(
+        () =>
+          agy.respond(
+            { method: 'GET', headers: {} },
+            new URL(
+              `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=agy-msg-1&reference=${encodeURIComponent(externalUrl)}`,
+            ),
+            async () => Buffer.alloc(0),
+          ),
+        (err) => err?.status === 403 && /真实目标已变化/.test(err.message),
       );
     } finally {
       agy.close();

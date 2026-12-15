@@ -736,7 +736,10 @@ export function antigravityDesktop(
         const projectRoots = proj?.roots ?? (proj?.path ? [proj.path] : []);
         const attachment = attachments.resolveMessageLink({
           conversationId: threadId,
-          messageText: [msg.text, msg.detail ?? ''].filter(Boolean).join('\n'),
+          messageId,
+          messageRole: msg.role,
+          messageKind: msg.kind,
+          messageText: msg.text,
           reference,
           projectRoots,
         });

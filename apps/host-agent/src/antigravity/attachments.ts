@@ -10,6 +10,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { homedir } from 'node:os';
 import {
   basename,
   dirname,
@@ -57,6 +58,16 @@ export interface AntigravityPublicAttachment {
   mediaType: string;
   sizeBytes: number;
   sha256: string;
+}
+
+interface PinnedAntigravityLink {
+  hostId: string;
+  targetKey: string;
+  threadId: string;
+  sourceKey: string;
+  referenceKey: string;
+  realPath: string;
+  createdAt: string;
 }
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -244,6 +255,41 @@ function isWithinRoot(realRoot: string, realFile: string): string | null {
   return rel;
 }
 
+function isSensitivePathSegment(segment: string): boolean {
+  return segment === '.git' || SENSITIVE_FILENAME_PATTERN.test(segment);
+}
+
+function sensitiveBlockedRoots(bindingDirectory: string): string[] {
+  const home = homedir();
+  return [
+    bindingDirectory,
+    join(home, '.ssh'),
+    join(home, '.gnupg'),
+    join(home, '.aws'),
+    join(home, '.kube'),
+    join(home, '.config', 'agent-hub'),
+    join(home, 'Library', 'Keychains'),
+    '/etc',
+    '/private/etc',
+    '/Library/Keychains',
+  ];
+}
+
+function isWithinSensitiveRoot(realFile: string, roots: readonly string[]): boolean {
+  for (const root of roots) {
+    if (!root || !existsSync(root)) continue;
+    try {
+      const realRoot = realpathSync(root);
+      if (realFile === realRoot || isWithinRoot(realRoot, realFile) !== null) {
+        return true;
+      }
+    } catch {
+      /* skip invalid root */
+    }
+  }
+  return false;
+}
+
 function referenceMentionedInText(text: string, reference: string): boolean {
   if (!text) return false;
   const target = normalizeReferencePath(reference);
@@ -365,6 +411,7 @@ function toPublicAttachment(record: StoredAntigravityAttachment): AntigravityPub
  */
 export class AntigravityAttachments {
   private readonly stagingRoot: string;
+  private readonly linksRoot: string;
 
   constructor(
     private readonly hostId: string,
@@ -372,8 +419,11 @@ export class AntigravityAttachments {
     private readonly binding: Binding,
   ) {
     this.stagingRoot = join(binding.directory, 'attachments-staging');
+    this.linksRoot = join(this.stagingRoot, 'links');
     makePrivateDirectorySync(this.stagingRoot);
     protectWindowsStateDirectory(this.stagingRoot);
+    makePrivateDirectorySync(this.linksRoot);
+    protectWindowsStateDirectory(this.linksRoot);
   }
 
   private recordDir(id: string): string {
@@ -649,12 +699,81 @@ export class AntigravityAttachments {
     return { record: toPublicAttachment(record), bytes };
   }
 
-  private resolveAllowlistedFile(input: {
+  private pinLinkTarget(
+    conversationId: string,
+    sourceKey: string,
+    reference: string,
+    realFile: string,
+  ): void {
+    const normalized = normalizeReferencePath(reference);
+    if (!normalized) {
+      throw new RuntimeError(400, '无效文件引用');
+    }
+    const referenceKey = referenceMatchKey(normalized);
+    const linkId = deterministicUuid([
+      'antigravity-link-target-v1',
+      this.targetKey,
+      conversationId,
+      sourceKey,
+      referenceKey,
+    ]);
+    const file = join(this.linksRoot, `${linkId}.json`);
+    if (existsSync(file)) {
+      assertPrivateFile(file);
+      const existing = readObject<PinnedAntigravityLink>(file);
+      if (
+        existing &&
+        existing.targetKey === this.targetKey &&
+        existing.threadId === conversationId &&
+        existing.sourceKey === sourceKey &&
+        existing.referenceKey === referenceKey
+      ) {
+        if (existing.realPath !== realFile) {
+          throw new RuntimeError(403, '文件链接的真实目标已变化，请在电脑上核对原消息');
+        }
+        return;
+      }
+    }
+    putObject(file, {
+      hostId: this.hostId,
+      targetKey: this.targetKey,
+      threadId: conversationId,
+      sourceKey,
+      referenceKey,
+      realPath: realFile,
+      createdAt: new Date().toISOString(),
+    } satisfies PinnedAntigravityLink);
+  }
+
+  private isInsideCurrentBrainArtifact(realFile: string, conversationId: string): boolean {
+    const brainRoot = join(this.binding.dataRoot, 'brain');
+    if (!existsSync(brainRoot)) return false;
+    const realBrainRoot = realpathSync(brainRoot);
+    const relFromBrainRoot = isWithinRoot(realBrainRoot, realFile);
+    if (relFromBrainRoot === null) return false;
+    const segments = relFromBrainRoot.split(/[\\/]/);
+    if (segments[0] !== conversationId || segments[1] === '.system_generated') {
+      throw new RuntimeError(403, '文件不在当前 Antigravity 会话产物或项目受控目录内');
+    }
+    return true;
+  }
+
+  private resolveAuthorizedFile(input: {
     conversationId: string;
     candidatePath: string;
     projectRoots: readonly string[];
+    documentBaseDir?: string;
+    allowExplicitOutsideFile: boolean;
+    linkBinding: { sourceKey: string; reference: string };
   }): AntigravityPublicAttachment {
-    const { conversationId, candidatePath, projectRoots } = input;
+    const {
+      conversationId,
+      candidatePath,
+      projectRoots,
+      documentBaseDir,
+      allowExplicitOutsideFile,
+      linkBinding,
+    } = input;
     if (!uuid(conversationId)) throw new RuntimeError(400, '无效会话 ID');
     if (this.binding.mode === 'bound-v1' && conversationId !== this.binding.conversationId) {
       throw new RuntimeError(409, 'Antigravity 绑定会话已变化');
@@ -668,49 +787,46 @@ export class AntigravityAttachments {
     }
     const realFile = realpathSync(candidatePath);
     const fileName = basename(realFile);
+    const segments = realFile.split(/[\\/]/).filter(Boolean);
     if (
       SENSITIVE_FILENAME_PATTERN.test(fileName) ||
-      SENSITIVE_EXT_PATTERN.test(extname(fileName))
+      SENSITIVE_EXT_PATTERN.test(extname(fileName)) ||
+      segments.some(isSensitivePathSegment) ||
+      isWithinSensitiveRoot(realFile, sensitiveBlockedRoots(this.binding.directory))
     ) {
       throw new RuntimeError(403, '敏感凭据或密钥文件不允许通过手机读取');
     }
 
-    let allowed = false;
-    const convBrainDir = join(this.binding.dataRoot, 'brain', conversationId);
-    if (existsSync(convBrainDir)) {
-      const realBrain = realpathSync(convBrainDir);
-      const relBrain = isWithinRoot(realBrain, realFile);
-      if (relBrain) {
-        const firstSegment = relBrain.split(/[\\/]/)[0];
-        if (firstSegment !== '.system_generated') {
-          allowed = true;
-        }
-      }
-    }
-    if (!allowed) {
+    let withinControlledRoot = this.isInsideCurrentBrainArtifact(realFile, conversationId);
+    if (!withinControlledRoot) {
       for (const root of projectRoots) {
         if (!root || !existsSync(root)) continue;
         try {
           const realRoot = realpathSync(root);
           const relRoot = isWithinRoot(realRoot, realFile);
           if (!relRoot) continue;
-          const segments = relRoot.split(/[\\/]/);
-          if (
-            segments.includes('.git') ||
-            segments.some((s) => SENSITIVE_FILENAME_PATTERN.test(s))
-          ) {
-            continue;
-          }
-          allowed = true;
+          withinControlledRoot = true;
           break;
         } catch {
           /* skip invalid root */
         }
       }
     }
-    if (!allowed) {
+    if (!withinControlledRoot && documentBaseDir && existsSync(documentBaseDir)) {
+      try {
+        const realDocBase = realpathSync(documentBaseDir);
+        if (isWithinRoot(realDocBase, realFile) !== null) {
+          withinControlledRoot = true;
+        }
+      } catch {
+        /* skip invalid document base dir */
+      }
+    }
+    if (!withinControlledRoot && !allowExplicitOutsideFile) {
       throw new RuntimeError(403, '文件不在当前 Antigravity 会话产物或项目受控目录内');
     }
+
+    this.pinLinkTarget(conversationId, linkBinding.sourceKey, linkBinding.reference, realFile);
 
     const displayName = sanitizeDisplayFilename(fileName);
     const verified = sha256File(realFile);
@@ -742,22 +858,32 @@ export class AntigravityAttachments {
 
   resolveMessageLink(input: {
     conversationId: string;
+    messageId: string;
+    messageRole: string;
+    messageKind: string;
     messageText: string;
     reference: string;
     projectRoots: readonly string[];
   }): AntigravityPublicAttachment {
+    if (input.messageRole !== 'assistant' || input.messageKind !== 'agentMessage') {
+      throw new RuntimeError(403, '仅电脑助手回复消息中的文件链接可解析');
+    }
     if (!referenceMentionedInText(input.messageText, input.reference)) {
       throw new RuntimeError(403, '消息正文未包含该文件链接');
     }
+    const normalizedRef = normalizeReferencePath(input.reference);
+    const allowExplicitOutsideFile = Boolean(normalizedRef && isAbsolute(normalizedRef));
     const convBrainDir = uuid(input.conversationId)
       ? join(this.binding.dataRoot, 'brain', input.conversationId)
       : '';
     const baseDirs = [...input.projectRoots, ...(convBrainDir ? [convBrainDir] : [])];
     const candidatePath = resolveReferenceToPath(input.reference, baseDirs, true);
-    return this.resolveAllowlistedFile({
+    return this.resolveAuthorizedFile({
       conversationId: input.conversationId,
       candidatePath,
       projectRoots: input.projectRoots,
+      allowExplicitOutsideFile,
+      linkBinding: { sourceKey: `msg:${input.messageId}`, reference: input.reference },
     });
   }
 
@@ -787,12 +913,18 @@ export class AntigravityAttachments {
     if (!referenceMentionedInText(text, input.reference)) {
       throw new RuntimeError(403, '源文档未包含该文件链接');
     }
-    const baseDirs = sourceRecord.originPath ? [dirname(sourceRecord.originPath)] : [];
+    const normalizedRef = normalizeReferencePath(input.reference);
+    const allowExplicitOutsideFile = Boolean(normalizedRef && isAbsolute(normalizedRef));
+    const documentBaseDir = sourceRecord.originPath ? dirname(sourceRecord.originPath) : undefined;
+    const baseDirs = documentBaseDir ? [documentBaseDir] : [];
     const candidatePath = resolveReferenceToPath(input.reference, baseDirs, false);
-    return this.resolveAllowlistedFile({
+    return this.resolveAuthorizedFile({
       conversationId: input.conversationId,
       candidatePath,
       projectRoots: input.projectRoots,
+      ...(documentBaseDir ? { documentBaseDir } : {}),
+      allowExplicitOutsideFile,
+      linkBinding: { sourceKey: `doc:${input.sourceAttachmentId}`, reference: input.reference },
     });
   }
 }

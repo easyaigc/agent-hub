@@ -43,7 +43,8 @@ Host 在 `antigravity:desktop:v2` 基础上按能力通告 `antigravity:history:
   - `bridge.ts` 升级分块有界读取（突破原 2 MiB 尾读限制，上限 32 MiB，按页大小 ≤ 1 MiB 分页并按 `step_index` 选择性补全截断正文）、工具输出脱敏（剔除 data URI 与长 Base64）、`update_steps` 只读计划步投影（`plan`）与 `invoke_subagent` 关联提取；
   - `GET /v1/antigravity/search-history` 提供全历史搜索分页，所有 Antigravity JSON 只读接口接入 `sendReadJSON` gzip 协商；
   - `GET /v1/antigravity/subagents/history` 仅允许读取父会话 transcript 明确引用的子 Agent 会话（能力 `subagents:history`），拒绝未关联的任意 UUID；
-  - `GET /v1/antigravity/attachments/resolve-link` 与 `resolve-document-link` 校验精确助手回复消息（`role: "assistant", kind: "agentMessage"`）或已登记 Markdown 文档中的显式文件链接，允许解析当前会话 `brain/<convId>` 非 `.system_generated` 目录、所属项目根，以及助手消息或文档显式引用的项目外常规文件（与 Codex `resolve-link` 对齐，持久化绑定首次规范真实路径并在目标改向时拒绝；仍拒绝相对路径越出受控目录、用户／工具消息、未引用路径、符号链接、`.system_generated`、跨会话 `brain`、桥接与凭据目录、`.git`、`.env` 与密钥文件），并支持 `GET /v1/antigravity/attachments` 单段 RFC 7233 `Range`（206/416）流式下载。
+  - `GET /v1/antigravity/attachments/resolve-link` 与 `resolve-document-link` 校验精确助手回复消息（`role: "assistant", kind: "agentMessage"`）或已登记 Markdown 文档中的显式文件链接，允许解析当前会话 `brain/<convId>` 非 `.system_generated` 目录、所属项目根，以及助手消息或文档显式引用的项目外常规文件（与 Codex `resolve-link` 对齐，持久化绑定首次规范真实路径并在目标改向时拒绝；仍拒绝相对路径越出受控目录、用户／工具消息、未引用路径、符号链接、`.system_generated`、跨会话 `brain`、桥接与凭据目录、`.git`、`.env` 与密钥文件）。链接解析采用流式分块摘要校验且不拷贝至暂存区，取消 20 MiB 预览上限（手机端主动上传聊天附件仍保留 20 MiB 限制）。
+  - 声明能力 `antigravity:attachments:range-read:v1`：支持基于 `/v1/antigravity/attachments/resolve` 与 `/v1/antigravity/attachments` 的 `read=range-v1` 零拷贝固定版本租约流式预览（`If-Match` + 单段 RFC 7233 `Range` 206/416、`HEAD` 与 `DELETE` 取消）及大文件流式下载，不限制媒体预览文件大小并在底层文件变更时返回 409。
 
 机器模式共用聊天页以标准用户输入语义（`version: 3` 或兼容 `version: 2`, `action: "send"`, `asUser: true`）提交文字与受控附件引用，而独立协调表单保留系统消息语义（省略 `asUser` / v1）。两种模式均严格按 Host、完整 `target`（区分同机 Codex 与 Antigravity）及会话 UUID 隔离状态，结果未知时只按原操作 UUID 查询。首次发送前沿用该电脑上 Antigravity 的 AI 共享范围许可，允许后由用户再次主动发送。Android 继续使用固定会话模式。当前实现与适用验收按 [F78 / F10](../plans/android-ios-alignment-20261107/progress.md) 登记。
 

@@ -214,7 +214,8 @@ internal class MediaByteReader(
         val (baseEndpoint, _) = resolveCodexMediaEndpoint(client)
         val token = session.credential(client.id)
         val query = CodexMediaRangeTransport.mediaQuery(client, source, read.readId)
-        val url = "$baseEndpoint/v1/attachments?$query"
+        val path = CodexMediaRangeTransport.attachmentsPath(client)
+        val url = "$baseEndpoint$path?$query"
         val end = start + count - 1
         val reqBuilder = Request.Builder()
             .url(url)
@@ -368,6 +369,12 @@ private class StreamingMediaDataSource(
 }
 
 internal object CodexMediaRangeTransport {
+    fun attachmentsPath(client: MobileClient): String =
+        if (client.scope?.agentId == "antigravity") "/v1/antigravity/attachments" else "/v1/attachments"
+
+    private fun requiredCapability(client: MobileClient): String =
+        if (client.scope?.agentId == "antigravity") "antigravity:attachments:range-read:v1" else "attachments:range-read:v1"
+
     fun mediaQuery(client: MobileClient, file: MobileFile, readId: String): String {
         val target = client.scope ?: throw CodexCommandError("文件不属于当前电脑和对话", appOwnedCopy = true)
         if (target.hostId != client.id || file.hostId != client.id || file.threadId.isEmpty() || file.id.isEmpty()) {
@@ -380,6 +387,7 @@ internal object CodexMediaRangeTransport {
             .put("runtimeId", target.runtimeId)
             .toString()
         val params = linkedMapOf(
+            "hostId" to target.hostId,
             "target" to targetJson,
             "threadId" to file.threadId,
             "id" to file.id,
@@ -404,15 +412,16 @@ internal object CodexMediaRangeTransport {
         val http = buildCodexMediaClient(client)
         try {
             val capabilities = probeCapabilities(http, baseEndpoint, token) ?: return@withContext null
-            if ("attachments:range-read:v1" !in capabilities) return@withContext null
+            if (requiredCapability(client) !in capabilities) return@withContext null
 
             val query = mediaQuery(client, file, readId)
+            val resolvePath = "${attachmentsPath(client)}/resolve"
             val startedNanos = System.nanoTime()
             val deadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(125)
             while (System.nanoTime() < deadlineNanos) {
                 currentCoroutineContext().ensureActive()
                 val reqBuilder = Request.Builder()
-                    .url("$baseEndpoint/v1/attachments/resolve?$query")
+                    .url("$baseEndpoint$resolvePath?$query")
                     .get()
                     .header("Accept", "application/json")
                 if (token.isNotEmpty()) reqBuilder.header("Authorization", "Bearer $token")
@@ -519,8 +528,9 @@ internal object CodexMediaRangeTransport {
                 val query = mediaQuery(client, file, readId)
                 val http = buildCodexMediaClient(client)
                 try {
+                    val resolvePath = "${attachmentsPath(client)}/resolve"
                     val reqBuilder = Request.Builder()
-                        .url("$baseEndpoint/v1/attachments/resolve?$query")
+                        .url("$baseEndpoint$resolvePath?$query")
                         .delete()
                     if (token.isNotEmpty()) reqBuilder.header("Authorization", "Bearer $token")
                     http.newCall(reqBuilder.build()).execute().use { resp ->
@@ -859,7 +869,7 @@ internal class NativeVideoController(
             val agentId = src.client.scope?.agentId
             val readId = UUID.randomUUID().toString()
             val descriptor: MediaReadDescriptor? = when (agentId) {
-                "codex" -> CodexMediaRangeTransport.prepare(activeSession, src.client, src.file, readId) { _, _ -> }
+                "codex", "antigravity" -> CodexMediaRangeTransport.prepare(activeSession, src.client, src.file, readId) { _, _ -> }
                 "easywork" -> EasyWorkMediaRangeTransport.prepare(activeSession, src.client, src.file, readId) { _, _ -> }
                 else -> null
             }

@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 import MobileCore
 import UniformTypeIdentifiers
 
@@ -108,8 +110,18 @@ struct AntigravityAgentClient: AgentClient {
     var threads: [Conversation] = []
 
     if snapshot.connectionMode == .machine {
+      // Original machine-v2 predates scoped directory parameters. Only its
+      // read-only first page uses the original wire format, never a write.
+      let basic = snapshot.capabilities == nil && threadCursor == nil
       let directory = try await HostService.antigravityDirectory(
-        client, cursor: threadCursor, target: snapshot.target, readerId: client.readingScopeId)
+        client, cursor: threadCursor, target: basic ? nil : snapshot.target,
+        readerId: basic ? nil : client.readingScopeId)
+      if basic {
+        let after = try await HostService.antigravitySnapshot(client)
+        guard after.connectionMode == .machine, after.target == snapshot.target,
+          directory.target == nil || directory.target == snapshot.target
+        else { throw HostServiceError.wrongHost }
+      }
       var projectById: [String: Project] = [:]
       for item in directory.projects ?? [] {
         let project = Project(
@@ -973,29 +985,285 @@ struct AntigravityAgentClient: AgentClient {
     return current
   }
 
+  func prepareMediaRead(
+    _ client: Client, file: RemoteAttachment, readId: String,
+    progress: @escaping @Sendable (Int64, Int64) -> Void
+  ) async throws -> MediaReadDescriptor? {
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    guard file.hostId == client.id, !file.threadId.isEmpty, !file.id.isEmpty,
+      UUID(uuidString: readId) != nil else { throw HostServiceError.wrongHost }
+    CodexHostRoutes.shared.register(client)
+    struct Health: Decodable { let capabilities: [String] }
+    var probe = HostService.request(try HostService.url(client, "healthz"), token: CredentialVault.token(client.id))
+    probe.timeoutInterval = 8
+    let health: Health
+    do { health = try await HostService.load(probe) }
+    catch HostServiceError.rejected(404, _) { return nil }
+    guard health.capabilities.contains("antigravity:attachments:range-read:v1") else { return nil }
+    struct State: Decodable {
+      let version: Int; let hostId: String; let readTarget: AgentRuntimeTarget
+      let threadId: String; let sourceAttachmentId: String; let readId: String; let phase: String
+      let preparedBytes: Int64?; let totalBytes: Int64?; let attachment: RemoteAttachment?; let etag: String?
+      let remainingSeconds: Int?
+    }
+    let query: [String: String] = [
+      "target": try encodedTarget(snapshot.target),
+      "threadId": file.threadId,
+      "id": file.id,
+      "read": "range-v1",
+      "readId": readId.lowercased(),
+    ]
+    let requestedAt = ContinuousClock.now
+    let deadline = ContinuousClock.now.advanced(by: .seconds(125))
+    while ContinuousClock.now < deadline {
+      try Task.checkCancellation()
+      var poll = HostService.request(
+        try HostService.url(client, "v1/antigravity/attachments/resolve", query),
+        token: CredentialVault.token(client.id))
+      let remaining = ContinuousClock.now.duration(to: deadline).components
+      poll.timeoutInterval = max(0.1, min(10, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18))
+      let value: State = try await HostService.load(poll)
+      guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+      guard value.version == 1, value.hostId == client.id, value.threadId == file.threadId,
+        value.sourceAttachmentId == file.id, value.readId.lowercased() == readId.lowercased(),
+        value.readTarget == snapshot.target else { throw HostServiceError.wrongHost }
+      if value.phase == "ready" {
+        guard let current = value.attachment, let etag = value.etag,
+          current.hostId == file.hostId, current.threadId == file.threadId,
+          current.name == file.name, current.mediaType == file.mediaType, current.sizeBytes >= 0,
+          current.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+          etag == "\"" + current.sha256 + "\"" else { throw HostServiceError.invalidResponse }
+        let elapsed = requestedAt.duration(to: ContinuousClock.now).components
+        let elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+        let remainingLease = value.remainingSeconds.map(Double.init) ?? max(0, 600 - elapsedSeconds)
+        guard remainingLease > 0, remainingLease <= 600 else { throw URLError(.timedOut) }
+        let margin = min(60, max(1, remainingLease / 5))
+        return MediaReadDescriptor(readId: readId, etag: etag, file: current,
+          renewAfter: ContinuousClock.now.advanced(by: .seconds(max(0, remainingLease - margin))))
+      }
+      guard value.phase == "preparing", (value.preparedBytes ?? 0) >= 0, (value.totalBytes ?? 0) >= 0 else {
+        throw HostServiceError.invalidResponse
+      }
+      progress(value.preparedBytes ?? 0, value.totalBytes ?? 0)
+      try await Task.sleep(for: .milliseconds(200))
+    }
+    throw URLError(.timedOut)
+  }
+
+  func mediaBytes(
+    _ client: Client, source: RemoteAttachment, read: MediaReadDescriptor,
+    offset: Int64, count: Int
+  ) async throws -> Data {
+    guard offset >= 0, count > 0, count <= 256 * 1024,
+      offset <= Int64(read.file.sizeBytes) - Int64(count) else { throw HostServiceError.invalidResponse }
+    let (_, snapshot, _) = try await resolvedTarget(client)
+    guard source.hostId == client.id, !source.threadId.isEmpty, !source.id.isEmpty,
+      UUID(uuidString: read.readId) != nil else { throw HostServiceError.wrongHost }
+    var request = HostService.request(
+      try HostService.url(client, "v1/antigravity/attachments", [
+        "target": try encodedTarget(snapshot.target),
+        "threadId": source.threadId,
+        "id": source.id,
+        "read": "range-v1",
+        "readId": read.readId.lowercased(),
+      ]),
+      token: CredentialVault.token(client.id))
+    request.timeoutInterval = 8
+    request.setValue(read.etag, forHTTPHeaderField: "If-Match")
+    request.setValue("bytes=\(offset)-\(offset + Int64(count) - 1)", forHTTPHeaderField: "Range")
+    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+    let (bytes, response) = try await CodexHostRoutes.shared.data(for: request, maxBytes: max(8192, count))
+    guard let http = response as? HTTPURLResponse else { throw HostServiceError.invalidResponse }
+    guard http.statusCode == 206 else {
+      let detail = ((try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any])?["error"] as? String
+      throw HostServiceError.rejected(http.statusCode, detail ?? L10n.tr("读取电脑资源失败，请重试。"))
+    }
+    guard bytes.count == count, http.value(forHTTPHeaderField: "ETag") == read.etag,
+      http.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(offset + Int64(count) - 1)/\(read.file.sizeBytes)",
+      http.value(forHTTPHeaderField: "Content-Encoding").map({ $0.lowercased() == "identity" }) ?? true
+    else { throw HostServiceError.invalidResponse }
+    return bytes
+  }
+
+  @discardableResult
+  func cancelMediaRead(_ client: Client, file: RemoteAttachment, readId: String) async -> Bool {
+    guard let (_, snapshot, _) = try? await resolvedTarget(client),
+      let targetParam = try? encodedTarget(snapshot.target),
+      let address = try? HostService.url(client, "v1/antigravity/attachments/resolve", [
+        "target": targetParam,
+        "threadId": file.threadId,
+        "id": file.id,
+        "read": "range-v1",
+        "readId": readId.lowercased(),
+      ]) else { return false }
+    var request = HostService.request(address, token: CredentialVault.token(client.id), method: "DELETE")
+    request.timeoutInterval = 5
+    guard let (_, response) = try? await CodexHostRoutes.shared.data(for: request, maxBytes: 4096),
+      let http = response as? HTTPURLResponse else { return false }
+    return [200, 204, 410].contains(http.statusCode)
+  }
+
+  private static func streamingSHA256(at url: URL, expectedBytes: Int64) throws -> String? {
+    let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+    guard fd >= 0 else { return nil }
+    let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? input.close() }
+    var before = stat()
+    guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG, before.st_size == expectedBytes else { return nil }
+    var digest = SHA256()
+    var count: Int64 = 0
+    while count < expectedBytes {
+      try Task.checkCancellation()
+      let step = Int(min(256 * 1024, expectedBytes - count))
+      let bytes = try autoreleasepool { () throws -> Data in
+        try input.read(upToCount: step) ?? Data()
+      }
+      if bytes.isEmpty { break }
+      digest.update(data: bytes)
+      count += Int64(bytes.count)
+    }
+    var after = stat()
+    guard fstat(fd, &after) == 0, before.st_ino == after.st_ino, before.st_dev == after.st_dev,
+      before.st_size == after.st_size, count == expectedBytes else { return nil }
+    return digest.finalize().map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func currentAttachment(
+    _ client: Client, target: AgentRuntimeTarget, file: RemoteAttachment
+  ) async throws -> RemoteAttachment? {
+    struct Resolution: Decodable {
+      let hostId: String
+      let threadId: String
+      let sourceAttachmentId: String
+      let readTarget: AgentRuntimeTarget
+      let attachment: RemoteAttachment
+    }
+    let result: Resolution
+    do {
+      result = try await HostService.load(HostService.request(
+        try HostService.url(client, "v1/antigravity/attachments/resolve", [
+          "threadId": file.threadId, "id": file.id, "target": try encodedTarget(target),
+        ]),
+        token: CredentialVault.token(client.id)))
+    } catch HostServiceError.rejected(404, _) {
+      return nil
+    }
+    let current = result.attachment
+    guard result.hostId == client.id, result.threadId == file.threadId,
+      result.sourceAttachmentId == file.id, result.readTarget == target,
+      current.hostId == client.id, current.threadId == file.threadId,
+      !current.id.isEmpty, current.id != ".", current.id != "..",
+      (current.id as NSString).lastPathComponent == current.id,
+      current.name == file.name, current.mediaType == file.mediaType,
+      current.sizeBytes >= 0,
+      current.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+    else { throw HostServiceError.wrongHost }
+    return current
+  }
+
   func download(
     _ client: Client, file: RemoteAttachment, progress: FileDownloadProgressHandler?
   ) async throws -> URL {
     let (_, snapshot, _) = try await resolvedTarget(client)
     guard file.hostId == client.id else { throw HostServiceError.wrongHost }
+    CodexHostRoutes.shared.register(client)
+    progress?(FileDownloadProgress())
+    // Only a missing legacy resolve route can fall back to the original descriptor.
+    let current = try await currentAttachment(client, target: snapshot.target, file: file) ?? file
+    guard !current.threadId.isEmpty, !current.id.isEmpty,
+      current.sha256.utf8.count == 64,
+      current.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+      current.sizeBytes >= 0, current.sizeBytes <= Int.max - 16 * 1024 * 1024
+    else { throw HostServiceError.invalidResponse }
+    let leaf = (current.name as NSString).lastPathComponent
+    let safeName = leaf.isEmpty ? current.id : leaf
+    guard safeName != ".", safeName != "..", !safeName.contains("/"), !safeName.utf8.contains(0)
+    else { throw HostServiceError.invalidResponse }
+    let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+      .resolvingSymlinksInPath()
+      .appendingPathComponent("AntigravityAttachments", isDirectory: true)
+      .appendingPathComponent(current.sha256, isDirectory: true)
+    try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    let dest = cacheDir.appendingPathComponent(safeName)
+    let total = Int64(current.sizeBytes)
+    if let actual = try await Task.detached(priority: .utility, operation: {
+      try Self.streamingSHA256(at: dest, expectedBytes: total)
+    }).value, actual == current.sha256 {
+      progress?(FileDownloadProgress(phase: .cached, receivedBytes: total, totalBytes: total))
+      return dest
+    }
+    let free = (try FileManager.default.attributesOfFileSystem(forPath: cacheDir.path)[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+    guard free >= total + 16 * 1024 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+
     let req = HostService.request(
       try HostService.url(client, "v1/antigravity/attachments", [
-        "threadId": file.threadId, "id": file.id, "target": try encodedTarget(snapshot.target),
+        "threadId": current.threadId, "id": current.id, "target": try encodedTarget(snapshot.target),
       ]),
       token: CredentialVault.token(client.id))
-    let bytes = try await HostService.bytes(req, maxBytes: 25 * 1024 * 1024)
-    guard bytes.count == file.sizeBytes, HostService.hash(bytes) == file.sha256 else {
-      throw HostServiceError.invalidResponse
+    let temporary = cacheDir.appendingPathComponent(UUID().uuidString + ".partial")
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    progress?(FileDownloadProgress(phase: .downloading, totalBytes: total))
+
+    func downloadInChunks() async throws {
+      let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+      guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+      let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      defer { try? output.close() }
+      let meter = FileDownloadMeter(progress)
+      var offset: Int64 = 0
+      while offset < total {
+        try Task.checkCancellation()
+        let count = Int(min(512 * 1024, total - offset))
+        var chunkReq = req
+        chunkReq.setValue("bytes=\(offset)-\(offset + Int64(count) - 1)", forHTTPHeaderField: "Range")
+        chunkReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (bytes, response) = try await CodexHostRoutes.shared.data(for: chunkReq, maxBytes: max(8192, count))
+        guard let http = response as? HTTPURLResponse else { throw HostServiceError.invalidResponse }
+        if http.statusCode == 206 {
+          guard bytes.count == count,
+            http.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(offset + Int64(count) - 1)/\(total)"
+          else { throw HostServiceError.invalidResponse }
+          try output.write(contentsOf: bytes)
+          offset += Int64(bytes.count)
+          meter.receive(offset, total: total)
+        } else if http.statusCode == 200, offset == 0, Int64(bytes.count) == total {
+          try output.write(contentsOf: bytes)
+          offset = total
+          meter.receive(offset, total: total)
+        } else {
+          let detail = ((try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any])?["error"] as? String
+          throw HostServiceError.rejected(http.statusCode, detail ?? L10n.tr("电脑请求失败（\(http.statusCode)）"))
+        }
+      }
+      try output.synchronize()
     }
-    progress?(FileDownloadProgress(
-      phase: .downloading, receivedBytes: Int64(bytes.count), totalBytes: Int64(file.sizeBytes)))
-    let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-      .appendingPathComponent("AntigravityAttachments", isDirectory: true)
-      .appendingPathComponent(file.sha256, isDirectory: true)
-    try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-    let safeName = (file.name as NSString).lastPathComponent.isEmpty ? file.id : (file.name as NSString).lastPathComponent
-    let dest = cacheDir.appendingPathComponent(safeName)
-    try bytes.write(to: dest, options: [.atomic])
+
+    if total == 0 {
+      try Data().write(to: temporary, options: [.atomic])
+    } else if CodexHostRoutes.shared.shouldUseRelay(for: req) {
+      try await downloadInChunks()
+    } else {
+      let response = try await CodexHostRoutes.shared.downloadToFile(
+        for: req, destination: temporary, totalBytes: total, progress: progress)
+      guard let http = response as? HTTPURLResponse else { throw HostServiceError.invalidResponse }
+      guard http.statusCode == 200 else {
+        let detail = ((try? Data(contentsOf: temporary))
+          .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["error"] as? String
+        throw HostServiceError.rejected(http.statusCode, detail ?? L10n.tr("电脑请求失败（\(http.statusCode)）"))
+      }
+    }
+
+    try Task.checkCancellation()
+    progress?(FileDownloadProgress(phase: .verifying, receivedBytes: total, totalBytes: total))
+    guard let actualSha = try await Task.detached(priority: .utility, operation: {
+      try Self.streamingSHA256(at: temporary, expectedBytes: total)
+    }).value, actualSha == current.sha256 else {
+      throw HostServiceError.message(L10n.tr("下载文件完整性校验失败"))
+    }
+    guard Darwin.rename(temporary.path, dest.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    try FileManager.default.setAttributes(
+      [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+      ofItemAtPath: dest.path)
     return dest
   }
 }

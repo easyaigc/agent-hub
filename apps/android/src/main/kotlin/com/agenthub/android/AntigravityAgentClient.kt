@@ -134,6 +134,7 @@ data class AntigravityDesktopDirectory(
     val conversations: List<AntigravityDesktopConversation>,
     val nextCursor: String? = null,
     val sidebar: JSONObject? = null,
+    val target: TargetScope? = null,
 ) {
     val activeConversations: List<AntigravityDesktopConversation>
         get() {
@@ -158,6 +159,7 @@ data class AntigravityDesktopDirectory(
                 conversations = conversations,
                 nextCursor = value.optional("nextCursor"),
                 sidebar = value.optJSONObject("sidebar"),
+                target = value.optJSONObject("target")?.let { requireNotNull(HostReadCodec.target(it)) },
             )
         }
     }
@@ -531,13 +533,20 @@ class AntigravityAgentClient(
         val threadReadStates = HashMap<String, JSONObject>()
 
         if (snapshot.mode == AntigravityDesktopMode.MACHINE) {
+            // The original machine-v2 directory accepts hostId and limit only.
+            val basic = snapshot.capabilities == null && threadCursor == null
             val directory = reads.antigravityDirectory(
                 client = client,
                 limit = 100,
                 cursor = threadCursor,
-                target = snapshot.target,
-                readerId = client.readerId,
+                target = if (basic) null else snapshot.target,
+                readerId = if (basic) null else client.readerId,
             )
+            if (basic) {
+                val after = reads.antigravitySnapshot(client)
+                require(after.mode == AntigravityDesktopMode.MACHINE && after.target == snapshot.target &&
+                    (directory.target == null || directory.target == snapshot.target))
+            }
             nextThreadCursor = directory.nextCursor
             sidebarJson = directory.sidebar
             val projectById = HashMap<String, MobileProject>()

@@ -27481,6 +27481,26 @@
         "scripts/desktop-ipc-smoke.mjs": "e7e830f78ea94bf11ee97383496294fa3a41293e23261ff00f72a5c1140f3c4b",
         "scripts/desktop-shared-control.test.mjs": "ba2364bf9294774ae4244045f46741107dd539bc0ad3effc989108b0c724d3f2"
       }
+    },
+    {
+      "id": "antigravity-mobile-directory-media-20261216",
+      "baseCommit": "33f47c966f803e72b4b75e1a8c6eaa44e3af7ff7",
+      "features": ["F10", "F32", "F72", "F77"],
+      "summary": "兼容旧机器模式目录首屏读取，按目标和会话校验视频分段读取、下载和取消。",
+      "files": {
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "ba380858a41b9c9a8a53d901b187ee36b661ec5b35d621a64e8eec2398fd8393",
+        "apps/android/src/main/kotlin/com/agenthub/android/HostReads.kt": "9daded0e3d08923b5649a86655a580d1a6b91d10657bcac50873acf543a069b2",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeVideoPlayback.kt": "034f60321134e4960bdc4b3ea20af3a7b9e9c815d939583780a83a04394e651b",
+        "apps/host-agent/src/antigravity/attachments.ts": "8dc29135f4f25045cd95e9a3bea8d5692bb025ac4fa85a159c91d4f5a8a73719",
+        "apps/host-agent/src/antigravity/bridge.ts": "e7a691087889da6923b54ce4c290318646e81d3c36ad94325caa7f10b89bc6a8",
+        "apps/host-agent/src/antigravity/media-reads.ts": "c68f4e0ba9e92788427fcb3de2d88644d2fe6ee817d27e8a043f9142c0979344",
+        "apps/host-agent/src/antigravity/routes.ts": "0cc3a49e1d462e91579e24982cf5b5fe6004a75c0a93522eca93bcd44568c04b",
+        "apps/host-agent/src/runtime-server.ts": "5a0631ddd40dbeec55b47e4ea5048c8482ca4de67259e3585c3a779fa33b6f4d",
+        "apps/host-agent/src/upload-timeouts.ts": "e5c395ee1814250ca98729d7c4c85020c2a897418e85c15bd6adf806dbc0f0be",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "f63e4e285c5617bfd0ea5a0f596f2bf4aa3d7959ad3b2ea2e2502d6df1f6ef13",
+        "apps/ios/Sources/CodexDiscovery.swift": "e33634151e865f41b87160f204864402656e674118d159b8699066002a07d0bc",
+        "scripts/antigravity-protocol-alignment.test.mjs": "d1c53af89213335f41c09dfd8fef3333f1afcf5db4bf6fcac809449444276d2c"
+      }
     }
   ]
 }

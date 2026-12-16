@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
+  constants,
   existsSync,
   fsyncSync,
   lstatSync,
@@ -9,8 +10,11 @@ import {
   renameSync,
   unlinkSync,
   writeFileSync,
+  type BigIntStats,
 } from 'node:fs';
+import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { setImmediate } from 'node:timers/promises';
 import {
   basename,
   dirname,
@@ -44,10 +48,19 @@ export interface StoredAntigravityAttachment {
   mediaType: string;
   sizeBytes: number;
   sha256: string;
-  stagedPath: string;
+  stagedPath?: string;
   publishedPath?: string;
   originPath?: string;
+  sourceStamp?: string;
   createdAt: string;
+}
+
+export interface VerifiedOpenedAttachment {
+  record: AntigravityPublicAttachment;
+  handle: FileHandle;
+  filePath: string;
+  stamp: string;
+  assertCurrent: () => Promise<void>;
 }
 
 export interface AntigravityPublicAttachment {
@@ -71,6 +84,12 @@ interface PinnedAntigravityLink {
 }
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const INSPECT_CACHE_CAPACITY = 2048;
+const O_NOFOLLOW_FLAG = constants.O_NOFOLLOW ?? 0;
+
+function fileIdentity(st: BigIntStats): string {
+  return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs, st.birthtimeNs].join(':');
+}
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 const SENSITIVE_FILENAME_PATTERN =
   /^(?:\.env(?:\..+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|credentials(?:\.[^.]+)?|secrets?(?:\.[^.]+)?)$/i;
@@ -412,6 +431,14 @@ function toPublicAttachment(record: StoredAntigravityAttachment): AntigravityPub
 export class AntigravityAttachments {
   private readonly stagingRoot: string;
   private readonly linksRoot: string;
+  private readonly inspectCache = new Map<
+    string,
+    { identity: string; sizeBytes: number; sha256: string }
+  >();
+  private readonly inspectPending = new Map<
+    string,
+    Promise<{ identity: string; sizeBytes: number; sha256: string }>
+  >();
 
   constructor(
     private readonly hostId: string,
@@ -605,6 +632,194 @@ export class AntigravityAttachments {
     return readObject<StoredAntigravityAttachment>(file);
   }
 
+  private assertSafeTargetFile(realFile: string): void {
+    const fileName = basename(realFile);
+    const segments = realFile.split(/[\\/]/).filter(Boolean);
+    if (
+      SENSITIVE_FILENAME_PATTERN.test(fileName) ||
+      SENSITIVE_EXT_PATTERN.test(extname(fileName)) ||
+      segments.some(isSensitivePathSegment) ||
+      isWithinSensitiveRoot(realFile, sensitiveBlockedRoots(this.binding.directory))
+    ) {
+      throw new RuntimeError(403, '敏感凭据或密钥文件不允许通过手机读取');
+    }
+  }
+
+  private async inspectFileStreaming(realFile: string): Promise<{
+    identity: string;
+    sizeBytes: number;
+    sha256: string;
+  }> {
+    const checkLinkAndStat = async () => {
+      let lst: BigIntStats;
+      try {
+        lst = await lstat(realFile, { bigint: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          throw new RuntimeError(404, '目标文件不存在');
+        }
+        throw error;
+      }
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        throw new RuntimeError(403, '不允许读取符号链接或非常规文件');
+      }
+      const resolved = await realpath(realFile);
+      if (resolved !== realFile) {
+        throw new RuntimeError(403, '文件链接的真实目标已变化，请在电脑上核对原消息');
+      }
+      return lst;
+    };
+
+    const beforeStat = await checkLinkAndStat();
+    const beforeId = fileIdentity(beforeStat);
+    const cached = this.inspectCache.get(realFile);
+    if (cached && cached.identity === beforeId) {
+      this.inspectCache.delete(realFile);
+      this.inspectCache.set(realFile, cached);
+      return cached;
+    }
+    this.inspectCache.delete(realFile);
+
+    const pendingKey = `${realFile}\0${beforeId}`;
+    let work = this.inspectPending.get(pendingKey);
+    if (!work) {
+      work = (async () => {
+        const handle = await open(realFile, constants.O_RDONLY | O_NOFOLLOW_FLAG);
+        try {
+          const openedStat = await handle.stat({ bigint: true });
+          if (!openedStat.isFile() || fileIdentity(openedStat) !== beforeId) {
+            throw new RuntimeError(409, '文件已发生变化，请刷新对话');
+          }
+          const total = Number(openedStat.size);
+          if (!Number.isSafeInteger(total) || total < 0) {
+            throw new RuntimeError(413, '文件长度超出支持范围');
+          }
+          const hash = createHash('sha256');
+          const chunk = Buffer.alloc(Math.min(1024 * 1024, Math.max(1, total)));
+          let position = 0;
+          for (;;) {
+            const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+            if (!bytesRead) break;
+            if (position + bytesRead > total) {
+              throw new RuntimeError(409, '文件已发生变化，请刷新对话');
+            }
+            hash.update(chunk.subarray(0, bytesRead));
+            position += bytesRead;
+            await setImmediate();
+          }
+          if (position !== total) {
+            throw new RuntimeError(409, '文件已发生变化，请刷新对话');
+          }
+          const afterOpenStat = await handle.stat({ bigint: true });
+          const afterPathStat = await checkLinkAndStat();
+          if (
+            fileIdentity(afterOpenStat) !== beforeId ||
+            fileIdentity(afterPathStat) !== beforeId
+          ) {
+            throw new RuntimeError(409, '文件已发生变化，请刷新对话');
+          }
+          const result = {
+            identity: beforeId,
+            sizeBytes: position,
+            sha256: hash.digest('hex'),
+          };
+          this.inspectCache.delete(realFile);
+          this.inspectCache.set(realFile, result);
+          while (this.inspectCache.size > INSPECT_CACHE_CAPACITY) {
+            const oldest = this.inspectCache.keys().next().value;
+            if (oldest === undefined) break;
+            this.inspectCache.delete(oldest);
+          }
+          return result;
+        } finally {
+          await handle.close();
+        }
+      })();
+      this.inspectPending.set(pendingKey, work);
+    }
+    try {
+      const metadata = await work;
+      const afterStat = await checkLinkAndStat();
+      if (fileIdentity(afterStat) !== beforeId) {
+        throw new RuntimeError(409, '文件已发生变化，请刷新对话');
+      }
+      return metadata;
+    } finally {
+      if (this.inspectPending.get(pendingKey) === work) {
+        this.inspectPending.delete(pendingKey);
+      }
+    }
+  }
+
+  private registerResolvedLink(input: {
+    id: string;
+    threadId: string;
+    name: string;
+    mediaType: string;
+    sizeBytes: number;
+    sha256: string;
+    originPath: string;
+    sourceStamp: string;
+  }): AntigravityPublicAttachment {
+    if (!uuid(input.threadId)) {
+      throw new RuntimeError(400, 'Antigravity 聊天附件必须指定有效会话 ID');
+    }
+    if (this.binding.mode === 'bound-v1' && input.threadId !== this.binding.conversationId) {
+      throw new RuntimeError(409, 'Antigravity 绑定会话已变化');
+    }
+    const displayName = sanitizeDisplayFilename(input.name);
+    if (!Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 0) {
+      throw new RuntimeError(413, '文件长度超出支持范围');
+    }
+    if (!input.mediaType || input.mediaType.length > 160) {
+      throw new RuntimeError(400, '无效附件类型');
+    }
+    const id = input.id.toLowerCase();
+    if (!uuid(id)) throw new RuntimeError(400, '无效附件 ID');
+
+    const existing = this.readRecord(id);
+    if (existing) {
+      if (
+        existing.targetKey !== this.targetKey ||
+        existing.threadId !== input.threadId ||
+        existing.sha256 !== input.sha256 ||
+        existing.sizeBytes !== input.sizeBytes ||
+        (existing.originPath && existing.originPath !== input.originPath)
+      ) {
+        throw new RuntimeError(409, '同一附件 ID 已绑定不同文件或会话');
+      }
+      if (existing.originPath !== input.originPath || existing.sourceStamp !== input.sourceStamp) {
+        putObject(this.recordFile(id), {
+          ...existing,
+          originPath: input.originPath,
+          sourceStamp: input.sourceStamp,
+        });
+      }
+      return toPublicAttachment(existing);
+    }
+
+    const dir = this.recordDir(id);
+    makePrivateDirectorySync(dir);
+    protectWindowsStateDirectory(dir);
+    const storageName = id + safeExtension(displayName);
+    const record: StoredAntigravityAttachment = {
+      id,
+      hostId: this.hostId,
+      targetKey: this.targetKey,
+      threadId: input.threadId,
+      name: displayName,
+      storageName,
+      mediaType: input.mediaType,
+      sizeBytes: input.sizeBytes,
+      sha256: input.sha256,
+      originPath: input.originPath,
+      sourceStamp: input.sourceStamp,
+      createdAt: new Date().toISOString(),
+    };
+    putObject(this.recordFile(id), record);
+    return toPublicAttachment(record);
+  }
+
   /**
    * Publishes verified staged attachments into the conversation's private scratch area
    * so Antigravity can read them via read_file without touching project Git trees.
@@ -619,6 +834,9 @@ export class AntigravityAttachments {
       const record = this.readRecord(id);
       if (!record || record.targetKey !== this.targetKey || record.threadId !== conversationId) {
         throw new RuntimeError(409, '附件不存在或不属于当前 Antigravity 会话');
+      }
+      if (!record.stagedPath) {
+        throw new RuntimeError(409, '链接解析文件不支持作为上传附件发送');
       }
       const verified = sha256File(record.stagedPath);
       if (verified.sha256 !== record.sha256 || verified.sizeBytes !== record.sizeBytes) {
@@ -684,19 +902,169 @@ export class AntigravityAttachments {
     if (!record || record.targetKey !== this.targetKey || record.threadId !== conversationId) {
       throw new RuntimeError(410, '附件不存在或不属于当前会话');
     }
-    if (!existsSync(record.stagedPath)) {
+    if (record.sizeBytes > MAX_ATTACHMENT_BYTES) {
+      throw new RuntimeError(413, '文件超过 20 MiB 内存读取上限，请使用流式下载');
+    }
+    let filePath: string;
+    if (record.stagedPath) {
+      if (!existsSync(record.stagedPath)) {
+        throw new RuntimeError(410, '附件文件已不存在');
+      }
+      assertPrivateFile(record.stagedPath);
+      if (realpathSync(dirname(record.stagedPath)) !== realpathSync(this.recordDir(record.id))) {
+        throw new RuntimeError(403, '附件路径校验失败');
+      }
+      filePath = record.stagedPath;
+    } else if (record.originPath) {
+      if (!existsSync(record.originPath)) {
+        throw new RuntimeError(410, '附件文件已不存在');
+      }
+      const lst = lstatSync(record.originPath);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        throw new RuntimeError(403, '不允许读取符号链接或非常规文件');
+      }
+      const real = realpathSync(record.originPath);
+      if (real !== record.originPath) {
+        throw new RuntimeError(403, '文件链接的真实目标已变化，请在电脑上核对原消息');
+      }
+      this.assertSafeTargetFile(real);
+      filePath = real;
+    } else {
       throw new RuntimeError(410, '附件文件已不存在');
     }
-    assertPrivateFile(record.stagedPath);
-    if (realpathSync(dirname(record.stagedPath)) !== realpathSync(this.recordDir(record.id))) {
-      throw new RuntimeError(403, '附件路径校验失败');
-    }
-    const bytes = readFileSync(record.stagedPath);
+    const bytes = readFileSync(filePath);
     const actualSha = createHash('sha256').update(bytes).digest('hex');
     if (bytes.length !== record.sizeBytes || actualSha !== record.sha256) {
       throw new RuntimeError(409, '附件内容已变化，请重新解析');
     }
     return { record: toPublicAttachment(record), bytes };
+  }
+
+  async openVerifiedAttachment(
+    conversationId: string,
+    attachmentId: string,
+  ): Promise<VerifiedOpenedAttachment> {
+    const record = this.readRecord(attachmentId);
+    if (!record || record.targetKey !== this.targetKey || record.threadId !== conversationId) {
+      throw new RuntimeError(410, '附件不存在或不属于当前会话');
+    }
+    let filePath: string;
+    let isStaged = false;
+    if (record.stagedPath) {
+      if (!existsSync(record.stagedPath)) {
+        throw new RuntimeError(410, '附件文件已不存在');
+      }
+      assertPrivateFile(record.stagedPath);
+      if (realpathSync(dirname(record.stagedPath)) !== realpathSync(this.recordDir(record.id))) {
+        throw new RuntimeError(403, '附件路径校验失败');
+      }
+      filePath = record.stagedPath;
+      isStaged = true;
+    } else if (record.originPath) {
+      let lst: BigIntStats;
+      try {
+        lst = await lstat(record.originPath, { bigint: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          throw new RuntimeError(410, '附件文件已不存在');
+        }
+        throw error;
+      }
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        throw new RuntimeError(403, '不允许读取符号链接或非常规文件');
+      }
+      const real = await realpath(record.originPath);
+      if (real !== record.originPath) {
+        throw new RuntimeError(403, '文件链接的真实目标已变化，请在电脑上核对原消息');
+      }
+      this.assertSafeTargetFile(real);
+      filePath = real;
+    } else {
+      throw new RuntimeError(410, '附件文件已不存在');
+    }
+
+    const handle = await open(filePath, constants.O_RDONLY | O_NOFOLLOW_FLAG);
+    try {
+      const st = await handle.stat({ bigint: true });
+      if (!st.isFile() || Number(st.size) !== record.sizeBytes) {
+        throw new RuntimeError(409, '附件内容已变化，请重新解析');
+      }
+      const openedStamp = fileIdentity(st);
+      if (isStaged) {
+        const expectedStamp = openedStamp;
+        const pathStat = await lstat(filePath, { bigint: true });
+        if (fileIdentity(pathStat) !== expectedStamp) {
+          throw new RuntimeError(409, '附件内容已变化，请重新解析');
+        }
+        const assertCurrent = async () => {
+          const current = await lstat(filePath, { bigint: true });
+          if (
+            current.isSymbolicLink() ||
+            !current.isFile() ||
+            fileIdentity(current) !== expectedStamp
+          ) {
+            throw new RuntimeError(409, '附件内容已变化，请重新解析');
+          }
+        };
+        return {
+          record: toPublicAttachment(record),
+          handle,
+          filePath,
+          stamp: expectedStamp,
+          assertCurrent,
+        };
+      }
+
+      if (!record.sourceStamp || record.sourceStamp !== openedStamp) {
+        const inspected = await this.inspectFileStreaming(filePath);
+        if (inspected.sizeBytes !== record.sizeBytes || inspected.sha256 !== record.sha256) {
+          throw new RuntimeError(409, '附件内容已变化，请重新解析');
+        }
+      }
+      const expectedStamp = openedStamp;
+      const assertCurrent = async () => {
+        let current: BigIntStats;
+        try {
+          current = await lstat(filePath, { bigint: true });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            throw new RuntimeError(410, '附件文件已不存在');
+          }
+          throw error;
+        }
+        if (current.isSymbolicLink() || !current.isFile()) {
+          throw new RuntimeError(403, '不允许读取符号链接或非常规文件');
+        }
+        if ((await realpath(filePath)) !== filePath) {
+          throw new RuntimeError(403, '文件链接的真实目标已变化，请在电脑上核对原消息');
+        }
+        if (fileIdentity(current) !== expectedStamp) {
+          throw new RuntimeError(409, '附件内容已变化，请重新解析');
+        }
+      };
+      return {
+        record: toPublicAttachment(record),
+        handle,
+        filePath,
+        stamp: expectedStamp,
+        assertCurrent,
+      };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  }
+
+  async verifyAttachmentMetadata(
+    conversationId: string,
+    attachmentId: string,
+  ): Promise<AntigravityPublicAttachment> {
+    const opened = await this.openVerifiedAttachment(conversationId, attachmentId);
+    try {
+      return opened.record;
+    } finally {
+      await opened.handle.close();
+    }
   }
 
   private pinLinkTarget(
@@ -758,14 +1126,14 @@ export class AntigravityAttachments {
     return true;
   }
 
-  private resolveAuthorizedFile(input: {
+  private async resolveAuthorizedFile(input: {
     conversationId: string;
     candidatePath: string;
     projectRoots: readonly string[];
     documentBaseDir?: string;
     allowExplicitOutsideFile: boolean;
     linkBinding: { sourceKey: string; reference: string };
-  }): AntigravityPublicAttachment {
+  }): Promise<AntigravityPublicAttachment> {
     const {
       conversationId,
       candidatePath,
@@ -787,15 +1155,7 @@ export class AntigravityAttachments {
     }
     const realFile = realpathSync(candidatePath);
     const fileName = basename(realFile);
-    const segments = realFile.split(/[\\/]/).filter(Boolean);
-    if (
-      SENSITIVE_FILENAME_PATTERN.test(fileName) ||
-      SENSITIVE_EXT_PATTERN.test(extname(fileName)) ||
-      segments.some(isSensitivePathSegment) ||
-      isWithinSensitiveRoot(realFile, sensitiveBlockedRoots(this.binding.directory))
-    ) {
-      throw new RuntimeError(403, '敏感凭据或密钥文件不允许通过手机读取');
-    }
+    this.assertSafeTargetFile(realFile);
 
     let withinControlledRoot = this.isInsideCurrentBrainArtifact(realFile, conversationId);
     if (!withinControlledRoot) {
@@ -829,10 +1189,7 @@ export class AntigravityAttachments {
     this.pinLinkTarget(conversationId, linkBinding.sourceKey, linkBinding.reference, realFile);
 
     const displayName = sanitizeDisplayFilename(fileName);
-    const verified = sha256File(realFile);
-    if (verified.sizeBytes <= 0 || verified.sizeBytes > MAX_ATTACHMENT_BYTES) {
-      throw new RuntimeError(413, '文件为空或超过 20 MiB 预览上限');
-    }
+    const verified = await this.inspectFileStreaming(realFile);
     const id = deterministicUuid([
       'antigravity-link-v1',
       this.targetKey,
@@ -840,23 +1197,19 @@ export class AntigravityAttachments {
       realFile,
       verified.sha256,
     ]);
-    const pub = this.registerFromFile({
+    return this.registerResolvedLink({
       id,
       threadId: conversationId,
       name: displayName,
       mediaType: mediaTypeForFilename(displayName),
       sizeBytes: verified.sizeBytes,
       sha256: verified.sha256,
-      sourcePath: realFile,
+      originPath: realFile,
+      sourceStamp: verified.identity,
     });
-    const stored = this.readRecord(pub.id);
-    if (stored && stored.originPath !== realFile) {
-      putObject(this.recordFile(pub.id), { ...stored, originPath: realFile });
-    }
-    return pub;
   }
 
-  resolveMessageLink(input: {
+  async resolveMessageLink(input: {
     conversationId: string;
     messageId: string;
     messageRole: string;
@@ -864,7 +1217,7 @@ export class AntigravityAttachments {
     messageText: string;
     reference: string;
     projectRoots: readonly string[];
-  }): AntigravityPublicAttachment {
+  }): Promise<AntigravityPublicAttachment> {
     if (input.messageRole !== 'assistant' || input.messageKind !== 'agentMessage') {
       throw new RuntimeError(403, '仅电脑助手回复消息中的文件链接可解析');
     }
@@ -878,7 +1231,7 @@ export class AntigravityAttachments {
       : '';
     const baseDirs = [...input.projectRoots, ...(convBrainDir ? [convBrainDir] : [])];
     const candidatePath = resolveReferenceToPath(input.reference, baseDirs, true);
-    return this.resolveAuthorizedFile({
+    return await this.resolveAuthorizedFile({
       conversationId: input.conversationId,
       candidatePath,
       projectRoots: input.projectRoots,
@@ -887,13 +1240,13 @@ export class AntigravityAttachments {
     });
   }
 
-  resolveDocumentLink(input: {
+  async resolveDocumentLink(input: {
     conversationId: string;
     sourceAttachmentId: string;
     sourceSha256: string;
     reference: string;
     projectRoots: readonly string[];
-  }): AntigravityPublicAttachment {
+  }): Promise<AntigravityPublicAttachment> {
     const sourceRecord = this.readRecord(input.sourceAttachmentId);
     if (
       !sourceRecord ||
@@ -918,7 +1271,7 @@ export class AntigravityAttachments {
     const documentBaseDir = sourceRecord.originPath ? dirname(sourceRecord.originPath) : undefined;
     const baseDirs = documentBaseDir ? [documentBaseDir] : [];
     const candidatePath = resolveReferenceToPath(input.reference, baseDirs, false);
-    return this.resolveAuthorizedFile({
+    return await this.resolveAuthorizedFile({
       conversationId: input.conversationId,
       candidatePath,
       projectRoots: input.projectRoots,

@@ -261,6 +261,29 @@ final class CodexHostRoutes: @unchecked Sendable {
       throw error
     }
   }
+  func downloadToFile(for request: URLRequest, destination: URL, totalBytes: Int64, progress: FileDownloadProgressHandler?) async throws -> URLResponse {
+    if let binding = relayBinding(for: request), shouldUseRelay(for: request) {
+      let (data, response) = try await RelayTransportManager.shared.performURLRequest(request, binding: binding)
+      try data.write(to: destination, options: [.atomic])
+      progress?(FileDownloadProgress(phase: .downloading, receivedBytes: Int64(data.count), totalBytes: max(totalBytes, Int64(data.count))))
+      return response
+    }
+    do {
+      return try await FileDownloadOperation(totalBytes: totalBytes, progress: progress)
+        .runToFile(session: session(for: request), request: request, destination: destination)
+    } catch {
+      let snap = RelaySettingsStore.currentSnapshot()
+      if snap.networkMode == .hybrid, snap.isConfigured,
+         let binding = relayBinding(for: request),
+         isNetworkTransportError(error) {
+        let (data, response) = try await RelayTransportManager.shared.performURLRequest(request, binding: binding)
+        try data.write(to: destination, options: [.atomic])
+        progress?(FileDownloadProgress(phase: .downloading, receivedBytes: Int64(data.count), totalBytes: max(totalBytes, Int64(data.count))))
+        return response
+      }
+      throw error
+    }
+  }
   func data(for request: URLRequest, maxBytes: Int? = nil) async throws -> (Data, URLResponse) {
     if let binding = relayBinding(for: request), shouldUseRelay(for: request) {
       return try await RelayTransportManager.shared.performURLRequest(request, binding: binding, maxBytes: maxBytes)
@@ -345,6 +368,20 @@ final class FileDownloadOperation: @unchecked Sendable {
     self.totalBytes = totalBytes; meter = FileDownloadMeter(progress)
   }
   func run(session: URLSession, request: URLRequest) async throws -> (Data, URLResponse) {
+    try await execute(session: session, request: request) { url, response in
+      (try Data(contentsOf: url, options: .mappedIfSafe), response)
+    }
+  }
+  func runToFile(session: URLSession, request: URLRequest, destination: URL) async throws -> URLResponse {
+    try await execute(session: session, request: request) { url, response in
+      let manager = FileManager.default
+      if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
+      try manager.moveItem(at: url, to: destination)
+      return response
+    }
+  }
+  private func execute<T: Sendable>(session: URLSession, request: URLRequest,
+    transform: @escaping @Sendable (URL, URLResponse) throws -> T) async throws -> T {
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
         let task: URLSessionDownloadTask = session.downloadTask(with: request) { [self] url, response, error in
@@ -353,8 +390,7 @@ final class FileDownloadOperation: @unchecked Sendable {
             if let error { throw error }
             guard let url, let response else { throw HostServiceError.invalidResponse }
             // URLSession owns and removes this temporary file after this callback.
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
-            continuation.resume(returning: (data, response))
+            continuation.resume(returning: try transform(url, response))
           } catch { continuation.resume(throwing: error) }
         }
         let observation: NSKeyValueObservation = task.observe(\URLSessionDownloadTask.countOfBytesReceived, options: [.new]) { [self] observedTask, _ in

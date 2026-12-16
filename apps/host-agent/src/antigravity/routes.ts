@@ -12,6 +12,7 @@ import {
   accept,
   acceptChatAction,
   acceptThreadCreation,
+  ANTIGRAVITY_ATTACHMENT_READ_CAPABILITY,
   ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
   ANTIGRAVITY_CAPABILITY,
   ANTIGRAVITY_HISTORY_CAPABILITY,
@@ -53,6 +54,7 @@ import {
   type AntigravityDeliveryMode,
 } from './bridge.js';
 import { AntigravityAttachments, formatAttachmentReferenceBlock } from './attachments.js';
+import { AntigravityMediaReads } from './media-reads.js';
 import { AntigravityReadStateStore } from './read-state.js';
 
 export function deriveAntigravityTarget(filename: string, parent: RuntimeTarget): RuntimeTarget {
@@ -173,6 +175,9 @@ export function antigravityDesktop(
             'generation-settings',
           ]
         : []),
+      ...(process.env.HOST_AGENT_ATTACHMENT_RANGE_READ !== '0'
+        ? [ANTIGRAVITY_ATTACHMENT_READ_CAPABILITY]
+        : []),
       ANTIGRAVITY_HISTORY_CAPABILITY,
       'subagents:history',
       'files:upload',
@@ -183,6 +188,7 @@ export function antigravityDesktop(
   };
   const targetKey = machineRuntimeTargetKey(target);
   const attachments = new AntigravityAttachments(parent.hostId, targetKey, binding);
+  const mediaReads = new AntigravityMediaReads(attachments);
   const readStateStore = new AntigravityReadStateStore(binding, targetKey);
 
   const verifyOptionalTarget = (rawTarget: unknown) => {
@@ -204,11 +210,15 @@ export function antigravityDesktop(
     target,
     binding,
     attachments,
+    mediaReads,
     ready: () => sidecarReady(binding),
     get capabilities() {
       return currentCapabilities();
     },
-    close: () => clearInterval(timer),
+    close: () => {
+      clearInterval(timer);
+      void mediaReads.close();
+    },
     async respond(
       request: IncomingMessage,
       url: URL,
@@ -684,7 +694,7 @@ export function antigravityDesktop(
         const threadId =
           url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
         const id = url.searchParams.get('id') ?? '';
-        const { record } = attachments.readVerifiedAttachmentBytes(threadId, id);
+        const record = await attachments.verifyAttachmentMetadata(threadId, id);
         return {
           hostId: parent.hostId,
           threadId,
@@ -739,7 +749,7 @@ export function antigravityDesktop(
           ? (snap.projects ?? []).find((p) => p.id === conv.projectId)
           : undefined;
         const projectRoots = proj?.roots ?? (proj?.path ? [proj.path] : []);
-        const attachment = attachments.resolveMessageLink({
+        const attachment = await attachments.resolveMessageLink({
           conversationId: threadId,
           messageId,
           messageRole: msg.role,
@@ -809,7 +819,7 @@ export function antigravityDesktop(
           ? (snap.projects ?? []).find((p) => p.id === conv.projectId)
           : undefined;
         const projectRoots = proj?.roots ?? (proj?.path ? [proj.path] : []);
-        const attachment = attachments.resolveDocumentLink({
+        const attachment = await attachments.resolveDocumentLink({
           conversationId: threadId,
           sourceAttachmentId,
           sourceSha256,

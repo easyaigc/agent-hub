@@ -18,8 +18,10 @@ export function receivingDeadline(request: IncomingMessage, response: ServerResp
   const cleanup = () => {
     clearTimeout(timer);
     request.removeListener('timeout', inactive);
+    request.removeListener('end', cleanup);
+    request.removeListener('close', cleanup);
     // The receive inactivity budget must not become a socket timeout for publication.
-    request.setTimeout(0);
+    if (request.socket !== null) request.setTimeout(0);
   };
   request.once('end', cleanup);
   request.once('close', cleanup);

@@ -461,7 +461,12 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
         }
         val wire = read(client, "v1/antigravity/conversations", query)
         return withContext(Dispatchers.Default) {
-            AntigravityDesktopDirectory.decode(JSONObject(wire))
+            val json = JSONObject(wire)
+            require(json.getInt("version") == 2 && json.getString("hostId") == client.id)
+            AntigravityDesktopDirectory.decode(json).also {
+                require(it.mode == AntigravityDesktopMode.MACHINE)
+                if (target != null && it.target != null) require(it.target == target)
+            }
         }
     }
     override suspend fun antigravityHistory(

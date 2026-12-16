@@ -60,7 +60,15 @@ import {
 import { startHostLocalAdminServer, type HostLocalAdminServerHandle } from './local-admin-ipc.js';
 import { FileTransfers } from './file-transfers.js';
 import { AttachmentReads, attachmentReadScope } from './attachment-reads.js';
-import { ATTACHMENT_READ_CAPABILITY, ATTACHMENT_READ_MODE } from '@codex-manage/protocol';
+import {
+  ATTACHMENT_READ_CAPABILITY,
+  ATTACHMENT_READ_CHUNK_BYTES,
+  ATTACHMENT_READ_MODE,
+  AttachmentRangeError,
+  attachmentReadRange,
+} from '@codex-manage/protocol';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { ResumableUploads } from './resumable-uploads.js';
 import { receivingDeadline } from './upload-timeouts.js';
 import { createReadStream } from 'node:fs';
@@ -793,7 +801,97 @@ export async function startRuntimeServer() {
       }
       if (isAntigravityPath) {
         if (!antigravity) throw new RuntimeError(404, 'Antigravity desktop is not configured');
-        if (request.method === 'GET' && url.pathname === '/v1/antigravity/attachments') {
+        if (
+          (url.searchParams.has('read') || url.searchParams.has('readId')) &&
+          ['/v1/antigravity/attachments', '/v1/antigravity/attachments/resolve'].includes(
+            url.pathname,
+          )
+        ) {
+          if (!rangeReadsEnabled) throw new RuntimeError(501, '此电脑未启用视频分段读取');
+          const agyThreadId =
+            url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
+          const sourceId = url.searchParams.get('id') ?? '';
+          if (
+            url.searchParams.get('read') !== ATTACHMENT_READ_MODE ||
+            (url.searchParams.has('hostId') && url.searchParams.get('hostId') !== session.hostId) ||
+            !parsedQueryTarget ||
+            machineRuntimeTargetKey(parsedQueryTarget) !==
+              machineRuntimeTargetKey(antigravity.target) ||
+            [...url.searchParams.keys()].some(
+              (key) =>
+                ![
+                  'hostId',
+                  'target',
+                  'threadId',
+                  'conversationId',
+                  'id',
+                  'read',
+                  'readId',
+                ].includes(key) || url.searchParams.getAll(key).length !== 1,
+            ) ||
+            !agyThreadId ||
+            !sourceId
+          ) {
+            throw new RuntimeError(400, '视频读取必须指定准确目标及具名资源');
+          }
+          const scope = attachmentReadScope(
+            machineRuntimeTargetKey(antigravity.target),
+            request.headers.authorization ?? '',
+          );
+          const readId = url.searchParams.get('readId') ?? '';
+          const assertAntigravityTarget = () => {
+            if (!antigravity) throw new RuntimeError(404, 'Antigravity desktop is not configured');
+            if (
+              parsedQueryTarget &&
+              machineRuntimeTargetKey(parsedQueryTarget) !==
+                machineRuntimeTargetKey(antigravity.target)
+            ) {
+              throw new RuntimeError(409, 'Antigravity 运行目标已变化，请刷新连接');
+            }
+          };
+          if (url.pathname === '/v1/antigravity/attachments/resolve' && request.method === 'GET') {
+            const preparation = await antigravity.mediaReads.prepare(
+              readId,
+              scope,
+              agyThreadId,
+              sourceId,
+            );
+            assertAntigravityTarget();
+            json(response, 200, {
+              hostId: session.hostId,
+              readTarget: antigravity.target,
+              threadId: agyThreadId,
+              sourceAttachmentId: sourceId,
+              ...preparation,
+            });
+          } else if (
+            url.pathname === '/v1/antigravity/attachments/resolve' &&
+            request.method === 'DELETE'
+          ) {
+            await antigravity.mediaReads.cancel(readId, scope, agyThreadId, sourceId);
+            json(response, 200, { readId, phase: 'cancelled' });
+          } else if (
+            url.pathname === '/v1/antigravity/attachments' &&
+            ['GET', 'HEAD'].includes(request.method ?? '')
+          ) {
+            await antigravity.mediaReads.serve(
+              request,
+              response,
+              readId,
+              scope,
+              agyThreadId,
+              sourceId,
+              assertAntigravityTarget,
+            );
+          } else {
+            throw new RuntimeError(405, '视频读取方法不支持');
+          }
+          return;
+        }
+        if (
+          ['GET', 'HEAD'].includes(request.method ?? '') &&
+          url.pathname === '/v1/antigravity/attachments'
+        ) {
           if (
             url.searchParams.get('hostId') !== session.hostId ||
             [...url.searchParams.keys()].some(
@@ -814,76 +912,96 @@ export async function startRuntimeServer() {
           const convId =
             url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
           const attId = url.searchParams.get('id') ?? '';
-          const { record, bytes } = antigravity.attachments.readVerifiedAttachmentBytes(
-            convId,
-            attId,
-          );
-          const rangeHeader = request.headers.range;
-          if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
-            const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
-            if (!match || (!match[1] && !match[2])) {
-              response.writeHead(416, {
-                'Content-Range': `bytes */${bytes.length}`,
+          const opened = await antigravity.attachments.openVerifiedAttachment(convId, attId);
+          try {
+            const { record, handle, assertCurrent } = opened;
+            const total = record.sizeBytes;
+            const rangeHeader = request.headers.range;
+            if (request.method === 'HEAD') {
+              response.writeHead(200, {
+                'Content-Type': record.mediaType,
+                'Content-Length': String(total),
+                'Accept-Ranges': 'bytes',
+                'X-Content-SHA256': record.sha256,
                 'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
               });
               response.end();
               return;
             }
-            const total = bytes.length;
-            let start: number;
-            let end: number;
-            if (!match[1] && match[2]) {
-              const suffix = Number(match[2]);
-              if (!Number.isInteger(suffix) || suffix <= 0) {
-                response.writeHead(416, {
-                  'Content-Range': `bytes */${total}`,
-                  'Cache-Control': 'no-store',
-                });
-                response.end();
-                return;
+            const streamAttachment = async (start: number, end: number) => {
+              const targetGuard = new Transform({
+                highWaterMark: ATTACHMENT_READ_CHUNK_BYTES,
+                transform(chunk, _encoding, done) {
+                  if (
+                    parsedQueryTarget &&
+                    antigravity &&
+                    machineRuntimeTargetKey(parsedQueryTarget) !==
+                      machineRuntimeTargetKey(antigravity.target)
+                  ) {
+                    done(new RuntimeError(409, 'Antigravity 运行目标已变化，请刷新连接'));
+                    return;
+                  }
+                  done(null, chunk);
+                },
+              });
+              await pipeline(
+                handle.createReadStream({
+                  start,
+                  end,
+                  autoClose: false,
+                  highWaterMark: ATTACHMENT_READ_CHUNK_BYTES,
+                }),
+                targetGuard,
+                response,
+              );
+            };
+            if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
+              let range;
+              try {
+                range = attachmentReadRange(rangeHeader.trim(), total);
+              } catch (error) {
+                if (!(error instanceof AttachmentRangeError)) throw error;
+                if (error.status === 416) {
+                  response.writeHead(416, {
+                    'Content-Range': `bytes */${total}`,
+                    'Cache-Control': 'no-store',
+                  });
+                  response.end();
+                  return;
+                }
+                throw new RuntimeError(error.status, error.message);
               }
-              start = Math.max(0, total - suffix);
-              end = total - 1;
-            } else {
-              start = Number(match[1]);
-              end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
-            }
-            if (
-              !Number.isInteger(start) ||
-              !Number.isInteger(end) ||
-              start < 0 ||
-              start >= total ||
-              end < start
-            ) {
-              response.writeHead(416, {
-                'Content-Range': `bytes */${total}`,
+              await assertCurrent();
+              response.writeHead(206, {
+                'Content-Type': record.mediaType,
+                'Content-Length': String(range.end - range.start + 1),
+                'Content-Range': `bytes ${range.start}-${range.end}/${total}`,
+                'Accept-Ranges': 'bytes',
+                'X-Content-SHA256': record.sha256,
                 'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
               });
-              response.end();
+              await streamAttachment(range.start, range.end);
               return;
             }
-            const slice = bytes.subarray(start, end + 1);
-            response.writeHead(206, {
+            await assertCurrent();
+            response.writeHead(200, {
               'Content-Type': record.mediaType,
-              'Content-Length': String(slice.length),
-              'Content-Range': `bytes ${start}-${end}/${total}`,
+              'Content-Length': String(total),
               'Accept-Ranges': 'bytes',
               'X-Content-SHA256': record.sha256,
               'Cache-Control': 'no-store',
               'X-Content-Type-Options': 'nosniff',
             });
-            response.end(slice);
-            return;
+            if (total === 0) {
+              response.end();
+              return;
+            }
+            await streamAttachment(0, total - 1);
+          } finally {
+            await opened.handle.close();
           }
-          response.writeHead(200, {
-            'Content-Type': record.mediaType,
-            'Content-Length': String(bytes.length),
-            'Accept-Ranges': 'bytes',
-            'X-Content-SHA256': record.sha256,
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
-          });
-          response.end(bytes);
           return;
         }
         const abortController = new AbortController();

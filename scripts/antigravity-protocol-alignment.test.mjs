@@ -5,19 +5,26 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  ftruncateSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
+import { open, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { RuntimeSession } from '../packages/codex-adapter/dist/runtime-session.js';
+import { startRuntimeServer } from '../apps/host-agent/dist/runtime-server.js';
 import {
   assertDeviceRouteScope,
   filterScopedCapabilities,
@@ -1603,3 +1610,312 @@ test('antigravity message & document links support encoded Chinese/spaces, plain
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test(
+  'antigravity supports unlimited-size message link resolution and zero-copy range-v1 streaming preview',
+  { timeout: 90_000 },
+  async (t) => {
+    const root = await realpath(mkdtempSync(join(tmpdir(), 'agy-range-streaming-')));
+    const previousConnect = RuntimeSession.prototype.connect;
+    const previousEnvironment = { ...process.env };
+    RuntimeSession.prototype.connect = async function () {};
+    let service;
+    t.after(async () => {
+      if (service) {
+        await service.attachmentReads.close();
+        service.close();
+      }
+      RuntimeSession.prototype.connect = previousConnect;
+      for (const key of Object.keys(process.env)) {
+        if (!(key in previousEnvironment)) delete process.env[key];
+      }
+      Object.assign(process.env, previousEnvironment);
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    const bridgeDir = join(root, 'agy-bridge');
+    const dataRoot = join(root, 'agy-data');
+    const externalDir = join(root, 'SSD', 'production-ep01');
+    const stateDir = join(root, 'host-state');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(externalDir, { recursive: true, mode: 0o700 });
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+
+    const convId = randomUUID();
+    const brainLogs = join(dataRoot, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(brainLogs, { recursive: true, mode: 0o700 });
+
+    // 1) Real >20 MiB video file
+    const mediumSize = 24 * 1024 * 1024 + 13;
+    const mediumPath = join(externalDir, '样片-24MiB.mp4');
+    {
+      const handle = await open(mediumPath, 'wx', 0o600);
+      try {
+        const block = Buffer.alloc(1024 * 1024, 0x3b);
+        let remaining = mediumSize;
+        while (remaining > 0) {
+          const piece = block.subarray(0, Math.min(block.length, remaining));
+          await handle.write(piece);
+          remaining -= piece.length;
+        }
+      } finally {
+        await handle.close();
+      }
+    }
+
+    // 2) >2 GiB sparse video file (proves no 20 MiB or 2 GiB cap and zero disk copy)
+    const hugeSize = 2 * 1024 ** 3 + 4096;
+    const hugePath = join(externalDir, '样片-2GiB+.mp4');
+    {
+      const fd = openSync(hugePath, 'wx', 0o600);
+      try {
+        ftruncateSync(fd, hugeSize);
+        writeSync(fd, Buffer.from('TAIL-MARKER-2G'), 0, 14, hugeSize - 14);
+      } finally {
+        closeSync(fd);
+      }
+    }
+
+    writeFileSync(
+      join(brainLogs, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        content: [
+          `成片 1：[样片-24MiB.mp4](<${mediumPath}>)`,
+          `成片 2：[样片-2GiB+.mp4](<${hugePath}>)`,
+        ].join('\n'),
+      }) + '\n',
+    );
+
+    const bindingFile = join(root, 'agy-binding.json');
+    writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+    putObject(join(bridgeDir, 'heartbeat.json'), {
+      mode: 'machine-v2',
+      startedAt: Date.now(),
+      hasConversationService: true,
+    });
+    putObject(join(bridgeDir, 'conversations.json'), {
+      updatedAt: Date.now(),
+      conversations: [{ id: convId, title: 'Video Streaming', runState: 'RUN_STATE_IDLE' }],
+    });
+
+    const token = randomUUID() + randomUUID();
+    Object.assign(process.env, {
+      CODEX_RUNTIME_MODE: 'managed-runtime',
+      HOST_AGENT_BIND: '127.0.0.1',
+      HOST_AGENT_PORT: '0',
+      HOST_AGENT_STATE_DIR: stateDir,
+      HOST_AGENT_ROOT: root,
+      HOST_AGENT_TOKEN: token,
+      HOST_AGENT_TRANSFER_DIR: join(root, 'downloads'),
+      HOST_AGENT_DISCOVERY: '0',
+      HOST_AGENT_DISCOVERY_BONJOUR: '0',
+      HOST_AGENT_ATTACHMENT_RANGE_READ: '1',
+      HOST_ANTIGRAVITY_BINDING_FILE: bindingFile,
+    });
+    service = await startRuntimeServer();
+    const endpoint = `http://127.0.0.1:${service.server.address().port}`;
+    const authed = (pathAndQuery, options = {}) =>
+      fetch(endpoint + pathAndQuery, {
+        ...options,
+        headers: { Authorization: `Bearer ${token}`, ...(options.headers ?? {}) },
+        signal: AbortSignal.timeout(15_000),
+      });
+
+    // Capability advertised in /healthz and scoped cleanly to antigravity only
+    const health = await (await authed('/healthz')).json();
+    assert.ok(health.capabilities.includes('antigravity:attachments:range-read:v1'));
+    assert.ok(
+      filterScopedCapabilities(health.capabilities, ['antigravity']).includes(
+        'antigravity:attachments:range-read:v1',
+      ),
+    );
+    assert.ok(
+      !filterScopedCapabilities(health.capabilities, ['codex']).includes(
+        'antigravity:attachments:range-read:v1',
+      ),
+    );
+
+    const agySnap = await (await authed(`/v1/antigravity?hostId=${service.session.hostId}`)).json();
+    const targetParam = JSON.stringify(agySnap.target);
+
+    // Resolve >20 MiB link without 413 and without copying into staging
+    const resolveMedium = await authed(
+      `/v1/antigravity/attachments/resolve-link?` +
+        new URLSearchParams({
+          hostId: service.session.hostId,
+          threadId: convId,
+          messageId: 'agy-msg-0',
+          reference: encodeURI(mediumPath),
+          target: targetParam,
+        }),
+    );
+    assert.equal(resolveMedium.status, 200);
+    const mediumResolved = await resolveMedium.json();
+    assert.equal(mediumResolved.attachment.sizeBytes, mediumSize);
+    const stagedMeta = JSON.parse(
+      readFileSync(
+        join(bridgeDir, 'attachments-staging', mediumResolved.attachment.id, 'meta.json'),
+        'utf8',
+      ),
+    );
+    assert.equal(stagedMeta.stagedPath, undefined);
+    assert.equal(stagedMeta.originPath, mediumPath);
+
+    // Prepare range-v1 on >20 MiB file
+    const readId = randomUUID();
+    const rangeParams = new URLSearchParams({
+      hostId: service.session.hostId,
+      target: targetParam,
+      threadId: convId,
+      id: mediumResolved.attachment.id,
+      read: 'range-v1',
+      readId,
+    });
+    const prepResp = await authed(`/v1/antigravity/attachments/resolve?${rangeParams}`);
+    assert.equal(prepResp.status, 200);
+    const prep = await prepResp.json();
+    assert.equal(prep.phase, 'ready');
+    assert.equal(prep.etag, `"${mediumResolved.attachment.sha256}"`);
+
+    // 206 partial read + HEAD + strict error checks
+    const rangeResp = await authed(`/v1/antigravity/attachments?${rangeParams}`, {
+      headers: { 'If-Match': prep.etag, Range: 'bytes=0-1023' },
+    });
+    assert.equal(rangeResp.status, 206);
+    assert.equal(rangeResp.headers.get('content-range'), `bytes 0-1023/${mediumSize}`);
+    assert.deepEqual(Buffer.from(await rangeResp.arrayBuffer()), Buffer.alloc(1024, 0x3b));
+
+    const headResp = await authed(`/v1/antigravity/attachments?${rangeParams}`, {
+      method: 'HEAD',
+      headers: { 'If-Match': prep.etag },
+    });
+    assert.equal(headResp.status, 200);
+    assert.equal(headResp.headers.get('content-length'), String(mediumSize));
+
+    assert.equal(
+      (
+        await authed(`/v1/antigravity/attachments?${rangeParams}`, {
+          headers: { Range: 'bytes=0-15' },
+        })
+      ).status,
+      428,
+    );
+    assert.equal(
+      (
+        await authed(`/v1/antigravity/attachments?${rangeParams}`, {
+          headers: { 'If-Match': '"wrong"', Range: 'bytes=0-15' },
+        })
+      ).status,
+      412,
+    );
+    assert.equal(
+      (
+        await authed(`/v1/antigravity/attachments?${rangeParams}`, {
+          headers: { 'If-Match': prep.etag, 'If-Range': prep.etag, Range: 'bytes=0-15' },
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await authed(`/v1/antigravity/attachments?${rangeParams}`, {
+          headers: { 'If-Match': prep.etag, Range: `bytes=${mediumSize}-` },
+        })
+      ).status,
+      416,
+    );
+
+    // Direct GET (without range-v1) also streams >20 MiB without crashing
+    const directDownload = await authed(
+      `/v1/antigravity/attachments?` +
+        new URLSearchParams({
+          hostId: service.session.hostId,
+          threadId: convId,
+          id: mediumResolved.attachment.id,
+          target: targetParam,
+        }),
+    );
+    assert.equal(directDownload.status, 200);
+    assert.equal(directDownload.headers.get('content-length'), String(mediumSize));
+    const dlHash = createHash('sha256');
+    for await (const chunk of directDownload.body) dlHash.update(chunk);
+    assert.equal(dlHash.digest('hex'), mediumResolved.attachment.sha256);
+
+    // Cancel range-v1 lease -> subsequent poll/read returns 410
+    const cancelResp = await authed(`/v1/antigravity/attachments/resolve?${rangeParams}`, {
+      method: 'DELETE',
+    });
+    assert.equal(cancelResp.status, 200);
+    assert.equal((await authed(`/v1/antigravity/attachments/resolve?${rangeParams}`)).status, 410);
+
+    // Resolve and range-stream >2 GiB sparse file (no 2 GiB cap!)
+    const resolveHuge = await authed(
+      `/v1/antigravity/attachments/resolve-link?` +
+        new URLSearchParams({
+          hostId: service.session.hostId,
+          threadId: convId,
+          messageId: 'agy-msg-0',
+          reference: encodeURI(hugePath),
+          target: targetParam,
+        }),
+    );
+    assert.equal(resolveHuge.status, 200);
+    const hugeResolved = await resolveHuge.json();
+    assert.equal(hugeResolved.attachment.sizeBytes, hugeSize);
+
+    const hugeReadId = randomUUID();
+    const hugeParams = new URLSearchParams({
+      hostId: service.session.hostId,
+      target: targetParam,
+      threadId: convId,
+      id: hugeResolved.attachment.id,
+      read: 'range-v1',
+      readId: hugeReadId,
+    });
+    const hugePrep = await (
+      await authed(`/v1/antigravity/attachments/resolve?${hugeParams}`)
+    ).json();
+    assert.equal(hugePrep.phase, 'ready');
+    const tailResp = await authed(`/v1/antigravity/attachments?${hugeParams}`, {
+      headers: { 'If-Match': hugePrep.etag, Range: `bytes=${hugeSize - 14}-${hugeSize - 1}` },
+    });
+    assert.equal(tailResp.status, 206);
+    assert.equal(Buffer.from(await tailResp.arrayBuffer()).toString('utf8'), 'TAIL-MARKER-2G');
+
+    // Mutating source file invalidates active range-v1 session (409)
+    const fd = openSync(hugePath, 'r+');
+    try {
+      writeSync(fd, Buffer.from('CHANGED'), 0, 7, hugeSize - 14);
+    } finally {
+      closeSync(fd);
+    }
+    const afterMutate = await authed(`/v1/antigravity/attachments?${hugeParams}`, {
+      headers: { 'If-Match': hugePrep.etag, Range: 'bytes=0-15' },
+    });
+    assert.equal(afterMutate.status, 409);
+
+    // Chat attachment upload (POST /v1/antigravity/attachments) retains its 20 MiB limit
+    const tooLargeUpload = Buffer.alloc(20 * 1024 * 1024 + 1, 0x61);
+    const uploadResp = await authed(
+      `/v1/antigravity/attachments?` +
+        new URLSearchParams({
+          hostId: service.session.hostId,
+          threadId: convId,
+          name: 'too-large.bin',
+          target: targetParam,
+        }),
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'x-content-sha256': createHash('sha256').update(tooLargeUpload).digest('hex'),
+        },
+        body: tooLargeUpload,
+      },
+    );
+    assert.equal(uploadResp.status, 413);
+  },
+);

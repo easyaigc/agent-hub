@@ -22,6 +22,8 @@ const {
 } = await import('../packages/codex-adapter/dist/desktop-ipc.js');
 const { desktopFrameLimits } = await import('../packages/codex-adapter/dist/desktop-framing.js');
 const { RuntimeSession } = await import('../packages/codex-adapter/dist/runtime-session.js');
+const { DESKTOP_SHARED_LISTENER_TIMEOUT } =
+  await import('../packages/codex-adapter/dist/desktop-shared-control.js');
 const { RuntimePersistence } =
   await import('../packages/codex-adapter/dist/runtime-persistence.js');
 const { DesktopWorkspaceView } =
@@ -3199,6 +3201,22 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     const beforeFresh = commands.filter(
       (command) => command.method === 'thread-follower-start-turn',
     ).length;
+    // A slow probe can recover inside the existing owner discovery loop.
+    // Only the subsequent positive owner check may admit this one input.
+    const ipc = restored.runtime.ipc;
+    const followOwner = ipc.follow;
+    let slowProbe = true;
+    const probeTimeout = () =>
+      Object.assign(new DesktopCommandNotSubmitted('slow owner probe'), {
+        listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
+      });
+    ipc.follow = async function (id, timeout, force) {
+      if (id === 'thread' && timeout === 5000 && force && slowProbe) {
+        slowProbe = false;
+        throw probeTimeout();
+      }
+      return followOwner.call(this, id, timeout, force);
+    };
     const fresh = await restored.submit({
       hostId: restored.hostId,
       threadId: 'thread',
@@ -3207,6 +3225,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       attachmentIds: [],
       mode: 'next-turn',
     });
+    ipc.follow = followOwner;
+    assert.equal(slowProbe, false);
     assert.equal(fresh.state, 'submitted');
     assert.equal(
       commands.filter((command) => command.method === 'thread-follower-start-turn').length,
@@ -3273,6 +3293,20 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       mode: 'next-turn',
     };
     const actualFollow = restored.runtime.ipc.follow.bind(restored.runtime.ipc);
+    // Inconclusive ownership is never permission to reopen a chat or start a turn.
+    restored.runtime.ipc.follow = async (id, timeout, force) => {
+      if (id === 'thread' && timeout === 5000 && force) throw probeTimeout();
+      return actualFollow(id, timeout, force);
+    };
+    await assert.rejects(
+      restored.submit({ ...recoveredReply, clientMessageId: 'owner-probe-timeout' }),
+      (error) => error.status === 503 && error.code === DESKTOP_SHARED_LISTENER_TIMEOUT,
+    );
+    assert.deepEqual(openedTargets, []);
+    assert.equal(
+      commands.filter((command) => command.method === 'thread-follower-start-turn').length,
+      beforeFresh + 2,
+    );
     let commandSnapshotMiss = true;
     restored.runtime.ipc.follow = async (id, timeout, fresh) => {
       if (timeout === 15000 && commandSnapshotMiss) {

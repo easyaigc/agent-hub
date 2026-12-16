@@ -40,17 +40,30 @@ function privatePath(path: string, directory = false): void {
     throw new Error('Shared desktop state must be private');
 }
 
+async function readProcessFields(pid: number, fields: string): Promise<string> {
+  const deadline = AbortSignal.timeout(2000);
+  try {
+    const { stdout } = await execute('/bin/ps', ['-p', String(pid), '-o', fields], {
+      encoding: 'utf8',
+      signal: deadline,
+      maxBuffer: 8192,
+    });
+    return stdout;
+  } catch (error) {
+    // Only our own deadline is transient. Exit, malformed output and a changed
+    // owner must still invalidate the connection.
+    if (deadline.aborted && (error as NodeJS.ErrnoException).code === 'ABORT_ERR')
+      throw Object.assign(new DesktopCommandNotSubmitted('原桌面进程归属校验超时，请稍后重试'), {
+        listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
+        probe: 'ps',
+      });
+    throw error;
+  }
+}
+
 async function processIdentity(pid: number) {
   if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error('Invalid desktop process');
-  const { stdout } = await execute(
-    '/bin/ps',
-    ['-p', String(pid), '-o', 'uid=,ppid=,lstart=,comm='],
-    {
-      encoding: 'utf8',
-      timeout: 2000,
-      maxBuffer: 8192,
-    },
-  );
+  const stdout = await readProcessFields(pid, 'uid=,ppid=,lstart=,comm=');
   const output = stdout.trim();
   const match = /^(\d+)\s+(\d+)\s+(.{24})\s+(.+)$/.exec(output);
   if (!match || Number(match[1]) !== process.getuid?.())
@@ -73,11 +86,7 @@ export async function verifyDesktopSharedLauncher(
     realpathSync(interpreter) !== executable
   )
     return false;
-  const { stdout } = await execute('/bin/ps', ['-p', String(pid), '-o', 'command='], {
-    encoding: 'utf8',
-    timeout: 2000,
-    maxBuffer: 8192,
-  });
+  const stdout = await readProcessFields(pid, 'command=');
   const expected = `${interpreter} ${wrapper}`;
   const command = stdout.trimEnd();
   return command === expected || command.startsWith(expected + ' ');
@@ -327,7 +336,10 @@ export class DesktopSharedControl {
             // The caller still needs a successful check to publish or write.
             diagnosticEvent({
               scope: 'desktop-shared-owner',
-              stage: 'listener-timeout',
+              stage:
+                (error as { probe?: string }).probe === 'ps'
+                  ? 'process-timeout'
+                  : 'listener-timeout',
               code: DESKTOP_SHARED_LISTENER_TIMEOUT,
               ready: true,
               bridge: true,

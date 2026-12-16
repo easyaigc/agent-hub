@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import {
   DESKTOP_SHARED_LISTENER_TIMEOUT,
   DesktopSharedControl,
+  isDesktopSharedListenerTimeout,
   verifyDesktopSharedLauncher,
   verifyDesktopSharedService,
 } from '../packages/codex-adapter/dist/desktop-shared-control.js';
@@ -184,6 +185,44 @@ function listenerTimeout() {
     listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
   });
 }
+
+test(
+  'a macOS process query deadline pauses owner verification without closing the shared connection',
+  { skip: process.platform !== 'darwin' },
+  async (t) => {
+    const f = fixture();
+    t.after(() => f.transport.close());
+    await f.transport.connect();
+    await f.transport.follow(threadId);
+    const node = realpathSync(process.execPath);
+    const deadline = t.mock.method(AbortSignal, 'timeout', () => AbortSignal.abort());
+    let timeout;
+    try {
+      await assert.rejects(
+        verifyDesktopSharedLauncher(process.pid, node, '/fixture/launcher', '#!' + node + '\n'),
+        (error) => {
+          timeout = error;
+          return isDesktopSharedListenerTimeout(error);
+        },
+      );
+    } finally {
+      deadline.mock.restore();
+    }
+    f.setInspectionError(timeout);
+    await assert.rejects(
+      f.transport.command(threadId, 'thread-follower-start-turn', {}),
+      (error) => error === timeout,
+    );
+    assert.equal(
+      f.calls.some(({ method }) => method === 'thread/resume' || method === 'turn/start'),
+      false,
+    );
+    assert.equal(f.closes(), 0);
+    f.setInspectionError(undefined);
+    assert.equal((await f.transport.follow(threadId, 1500, true)).id, threadId);
+    assert.equal(f.connections(), 1);
+  },
+);
 
 test('a listener timeout keeps the verified connection and pauses work until verification succeeds', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });

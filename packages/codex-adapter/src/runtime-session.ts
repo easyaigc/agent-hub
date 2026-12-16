@@ -60,7 +60,10 @@ import {
   desktopProposedPlan,
   type ProposedPlan,
 } from './desktop-ipc.js';
-import { isDesktopSharedListenerTimeout } from './desktop-shared-control.js';
+import {
+  DESKTOP_SHARED_LISTENER_TIMEOUT,
+  isDesktopSharedListenerTimeout,
+} from './desktop-shared-control.js';
 import { codexClientType } from './history-reader.js';
 import { historyIdentity, retainedDesktopHistory } from './desktop-history-identity.js';
 import { approvalRequest } from './approval-requests.js';
@@ -4863,26 +4866,39 @@ export class RuntimeSession {
       return this.receipt(reply.clientMessageId);
     }
     if (this.runtime instanceof DesktopRuntime) {
-      check('owner');
       // Restart recovery and a fast completion may precede background owner
       // discovery. First refresh this exact target without any execution.
       let owner: Record<string, unknown> | undefined;
+      let probeTimedOut = false;
       for (let attempt = 0; attempt < 3; attempt++) {
-        owner = await this.replyAwait(this.runtime.ipc.follow(thread.id, 5000, true), target);
+        check('owner');
+        try {
+          owner = await this.replyAwait(this.runtime.ipc.follow(thread.id, 5000, true), target);
+        } catch (error) {
+          if (!this.runtime.ipc.ready || !isDesktopSharedListenerTimeout(error)) throw error;
+          // Retry only read-only discovery, within the existing attempt budget.
+          // A timeout cannot establish that a chat was unloaded.
+          owner = undefined;
+          probeTimedOut = true;
+        }
         if (
           owner?.id === thread.id &&
           owner.hostId === 'local' &&
           this.runtime.ipc.hasOwner(thread.id)
         )
           break;
+        owner = undefined;
         if (attempt < 2)
           await this.replyAwait(new Promise<void>((done) => setTimeout(done, 250)), target);
       }
+      if (!owner && probeTimedOut)
+        throw new RuntimeError(
+          503,
+          '原桌面归属校验超时，消息未提交',
+          DESKTOP_SHARED_LISTENER_TIMEOUT,
+        );
       if (
-        (!owner ||
-          owner.id !== thread.id ||
-          owner.hostId !== 'local' ||
-          !this.runtime.ipc.hasOwner(thread.id)) &&
+        !owner &&
         this.desktopCreationDriver?.recoverCreationOwner === true &&
         this.desktopCreationDriver.openAvailable &&
         this.desktopCreationDriver.open

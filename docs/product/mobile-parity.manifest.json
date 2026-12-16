@@ -27469,6 +27469,18 @@
         "packages/codex-adapter/src/runtime.ts": "d83a715a26dc0cbfde4354a3a5717e2eaf7446c99a173f4ac08077598f96c392",
         "scripts/desktop-shared-control.test.mjs": "ced24b77ffadfed08489a9b9e181dedf42ccd02690db8ee242ab65d5aa724b9f"
       }
+    },
+    {
+      "id": "shared-desktop-owner-probe-20261216",
+      "baseCommit": "33f47c966f803e72b4b75e1a8c6eaa44e3af7ff7",
+      "features": ["F05", "F18"],
+      "summary": "macOS 进程归属探测超时时保留已验证连接，回复仅重查归属，未确认目标不打开聊天或发送输入。",
+      "files": {
+        "packages/codex-adapter/src/desktop-shared-control.ts": "8308f449a6a047bc9d217b27ba8f4add59a979f2f4b31cc673eadc4933161113",
+        "packages/codex-adapter/src/runtime-session.ts": "7b7539196f0b1b603342af20e7df09d44501284e7b3abdb33510a8a08ea07e5f",
+        "scripts/desktop-ipc-smoke.mjs": "e7e830f78ea94bf11ee97383496294fa3a41293e23261ff00f72a5c1140f3c4b",
+        "scripts/desktop-shared-control.test.mjs": "ba2364bf9294774ae4244045f46741107dd539bc0ad3effc989108b0c724d3f2"
+      }
     }
   ]
 }

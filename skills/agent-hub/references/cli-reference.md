@@ -72,6 +72,13 @@ agent-hub easywork receipt --peer <peer> --operation-id <uuid> [--thread-id <thr
 
 ## 3. Codex 协作命令
 
+先按[消息时机](../SKILL.md#已有对话的消息何时执行)判断这条消息能否等到本轮结束。`probe` 核对目标和能力，`codex history` 读最近消息、`ready`、`state` 和 `turnId`。历史可读不能证明原桌面可控。需要补查原 owner 的 `canControl` 时，用已配置的 `contact-host.mjs history --host-id <hostId> --thread-id <threadId>`。
+
+- 同一任务正在运行且需要立即介入时，确认支持 `steer`，把本次查询的 `turnId` 传给 `--expected-turn-id`。不传权限、模型、推理或速度参数。
+- 可延后的新消息用 `--mode queue`，空闲无活动轮次时可用 `--mode next-turn`。两者都省略 `--expected-turn-id`。下方语法中的可选项 `auto` 只根据状态选择这两种模式，永远不会选择 `steer`。
+- 已在队列的消息先查 `codex queue`。确认支持 `queue:execute`，原 `clientMessageId` 对应的项仍为 `native`、`queued`，`queuePresent` 和 `canExecuteNow` 均为真且无同步错误，才可用 `codex queue-execute --queued-message-id <原 clientMessageId>`。运行中另带准确的 `--expected-turn-id`。不传正文、设置或新操作 ID。
+- 轮次不符、能力缺失、等待审批或响应丢失时，核对原回执、队列和当前会话。不要换模式、换 ID 或再发一次来补救。仅收到 `queued` 时报告已排队，不能宣称已介入当前轮。
+
 ```bash
 # 查询项目列表与未归档会话（本地切片 limit 1..50；返回 totalProjects/totalThreads/projects/threads，不含 roots、next*Offset 或 --project-id 过滤）
 agent-hub codex workspace --peer <peer> [--limit 20] [--offset 0]

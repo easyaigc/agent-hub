@@ -13,6 +13,19 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
 
 ## 常用工作流
 
+### 已有对话的消息何时执行
+
+每次续聊、追问、答复和回传前，发送方模型先读目标会话的最近上下文和实时状态。**如果等到本轮结束才看到这条消息，对方会不会做错、白做或一直等下去？** 用户指定了时机就按其指示，否则由模型决定，无需再问是否插队。异步派发只决定发送方是否等待。对支持 `--mode` 的目标，显式选择接收方的处理时机。
+
+- **立即介入当前轮**。澄清当前疑问、纠正目标或做法、要求暂停某一步、收窄范围或解除阻塞时，直接用 `--mode steer --expected-turn-id <当前 turnId>` 追加到同一任务，不要先排队。即使标为“最终交付”，对方正等这个结果才能继续，也应立即追加。混合指令先写当前纠正，再写后续条件，例如“改用 B 环境，先别发布，验证完再整理报告”。
+- **可以等本轮结束**。例如“这轮跑完再整理报告”或不影响当前决策的常规进展，运行中用 `--mode queue`。
+- **目标已空闲**。确认没有活动轮次且新消息仍有用，选 `--mode next-turn`。
+- **同一条消息已经排队**。用 `queue` 查询原项。只有需要提前处理且原项可执行时才用 `queue-execute` 提升。此操作会执行原消息，禁止复制正文再发。
+
+Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 owner、能力和准确轮次，按 [CLI 命令参考](references/cli-reference.md) 操作。目标不支持即时追加（如 Antigravity）、轮次变化或等待审批时，核对实际状态并说明即时介入的限制，不静默改排队。记录选择理由和实际回执，结果未知先查原操作。追加受理不代表已中断工具或已执行纠正。
+
+### 常用命令
+
 1. **查看已配对节点并核验可达性**
    ```bash
    agent-hub peers
@@ -21,14 +34,15 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
 2. **与对端 Codex 协作（默认异步派发）**
    - 先只读查询项目与未归档会话：`agent-hub codex workspace --peer <peer>`
    - 独立新任务优先新建专用会话：`agent-hub codex create --peer <peer> [--project-id <id>] --text "..."`
-   - 续聊、排队或即时追加：`agent-hub codex send --peer <peer> --thread-id <id> --text "..." [--mode auto|next-turn|queue|steer]`
-   - 按需查历史/队列/回执：`agent-hub codex history` / `codex queue` / `codex queue-execute` / `codex receipt`
+   - 续聊或回传先用 `agent-hub codex history --peer <peer> --thread-id <id>` 核对当前任务、状态和 `turnId`，按[消息时机](#已有对话的消息何时执行)选择模式。
+   - 当前轮需要澄清或纠正时用 `agent-hub codex send --peer <peer> --thread-id <id> --operation-id <uuid> --mode steer --expected-turn-id <turnId> --text-file <消息文件>`。排队或开启新轮时将模式参数和轮次参数一起换成 `--mode queue` 或 `--mode next-turn`。
+   - 用 `codex queue` 查队列、`codex receipt` 查回执。只有决定提升原项时才执行 `codex queue-execute`。
 3. **与对端 EasyWork 协作（原生 `:4319` 加密通道，默认异步派发）**
    - 配对本机或局域网 EasyWork（免密直连模式直接传 `--endpoint`，配对码模式传 `--pairing-uri` 或 `--code`）：
      `agent-hub easywork pair --endpoint https://<ip>:4319 [--alias <别名>]`
    - 只读查询项目、会话与可用模型：`agent-hub easywork workspace --peer <peer>`、`agent-hub easywork models --peer <peer>`
    - 新建会话并派发任务（默认自动注入 `permissionMode=allow_all`）：`agent-hub easywork create --peer <peer> [--project-id <id>] [--text "..."] [--model <id>]`
-   - 续聊、排队或即时追加：`agent-hub easywork send --peer <peer> --thread-id <id> --text "..." [--mode auto|next-turn|queue|steer]`
+   - 续聊或回传按[消息时机](#已有对话的消息何时执行)显式选择模式。当前轮需要介入时用 `agent-hub easywork send --peer <peer> --thread-id <id> --operation-id <uuid> --mode steer --expected-turn-id <turnId> --text-file <消息文件>`。排队或开启新轮分别用 `--mode queue` 或 `--mode next-turn`，省略轮次参数。
    - 按需查历史 / 队列 / 回执 / 取消运行轮：`agent-hub easywork history` / `queue` / `receipt` / `stop`
 4. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
    - 列出现有会话：`agent-hub antigravity list --peer <peer>`
@@ -48,7 +62,7 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
 
 - **默认异步派发 + 对端同通道主动回传**：
   - **发送方**：将任务发送到对端并**确认投递已受理**后，**立即结束本轮等待**，把当前会话交还给用户或继续其他工作：
-    - 续聊（`send`）：确认受理并取得稳定 `operationId` 与已知目标 `threadId`/`conversationId` 后即可结束等待；
+    - 续聊和回传均按[消息时机](#已有对话的消息何时执行)选参。核对回执区分“追加到当前轮”“已排队”和“已开启新轮”，保存 `operationId` 与目标会话 ID 后即可结束等待。仅确认受理时如实记录受理状态。
     - 异步新建（`codex create` / `antigravity create`）：确认受理并取得稳定 `operationId`（如 `accepted` / `submitted`）后即可结束等待（`antigravity create` 异步受理时 `conversationId` 可能暂为 `null`，新建会话 ID 将由对端回传消息中的来源头带回；仅在需要立即向该新会话追发下一条消息时，才单次查询一次状态）。
   - **禁止默认阻塞与定时轮询**：不得在发送后默认附加 `--wait` 长时阻塞，也**不得**通过 `sleep`、定时器或循环隔一段时间反复调用 `status` / `history` / `receipt` 持续空等结果。
   - **随任务附带精确回传坐标**：每条跨机任务消息正文开头必须写明发送方的精确回传坐标（**必填精确 `hostId`**、来源电脑名、Agent 类型、项目与当前 `threadId`/`conversationId`，以及 `taskId`/`operationId`；本机 `hostId` 可从本机 Host 运行状态文件如 `~/.local/share/agent-hub/host-runtime/runtime.json` 获取），并明确约定：**对端在收到任务后有疑问／需澄清、执行中遇到阻塞或关键变化（方案、范围、依赖、风险变更），以及产出阶段结果或任务完成时，均使用同一 `agent-hub` 跨机通道主动发回发送方的原电脑与原会话**。

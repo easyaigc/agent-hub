@@ -90,7 +90,9 @@ macOS 复用原私有目录；首次安装可创建当前用户所有的 0700 �
 
 用户明确要求协作、询问协作方式或需要扩展其他客户端时，读取 [跨 Agent 协作说明](references/agent-collaboration.md)，按其中的实现状态和 [协调流程](references/coordination-guide.md) 选择调用端。已有 `contact-host.mjs` 面向 Codex `desktop-runtime`；不能把它当成所有客户端的通用执行器，也不能将 Claude Code 等尚未内置的目标适配宣称为已完成。只修改文档或安装接入不触发协作，不发送验收消息。
 
-Agent 可调用同一 Host 能力：`send --mode next-turn` 空闲立即发送，`send --mode queue` 排入原桌面队列，`send --mode steer --expected-turn-id TURN_ID` 向准确运行轮次立即追加；省略 mode 时仍为空闲发送、忙时排队。`queue` 查询原队列 ID／可执行状态，`queue-execute --operation-id NEW_ACTION_ID --queued-message-id ORIGINAL_MESSAGE_ID` 将该原消息立即执行，运行时另带准确 `--expected-turn-id`，效果对应桌面队列的“引导”。消息执行时机由模型根据已授权任务的优先级、时效、依赖和实际运行状态决定，显式选择排队、即时追加或提升原队列项，不固定要求忙时排队，也不因选择即时追加另行确认。核对能力、原 owner、当前 Turn 和原消息 ID，记录选择理由；不重发队列正文、不修改原提交意图，即时追加不等于强制终止工具。追加不携带模型、推理或速度设置；状态、能力、完整命令与未知结果处理见[发送模式与原队列立即执行](references/coordination-guide.md#发送模式与原队列立即执行)。
+**已有 Codex 对话每次续聊或回传都由发送方模型判断时机，显式传 `--mode`。** 先读最近上下文和实时状态。澄清、纠正、要求暂停某一步或解除阻塞会改变本轮行动时，核实能力、原 owner 和当前轮次，直接用 `send --mode steer --expected-turn-id TURN_ID`。无需用户另说“插队”，不要让 `auto` 把它排到轮后。可以等本轮结束的后续工作用 `--mode queue`，空闲无活动轮次用 `--mode next-turn`。尊重用户明确指定的时机。
+
+同一消息已排队且需提前执行时，查 `queue` 后按原消息 ID 用 `queue-execute` 提升，不重发正文。记录选择理由与实际回执。即时追加无法强制终止工具，未能介入时不静默改排队。两种工具的参数区别、轮次核对与未知结果处理见[发送模式与原队列立即执行](references/coordination-guide.md#发送模式与原队列立即执行)。
 
 ## 执行顺序
 

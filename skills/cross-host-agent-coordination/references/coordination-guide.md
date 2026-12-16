@@ -64,13 +64,19 @@ Host 新建、续聊、分支和恢复均沿用目标速度设置。用户未明
 4. 生产首选 `agent-hub codex create --peer <peer> [--project-id PROJECT_ID] --text-file PRIVATE_FIRST_TASK_FILE [--effort xhigh]`（支持 `--text` 或 `--text-file`，不含 `--no-suitable-reason` 参数）；使用底层 `contact-host.mjs` 时调用 `create --host-id HOST_ID --operation-id CREATE_ID --project-id PROJECT_ID --no-suitable-reason "用户明确要求的独立任务，按默认策略新建专用对话，无明确的同任务延续" --text-file PRIVATE_FIRST_TASK_FILE --effort xhigh`（`--no-suitable-reason` 是 `contact-host.mjs` 的参数，不意味着必须遍历旧聊天；`contact-host.mjs` 不支持 `--text`）。PROJECT_ID 来自刚查询的该机列表。任务确实无项目或没有合适项目时才省略 project-id，并记录理由。创建并发送真实首条任务，不发送占位消息，不反归档旧聊天；新建不可用时报告阻塞，不自动转投无关旧聊天。
 5. 默认异步模式下，确认 `create` 受理并保存稳定 `CREATE_ID` 后即结束本轮等待，无需在本轮循环轮询 `create-status` 或等待首条回复完成。后续在对端同通道回报后，或仅在用户明确要求持续跟进／需要立即追发第二条消息时，再单次查询 `create-status --operation-id CREATE_ID` 核对 `threadId`；如需按 `first-CREATE_ID` 核对首条回复回执，使用 `contact-host.mjs receipt --operation-id first-CREATE_ID`（注意 `agent-hub codex receipt` 当前仅接受小写 UUID，不支持 `first-` 前缀）。创建确认不等于模型任务完成。同一任务后续在该专用对话内跟进，不为每条消息重复新建。
 6. 仅在用户明确指定旧对话，或最近上下文能明确证明延续同一个任务、交付物与责任范围时复用未归档对话；先核对归属、最近上下文和实际运行状态，记录连续性依据。标题相似、同项目、空闲、历史 `coordinationThreadId` 可写、曾做 Host 安装或其他验收均不足以复用。上下文从固定 `/v1/history?hostId=HOST_ID&threadId=THREAD_ID` 响应按需读取；拿不到时不宣称已核对。
-7. 复用或新建确认后，`history --host-id HOST_ID --thread-id THREAD_ID` 核对准确原 owner 的 ready/canControl、实际运行状态及模型档位。存储可读不代表运行时可控；符合复用条件但未加载时可具名 `open`，随后查询 `open-status` 和准确 history。后续 `send --host-id HOST_ID --thread-id THREAD_ID --operation-id MESSAGE_ID --text-file PRIVATE_TASK_FILE --effort xhigh` 在提交前再次查询当前列表与准确 owner；由模型根据任务优先级、时效、依赖和当前运行状态显式选择 next-turn、queue、steer 或原队列提升，不固定要求忙时排队，不为选择即时追加另行确认；按下节核对能力、原 owner、当前 Turn 和原消息 ID。
+7. 复用或新建确认后，用 `history --host-id HOST_ID --thread-id THREAD_ID` 核对准确原 owner 的 ready/canControl、实际运行状态及模型档位。存储可读不代表运行时可控。符合复用条件但未加载时可具名 `open`，随后查询 `open-status` 和准确 history。每条新消息提交前按下节选择模式，避免套用省略 `--mode` 或固定带 `--effort` 的命令。
 
 `probe --host-id HOST_ID` 只读核对 HTTPS、鉴权、真实 Host ID、desktop-runtime 和能力。`create-submit` 仅继续本机已有且远端明确 prepared、尚未尝试执行的创建草稿；已经尝试提交的同 ID 只查询。
 
 ## 发送模式与原队列立即执行
 
-以下操作直接调用已有 Codex Host HTTPS 接口，不依赖手机 App。先 `probe`／`history` 核对完整目标、能力与准确原 owner；工具在写入前再次查询。原有跨电脑授权、任务专用对话与来源头规则继续适用。已获授权任务的发送模式由模型依据任务优先级、时效、依赖和实际运行状态决定，可排队、即时追加或提升原队列项；不固定要求排队，不以用户另行说“立即追加／执行”为前置条件。模型应显式传入所选模式并简要记录理由。省略 mode 的 auto 仅是工具兼容行为，不是模型必须遵循的调度策略。安装或更新本 SKILL 不授权给真实对话发测试消息。
+续聊、追问、答复、回传都要先读最近上下文，用 `probe` 和 `history` 核对完整目标、能力、原 owner 与当前轮次。在已授权范围内，用户明确指定时机就按其指示，否则由发送方模型判断等待的后果，显式选参并简记理由，无需再问是否插队。安装或更新本 SKILL 不授权给真实对话发测试消息。
+
+- **本轮需要知道**。若等待会导致做错、返工、继续已叫停的步骤或双方互等，直接向同一任务的运行轮追加。例如“刚才问的路径用 B”“先别推送，只做本地验证”或对方正在等的检查结果，选 `steer`。混合消息先写当前纠正，再标明后续工作的执行条件。
+- **本轮结束后再做**。若等待不影响当前判断，例如“跑完再补报告”，忙时选 `queue`。同一条结果若仅供归档也可排队。空闲且无活动轮次时，对仍需处理的新消息选 `next-turn`。
+- **消息已在队列**。需要提前生效时先核对原项，再用 `queue-execute`。若无法即时介入，说明实际状态和原因，不静默转排队，不把受理当作已经纠正。
+
+下表和示例使用 `contact-host.mjs`，写入前工具会再次核对目标。统一 CLI 用 `agent-hub codex` 和 `--peer HOST_ID`，其中 `codex queue-execute` 不接收新的动作 ID，也没有本地动作幂等账本。两种工具都必须引用原队列消息 ID，结果未知只核对原回执、原 owner 和队列。
 
 | 目的                 | 工具参数                                                                             | Host 行为与条件                                                                                                                                                                           |
 | -------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -85,8 +91,11 @@ Host 新建、续聊、分支和恢复均沿用目标速度设置。用户未明
 
 ```bash
 node ~/.config/agent-hub/contact-host.mjs history --host-id HOST_ID --thread-id THREAD_ID
-node ~/.config/agent-hub/contact-host.mjs send --host-id HOST_ID --thread-id THREAD_ID --operation-id MESSAGE_ID --text-file PRIVATE_TASK_FILE --mode queue --effort xhigh
+# 以下按实际情况择一，切勿逐行发送
 node ~/.config/agent-hub/contact-host.mjs send --host-id HOST_ID --thread-id THREAD_ID --operation-id NEW_MESSAGE_ID --text-file PRIVATE_TASK_FILE --mode steer --expected-turn-id TURN_ID
+node ~/.config/agent-hub/contact-host.mjs send --host-id HOST_ID --thread-id THREAD_ID --operation-id NEW_MESSAGE_ID --text-file PRIVATE_TASK_FILE --mode queue
+node ~/.config/agent-hub/contact-host.mjs send --host-id HOST_ID --thread-id THREAD_ID --operation-id NEW_MESSAGE_ID --text-file PRIVATE_TASK_FILE --mode next-turn
+# 已排队时改查原项，符合提升条件才执行原消息
 node ~/.config/agent-hub/contact-host.mjs queue --host-id HOST_ID --thread-id THREAD_ID
 node ~/.config/agent-hub/contact-host.mjs queue-execute --host-id HOST_ID --thread-id THREAD_ID --operation-id NEW_ACTION_ID --queued-message-id ORIGINAL_MESSAGE_ID --expected-turn-id TURN_ID
 node ~/.config/agent-hub/contact-host.mjs receipt --host-id HOST_ID --thread-id THREAD_ID --operation-id ORIGINAL_MESSAGE_ID

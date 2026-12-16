@@ -238,7 +238,7 @@ test('a listener timeout keeps the verified connection and pauses work until ver
   assert.equal(f.closes(), 1);
 });
 
-test('a non-text shared WebSocket frame disconnects the adapter without crashing Node', async (t) => {
+async function sharedSocketFixture(t) {
   const { WebSocketServer } = createRequire(
     new URL('../apps/host-agent/package.json', import.meta.url),
   )('ws');
@@ -262,6 +262,30 @@ test('a non-text shared WebSocket frame disconnects the adapter without crashing
   t.after(() => runtime.close());
   await runtime.connect();
   const socket = [...server.clients][0];
+  return { runtime, socket };
+}
+
+test('a thread response above 32 MiB stays intact and leaves other shared calls connected', async (t) => {
+  const { runtime, socket } = await sharedSocketFixture(t);
+  const content = 'x'.repeat(32 * 1024 * 1024) + '完整结尾';
+  socket.on('message', (data) => {
+    const { method, id } = JSON.parse(data);
+    if (method === 'thread/read')
+      socket.send(JSON.stringify({ id, result: { thread: { id: threadId, content } } }));
+    if (method === 'thread/loaded/list')
+      socket.send(JSON.stringify({ id, result: { data: [threadId] } }));
+  });
+  const [history, loaded] = await Promise.all([
+    runtime.call('thread/read', { threadId, includeTurns: true }),
+    runtime.call('thread/loaded/list'),
+  ]);
+  assert.ok(history.thread.content === content);
+  assert.deepEqual(loaded.data, [threadId]);
+  assert.equal(runtime.ready, true);
+});
+
+test('a non-text shared WebSocket frame disconnects the adapter without crashing Node', async (t) => {
+  const { runtime, socket } = await sharedSocketFixture(t);
   const closed = once(socket, 'close');
   socket.send(Buffer.from([0]));
   await closed;

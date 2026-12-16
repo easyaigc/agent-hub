@@ -27459,6 +27459,16 @@
         "apps/host-agent/src/local-admin-ipc.ts": "049be5fd3d8125a906ff712d06cf52fe2594ddb3e0ad2c78d83b4c666f2f82a6",
         "packages/protocol/src/host-local-admin.ts": "4c0b4a4c95760daf367cfc0b1bd9d506074ec80cdb30278ff7d5c7d011628d10"
       }
+    },
+    {
+      "id": "shared-desktop-large-response-20261216",
+      "baseCommit": "2651342210039855194950979159cc496fbe7b76",
+      "features": ["F05", "F18"],
+      "summary": "已验证的本机共享服务可完整返回大对话，不因单条文本响应超过 32 MiB 断开同一电脑的工作区和其他会话。",
+      "files": {
+        "packages/codex-adapter/src/runtime.ts": "d83a715a26dc0cbfde4354a3a5717e2eaf7446c99a173f4ac08077598f96c392",
+        "scripts/desktop-shared-control.test.mjs": "ced24b77ffadfed08489a9b9e181dedf42ccd02690db8ee242ab65d5aa724b9f"
+      }
     }
   ]
 }

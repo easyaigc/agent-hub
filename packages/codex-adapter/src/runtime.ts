@@ -142,7 +142,10 @@ export class CodexRuntime {
     this.websocket = websocket;
     websocket.addEventListener('message', (event) => {
       if (generation !== this.generation) return;
-      if (typeof event.data !== 'string' || Buffer.byteLength(event.data) > 32 * 1024 * 1024) {
+      // A verified local app-server can return a whole unpaginated thread in
+      // one text message. Closing this socket would also retire every other
+      // owner and pending command on the shared connection.
+      if (typeof event.data !== 'string') {
         this.fail();
         // The WebSocket client API rejects protocol-reserved close codes.
         websocket.close();

@@ -27,6 +27,7 @@ import {
 } from '@codex-manage/protocol';
 
 export const DEFAULT_MACOS_HOST_LABEL = 'com.codexmanage.host.desktop';
+export const HOST_PROGRAM_CONFIRMATION_MS = 12_000;
 export const DEFAULT_WINDOWS_HOST_TASK_NAME = 'CodexManage Host Agent';
 export const HOST_INTENT_FILENAME = 'host-manager-intent-v1.json';
 export const HOST_LOCK_FILENAME = 'lifecycle.lock';
@@ -1284,9 +1285,24 @@ export function applyMacOsHostLifecycle(options: ApplyMacOsLifecycleOptions): {
       }
     };
 
-    if (options.reloadProgram && isLoaded()) {
+    const replacingJob = options.reloadProgram && isLoaded();
+    if (replacingJob) {
       launchctl.run(['bootout', target]);
     }
+    const bootstrap = (plist: string) => {
+      launchctl.run(['enable', target]);
+      if (replacingJob) {
+        // launchd can still list the departing job after bootout returns.
+        // An upgrade must actually bootstrap the replacement before confirming.
+        const deadline = Date.now() + HOST_PROGRAM_CONFIRMATION_MS;
+        const signal = new Int32Array(new SharedArrayBuffer(4));
+        while (isLoaded()) {
+          if (Date.now() >= deadline) throw new Error('HOST_BOOTOUT_NOT_CONFIRMED');
+          Atomics.wait(signal, 0, 0, 50);
+        }
+      } else if (isLoaded()) return;
+      launchctl.run(['bootstrap', domain, plist]);
+    };
     if (!plan.sessionRunning) {
       // Stop: suppress autostart registration first, then bootout active job.
       if (existsSync(loginPlist)) {
@@ -1315,19 +1331,13 @@ export function applyMacOsHostLifecycle(options: ApplyMacOsLifecycleOptions): {
       if (plan.installLoginRegistration) {
         ensurePrivateDirectory(loginAgentsDir);
         writeAtomicPrivateFile(loginPlist, plistBytes);
-        launchctl.run(['enable', target]);
-        if (!isLoaded()) {
-          launchctl.run(['bootstrap', domain, loginPlist]);
-        }
+        bootstrap(loginPlist);
       } else {
         // Session-only mode: remove login plist, load private plist directly into gui/<uid>.
         if (existsSync(loginPlist)) {
           rmSync(loginPlist, { force: true });
         }
-        launchctl.run(['enable', target]);
-        if (!isLoaded()) {
-          launchctl.run(['bootstrap', domain, privatePlist]);
-        }
+        bootstrap(privatePlist);
       }
     }
 

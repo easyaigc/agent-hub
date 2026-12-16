@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { PairHostInput, PeerComputerDto } from '../../shared/ipc-contract.js';
+import { directPairingMethod } from '../../shared/peer-groups.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import { FingerprintGroups } from './HostDetailDrawer.js';
 
@@ -24,7 +25,9 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const isLegacyAuto = peer.connectionMode === 'automatic' && transport !== 'relay';
+  const [easyWorkCode, setEasyWorkCode] = useState('');
+  const method = directPairingMethod(peer, transport);
+  const isEasyWork = peer.agentId === 'easywork' && transport === 'direct' && method !== 'host-key';
   const isRevoked = peer.authorizationStatus === 'revoked';
   const isCertChanged = peer.certificateChanged || peer.reachabilityStatus === 'tls_mismatch';
   const isReauth =
@@ -48,6 +51,7 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (transport === 'relay' && !outOfBandConfirmed) {
       setError('请先勾选确认：已通过扫码或独立渠道核对目标 Host ID 与 TLS 证书指纹一致');
       return;
@@ -61,21 +65,23 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
         ...(transport === 'direct' ? { endpoint } : {}),
         expectedFingerprint: peer.fingerprint,
         ...(transport === 'relay' ? { outOfBandVerified: true } : {}),
-        mode: isLegacyAuto ? 'automatic' : 'host-key',
-        ...(isLegacyAuto ? {} : { hostKey }),
+        mode: method === 'host-key' ? 'host-key' : 'automatic',
+        ...(method === 'host-key' ? { hostKey } : {}),
+        ...(method === 'easywork-code' ? { easyWorkCode } : {}),
         ...(alias.trim() ? { alias: alias.trim() } : {}),
       });
-      setHostKey('');
       onClose();
     } catch (err) {
       setError(formatUserVisibleError(err, '配对失败'));
     } finally {
+      setHostKey('');
+      setEasyWorkCode('');
       setSubmitting(false);
     }
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={submitting ? undefined : onClose}>
       <div
         className="modal-card"
         onClick={(e) => e.stopPropagation()}
@@ -92,11 +98,13 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
                   ? '恢复待核对配对'
                   : transport === 'relay'
                     ? '中继 E2EE 核验并配对'
-                    : '核验并配对目标 Host'}
+                    : isEasyWork
+                      ? '配对 EasyWork'
+                      : '核验并配对目标 Host'}
           </h2>
           <p className="modal-desc">
             {isCertChanged
-              ? '目标电脑的 TLS 证书已更新，请核对最新 SHA-256 指纹后输入管理密钥重新建立配对。'
+              ? '目标电脑的 TLS 证书已更新，请先与目标电脑核对最新 SHA-256 指纹，再重新配对。'
               : isReauth
                 ? '原设备凭据已失效或在目标机被撤销。请确认已获目标所有者重新授权，本次将建立新的独立设备绑定。'
                 : transport === 'relay'
@@ -133,6 +141,7 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
                   <button
                     type="button"
                     className={`btn btn-sm ${transport === 'direct' ? 'btn-primary' : ''}`}
+                    disabled={submitting}
                     onClick={() => setTransport('direct')}
                   >
                     局域网 / Tailscale 直连
@@ -140,6 +149,7 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
                   <button
                     type="button"
                     className={`btn btn-sm ${transport === 'relay' ? 'btn-primary' : ''}`}
+                    disabled={submitting}
                     onClick={() => setTransport('relay')}
                   >
                     中继 E2EE 隧道
@@ -191,13 +201,46 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
                   className="input"
                   style={{ width: '100%' }}
                   value={endpoint}
+                  disabled={submitting}
                   onChange={(e) => setEndpoint(e.target.value)}
                   required
                 />
               </div>
             )}
 
-            {!isLegacyAuto && (
+            {isEasyWork && (
+              <div className="form-field">
+                {method === 'easywork-code' ? (
+                  <>
+                    <label className="form-label" htmlFor="pair-easywork-code">
+                      EasyWork 六位直连配对码
+                    </label>
+                    <input
+                      id="pair-easywork-code"
+                      className="input"
+                      type="password"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      pattern="[0-9]{6}"
+                      required
+                      value={easyWorkCode}
+                      disabled={submitting}
+                      onChange={(event) => setEasyWorkCode(event.target.value)}
+                    />
+                    <div className="form-hint">
+                      在目标 EasyWork 的「设置 → 远程控制 → 局域网与 VPN
+                      直连」获取六位码。提交后请在目标电脑确认。
+                    </div>
+                  </>
+                ) : (
+                  <div className="banner banner-info">
+                    EasyWork 局域网直连无需 Host Key。请在目标电脑的 EasyWork「设置 →
+                    远程控制」核对直连地址和证书指纹，确认后建立独立设备授权。
+                  </div>
+                )}
+              </div>
+            )}
+            {method === 'host-key' && (
               <div className="form-field">
                 <label className="form-label" htmlFor="pair-host-key">
                   授权码 / 目标 Host 管理密钥
@@ -209,13 +252,14 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
                   style={{ width: '100%' }}
                   placeholder="粘贴对方发来的临时/永久授权码（或完整配对信息）"
                   value={hostKey}
+                  disabled={submitting}
                   onChange={(e) => handleHostKeyChange(e.target.value)}
                   autoComplete="off"
                   required
                 />
                 <div className="form-hint">
-                  支持临时授权码（aht_）、永久授权码（ahp_）或原管理密钥；仅用于本次 X25519
-                  配对交换独立设备凭据，完成后立即清空内存。
+                  在目标电脑打开 Agent Hub Host Manager，点击「总览 → 分享授权」生成 Codex 或
+                  Antigravity 授权码。也可使用原管理密钥。
                 </div>
               </div>
             )}

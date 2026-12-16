@@ -58,6 +58,7 @@ export interface ProbedHostDescriptor {
   fingerprint: string;
   endpoints: string[];
   connectionMode?: 'host-key' | 'easywork-native';
+  easyWorkPairing?: 'automatic' | 'code';
   supportsAntigravity?: boolean;
   tlsPeerFingerprint: string;
   endpointUsed: string;
@@ -294,6 +295,9 @@ export async function probeHttpsHostDescriptor(
                   ? raw.endpoints.filter((e): e is string => typeof e === 'string')
                   : [endpointUrl],
                 connectionMode: 'easywork-native',
+                ...(raw.connectionMode === 'automatic' || raw.connectionMode === 'code'
+                  ? { easyWorkPairing: raw.connectionMode }
+                  : {}),
                 tlsPeerFingerprint,
                 endpointUsed: `${parsed.protocol}//${parsed.host}`,
               });
@@ -415,7 +419,9 @@ export class LanDiscoveryController {
       });
     }
     const localHostId = this.options.getLocalHostId?.() ?? null;
-    const isLocalMachine = Boolean(localHostId && descriptor.target.hostId === localHostId);
+    const isLocalMachine = Boolean(
+      descriptor.agentId === 'codex' && localHostId && descriptor.target.hostId === localHostId,
+    );
     const supportsAntigravity = Boolean(
       existing?.supportsAntigravity || descriptor.supportsAntigravity || hintAntigravity,
     );
@@ -448,6 +454,7 @@ export class LanDiscoveryController {
           : descriptor.connectionMode === 'host-key'
             ? 'host-key'
             : 'automatic',
+      ...(descriptor.easyWorkPairing ? { easyWorkPairing: descriptor.easyWorkPairing } : {}),
       fingerprint: descriptor.tlsPeerFingerprint,
       certificateChanged: false,
       routes: [...routesMap.values()],
@@ -905,7 +912,7 @@ export class LanDiscoveryController {
       } else if (this.permissionStatus !== 'policy_denied') {
         this.message =
           this.candidates.size > 0
-            ? `已核验 ${this.candidates.size} 台局域网 Host`
+            ? `已核验 ${this.candidates.size} 个局域网服务`
             : '扫描完成，当前局域网未发现可核验的 Host';
       }
       this.options.onUpdate?.();
@@ -922,7 +929,7 @@ export class LanDiscoveryController {
       this.scanning = false;
       this.finishedAt = new Date().toISOString();
       this.message = redactDiagnosticText(
-        `扫描已停止，保留已核验的 ${this.candidates.size} 台候选`,
+        `扫描已停止，保留已核验的 ${this.candidates.size} 个候选服务`,
       );
       this.options.onUpdate?.();
     }

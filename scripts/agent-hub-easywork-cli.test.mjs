@@ -24,6 +24,7 @@ import {
   runAgentHubCli,
   UnifiedPeerRegistry,
 } from '../packages/service-runtime/dist/index.js';
+import { probeHttpsHostDescriptor } from '../apps/host-desktop/dist/main/discovery.js';
 import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
 import { PeerConnectionManager } from '../apps/host-desktop/dist/main/peer-client.js';
 
@@ -728,6 +729,31 @@ test('agent-hub easywork pair supports easywork-host://pair URI + 6-digit code a
       });
       assert.equal(dto.agentId, 'easywork');
       assert.ok(dto.capabilities.includes('turn/start'));
+
+      const codeTarget = await probeHttpsHostDescriptor(host.endpoint, { allowLoopback: true });
+      assert.equal(codeTarget.easyWorkPairing, 'code');
+      const request = {
+        peerId: JSON.stringify([
+          'easywork',
+          host.target.desktopDeviceId,
+          host.target.workspaceId,
+          host.target.runtimeId,
+        ]),
+        endpoint: host.endpoint,
+        expectedFingerprint: host.certInfo.fingerprint,
+        mode: 'automatic',
+      };
+      const before = host.getWsUpgrades();
+      await assert.rejects(manager.pairHost(request), /六位直连配对码/);
+      await assert.rejects(
+        manager.pairHost({ ...request, peerId, easyWorkCode: host.pairingCode }),
+        { code: 'TARGET_MISMATCH' },
+      );
+      assert.equal(host.getWsUpgrades(), before);
+      const codePaired = await manager.pairHost({ ...request, easyWorkCode: host.pairingCode });
+      assert.equal(codePaired.id, request.peerId);
+      assert.equal(codePaired.connectionStatus, 'connected');
+      assert.equal(host.getWsUpgrades(), before + 1);
 
       // Immediately usable by agent-hub CLI via the SAME UnifiedPeerRegistry!
       const cliWs = await runCliJson(

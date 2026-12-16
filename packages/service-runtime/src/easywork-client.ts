@@ -706,6 +706,9 @@ async function connectPinnedTlsSocket(options: {
       ...(caPem
         ? {
             ca: caPem,
+            // EasyWork pins an end-entity certificate, not a CA. Electron's TLS
+            // stack needs explicit leaf trust even when Node accepts the same PEM.
+            allowPartialTrustChain: true,
             rejectUnauthorized: true,
             checkServerIdentity: (_hostname, peer) => {
               if (!Buffer.isBuffer(peer.raw) || sha256Hex(peer.raw) !== expectedFp) {
@@ -1055,6 +1058,7 @@ export async function pairEasyWorkLanHost(
     endpoint?: string;
     pairingUri?: string;
     code?: string;
+    expectedPeer?: { id: string; fingerprint: string };
     alias?: string;
     deviceName?: string;
     allowLoopback?: boolean;
@@ -1083,6 +1087,27 @@ export async function pairEasyWorkLanHost(
         allowLoopback,
         timeoutMs: options.timeoutMs ?? 5_000,
       });
+      if (options.expectedPeer) {
+        const id = machineRuntimeTargetKey({
+          agentId: 'easywork',
+          hostId: desc.target.desktopDeviceId,
+          workspaceId: desc.target.workspaceId,
+          runtimeId: desc.target.runtimeId,
+        });
+        if (
+          id !== options.expectedPeer.id ||
+          desc.tlsPeerFingerprint !== options.expectedPeer.fingerprint
+        ) {
+          throw Object.assign(new Error('EasyWork 目标或证书已变化，请重新核验'), {
+            code: 'TARGET_MISMATCH',
+          });
+        }
+        if (desc.connectionMode === 'code' && !options.code) {
+          throw Object.assign(new Error('请在目标 EasyWork 获取六位直连配对码'), {
+            code: 'PAIRING_CODE_REQUIRED',
+          });
+        }
+      }
       if (offer) {
         if (
           desc.tlsPeerFingerprint !== offer.fingerprint ||
@@ -1153,7 +1178,9 @@ export async function pairEasyWorkLanHost(
   if (pairRes.statusCode !== 200) {
     throw Object.assign(
       new Error(
-        `EASYWORK_PAIRING_FAILED (HTTP ${pairRes.statusCode}): ${pairRes.bodyText.slice(0, 200)}`,
+        options.expectedPeer
+          ? `EasyWork 配对失败（HTTP ${pairRes.statusCode}），请核对目标电脑的直连设置和配对状态`
+          : `EASYWORK_PAIRING_FAILED (HTTP ${pairRes.statusCode}): ${pairRes.bodyText.slice(0, 200)}`,
       ),
       {
         code: pairRes.statusCode === 403 ? 'PAIRING_REJECTED' : 'PAIRING_FAILED',

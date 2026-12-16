@@ -242,7 +242,10 @@ export class PeerConnectionManager {
       });
     }
     const machineId = machineRuntimeTargetKey(fresh.target);
-    if (candidateHint && machineId !== candidateHint.id) {
+    if (
+      (candidateHint && machineId !== candidateHint.id) ||
+      (fresh.agentId === 'easywork' && input.peerId !== machineId)
+    ) {
       throw Object.assign(new Error('目标机器身份发生变化，请重新确认目标后再配对'), {
         code: 'TARGET_MISMATCH',
       });
@@ -267,6 +270,15 @@ export class PeerConnectionManager {
     const now = new Date().toISOString();
 
     if (input.mode === 'automatic') {
+      if (
+        input.easyWorkCode !== undefined &&
+        (fresh.agentId !== 'easywork' || !/^[0-9]{6}$/.test(input.easyWorkCode))
+      ) {
+        throw new Error('请核对 EasyWork 目标并输入六位直连配对码');
+      }
+      if (fresh.easyWorkPairing === 'code' && !input.easyWorkCode) {
+        throw new Error('请在目标 EasyWork 的「远程控制」中生成六位直连配对码，重新扫描后配对');
+      }
       // Explicit legacy automatic / easywork-native compatibility path without transmitting any Host Key
       const resolvedAgentId: 'codex' | 'easywork' =
         fresh.agentId === 'easywork' ? 'easywork' : 'codex';
@@ -280,6 +292,8 @@ export class PeerConnectionManager {
       if (resolvedAgentId === 'easywork' && this.options.unifiedRegistry) {
         const paired = await pairEasyWorkLanHost(this.options.unifiedRegistry, {
           endpoint: fresh.endpointUsed,
+          expectedPeer: { id: machineId, fingerprint: expectedFp },
+          ...(input.easyWorkCode ? { code: input.easyWorkCode } : {}),
           ...(input.alias
             ? { alias: input.alias }
             : existing?.alias

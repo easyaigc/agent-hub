@@ -1,20 +1,13 @@
-import { Fragment, useState } from 'react';
+import { useState } from 'react';
 import type {
   DiscoverySessionDto,
   NetworkModeSnapshotDto,
   PeerComputerDto,
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
-import { AntigravityIcon, CodexIcon, ComputerDeviceAvatar, EasyWorkIcon } from './BrandIcons.js';
-import { formatFingerprint } from './HostDetailDrawer.js';
-import {
-  buildPeerAgentRows,
-  peerAvatarStatusTone,
-  resolvePeerRowPresentation,
-  type PeerAgentKind,
-  type PeerPrimaryActionKind,
-  type VerifyButtonStatus,
-} from './OverviewPage.js';
+import { groupComputerPeers } from '../../shared/peer-groups.js';
+import { PeerTable } from './PeerTable.js';
+import type { PeerAgentKind, PeerPrimaryActionKind, VerifyButtonStatus } from './peer-status.js';
 
 interface Props {
   discovery: DiscoverySessionDto;
@@ -52,6 +45,7 @@ export function DiscoveryPage({
   const [manualUrl, setManualUrl] = useState('');
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const groups = groupComputerPeers(discovery.candidates);
   const knownById = new Map(peers.map((p) => [p.id, p]));
   const currentMode = networkSnapshot?.config.networkMode ?? 'direct';
   const modeBadgeLabel =
@@ -87,7 +81,7 @@ export function DiscoveryPage({
               ? '仅从当前已配置的中继隔离房间拉取在线主机（不广播局域网 mDNS），首次配对须核对完整目标与证书指纹。'
               : currentMode === 'hybrid'
                 ? '同时扫描局域网并拉取中继隔离房间在线主机，按完整目标合并路线（优先直连，中继自动兜底）。'
-                : '发现局域网内的 Mac / Windows 电脑及其 Codex、Antigravity 客户端，或手动录入 HTTPS 地址核验。'}
+                : '发现局域网内的 Mac / Windows 电脑及其 Codex、Antigravity 和 EasyWork 客户端，或手动录入 HTTPS 地址核验。'}
           </p>
         </div>
         <div className="header-actions" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -137,7 +131,8 @@ export function DiscoveryPage({
           <div>
             <h2 className="card-title">手动录入 HTTPS 地址</h2>
             <div className="card-subtitle">
-              仅接纳受支持的私有局域网或 Tailscale 地址，并核验对端真实 TLS 证书。
+              请输入局域网或 Tailscale 的 HTTPS 地址。Codex 和 Antigravity 默认使用 8796，EasyWork
+              使用 4319。
             </div>
           </div>
         </div>
@@ -171,8 +166,10 @@ export function DiscoveryPage({
           <div>
             <h2 className="card-title">已验证候选电脑</h2>
             <div className="card-subtitle">
-              {discovery.message ||
-                `第 ${discovery.generation} 轮发现 · 共 ${discovery.candidates.length} 台`}
+              {[
+                `共 ${groups.length} 台电脑`,
+                discovery.message || `第 ${discovery.generation} 轮发现`,
+              ].join(' · ')}
             </div>
           </div>
         </div>
@@ -182,161 +179,14 @@ export function DiscoveryPage({
             尚未发现可核验的局域网候选。点击右上角「开始扫描」或使用手动 HTTPS 探测。
           </div>
         ) : (
-          <table className="data-table grouped-peer-table">
-            <thead>
-              <tr>
-                <th>电脑</th>
-                <th>客户端</th>
-                <th>状态</th>
-                <th style={{ textAlign: 'right' }}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {discovery.candidates.map((cand) => {
-                const known = knownById.get(cand.id);
-                const resolvedPlatform =
-                  cand.platform && cand.platform !== 'unknown' ? cand.platform : known?.platform;
-                const effective: PeerComputerDto = known
-                  ? {
-                      ...known,
-                      ...(cand.relayRoute && !known.relayRoute
-                        ? { relayRoute: cand.relayRoute }
-                        : {}),
-                      ...(cand.supportsAntigravity ? { supportsAntigravity: true } : {}),
-                      ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
-                    }
-                  : cand;
-                const agentRows = buildPeerAgentRows(effective);
-                const checking = checkingPeerIds.has(effective.id);
-                const agyCount = effective.antigravity?.conversationCount;
-                const agyMeta =
-                  effective.antigravity?.mode === 'machine-v2'
-                    ? typeof agyCount === 'number' && agyCount > 0
-                      ? `v2 · ${agyCount} 会话`
-                      : 'v2'
-                    : effective.antigravity?.mode === 'bound-v1'
-                      ? 'v1'
-                      : null;
-
-                return (
-                  <Fragment key={cand.id}>
-                    {agentRows.map((agentKind, idx) => {
-                      const vState = verifyStatuses[`${effective.id}:${agentKind}`];
-                      const pres = resolvePeerRowPresentation(effective, agentKind, {
-                        checking,
-                        ...(vState ? { verifyState: vState } : {}),
-                      });
-                      const isFirst = idx === 0;
-                      const isLast = idx === agentRows.length - 1;
-                      const rowClass =
-                        `${!isFirst ? 'peer-sub-row' : ''} ${isLast ? 'peer-group-end' : ''}`.trim();
-
-                      return (
-                        <tr key={`${cand.id}:${agentKind}`} className={rowClass}>
-                          {isFirst && (
-                            <td rowSpan={agentRows.length} className="peer-group-cell">
-                              <div className="peer-identity-cell">
-                                <ComputerDeviceAvatar
-                                  platform={effective.platform}
-                                  statusTone={peerAvatarStatusTone(effective, { checking })}
-                                />
-                                <div className="peer-identity-text">
-                                  <div className="cell-primary peer-title-row">
-                                    <span>{effective.alias || cand.name}</span>
-                                    {cand.isLocalMachine && (
-                                      <span className="pill pill-neutral">本机</span>
-                                    )}
-                                    {cand.relayRoute?.active && (
-                                      <span className="pill pill-neutral">
-                                        {cand.routes.length > 0 ? '直连+中继' : '中继'}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="cell-sub mono">
-                                    {cand.routes[0]?.endpoint ??
-                                      (cand.relayRoute?.active
-                                        ? `中继房间 · ${(() => {
-                                            try {
-                                              return new URL(cand.relayRoute.relayUrl).hostname;
-                                            } catch {
-                                              return cand.relayRoute.relayUrl;
-                                            }
-                                          })()}`
-                                        : '—')}{' '}
-                                    · {formatFingerprint(cand.fingerprint.slice(0, 8))}…
-                                  </div>
-                                </div>
-                              </div>
-                            </td>
-                          )}
-                          <td>
-                            <div className="agent-row-cell">
-                              {agentKind === 'codex' ? (
-                                <>
-                                  <CodexIcon size={16} />
-                                  <span className="agent-row-name">Codex</span>
-                                </>
-                              ) : agentKind === 'antigravity' ? (
-                                <>
-                                  <AntigravityIcon size={16} />
-                                  <span className="agent-row-name">Antigravity</span>
-                                  {agyMeta && <span className="agent-row-meta">{agyMeta}</span>}
-                                </>
-                              ) : (
-                                <>
-                                  <EasyWorkIcon size={16} />
-                                  <span className="agent-row-name">EasyWork</span>
-                                </>
-                              )}
-                            </div>
-                          </td>
-                          <td>
-                            <span className={`pill ${pres.statusCls}`} title={pres.tooltip}>
-                              {pres.statusLabel}
-                            </span>
-                          </td>
-                          <td>
-                            <div className="row-actions">
-                              <button
-                                type="button"
-                                className={pres.actionBtnCls}
-                                disabled={pres.actionDisabled}
-                                title={pres.tooltip}
-                                data-testid={
-                                  isFirst &&
-                                  (pres.actionKind === 'pair' ||
-                                    pres.actionKind === 'repair' ||
-                                    pres.actionKind === 'recover')
-                                    ? 'open-pair-modal-btn'
-                                    : undefined
-                                }
-                                onClick={() =>
-                                  onPeerAction(
-                                    pres.actionKind === 'pair' ? cand : effective,
-                                    agentKind,
-                                    pres.actionKind,
-                                  )
-                                }
-                              >
-                                {pres.actionLabel}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => onSelectPeer(effective, agentKind)}
-                              >
-                                详情
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
+          <PeerTable
+            groups={groups}
+            knownById={knownById}
+            checkingPeerIds={checkingPeerIds}
+            verifyStatuses={verifyStatuses}
+            onPeerAction={onPeerAction}
+            onSelectPeer={onSelectPeer}
+          />
         )}
       </div>
     </div>

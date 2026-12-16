@@ -10,6 +10,7 @@ const PRE_URL_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /agenthub:\/\/[^\s"'`]+/gi,
   /ahrelay:\/\/[^\s"'`]+/gi,
+  /(?:easyWorkCode|pairingCode)["'\s:=]+[0-9]{6}/gi,
   /(?:hostKey|roomSecret|accessToken|token|privateKey|ciphertext|secret|authorization)["'\s:=]+[A-Za-z0-9_+/=-]{12,}/gi,
 ];
 
@@ -70,6 +71,8 @@ export function sanitizeDiagnosticRecord<T extends Record<string, unknown>>(
   const safe: Record<string, string | number | boolean | null> = {};
   const blockedKeys = new Set([
     'hostkey',
+    'easyworkcode',
+    'pairingcode',
     'token',
     'accesstoken',
     'privatekey',

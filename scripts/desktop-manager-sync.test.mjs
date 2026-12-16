@@ -106,7 +106,13 @@ test('Upgrade holds only orphaned requests of a pre-management Sidecar and never
   }
 });
 
-for (const scenario of ['running', 'stopped', 'failed-health', 'failed-bootstrap']) {
+for (const scenario of [
+  'running',
+  'delayed-bootout',
+  'stopped',
+  'failed-health',
+  'failed-bootstrap',
+]) {
   test(
     'macOS managed Host adoption preserves identity, launch preference and original registration on failure: ' +
       scenario,
@@ -130,6 +136,7 @@ for (const scenario of ['running', 'stopped', 'failed-health', 'failed-bootstrap
       });
       f.put(privateFile, original);
       let loaded = scenario !== 'stopped';
+      let removing = false;
       if (loaded) f.put(login, original);
       const calls = [];
       const launchctl = {
@@ -137,11 +144,19 @@ for (const scenario of ['running', 'stopped', 'failed-health', 'failed-bootstrap
           JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path])),
         run: ([action]) => {
           if (action === 'print') {
+            if (removing) {
+              removing = false;
+              loaded = false;
+              return 'state = terminating\npid = 333\n';
+            }
             if (!loaded) throw new Error('not loaded');
             return 'state = running\npid = 333\n';
           }
           calls.push(action);
-          if (action === 'bootout') loaded = false;
+          if (action === 'bootout') {
+            removing = scenario === 'delayed-bootout';
+            loaded = removing;
+          }
           if (action === 'bootstrap') {
             if (
               scenario === 'failed-bootstrap' &&
@@ -177,8 +192,10 @@ for (const scenario of ['running', 'stopped', 'failed-health', 'failed-bootstrap
         assert.equal(next.programPath, join(dist, 'runtime-entry.js'));
         assert.equal(next.hostId, hostId);
         assert.equal(next.httpPort, 18790);
-        assert.equal(next.running, scenario === 'running');
-        assert.equal(existsSync(login), scenario === 'running');
+        assert.equal(next.running, scenario !== 'stopped');
+        assert.equal(existsSync(login), scenario !== 'stopped');
+        if (scenario === 'delayed-bootout')
+          assert.deepEqual(calls, ['bootout', 'enable', 'bootstrap']);
         assert.equal(f.get(f.file).args[0], join(dist, 'antigravity/sidecar-entry.js'));
         const count = calls.length;
         await sync();

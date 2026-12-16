@@ -1,4 +1,5 @@
-import { Fragment } from 'react';
+import { groupComputerPeers } from '../../shared/peer-groups.js';
+import { PeerTable, formatAntigravityMeta } from './PeerTable.js';
 import type {
   AgentInstallStateDto,
   CompanionStatusDto,
@@ -81,54 +82,6 @@ function serviceStatePill(state: LocalInstallationDto['state']): { label: string
   }
 }
 
-export function buildPeerAgentRows(peer: PeerComputerDto): PeerAgentKind[] {
-  if (peer.agentId === 'easywork') return ['easywork'];
-  const allowed = peer.authorizationMeta?.allowedAgents;
-  if (allowed && allowed.length > 0) {
-    const rows: PeerAgentKind[] = [];
-    if (allowed.includes('codex')) rows.push('codex');
-    if (allowed.includes('antigravity') && (peer.supportsAntigravity || peer.antigravity)) {
-      rows.push('antigravity');
-    }
-    if (rows.length > 0) return rows;
-  }
-  return peer.supportsAntigravity ? ['codex', 'antigravity'] : ['codex'];
-}
-
-function formatPeerEndpointBrief(peer: PeerComputerDto): string | null {
-  const active = peer.routes.find((r) => r.active) ?? peer.routes[0];
-  if (active) {
-    try {
-      const u = new URL(active.endpoint);
-      const base = `${u.hostname}:${u.port || '443'}`;
-      return peer.relayRoute?.active ? `${base} + 中继` : base;
-    } catch {
-      return peer.relayRoute?.active ? `${active.endpoint} + 中继` : active.endpoint;
-    }
-  }
-  if (peer.relayRoute?.active) {
-    try {
-      const u = new URL(peer.relayRoute.relayUrl);
-      return `中继 · ${u.hostname}`;
-    } catch {
-      return '中继房间';
-    }
-  }
-  return null;
-}
-
-function formatAntigravityMeta(peer: PeerComputerDto): string | null {
-  const agy = peer.antigravity;
-  if (!agy) return null;
-  const parts: string[] = [];
-  if (agy.mode === 'machine-v2') parts.push('v2');
-  else if (agy.mode === 'bound-v1') parts.push('v1');
-  if (typeof agy.conversationCount === 'number' && agy.conversationCount > 0) {
-    parts.push(`${agy.conversationCount} 会话`);
-  }
-  return parts.length > 0 ? parts.join(' · ') : null;
-}
-
 export function OverviewPage({
   installation,
   networkSnapshot = null,
@@ -156,7 +109,8 @@ export function OverviewPage({
   const pill = installation
     ? serviceStatePill(installation.state)
     : { label: '读取中', cls: 'pill-neutral' };
-  const localPeer = peers.find((p) => p.isLocalMachine) ?? null;
+  const groups = groupComputerPeers(peers, discovery.candidates);
+  const localPeer = peers.find((p) => p.isLocalMachine && p.agentId === 'codex') ?? null;
   const localReady = installation !== null;
   const localStatusTone: DeviceStatusTone = !localReady
     ? 'pending'
@@ -184,6 +138,7 @@ export function OverviewPage({
   const ewInstalled = Boolean(installation?.readiness.easyWork.detected || ewLanListening);
   const ewConnected = peers.some(
     (p) =>
+      p.isLocalMachine &&
       p.agentId === 'easywork' &&
       p.authorizationStatus === 'authorized' &&
       p.connectionStatus === 'connected',
@@ -202,8 +157,8 @@ export function OverviewPage({
             {networkSnapshot?.config.networkMode === 'relay'
               ? '管理本机 Host 与中继隔离房间内电脑上的 Codex、Antigravity 连接。'
               : networkSnapshot?.config.networkMode === 'hybrid'
-                ? '管理本机 Host 与局域网及中继房间内电脑上的 Codex、Antigravity 连接。'
-                : '管理本机 Host 与局域网电脑上的 Codex、Antigravity 连接。'}
+                ? '管理局域网和中继房间中的电脑。EasyWork 使用局域网直连。'
+                : '管理本机和局域网电脑上的 Codex、Antigravity 与 EasyWork 连接。'}
           </p>
         </div>
         <div className="header-actions">
@@ -281,6 +236,7 @@ export function OverviewPage({
                   <button
                     type="button"
                     className="btn btn-primary"
+                    title="生成本机 Codex / Antigravity 授权码。EasyWork 在其直连设置中单独配对。"
                     data-testid="overview-share-grant-btn"
                     onClick={onOpenCreateGrant}
                   >
@@ -577,7 +533,7 @@ export function OverviewPage({
                 ? '正在读取局域网与已保存电脑...'
                 : discovery.scanning
                   ? '正在扫描并核验局域网 Host...'
-                  : discovery.message || `共 ${peers.length} 台电脑`}
+                  : [`共 ${groups.length} 台电脑`, discovery.message].filter(Boolean).join(' · ')}
             </div>
           </div>
           {discovery.permissionStatus === 'policy_denied' && (
@@ -602,122 +558,13 @@ export function OverviewPage({
               : '暂无电脑。点击「扫描局域网」或前往「局域网发现」手动录入 HTTPS 地址。'}
           </div>
         ) : (
-          <table className="data-table grouped-peer-table">
-            <thead>
-              <tr>
-                <th>电脑</th>
-                <th>客户端</th>
-                <th>状态</th>
-                <th style={{ textAlign: 'right' }}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {peers.map((peer) => {
-                const agentRows = buildPeerAgentRows(peer);
-                const endpointBrief = formatPeerEndpointBrief(peer);
-                const checking = checkingPeerIds.has(peer.id);
-                const statusTone = peerAvatarStatusTone(peer, { checking });
-                const agyMeta = formatAntigravityMeta(peer);
-
-                return (
-                  <Fragment key={peer.id}>
-                    {agentRows.map((agentKind, idx) => {
-                      const vState = verifyStatuses[`${peer.id}:${agentKind}`];
-                      const pres = resolvePeerRowPresentation(peer, agentKind, {
-                        checking,
-                        ...(vState ? { verifyState: vState } : {}),
-                      });
-                      const isFirst = idx === 0;
-                      const isLast = idx === agentRows.length - 1;
-                      const rowClass =
-                        `${!isFirst ? 'peer-sub-row' : ''} ${isLast ? 'peer-group-end' : ''}`.trim();
-
-                      return (
-                        <tr key={`${peer.id}:${agentKind}`} className={rowClass}>
-                          {isFirst && (
-                            <td rowSpan={agentRows.length} className="peer-group-cell">
-                              <div className="peer-identity-cell">
-                                <ComputerDeviceAvatar
-                                  platform={peer.platform}
-                                  statusTone={statusTone}
-                                />
-                                <div className="peer-identity-text">
-                                  <div className="cell-primary peer-title-row">
-                                    <span>{peer.alias || peer.name}</span>
-                                    {peer.isLocalMachine && (
-                                      <span className="pill pill-neutral">本机</span>
-                                    )}
-                                  </div>
-                                  {endpointBrief && (
-                                    <div className="cell-sub mono">{endpointBrief}</div>
-                                  )}
-                                </div>
-                              </div>
-                            </td>
-                          )}
-                          <td>
-                            <div className="agent-row-cell">
-                              {agentKind === 'codex' ? (
-                                <>
-                                  <CodexIcon size={16} />
-                                  <span className="agent-row-name">Codex</span>
-                                </>
-                              ) : agentKind === 'antigravity' ? (
-                                <>
-                                  <AntigravityIcon size={16} />
-                                  <span className="agent-row-name">Antigravity</span>
-                                  {agyMeta && <span className="agent-row-meta">{agyMeta}</span>}
-                                </>
-                              ) : (
-                                <>
-                                  <EasyWorkIcon size={16} />
-                                  <span className="agent-row-name">EasyWork</span>
-                                </>
-                              )}
-                            </div>
-                          </td>
-                          <td>
-                            <span className={`pill ${pres.statusCls}`} title={pres.tooltip}>
-                              {pres.statusLabel}
-                            </span>
-                          </td>
-                          <td>
-                            <div className="row-actions">
-                              <button
-                                type="button"
-                                className={pres.actionBtnCls}
-                                disabled={pres.actionDisabled}
-                                title={pres.tooltip}
-                                data-testid={
-                                  isFirst &&
-                                  (pres.actionKind === 'pair' ||
-                                    pres.actionKind === 'repair' ||
-                                    pres.actionKind === 'recover')
-                                    ? 'open-pair-modal-btn'
-                                    : undefined
-                                }
-                                onClick={() => onPeerAction(peer, agentKind, pres.actionKind)}
-                              >
-                                {pres.actionLabel}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                data-testid={isFirst ? 'peer-detail-btn' : undefined}
-                                onClick={() => onSelectPeer(peer, agentKind)}
-                              >
-                                详情
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
+          <PeerTable
+            groups={groups}
+            checkingPeerIds={checkingPeerIds}
+            verifyStatuses={verifyStatuses}
+            onPeerAction={onPeerAction}
+            onSelectPeer={onSelectPeer}
+          />
         )}
       </div>
     </div>

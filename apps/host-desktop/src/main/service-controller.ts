@@ -97,6 +97,9 @@ import { runManagedProgram } from './managed-runtime.js';
 import { HostDesktopUpdater } from './updater.js';
 
 export interface LocalEasyWorkProbeResult {
+  peerId?: string;
+  fingerprint?: string;
+  easyWorkPairing?: 'automatic' | 'code';
   listening: boolean;
   endpoint: string | null;
   name?: string;
@@ -721,13 +724,24 @@ export class HostDesktopServiceController {
           return { listening: false, endpoint: null };
         }
         const preferredEndpoint =
-          desc.endpoints.find((ep) => ep.startsWith('https://') && !ep.includes('127.0.0.1')) ??
+          desc.endpoints.find((ep) =>
+            /^https:\/\/(?:192\.168\.|10\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)/.test(ep),
+          ) ??
+          desc.endpoints.find(
+            (ep) =>
+              ep.startsWith('https://') &&
+              !ep.includes('127.0.0.1') &&
+              !ep.startsWith('https://169.254.'),
+          ) ??
           desc.endpoints.find((ep) => ep.startsWith('https://')) ??
           'https://127.0.0.1:4319';
         return {
           listening: true,
           endpoint: preferredEndpoint,
           name: desc.name,
+          peerId: machineRuntimeTargetKey(desc.target),
+          fingerprint: desc.tlsPeerFingerprint,
+          ...(desc.easyWorkPairing ? { easyWorkPairing: desc.easyWorkPairing } : {}),
         };
       } catch {
         return { listening: false, endpoint: null };
@@ -1637,11 +1651,11 @@ export class HostDesktopServiceController {
       cfg.networkMode === 'relay'
         ? this.relayDiscoveryError
           ? `中继发现失败：${this.relayDiscoveryError}`
-          : `${modeLabel} · 共 ${candidates.length} 台`
+          : `${modeLabel} · 共 ${candidates.length} 个服务`
         : cfg.networkMode === 'hybrid'
           ? this.relayDiscoveryError
             ? `${lanSession.message || modeLabel}（中继发现异常：${this.relayDiscoveryError}）`
-            : `${modeLabel} · 共 ${candidates.length} 台（中继在线 ${this.relayCandidates.length} 台）`
+            : `${modeLabel} · 共 ${candidates.length} 个服务（中继在线 ${this.relayCandidates.length} 个服务）`
           : lanSession.message;
     return {
       ...lanSession,
@@ -1733,7 +1747,9 @@ export class HostDesktopServiceController {
     localHostId: string | null,
     localHasAntigravity: boolean,
   ): PeerComputerDto {
-    const isLocalMachine = Boolean(localHostId && entry.target.hostId === localHostId);
+    const isLocalMachine = Boolean(
+      entry.agentId === 'codex' && localHostId && entry.target.hostId === localHostId,
+    );
     const hasAgyCap =
       entry.supportsAntigravity === true ||
       entry.capabilities.includes('antigravity:desktop:v1') ||
@@ -1836,10 +1852,21 @@ export class HostDesktopServiceController {
     discovery: DiscoverySessionDto;
     peers: readonly PeerComputerDto[];
   }> {
-    const rawLocal = await this.inspectRawAsync();
+    const [rawLocal, localEasyWork] = await Promise.all([
+      this.inspectRawAsync(),
+      this.probeLocalEasyWorkListening(),
+    ]);
     const localHostId = rawLocal.hostId;
     const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
+    const matchesLocalEasyWork = (p: PeerComputerDto) =>
+      p.agentId === 'easywork' &&
+      localEasyWork.listening &&
+      p.id === localEasyWork.peerId &&
+      p.fingerprint === localEasyWork.fingerprint;
     const disc = this.buildMergedDiscoverySession(this.discovery.snapshot());
+    disc.candidates = disc.candidates.map((p) =>
+      matchesLocalEasyWork(p) ? { ...p, isLocalMachine: true } : p,
+    );
     const candById = new Map(disc.candidates.map((c) => [c.id, c]));
     const unifiedEntries = this.unifiedRegistry?.listPeers() ?? [];
     const unifiedById = new Map(unifiedEntries.map((u) => [u.id, u]));
@@ -1850,7 +1877,9 @@ export class HostDesktopServiceController {
     // 1. Desktop Manager saved peers (enriched with unified registry + live LAN/Relay discovery)
     for (const stored of this.store.listPeers()) {
       const base = this.store.toPeerDto(stored);
-      const isLocalMachine = Boolean(localHostId && base.target.hostId === localHostId);
+      const isLocalMachine = Boolean(
+        base.agentId === 'codex' && localHostId && base.target.hostId === localHostId,
+      );
       const unified = unifiedById.get(base.id);
       const unifiedDto = unified
         ? this.unifiedPeerToDto(unified, localHostId, localHasAntigravity)
@@ -1922,12 +1951,38 @@ export class HostDesktopServiceController {
           isLocalMachine,
         }),
         ...(isLocalMachine ? { isLocalMachine: true } : {}),
-        ...(isLocalMachine && localHasAntigravity ? { supportsAntigravity: true } : {}),
+        ...(candidate.agentId === 'codex' && isLocalMachine && localHasAntigravity
+          ? { supportsAntigravity: true }
+          : {}),
       });
     }
 
     const merged = [...byPeerId.values()];
     for (const peer of merged) {
+      if (peer.agentId === 'easywork') {
+        peer.isLocalMachine = matchesLocalEasyWork(peer);
+        if (
+          peer.isLocalMachine &&
+          localEasyWork.endpoint &&
+          peer.authorizationStatus === 'unpaired'
+        ) {
+          if (localEasyWork.easyWorkPairing) peer.easyWorkPairing = localEasyWork.easyWorkPairing;
+          const endpoint = localEasyWork.endpoint;
+          peer.routes = [
+            { kind: 'lan', endpoint, active: true },
+            ...peer.routes
+              .filter((r) => r.endpoint !== endpoint)
+              .map((r) => ({ ...r, active: false })),
+          ];
+        }
+        const fresh = candById.get(peer.id);
+        if (fresh && fresh.fingerprint === peer.fingerprint) {
+          if (fresh.easyWorkPairing) peer.easyWorkPairing = fresh.easyWorkPairing;
+          // Old LAN addresses can outlive a Wi-Fi change. Use the freshly verified
+          // address for an unpaired record, never replace an existing binding.
+          if (peer.authorizationStatus === 'unpaired') peer.routes = fresh.routes;
+        }
+      }
       if (!isWorkspaceUnavailable(peer)) continue;
       // The registry may contain yesterday's ready flag. A workspace failure
       // needs an independent result from this verification, for this exact peer.
@@ -2938,7 +2993,15 @@ export class HostDesktopServiceController {
     const easyWorkLanListening = Boolean(snap.readiness.easyWork.lanListening);
     const easyWorkEndpoint = snap.readiness.easyWork.endpoint ?? null;
     const installed = Boolean(snap.readiness.easyWork.detected || easyWorkLanListening);
-    const easyWorkPeers = this.store.listPeers().filter((p) => p.agentId === 'easywork');
+    const localEasyWork = await this.probeLocalEasyWorkListening();
+    const easyWorkPeers = this.store
+      .listPeers()
+      .filter(
+        (p) =>
+          p.agentId === 'easywork' &&
+          p.id === localEasyWork.peerId &&
+          p.fingerprint === localEasyWork.fingerprint,
+      );
     const easyWorkPaired = easyWorkPeers.some((p) => p.authorizationStatus === 'authorized');
     const easyWorkConnected = easyWorkPeers.some(
       (p) => p.authorizationStatus === 'authorized' && p.connectionStatus === 'connected',
@@ -2974,7 +3037,7 @@ export class HostDesktopServiceController {
       '请帮我核验并完成本机 EasyWork 与 Agent Hub 的桌面接入配置：',
       '1. 确认本机 EasyWork 客户端已安装并正常运行，且在 EasyWork 设置中已开启局域网服务 / 远程连接入口。',
       '2. 检查本机局域网广播（Bonjour / mDNS）与本地网络权限正常，确认在「Agent Hub Host 桌面管理器 → 总览 / 局域网发现」中可扫描到本机或局域网 EasyWork 节点。',
-      '3. 如尚未完成配对，请引导我在 EasyWork 中生成连接授权码，并在「Agent Hub Host 桌面管理器」或手机端粘贴完成配对与连接核验。',
+      '3. 在管理器的 EasyWork 行核对指纹后配对。自动直连无需 Host Key；若目标要求六位码，在 EasyWork「设置 → 远程控制 → 局域网与 VPN 直连」获取。',
     ].join('\n');
     const summary = !installed
       ? '未检测到本机 EasyWork：先一键下载安装，安装后再按引导完成局域网开启与配对接入。'
@@ -3003,8 +3066,8 @@ export class HostDesktopServiceController {
       agentPrompt,
       steps: [
         '如尚未安装 EasyWork，先点击「下载安装」完成桌面客户端安装。',
-        '点击下方「复制提示词并打开 EasyWork」（或复制后发送给 Codex），开启局域网接入并获取授权码。',
-        '回到首页总览点击「扫描局域网」完成配对，随后点击「刷新检测」确认接入状态。',
+        '在 EasyWork「设置 → 远程控制」中开启局域网与 VPN 直连。自动直连无需 Host Key。',
+        '回到总览扫描局域网，在 EasyWork 行点击「配对」并核对指纹。若需六位码，请在目标电脑的直连设置中生成。',
       ],
       checks,
     };

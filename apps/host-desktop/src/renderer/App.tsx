@@ -16,6 +16,7 @@ import type {
   PeerComputerDto,
   UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
+import { groupComputerPeers } from '../shared/peer-groups.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
 import agentHubBrandIcon from './assets/agent-hub-icon.png';
 import { AgentInstallModal } from './components/AgentInstallModal.js';
@@ -294,6 +295,7 @@ export function App() {
     const peer = await window.hostDesktop.probeManualHost(url);
     await refreshAll();
     setSelectedPeerId(peer.id);
+    setSelectedPeerFocus(peer.agentId);
     showToast(`已核验 ${peer.name} 的真实 TLS 证书与机器身份`);
   };
 
@@ -424,9 +426,11 @@ export function App() {
       if (endpoint) {
         try {
           const fresh = await window.hostDesktop.probeManualHost(endpoint);
+          if (fresh.id !== peer.id) throw new Error('目标身份已变化，请重新扫描并核对电脑');
           await refreshAll();
           setPairingPeer({
             ...peer,
+            ...(fresh.easyWorkPairing ? { easyWorkPairing: fresh.easyWorkPairing } : {}),
             fingerprint: fresh.fingerprint,
             routes: fresh.routes.length > 0 ? fresh.routes : peer.routes,
           });
@@ -760,7 +764,11 @@ export function App() {
             onClick={() => setTab('overview')}
           >
             <span>总览</span>
-            {peers.length > 0 && <span className="nav-badge">{peers.length}</span>}
+            {peers.length > 0 && (
+              <span className="nav-badge">
+                {groupComputerPeers(peers, discovery.candidates).length}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -783,7 +791,7 @@ export function App() {
                 : '局域网发现'}
             </span>
             {discovery.candidates.length > 0 && (
-              <span className="nav-badge">{discovery.candidates.length}</span>
+              <span className="nav-badge">{groupComputerPeers(discovery.candidates).length}</span>
             )}
           </button>
           <button

@@ -300,6 +300,7 @@ export interface PeerComputerDto {
   authorizationMeta?: PeerAuthorizationMetaDto;
   target: HostLocalAdminMachineTarget;
   connectionMode: 'host-key' | 'automatic' | 'easywork-native';
+  easyWorkPairing?: 'automatic' | 'code';
   fingerprint: string;
   trustedFingerprint?: string;
   certificateChanged: boolean;
@@ -532,6 +533,7 @@ export interface PairHostInput {
   expectedFingerprint: string;
   outOfBandVerified?: boolean;
   hostKey?: string;
+  easyWorkCode?: string;
   mode: 'host-key' | 'automatic';
   alias?: string;
 }

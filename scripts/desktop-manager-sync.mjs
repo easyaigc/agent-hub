@@ -19,6 +19,7 @@ import {
   applyMacOsHostLifecycle,
   computeConfigDigest,
   DEFAULT_MACOS_HOST_LABEL,
+  HOST_PROGRAM_CONFIRMATION_MS,
   HostLocalAdminClient,
   inspectHostInstallation,
   installMacOsHostRuntime,
@@ -203,7 +204,7 @@ async function hostMatches(snap, program) {
 }
 
 async function verifyStarted(stateDir, program, hostId) {
-  const deadline = Date.now() + 12000;
+  const deadline = Date.now() + HOST_PROGRAM_CONFIRMATION_MS;
   do {
     const snap = inspectHostInstallation({ stateDir });
     if (snap.hostId === hostId && (await hostMatches(snap, program))) return;

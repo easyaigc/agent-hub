@@ -37,9 +37,14 @@ import {
   readLifecycleOperation,
   resolveHostAutostartPlan,
   stageHostUpgradeTransaction,
+  UnifiedPeerRegistry,
   uninstallMacOsHostLifecycle,
   verifySignedReleaseManifest,
 } from '../packages/service-runtime/dist/index.js';
+import {
+  directPairingMethod,
+  groupComputerPeers,
+} from '../apps/host-desktop/dist/shared/peer-groups.js';
 import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
 import {
   isAllowedPrivateHostAddress,
@@ -771,10 +776,12 @@ test('Diagnostic redaction strips Bearer tokens, private keys, QR payloads, Host
   const safeRecord = sanitizeDiagnosticRecord({
     scope: 'pairing',
     hostKey: 'top-secret-key-9999',
+    easyWorkCode: '123456',
     token: 'secret-token-1234',
     status: 200,
   });
   assert.equal(safeRecord.hostKey, '[REDACTED]');
+  assert.equal(safeRecord.easyWorkCode, '[REDACTED]');
   assert.equal(safeRecord.token, '[REDACTED]');
   assert.equal(safeRecord.status, 200);
 });
@@ -1605,6 +1612,109 @@ test('PeerConnectionManager preserves easywork agentId/connectionMode on automat
     assert.ok(hostHits >= 3);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Group verified Codex and EasyWork by computer without sharing identity, authorization or pairing method', () => {
+  const codex = {
+    id: 'a',
+    agentId: 'codex',
+    name: 'Desk',
+    connectionMode: 'host-key',
+    supportsAntigravity: true,
+    authorizationStatus: 'authorized',
+    routes: [{ endpoint: 'https://192.168.1.7:8796', lastVerifiedAt: 'now', active: true }],
+  };
+  const easywork = {
+    id: 'b',
+    agentId: 'easywork',
+    name: 'EW',
+    connectionMode: 'easywork-native',
+    authorizationStatus: 'unpaired',
+    routes: [{ endpoint: 'https://192.168.1.7:4319', lastVerifiedAt: 'now', active: true }],
+  };
+  const groups = groupComputerPeers([easywork, codex]);
+  assert.deepEqual(groups, [[codex, easywork]]);
+  assert.equal(directPairingMethod(groups[0][0], 'direct'), 'host-key');
+  assert.equal(directPairingMethod(groups[0][1], 'direct'), 'automatic');
+  assert.equal(
+    directPairingMethod({ ...easywork, easyWorkPairing: 'code' }, 'direct'),
+    'easywork-code',
+  );
+  assert.equal(directPairingMethod(easywork, 'relay'), 'host-key');
+  assert.equal(
+    groupComputerPeers([
+      codex,
+      {
+        ...easywork,
+        name: codex.name,
+        routes: [{ ...easywork.routes[0], lastVerifiedAt: undefined }],
+      },
+    ]).length,
+    2,
+  );
+  assert.equal(groupComputerPeers([codex, easywork, { ...codex, id: 'other' }]).length, 3);
+  assert.equal(groupComputerPeers([codex, { ...easywork, certificateChanged: true }]).length, 2);
+  assert.equal(
+    groupComputerPeers([
+      { ...codex, isLocalMachine: true },
+      { ...easywork, isLocalMachine: true, routes: [] },
+    ]).length,
+    1,
+  );
+});
+
+test('Legacy EasyWork uses the real target and the current local address, never a synthetic Codex peer or a legacy Bearer', async () => {
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const dir = makeTempPrivateDir('host-desktop-legacy-ew-');
+  try {
+    const target = {
+      agentId: 'easywork',
+      hostId: 'device-1',
+      workspaceId: 'w-1',
+      runtimeId: 'local',
+    };
+    const peerId = JSON.stringify(['easywork', 'device-1', 'w-1', 'local']);
+    const fingerprint = 'f'.repeat(64);
+    const endpoint = 'https://192.168.1.9:4319';
+    writeFileSync(
+      join(dir, 'hosts.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        hosts: [
+          {
+            name: 'old',
+            ...target,
+            target,
+            endpoint: 'https://192.168.2.10:4319',
+            tlsPin: { sha256: fingerprint },
+            clientKey: 'not-a-device-binding',
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const registry = new UnifiedPeerRegistry(dir);
+    const [entry] = registry.listPeers();
+    assert.equal(entry.id, peerId);
+    assert.equal(entry.authorizationStatus, 'unpaired');
+    assert.equal(registry.resolveCredential(entry), null);
+    const controller = new HostDesktopServiceController(
+      new DesktopManagerStore(join(dir, 'store'), { allowPlaintextFallback: true }),
+      {
+        hostStateDir: join(dir, 'host'),
+        unifiedConfigDir: dir,
+        probeLocalEasyWork: async () => ({ listening: true, endpoint, peerId, fingerprint }),
+      },
+    );
+    const { peers } = await controller.getPeersSnapshot();
+    assert.equal(peers.length, 1);
+    assert.equal(peers[0].isLocalMachine, true);
+    assert.equal(peers[0].connectionMode, 'easywork-native');
+    assert.equal(peers[0].routes.find((r) => r.active).endpoint, endpoint);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

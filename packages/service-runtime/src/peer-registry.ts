@@ -115,6 +115,11 @@ interface PersistedCredentialsV2 {
 }
 
 interface LegacyHostsJsonEntry {
+  agentId?: unknown;
+  workspaceId?: unknown;
+  runtimeId?: unknown;
+  target?: { agentId?: unknown; hostId?: unknown; workspaceId?: unknown; runtimeId?: unknown };
+  endpoints?: unknown;
   name?: unknown;
   hostId?: unknown;
   endpoint?: unknown;
@@ -291,11 +296,28 @@ export class UnifiedPeerRegistry {
         if (typeof raw.hostId !== 'string' || !raw.hostId.trim()) continue;
         const hostId = raw.hostId.trim();
         const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : hostId;
+        // EasyWork used a separate device binding even in hosts.json. Import only
+        // its routing hints, never a Codex key or an assumed authorization.
+        const easyWork = raw.agentId === 'easywork' || raw.target?.agentId === 'easywork';
+        const workspaceId = raw.target?.workspaceId ?? raw.workspaceId;
+        const runtimeId = raw.target?.runtimeId ?? raw.runtimeId;
+        if (
+          easyWork &&
+          ((raw.target?.hostId !== undefined && raw.target.hostId !== hostId) ||
+            (raw.agentId !== undefined && raw.agentId !== 'easywork') ||
+            (raw.target?.agentId !== undefined && raw.target.agentId !== 'easywork') ||
+            typeof workspaceId !== 'string' ||
+            !workspaceId.trim() ||
+            typeof runtimeId !== 'string' ||
+            !runtimeId.trim())
+        )
+          continue;
+        const agentId = easyWork ? 'easywork' : 'codex';
         const target: RuntimeTarget = {
-          agentId: 'codex',
+          agentId,
           hostId,
-          workspaceId: hostId,
-          runtimeId: 'desktop-runtime',
+          workspaceId: easyWork ? String(workspaceId).trim() : hostId,
+          runtimeId: easyWork ? String(runtimeId).trim() : 'desktop-runtime',
         };
         const id = machineRuntimeTargetKey(target);
         const routes: UnifiedPeerRoute[] = [];
@@ -311,9 +333,14 @@ export class UnifiedPeerRegistry {
         };
         addUrl(raw.lanEndpoint);
         addUrl(raw.endpoint);
+        if (easyWork && Array.isArray(raw.endpoints)) raw.endpoints.forEach(addUrl);
         if (typeof raw.tailscaleIp === 'string' && raw.tailscaleIp.trim()) {
           const port =
-            typeof raw.tlsPort === 'number' && Number.isInteger(raw.tlsPort) ? raw.tlsPort : 8796;
+            typeof raw.tlsPort === 'number' && Number.isInteger(raw.tlsPort)
+              ? raw.tlsPort
+              : easyWork
+                ? 4319
+                : 8796;
           addUrl(`https://${raw.tailscaleIp.trim()}:${port}`);
         }
         const sha =
@@ -328,16 +355,16 @@ export class UnifiedPeerRegistry {
           ? raw.verification.capabilities.filter((c): c is string => typeof c === 'string')
           : [];
         const clientKey =
-          typeof raw.clientKey === 'string' && raw.clientKey.trim()
+          !easyWork && typeof raw.clientKey === 'string' && raw.clientKey.trim()
             ? raw.clientKey.trim()
             : undefined;
         out.push({
           peer: {
             id,
-            agentId: 'codex',
+            agentId,
             name,
             target,
-            connectionMode: 'host-key',
+            connectionMode: easyWork ? 'easywork-native' : 'host-key',
             fingerprint: sha,
             ...(sha ? { trustedFingerprint: sha } : {}),
             ...(certPath ? { certificatePath: certPath } : {}),
@@ -477,6 +504,7 @@ export class UnifiedPeerRegistry {
     x25519PrivateKeyPem?: string;
     x25519PublicKeyBase64Url?: string;
   } | null {
+    if (peer.agentId === 'easywork') return null;
     const creds = this.readV2Credentials();
     const direct = creds.credentials[peer.id];
     if (direct?.deviceToken) {

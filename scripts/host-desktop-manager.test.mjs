@@ -826,7 +826,7 @@ test('Direct discovery advertises Antigravity support on /host and probeHttpsHos
   }
 });
 
-test('Unified registry peers never report connected before live verification and record failures cleanly', async () => {
+test('Unified peers require live verification and a workspace 503 keeps only independently verified Antigravity online', async () => {
   const { startDirectDiscovery } = await import('../apps/host-agent/dist/direct-discovery.js');
   const { HostDesktopServiceController } =
     await import('../apps/host-desktop/dist/main/service-controller.js');
@@ -838,6 +838,9 @@ test('Unified registry peers never report connected before live verification and
   const hostRuntimeDir = makeTempPrivateDir('host-desktop-live-host-');
   const liveToken = 'live-test-token-abcdef123456';
   const liveHostId = 'live-unified-host-001';
+  let workspaceAvailable = true;
+  let antigravityHost = liveHostId;
+  let statusReads = 0;
   const missingPinHostId = 'legacy-missing-pin-002';
   const liveTarget = {
     agentId: 'codex',
@@ -854,17 +857,37 @@ test('Unified registry peers never report connected before live verification and
       token: liveToken,
       target: () => liveTarget,
       handler: async (req, res) => {
+        if (req.url === '/v1/antigravity?hostId=' + liveHostId) {
+          statusReads++;
+          assert.equal(req.headers.authorization, `Bearer ${liveToken}`);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              version: 1,
+              mode: 'machine-v2',
+              ready: true,
+              phase: 'idle',
+              target: { ...liveTarget, hostId: antigravityHost, agentId: 'antigravity' },
+            }),
+          );
+          return;
+        }
         if (req.url === '/v1/workspace') {
           if (req.headers.authorization !== `Bearer ${liveToken}`) {
             res.writeHead(401, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ error: 'unauthorized' }));
             return;
           }
+          if (!workspaceAvailable) {
+            res.writeHead(503, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 'CODEX_RUNTIME_DISCONNECTED' }));
+            return;
+          }
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(
             JSON.stringify({
               host: { id: liveHostId, name: 'Live Verified Mac' },
-              capabilities: ['health', 'projects:read'],
+              capabilities: ['health', 'projects:read', 'antigravity:desktop:v2'],
             }),
           );
           return;
@@ -948,6 +971,35 @@ test('Unified registry peers never report connected before live verification and
     assert.equal(persistedMissing?.connectionStatus, 'error');
     assert.equal(persistedMissing?.reachabilityStatus, 'config_invalid');
     assert.equal(persistedMissing?.lastErrorCode, 'INVALID_TLS_PIN');
+
+    const { resolvePeerRowPresentation } =
+      await import('../apps/host-desktop/dist/shared/peer-status.js');
+    workspaceAvailable = false;
+    const readsBeforeFailure = statusReads;
+    const degraded = await controller.verifyPeer(liveBefore.id);
+    assert.equal(statusReads, readsBeforeFailure + 1);
+    assert.equal(degraded.reachabilityStatus, 'reachable');
+    assert.equal(degraded.connectionStatus, 'error');
+    assert.equal(resolvePeerRowPresentation(degraded, 'codex').statusLabel, '工作区不可用');
+    assert.equal(resolvePeerRowPresentation(degraded, 'codex').actionKind, 'reconnect');
+    assert.equal(resolvePeerRowPresentation(degraded, 'antigravity').statusLabel, '已连接');
+
+    // A stale saved success or a reply from another machine cannot keep the row green.
+    antigravityHost = 'wrong-host';
+    const unverified = await controller.verifyPeer(liveBefore.id);
+    assert.equal(unverified.antigravity, undefined);
+    assert.equal(resolvePeerRowPresentation(unverified, 'antigravity').statusLabel, '未核验');
+    antigravityHost = liveHostId;
+    await controller.getPeerAntigravityStatus(liveBefore.id);
+    const refreshed = (await controller.getPeersSnapshot()).peers.find(
+      (p) => p.id === liveBefore.id,
+    );
+    assert.equal(resolvePeerRowPresentation(refreshed, 'antigravity').statusLabel, '已连接');
+    assert.equal(resolvePeerRowPresentation(refreshed, 'codex').statusLabel, '工作区不可用');
+    workspaceAvailable = true;
+    const restored = await controller.verifyPeer(liveBefore.id);
+    assert.equal(resolvePeerRowPresentation(restored, 'codex').statusLabel, '已连接');
+    assert.equal(restored.lastErrorCode, undefined);
 
     // User disconnect marks USER_DISCONNECTED (distinct from offline)
     const closedLive = await controller.closePeerConnection(liveBefore.id);

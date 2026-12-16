@@ -32,7 +32,7 @@ import {
   type PeerPrimaryActionKind,
   type VerifyButtonStatus,
 } from './components/OverviewPage.js';
-import { isPeerConfigInvalid } from './components/peer-status.js';
+import { isPeerConfigInvalid, isWorkspaceUnavailable } from './components/peer-status.js';
 import { PairingModal } from './components/PairingModal.js';
 import { SidebarUpdateControl } from './components/SidebarUpdateControl.js';
 import { WindowsTitlebar } from './components/WindowsTitlebar.js';
@@ -188,11 +188,9 @@ export function App() {
               try {
                 const verified = await window.hostDesktop.verifyPeer(p.id);
                 if (verified.connectionStatus === 'connected' && verified.supportsAntigravity) {
-                  await window.hostDesktop
-                    .getPeerAntigravityStatus(verified.target.hostId)
-                    .catch(() => {
-                      /* Best-effort Antigravity readiness refresh. */
-                    });
+                  await window.hostDesktop.getPeerAntigravityStatus(verified.id).catch(() => {
+                    /* Best-effort Antigravity readiness refresh. */
+                  });
                 }
               } finally {
                 setCheckingPeerIds((prev) => {
@@ -342,12 +340,27 @@ export function App() {
     setInlineVerifyStatus(key, { phase: 'verifying', verb });
     try {
       const verified = await window.hostDesktop.verifyPeer(peerId);
+      if (kind === 'antigravity' && isWorkspaceUnavailable(verified)) {
+        await refreshAll();
+        setInlineVerifyStatus(
+          key,
+          verified.antigravity?.ready
+            ? { phase: 'ok', verb }
+            : {
+                phase: 'fail',
+                verb: 'verify',
+                message: verified.antigravity ? 'Antigravity 尚未启动' : 'Antigravity 核验失败',
+              },
+          2200,
+        );
+        return;
+      }
       if (
         verified.connectionStatus === 'connected' &&
         verified.authorizationStatus === 'authorized'
       ) {
         if (verified.supportsAntigravity) {
-          await window.hostDesktop.getPeerAntigravityStatus(verified.target.hostId).catch(() => {
+          await window.hostDesktop.getPeerAntigravityStatus(verified.id).catch(() => {
             /* Best-effort Antigravity refresh after reconnect. */
           });
         }
@@ -379,7 +392,7 @@ export function App() {
     const key = `${peer.id}:antigravity`;
     setInlineVerifyStatus(key, { phase: 'verifying', verb: 'verify' });
     try {
-      const summary = await window.hostDesktop.getPeerAntigravityStatus(peer.target.hostId);
+      const summary = await window.hostDesktop.getPeerAntigravityStatus(peer.id);
       await refreshAll();
       if (summary.ready) {
         setInlineVerifyStatus(key, { phase: 'ok', verb: 'verify' }, 2200);
@@ -391,6 +404,7 @@ export function App() {
         );
       }
     } catch (err) {
+      void refreshAll();
       setInlineVerifyStatus(
         key,
         {

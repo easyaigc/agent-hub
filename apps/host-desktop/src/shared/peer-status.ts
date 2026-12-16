@@ -23,6 +23,16 @@ export interface PeerRowPresentation {
   tooltip?: string;
 }
 
+export function isWorkspaceUnavailable(peer: PeerComputerDto): boolean {
+  return (
+    peer.agentId === 'codex' &&
+    peer.authorizationStatus === 'authorized' &&
+    peer.reachabilityStatus === 'reachable' &&
+    peer.connectionStatus === 'error' &&
+    peer.lastErrorCode === 'HTTP_503'
+  );
+}
+
 export function isPeerConfigInvalid(peer: PeerComputerDto): boolean {
   if (peer.reachabilityStatus === 'config_invalid') return true;
   if (peer.lastErrorCode === 'INVALID_TLS_PIN' || peer.lastErrorCode === 'PEER_NO_ROUTES') {
@@ -53,6 +63,7 @@ export function peerAvatarStatusTone(
   if (peer.authorizationStatus === 'authorized') {
     if (options?.checking || peer.connectionStatus === 'connecting') return 'pending';
     if (peer.connectionStatus === 'connected') return 'connected';
+    if (isWorkspaceUnavailable(peer)) return 'pending';
     if (
       peer.connectionStatus === 'disconnected' &&
       peer.reachabilityStatus === 'unknown' &&
@@ -230,8 +241,22 @@ export function resolvePeerRowPresentation(
     };
   }
 
-  // 6b. Host is offline / unreachable / timed out — both Codex & Antigravity rows show 已离线 + 重连
-  if (peer.connectionStatus !== 'connected') {
+  // A workspace 503 is a live Host response. Only a separate status check
+  // can establish whether Antigravity on that same machine is ready.
+  const workspaceUnavailable = isWorkspaceUnavailable(peer);
+  if (workspaceUnavailable && kind === 'codex') {
+    const fb = applyInlineActionFeedback('reconnect', options?.verifyState);
+    return {
+      avatarTone,
+      statusLabel: '工作区不可用',
+      statusCls: 'pill-warn',
+      actionKind: 'reconnect',
+      ...fb,
+      ...(options?.verifyState?.phase === 'fail' ? { actionLabel: '重连失败' } : {}),
+      tooltip: fb.tooltip ?? '电脑在线，Codex 工作区暂不可用（503），可稍后重连',
+    };
+  }
+  if (peer.connectionStatus !== 'connected' && !workspaceUnavailable) {
     const fb = applyInlineActionFeedback('reconnect', options?.verifyState);
     return {
       avatarTone,
@@ -243,7 +268,6 @@ export function resolvePeerRowPresentation(
     };
   }
 
-  // 6c. Host is connected!
   const fb = applyInlineActionFeedback('verify', options?.verifyState);
   if (kind === 'antigravity') {
     if (peer.antigravity?.ready) {
@@ -267,7 +291,7 @@ export function resolvePeerRowPresentation(
     }
     return {
       avatarTone,
-      statusLabel: '检测中',
+      statusLabel: workspaceUnavailable ? '未核验' : '检测中',
       statusCls: 'pill-warn',
       actionKind: 'verify',
       ...fb,

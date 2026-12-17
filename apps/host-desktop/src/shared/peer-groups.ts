@@ -14,31 +14,30 @@ export function groupComputerPeers(
     const addresses = new Set<string>();
     if (peer.isLocalMachine) {
       addresses.add('this-device');
-    } else {
-      for (const route of (candidate ?? peer).routes) {
-        // Advertised alternatives and saved, disconnected routes can belong to another
-        // machine. Only use a verified route, never the display name or relay server.
+    }
+    for (const route of (candidate ?? peer).routes) {
+      // Advertised alternatives and saved, disconnected routes can belong to another
+      // machine. Only use a verified route, never the display name or relay server.
+      if (
+        !route.lastVerifiedAt ||
+        (!candidate &&
+          peer.discoveryStatus === 'saved' &&
+          (!route.active || peer.connectionStatus !== 'connected'))
+      )
+        continue;
+      try {
+        const url = new URL(route.endpoint);
+        if (url.protocol !== 'https:' || url.username || url.password) continue;
+        const host = url.hostname;
         if (
-          !route.lastVerifiedAt ||
-          (!candidate &&
-            peer.discoveryStatus === 'saved' &&
-            (!route.active || peer.connectionStatus !== 'connected'))
+          /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)\d[\d.]*$/.test(
+            host,
+          ) ||
+          /^\[f[cd][0-9a-f:]+\]$/.test(host)
         )
-          continue;
-        try {
-          const url = new URL(route.endpoint);
-          if (url.protocol !== 'https:' || url.username || url.password) continue;
-          const host = url.hostname;
-          if (
-            /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)\d[\d.]*$/.test(
-              host,
-            ) ||
-            /^\[f[cd][0-9a-f:]+\]$/.test(host)
-          )
-            addresses.add(host);
-        } catch {
-          // Invalid routes are still shown separately with their own repair actions.
-        }
+          addresses.add(host);
+      } catch {
+        // Invalid routes are still shown separately with their own repair actions.
       }
     }
     for (const address of addresses) {

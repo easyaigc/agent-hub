@@ -111,6 +111,14 @@ export interface ServiceControllerOptions {
   unifiedConfigDir?: string;
   /** Optional override for local EasyWork :4319 LAN-direct readiness probing (for deterministic tests). */
   probeLocalEasyWork?: () => Promise<LocalEasyWorkProbeResult | null>;
+  /** Optional override for managed Host runtime synchronization (for deterministic tests). */
+  runManagedProgram?: typeof runManagedProgram;
+  /** Optional override for unified peer probing (for deterministic tests). */
+  probeUnifiedPeer?: typeof probeUnifiedPeer;
+  /** Retry delay (ms) when local peer verification overlaps a managed Host runtime reload. */
+  localPostSyncRetryDelayMs?: number;
+  /** Total retry window (ms) when local peer verification overlaps a managed Host runtime reload. */
+  localPostSyncRetryTimeoutMs?: number;
   serviceLabel?: string;
   loginAgentsDir?: string;
   localAdminEndpointOverride?: string;
@@ -379,6 +387,8 @@ export class HostDesktopServiceController {
   }> | null = null;
   private localEasyWorkCache: { value: LocalEasyWorkProbeResult; expiresAt: number } | null = null;
   private localEasyWorkInFlight: Promise<LocalEasyWorkProbeResult> | null = null;
+  private lastVerifiedLocalEasyWork: { peerId: string; fingerprint: string } | null = null;
+  private lastKnownLocalHostId: string | null = null;
 
   constructor(
     private readonly store: DesktopManagerStore,
@@ -589,18 +599,24 @@ export class HostDesktopServiceController {
     this.installSnapshotCache = null;
     this.localAdminHealthCache = null;
     this.localEasyWorkCache = null;
+    this.lastKnownLocalHostId = null;
   }
 
   private getCachedLocalHostId(): string | null {
     if (this.rawSnapshotCache?.value.hostId) {
+      this.lastKnownLocalHostId = this.rawSnapshotCache.value.hostId;
       return this.rawSnapshotCache.value.hostId;
+    }
+    if (this.lastKnownLocalHostId) {
+      return this.lastKnownLocalHostId;
     }
     const runtimeJsonPath = join(this.hostStateDir, 'runtime.json');
     if (existsSync(runtimeJsonPath)) {
       try {
         const parsed = JSON.parse(readFileSync(runtimeJsonPath, 'utf8')) as { hostId?: unknown };
         if (typeof parsed.hostId === 'string' && parsed.hostId.trim().length > 0) {
-          return parsed.hostId.trim();
+          this.lastKnownLocalHostId = parsed.hostId.trim();
+          return this.lastKnownLocalHostId;
         }
       } catch {
         /* Ignore unreadable runtime.json during discovery hint lookup. */
@@ -638,6 +654,7 @@ export class HostDesktopServiceController {
     })
       .then((snap) => {
         const resolvedSnap = this.applyLocalAdminOverride(snap);
+        if (resolvedSnap.hostId) this.lastKnownLocalHostId = resolvedSnap.hostId;
         this.rawSnapshotCache = { value: resolvedSnap, expiresAt: Date.now() + 2_500 };
         return resolvedSnap;
       })
@@ -716,10 +733,22 @@ export class HostDesktopServiceController {
         ) {
           return { listening: false, endpoint: null };
         }
-        const desc = await probeHttpsHostDescriptor('https://127.0.0.1:4319', {
-          allowLoopback: true,
-          timeoutMs: 800,
-        });
+        let desc;
+        try {
+          desc = await probeHttpsHostDescriptor('https://127.0.0.1:4319', {
+            allowLoopback: true,
+            timeoutMs: 2_000,
+          });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code === 'TIMEOUT' || code === 'ETIMEDOUT' || code === 'ABORTED') {
+            throw err;
+          }
+          desc = await probeHttpsHostDescriptor('https://[::1]:4319', {
+            allowLoopback: true,
+            timeoutMs: 2_000,
+          });
+        }
         if (desc.agentId !== 'easywork') {
           return { listening: false, endpoint: null };
         }
@@ -748,6 +777,12 @@ export class HostDesktopServiceController {
       }
     })()
       .then((res) => {
+        if (res.listening && res.peerId && res.fingerprint) {
+          this.lastVerifiedLocalEasyWork = {
+            peerId: res.peerId,
+            fingerprint: res.fingerprint,
+          };
+        }
         this.localEasyWorkCache = { value: res, expiresAt: Date.now() + 2_500 };
         return res;
       })
@@ -838,6 +873,94 @@ export class HostDesktopServiceController {
 
   private programSync: Promise<HostLifecycleOperationReceipt | undefined> | undefined;
   private programWarning: string | undefined;
+  private lastProgramSyncCompletedAt = 0;
+
+  private isLocalCodexPeerRecord(
+    peer: { agentId?: string; target?: { hostId?: string } } | undefined,
+  ): boolean {
+    if (!peer || peer.agentId !== 'codex') return false;
+    const localHostId = this.getCachedLocalHostId();
+    return Boolean(localHostId && peer.target?.hostId === localHostId);
+  }
+
+  private isTransientLocalConnectErrorCode(code: string | undefined): boolean {
+    return (
+      code === 'ECONNREFUSED' ||
+      code === 'ECONNRESET' ||
+      code === 'TIMEOUT' ||
+      code === 'ETIMEDOUT' ||
+      code === 'EPIPE' ||
+      code === 'EHOSTUNREACH' ||
+      code === 'UND_ERR_CONNECT_TIMEOUT'
+    );
+  }
+
+  private async awaitProgramSyncIfLocal(isLocalCodex: boolean): Promise<void> {
+    if (!isLocalCodex || !this.programSync) return;
+    await this.programSync.catch(() => undefined);
+  }
+
+  private shouldRetryLocalVerifyAfterProgramSync(
+    isLocalCodex: boolean,
+    errorCode: string | undefined,
+  ): boolean {
+    if (!isLocalCodex || !this.isTransientLocalConnectErrorCode(errorCode)) return false;
+    const retryWindowMs = Math.max(12_000, this.options.localPostSyncRetryTimeoutMs ?? 8_000);
+    return (
+      Boolean(this.programSync) ||
+      (this.lastProgramSyncCompletedAt > 0 &&
+        Date.now() - this.lastProgramSyncCompletedAt < retryWindowMs)
+    );
+  }
+
+  private findAuthorizedLocalCodexPeer(): { id: string; hostId: string } | null {
+    const localHostId = this.getCachedLocalHostId();
+    if (!localHostId) return null;
+    const stored = this.store
+      .listPeers()
+      .find(
+        (p) =>
+          p.agentId === 'codex' &&
+          p.target.hostId === localHostId &&
+          p.authorizationStatus === 'authorized',
+      );
+    if (stored) return { id: stored.id, hostId: stored.target.hostId };
+    const unified = this.unifiedRegistry
+      ?.listPeers()
+      .find(
+        (p) =>
+          p.agentId === 'codex' &&
+          p.target.hostId === localHostId &&
+          p.authorizationStatus === 'authorized',
+      );
+    if (unified) return { id: unified.id, hostId: unified.target.hostId };
+    return null;
+  }
+
+  private hasRecoverableLocalCodexFailure(): boolean {
+    const local = this.findAuthorizedLocalCodexPeer();
+    if (!local) return false;
+    const live = this.unifiedLiveState.get(local.id) ?? this.unifiedLiveState.get(local.hostId);
+    if (!live) return false;
+    return live.connectionStatus !== 'connected' && live.lastErrorCode !== 'USER_DISCONNECTED';
+  }
+
+  private async reverifyLocalCodexPeerAfterProgramSync(): Promise<void> {
+    const local = this.findAuthorizedLocalCodexPeer();
+    if (!local) return;
+    const live = this.unifiedLiveState.get(local.id) ?? this.unifiedLiveState.get(local.hostId);
+    if (live?.lastErrorCode === 'USER_DISCONNECTED') return;
+    const verified = await this.verifyPeer(local.id);
+    if (
+      verified.connectionStatus === 'connected' &&
+      verified.supportsAntigravity &&
+      this.unifiedRegistry
+    ) {
+      await this.getPeerAntigravityStatus(verified.id).catch(() => {
+        /* Best-effort Antigravity readiness refresh after local Host reload. */
+      });
+    }
+  }
 
   private async synchronizeProgram(action: Parameters<typeof runManagedProgram>[4]) {
     if (this.programSync) {
@@ -846,30 +969,24 @@ export class HostDesktopServiceController {
     }
     const source = this.options.managedRuntimeSource;
     if (!source) return;
+    const runner = this.options.runManagedProgram ?? runManagedProgram;
     let reopenCodex = false;
     const task = (async () => {
       const snap = await this.inspectRawAsync(true);
       if (action.action === 'sync' && !snap.installed) return;
       if (snap.hostId && process.platform === 'darwin')
         this.store.rememberHostStateDir(this.hostStateDir);
-      return runManagedProgram(
-        source,
-        this.appVersion,
-        this.hostStateDir,
-        snap.nodePath,
-        action,
-        () => {
-          reopenCodex = true;
-        },
-      );
+      return runner(source, this.appVersion, this.hostStateDir, snap.nodePath, action, () => {
+        reopenCodex = true;
+      });
     })();
     this.programSync = task;
+    let receipt: HostLifecycleOperationReceipt | undefined;
     try {
-      const receipt = await task;
+      receipt = await task;
       this.programWarning = reopenCodex
         ? 'Codex 桥接配置已更新，建议采集程序尚未就绪，请在当前任务结束后正常重开 Codex'
         : undefined;
-      return receipt;
     } catch (error) {
       this.programWarning = error instanceof Error ? error.message : 'Host 运行包同步失败';
       this.store.addDiagnostic({
@@ -880,12 +997,24 @@ export class HostDesktopServiceController {
       });
       throw error;
     } finally {
+      if (action.action === 'sync' || action.action === 'install') {
+        this.lastProgramSyncCompletedAt = Date.now();
+      }
       this.programSync = undefined;
       this.installSnapshotCache = null;
       this.rawSnapshotCache = null;
       this.localAdminHealthCache = null;
       this.options.onStateChanged?.();
     }
+    if (
+      action.action === 'sync' &&
+      (receipt !== undefined || this.hasRecoverableLocalCodexFailure())
+    ) {
+      void this.reverifyLocalCodexPeerAfterProgramSync().catch(() => {
+        /* Best-effort reconnect after Host runtime swap. */
+      });
+    }
+    return receipt;
   }
 
   async reconcileInstalledProgram() {
@@ -1665,9 +1794,52 @@ export class HostDesktopServiceController {
     };
   }
 
+  private matchesLocalEasyWorkPeer(
+    peer: PeerComputerDto,
+    localEasyWork: LocalEasyWorkProbeResult,
+  ): boolean {
+    if (
+      peer.agentId !== 'easywork' ||
+      peer.certificateChanged ||
+      peer.reachabilityStatus === 'tls_mismatch'
+    ) {
+      return false;
+    }
+    if (
+      localEasyWork.listening &&
+      localEasyWork.peerId &&
+      localEasyWork.fingerprint &&
+      peer.id === localEasyWork.peerId &&
+      peer.fingerprint === localEasyWork.fingerprint
+    ) {
+      return true;
+    }
+    return Boolean(
+      !localEasyWork.listening &&
+      this.lastVerifiedLocalEasyWork &&
+      peer.id === this.lastVerifiedLocalEasyWork.peerId &&
+      peer.fingerprint === this.lastVerifiedLocalEasyWork.fingerprint,
+    );
+  }
+
+  private markLocalEasyWorkCandidates(
+    session: DiscoverySessionDto,
+    localEasyWork: LocalEasyWorkProbeResult,
+  ): DiscoverySessionDto {
+    return {
+      ...session,
+      candidates: session.candidates.map((p) =>
+        this.matchesLocalEasyWorkPeer(p, localEasyWork) ? { ...p, isLocalMachine: true } : p,
+      ),
+    };
+  }
+
   async discoverHosts(options?: { durationMs?: number }): Promise<DiscoverySessionDto> {
     const cfg = this.networkConfigStore.read();
-    const rawLocal = await this.inspectRawAsync();
+    const [rawLocal, localEasyWork] = await Promise.all([
+      this.inspectRawAsync(),
+      this.probeLocalEasyWorkListening(),
+    ]);
     const localHostId = rawLocal.hostId;
     const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
     const durationMs = options?.durationMs ?? 6_000;
@@ -1703,13 +1875,16 @@ export class HostDesktopServiceController {
     if (cfg.networkMode === 'relay') {
       await runRelayDiscovery();
       this.options.onStateChanged?.();
-      return this.buildMergedDiscoverySession({
-        scanning: false,
-        generation: this.relayDiscoveryGeneration,
-        permissionStatus: 'granted',
-        finishedAt: new Date().toISOString(),
-        candidates: [],
-      });
+      return this.markLocalEasyWorkCandidates(
+        this.buildMergedDiscoverySession({
+          scanning: false,
+          generation: this.relayDiscoveryGeneration,
+          permissionStatus: 'granted',
+          finishedAt: new Date().toISOString(),
+          candidates: [],
+        }),
+        localEasyWork,
+      );
     }
 
     if (cfg.networkMode === 'hybrid') {
@@ -1718,16 +1893,25 @@ export class HostDesktopServiceController {
         runRelayDiscovery(),
       ]);
       this.options.onStateChanged?.();
-      return this.buildMergedDiscoverySession(lanSession);
+      return this.markLocalEasyWorkCandidates(
+        this.buildMergedDiscoverySession(lanSession),
+        localEasyWork,
+      );
     }
 
     this.relayCandidates = [];
     this.relayDiscoveryError = null;
-    return await this.discovery.startScan(durationMs);
+    const lanSession = await this.discovery.startScan(durationMs);
+    const refreshedEasyWork = await this.probeLocalEasyWorkListening();
+    return this.markLocalEasyWorkCandidates(lanSession, refreshedEasyWork);
   }
 
   async stopDiscovery(): Promise<DiscoverySessionDto> {
-    return this.buildMergedDiscoverySession(this.discovery.stopScan());
+    const localEasyWork = await this.probeLocalEasyWorkListening();
+    return this.markLocalEasyWorkCandidates(
+      this.buildMergedDiscoverySession(this.discovery.stopScan()),
+      localEasyWork,
+    );
   }
 
   async probeManualHost(httpsUrl: string): Promise<PeerComputerDto> {
@@ -1858,14 +2042,9 @@ export class HostDesktopServiceController {
     ]);
     const localHostId = rawLocal.hostId;
     const localHasAntigravity = rawLocal.readiness.antigravity.sidecarReady;
-    const matchesLocalEasyWork = (p: PeerComputerDto) =>
-      p.agentId === 'easywork' &&
-      localEasyWork.listening &&
-      p.id === localEasyWork.peerId &&
-      p.fingerprint === localEasyWork.fingerprint;
-    const disc = this.buildMergedDiscoverySession(this.discovery.snapshot());
-    disc.candidates = disc.candidates.map((p) =>
-      matchesLocalEasyWork(p) ? { ...p, isLocalMachine: true } : p,
+    const disc = this.markLocalEasyWorkCandidates(
+      this.buildMergedDiscoverySession(this.discovery.snapshot()),
+      localEasyWork,
     );
     const candById = new Map(disc.candidates.map((c) => [c.id, c]));
     const unifiedEntries = this.unifiedRegistry?.listPeers() ?? [];
@@ -1885,6 +2064,15 @@ export class HostDesktopServiceController {
         ? this.unifiedPeerToDto(unified, localHostId, localHasAntigravity)
         : undefined;
       const cand = candById.get(base.id);
+      const routeMap = new Map(base.routes.map((r) => [r.endpoint, { ...r }]));
+      for (const extra of [...(unifiedDto?.routes ?? []), ...(cand?.routes ?? [])]) {
+        const existingRoute = routeMap.get(extra.endpoint);
+        if (!existingRoute) {
+          routeMap.set(extra.endpoint, { ...extra, active: false });
+        } else if (!existingRoute.lastVerifiedAt && extra.lastVerifiedAt) {
+          routeMap.set(extra.endpoint, { ...existingRoute, lastVerifiedAt: extra.lastVerifiedAt });
+        }
+      }
       const supportsAntigravity = Boolean(
         base.supportsAntigravity ||
         unifiedDto?.supportsAntigravity ||
@@ -1905,6 +2093,7 @@ export class HostDesktopServiceController {
       byPeerId.set(base.id, {
         ...base,
         platform,
+        routes: [...routeMap.values()],
         ...(relayRoute ? { relayRoute } : {}),
         ...(isLocalMachine ? { isLocalMachine: true } : {}),
         ...(supportsAntigravity ? { supportsAntigravity: true } : {}),
@@ -1960,7 +2149,7 @@ export class HostDesktopServiceController {
     const merged = [...byPeerId.values()];
     for (const peer of merged) {
       if (peer.agentId === 'easywork') {
-        peer.isLocalMachine = matchesLocalEasyWork(peer);
+        peer.isLocalMachine = this.matchesLocalEasyWorkPeer(peer, localEasyWork);
         if (
           peer.isLocalMachine &&
           localEasyWork.endpoint &&
@@ -2039,9 +2228,28 @@ export class HostDesktopServiceController {
   }
 
   async verifyPeer(peerId: string): Promise<PeerComputerDto> {
-    const inStore = this.store.listPeers().some((p) => p.id === peerId);
-    if (inStore) {
-      const verified = await this.peers.verifyPeer(peerId);
+    const retryTimeoutMs = this.options.localPostSyncRetryTimeoutMs ?? 8_000;
+    const retryDelayMs = this.options.localPostSyncRetryDelayMs ?? 350;
+    const probeFn = this.options.probeUnifiedPeer ?? probeUnifiedPeer;
+    const storedEntry = this.store.listPeers().find((p) => p.id === peerId);
+    if (storedEntry) {
+      const isLocalCodex = this.isLocalCodexPeerRecord(storedEntry);
+      await this.awaitProgramSyncIfLocal(isLocalCodex);
+      let deadline = Date.now() + retryTimeoutMs;
+      let verified = await this.peers.verifyPeer(peerId);
+      while (
+        verified.connectionStatus !== 'connected' &&
+        this.shouldRetryLocalVerifyAfterProgramSync(isLocalCodex, verified.lastErrorCode)
+      ) {
+        if (this.programSync) {
+          await this.awaitProgramSyncIfLocal(isLocalCodex);
+          deadline = Date.now() + retryTimeoutMs;
+        } else if (Date.now() >= deadline) {
+          break;
+        }
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, retryDelayMs));
+        verified = await this.peers.verifyPeer(peerId);
+      }
       const now = new Date().toISOString();
       if (verified.connectionStatus === 'connected') {
         this.unifiedLiveState.set(verified.id, {
@@ -2051,7 +2259,7 @@ export class HostDesktopServiceController {
         });
         if (this.unifiedRegistry) {
           try {
-            await probeUnifiedPeer(this.unifiedRegistry, verified.id);
+            await probeFn(this.unifiedRegistry, verified.id);
           } catch {
             /* Best-effort Antigravity v2 metadata enrichment. */
           }
@@ -2080,23 +2288,42 @@ export class HostDesktopServiceController {
         : allUnified.filter((p) => p.target.hostId === peerId);
       const target = hostMatches.length === 1 ? hostMatches[0] : undefined;
       if (target) {
-        try {
-          await probeUnifiedPeer(this.unifiedRegistry, target.id);
-          this.unifiedLiveState.set(target.id, {
-            reachabilityStatus: 'reachable',
-            connectionStatus: 'connected',
-            checkedAt: new Date().toISOString(),
-          });
-        } catch (error) {
-          const failed = classifyUnifiedVerifyError(error);
-          this.unifiedLiveState.set(target.id, failed);
-          this.store.addDiagnostic({
-            scope: 'peer-verify',
-            stage: 'probe',
-            level: 'warn',
-            targetHostId: target.target.hostId,
-            message: `${target.name} 核验失败：${failed.lastError ?? '连接不可达'}`,
-          });
+        const isLocalCodex = this.isLocalCodexPeerRecord(target);
+        await this.awaitProgramSyncIfLocal(isLocalCodex);
+        let deadline = Date.now() + retryTimeoutMs;
+        while (true) {
+          try {
+            await probeFn(this.unifiedRegistry, target.id);
+            this.unifiedLiveState.set(target.id, {
+              reachabilityStatus: 'reachable',
+              connectionStatus: 'connected',
+              checkedAt: new Date().toISOString(),
+            });
+            break;
+          } catch (error) {
+            const failed = classifyUnifiedVerifyError(error);
+            if (this.shouldRetryLocalVerifyAfterProgramSync(isLocalCodex, failed.lastErrorCode)) {
+              if (this.programSync) {
+                await this.awaitProgramSyncIfLocal(isLocalCodex);
+                deadline = Date.now() + retryTimeoutMs;
+                await new Promise((resolveDelay) => setTimeout(resolveDelay, retryDelayMs));
+                continue;
+              }
+              if (Date.now() < deadline) {
+                await new Promise((resolveDelay) => setTimeout(resolveDelay, retryDelayMs));
+                continue;
+              }
+            }
+            this.unifiedLiveState.set(target.id, failed);
+            this.store.addDiagnostic({
+              scope: 'peer-verify',
+              stage: 'probe',
+              level: 'warn',
+              targetHostId: target.target.hostId,
+              message: `${target.name} 核验失败：${failed.lastError ?? '连接不可达'}`,
+            });
+            break;
+          }
         }
         this.options.onStateChanged?.();
         const found = await this.verifiedSnapshot(target.id);

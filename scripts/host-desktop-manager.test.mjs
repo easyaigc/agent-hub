@@ -1718,3 +1718,305 @@ test('Legacy EasyWork uses the real target and the current local address, never 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Local Codex peer still groups with same-machine EasyWork by verified IP even when EasyWork loopback flag is absent', () => {
+  const localCodex = {
+    id: 'local-codex',
+    agentId: 'codex',
+    name: 'MacBook 128G',
+    isLocalMachine: true,
+    connectionMode: 'host-key',
+    supportsAntigravity: true,
+    discoveryStatus: 'saved',
+    connectionStatus: 'connected',
+    authorizationStatus: 'authorized',
+    fingerprint: 'a'.repeat(64),
+    routes: [
+      { endpoint: 'https://192.168.8.201:8796', lastVerifiedAt: 'now', active: true },
+      { endpoint: 'https://100.96.0.3:8796', lastVerifiedAt: 'now', active: false },
+    ],
+  };
+  const localEasyWorkWithoutFlag = {
+    id: 'local-easywork',
+    agentId: 'easywork',
+    name: 'EasyWork MacBook',
+    isLocalMachine: false,
+    connectionMode: 'easywork-native',
+    discoveryStatus: 'saved',
+    connectionStatus: 'connected',
+    authorizationStatus: 'authorized',
+    fingerprint: 'b'.repeat(64),
+    routes: [{ endpoint: 'https://192.168.8.201:4319', lastVerifiedAt: 'now', active: true }],
+  };
+  const groups = groupComputerPeers([localEasyWorkWithoutFlag, localCodex]);
+  assert.deepEqual(groups, [[localCodex, localEasyWorkWithoutFlag]]);
+
+  // Still refuses to group when a third runtime shares the same IP
+  const thirdPeer = {
+    ...localCodex,
+    id: 'other-codex',
+    isLocalMachine: false,
+  };
+  assert.equal(groupComputerPeers([localCodex, localEasyWorkWithoutFlag, thirdPeer]).length, 3);
+});
+
+test('HostDesktopServiceController remembers loopback-verified local EasyWork across transient probe timeouts and preserves unified routes', async () => {
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const dir = makeTempPrivateDir('host-desktop-local-ew-sticky-');
+  try {
+    const target = {
+      agentId: 'easywork',
+      hostId: 'device-sticky-1',
+      workspaceId: 'ws-sticky-1',
+      runtimeId: 'local',
+    };
+    const peerId = JSON.stringify(['easywork', 'device-sticky-1', 'ws-sticky-1', 'local']);
+    const fingerprint = 'c'.repeat(64);
+    const registry = new UnifiedPeerRegistry(dir);
+    registry.upsertPeer({
+      id: peerId,
+      agentId: 'easywork',
+      name: 'EasyWork Local',
+      target,
+      connectionMode: 'easywork-native',
+      fingerprint,
+      trustedFingerprint: fingerprint,
+      certificateChanged: false,
+      routes: [
+        {
+          kind: 'lan',
+          endpoint: 'https://192.168.8.201:4319',
+          active: true,
+          lastVerifiedAt: 'now',
+        },
+        { kind: 'tailscale', endpoint: 'https://100.96.0.3:4319', active: false },
+      ],
+      capabilities: ['history'],
+      authorizationStatus: 'authorized',
+      authKind: 'easywork-binding-v1',
+    });
+    const store = new DesktopManagerStore(join(dir, 'store'), { allowPlaintextFallback: true });
+    store.upsertPeer({
+      id: peerId,
+      agentId: 'easywork',
+      name: 'EasyWork Local',
+      target,
+      connectionMode: 'easywork-native',
+      fingerprint,
+      trustedFingerprint: fingerprint,
+      certificateChanged: false,
+      routes: [
+        {
+          kind: 'lan',
+          endpoint: 'https://192.168.8.201:4319',
+          active: true,
+          lastVerifiedAt: 'now',
+        },
+      ],
+      discoveryStatus: 'saved',
+      reachabilityStatus: 'reachable',
+      connectionStatus: 'connected',
+      authorizationStatus: 'authorized',
+      capabilities: ['history'],
+      secrets: {},
+    });
+
+    let listening = true;
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir: join(dir, 'host'),
+      unifiedConfigDir: dir,
+      probeLocalEasyWork: async () =>
+        listening
+          ? { listening: true, endpoint: 'https://192.168.8.201:4319', peerId, fingerprint }
+          : { listening: false, endpoint: null },
+    });
+
+    const snap1 = await controller.getPeersSnapshot();
+    const ew1 = snap1.peers.find((p) => p.id === peerId);
+    assert.equal(ew1.isLocalMachine, true);
+    assert.ok(ew1.routes.some((r) => r.endpoint === 'https://100.96.0.3:4319'));
+
+    // Simulate transient loopback probe failure (e.g. EasyWork busy > timeout)
+    listening = false;
+    controller.invalidateInstallationCache();
+    const snap2 = await controller.getPeersSnapshot();
+    const ew2 = snap2.peers.find((p) => p.id === peerId);
+    assert.equal(ew2.isLocalMachine, true);
+    const inst2 = await controller.inspectInstallation(true);
+    assert.equal(inst2.readiness.easyWork.lanListening, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Local Codex verifyPeer awaits in-flight managed runtime reload and retries transient post-reload ECONNREFUSED', async () => {
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const dir = makeTempPrivateDir('host-desktop-sync-verify-race-');
+  try {
+    const hostStateDir = join(dir, 'host');
+    mkdirSync(hostStateDir, { recursive: true, mode: 0o700 });
+    const hostId = '11111111-2222-4333-8444-555555555555';
+    writeFileSync(join(hostStateDir, 'runtime.json'), JSON.stringify({ hostId }), { mode: 0o600 });
+    writeFileSync(
+      join(hostStateDir, 'host-agent.plist'),
+      '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>\n',
+      { mode: 0o600 },
+    );
+
+    const target = {
+      agentId: 'codex',
+      hostId,
+      workspaceId: hostId,
+      runtimeId: 'desktop-runtime',
+    };
+    const peerId = JSON.stringify(['codex', hostId, hostId, 'desktop-runtime']);
+    const fingerprint = 'd'.repeat(64);
+    const registry = new UnifiedPeerRegistry(dir);
+    registry.upsertPeer(
+      {
+        id: peerId,
+        agentId: 'codex',
+        name: 'Local MacBook',
+        target,
+        connectionMode: 'host-key',
+        fingerprint,
+        trustedFingerprint: fingerprint,
+        certificateChanged: false,
+        routes: [{ kind: 'tailscale', endpoint: 'https://100.96.0.3:8796', active: true }],
+        capabilities: ['antigravity:desktop:v2'],
+        supportsAntigravity: true,
+        authorizationStatus: 'authorized',
+        authKind: 'device-token-v1',
+      },
+      { deviceToken: 't'.repeat(43) },
+    );
+
+    const store = new DesktopManagerStore(join(dir, 'store'), { allowPlaintextFallback: true });
+    let releaseSync;
+    const syncGate = new Promise((resolve) => {
+      releaseSync = resolve;
+    });
+    let syncDone = false;
+    let probeCalls = 0;
+
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir,
+      unifiedConfigDir: dir,
+      managedRuntimeSource: join(dir, 'runtime-src'),
+      localPostSyncRetryDelayMs: 20,
+      localPostSyncRetryTimeoutMs: 1_500,
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+      runManagedProgram: async () => {
+        await syncGate;
+        syncDone = true;
+        return {
+          version: 1,
+          operationId: 'op-reload-1',
+          kind: 'start',
+          state: 'confirmed',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          desiredListening: true,
+          loginAutostartPreference: true,
+        };
+      },
+      probeUnifiedPeer: async () => {
+        probeCalls += 1;
+        // Must not probe while programSync is still in flight
+        assert.equal(syncDone, true);
+        // Simulate HTTPS :8796 binding ~40ms after localAdminEndpoint health confirmed
+        if (probeCalls <= 2) {
+          throw Object.assign(new Error('connect ECONNREFUSED 100.96.0.3:8796'), {
+            code: 'ECONNREFUSED',
+          });
+        }
+        return { ok: true };
+      },
+    });
+
+    const syncPromise = controller.reconcileInstalledProgram();
+    const verifyPromise = controller.verifyPeer(peerId);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(probeCalls, 0);
+    releaseSync();
+
+    const [_, verified] = await Promise.all([syncPromise, verifyPromise]);
+    assert.equal(verified.connectionStatus, 'connected');
+    assert.equal(verified.reachabilityStatus, 'reachable');
+    assert.equal(probeCalls >= 3, true);
+    assert.equal(
+      store.getDiagnostics().some((d) => d.scope === 'peer-verify' && d.targetHostId === hostId),
+      false,
+    );
+
+    // Non-transient TLS mismatch must not be retried
+    let mismatchCalls = 0;
+    const mismatchController = new HostDesktopServiceController(store, {
+      hostStateDir,
+      unifiedConfigDir: dir,
+      managedRuntimeSource: join(dir, 'runtime-src'),
+      localPostSyncRetryDelayMs: 10,
+      localPostSyncRetryTimeoutMs: 500,
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+      runManagedProgram: async () => undefined,
+      probeUnifiedPeer: async () => {
+        mismatchCalls += 1;
+        throw Object.assign(new Error('TLS cert changed'), { code: 'TLS_CERT_CHANGED' });
+      },
+    });
+    await mismatchController.reconcileInstalledProgram();
+    const failedPeer = await mismatchController.verifyPeer(peerId);
+    assert.equal(mismatchCalls, 1);
+    assert.equal(failedPeer.reachabilityStatus, 'tls_mismatch');
+
+    // If local peer failed before programSync reloaded the Host, reconcileInstalledProgram auto-recovers it
+    let recoverProbes = 0;
+    let shouldFailProbe = true;
+    const recoverController = new HostDesktopServiceController(store, {
+      hostStateDir,
+      unifiedConfigDir: dir,
+      managedRuntimeSource: join(dir, 'runtime-src'),
+      localPostSyncRetryDelayMs: 10,
+      localPostSyncRetryTimeoutMs: 500,
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+      runManagedProgram: async () => {
+        shouldFailProbe = false;
+        return {
+          version: 1,
+          operationId: 'op-reload-2',
+          kind: 'start',
+          state: 'confirmed',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          desiredListening: true,
+          loginAutostartPreference: true,
+        };
+      },
+      probeUnifiedPeer: async () => {
+        recoverProbes += 1;
+        if (shouldFailProbe) {
+          throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+        }
+        return { ok: true };
+      },
+    });
+    const beforeSync = await recoverController.verifyPeer(peerId);
+    assert.equal(beforeSync.connectionStatus, 'disconnected');
+    await recoverController.reconcileInstalledProgram();
+    // Wait briefly for post-sync background re-verify to complete
+    const recoverDeadline = Date.now() + 1_500;
+    let afterSync = (await recoverController.getPeersSnapshot()).peers.find((p) => p.id === peerId);
+    while (afterSync?.connectionStatus !== 'connected' && Date.now() < recoverDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+      afterSync = (await recoverController.getPeersSnapshot()).peers.find((p) => p.id === peerId);
+    }
+    assert.equal(afterSync?.connectionStatus, 'connected');
+    assert.equal(recoverProbes >= 2, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

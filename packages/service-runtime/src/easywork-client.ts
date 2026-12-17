@@ -15,9 +15,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { hostname as osHostname } from 'node:os';
+import { join } from 'node:path';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import { WebSocket, type RawData } from 'ws';
 import { machineRuntimeTargetKey } from '@codex-manage/protocol';
+import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
 import {
   assertSafePrivateRead,
   type EasyWorkBindingRecord,
@@ -1816,6 +1818,116 @@ export async function fetchEasyWorkReceipt(
         endpointUsed,
         command,
         ...(queue !== undefined ? { queue } : {}),
+      };
+    },
+  );
+}
+
+export async function setEasyWorkThreadArchived(
+  registry: UnifiedPeerRegistry,
+  peerSelector: string,
+  options: {
+    threadId: string;
+    archived: boolean;
+    operationId?: string;
+  },
+) {
+  const operationId = (options.operationId ?? randomUUID()).toLowerCase();
+  if (!UUID_PATTERN.test(operationId)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const threadId = options.threadId.trim();
+  if (!threadId) {
+    throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+  }
+  const action: 'archive' | 'unarchive' = options.archived ? 'archive' : 'unarchive';
+  const operation = options.archived
+    ? ('easywork:archive' as const)
+    : ('easywork:unarchive' as const);
+  const resolvedPeer = registry.resolvePeer(peerSelector, { agentId: 'easywork' });
+
+  ensurePrivateDirectory(registry.configDir);
+  ensurePrivateDirectory(registry.operationsDir);
+  const ledgerPath = join(registry.operationsDir, `easywork-chat-action-${operationId}.json`);
+  let reusedExisting = false;
+  if (existsSync(ledgerPath)) {
+    assertSafePrivateRead(ledgerPath);
+    const saved = JSON.parse(readFileSync(ledgerPath, 'utf8')) as {
+      hostId: string;
+      threadId: string;
+      action: string;
+    };
+    if (
+      saved.hostId !== resolvedPeer.target.hostId ||
+      saved.threadId !== threadId ||
+      saved.action !== action
+    ) {
+      throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
+    }
+    reusedExisting = true;
+  }
+
+  return await withEasyWorkPeerChannel(
+    registry,
+    resolvedPeer.id,
+    async ({ peer, channel, endpointUsed }) => {
+      if (reusedExisting) {
+        const command = (await channel.request('command/status', {
+          commandId: operationId,
+        })) as Record<string, unknown>;
+        if (!isObjectRecord(command) || command.state === undefined || command.state === null) {
+          throw Object.assign(new Error('EASYWORK_CHAT_ACTION_OUTCOME_UNKNOWN'), {
+            code: 'OPERATION_OUTCOME_UNKNOWN',
+          });
+        }
+        return {
+          operation,
+          operationId,
+          hostId: peer.target.hostId,
+          name: peer.name,
+          endpointUsed,
+          threadId,
+          action,
+          reusedExisting: true,
+          result: command,
+        };
+      }
+
+      writeAtomicPrivateFile(
+        ledgerPath,
+        JSON.stringify(
+          {
+            version: 1,
+            kind: 'easywork-chat-action',
+            operationId,
+            hostId: peer.target.hostId,
+            threadId,
+            action,
+            createdAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
+
+      const result = await channel.request(
+        'thread/archive',
+        {
+          threadId,
+          archived: options.archived,
+        },
+        { requestId: operationId },
+      );
+      return {
+        operation,
+        operationId,
+        hostId: peer.target.hostId,
+        name: peer.name,
+        endpointUsed,
+        threadId,
+        action,
+        reusedExisting: false,
+        result,
       };
     },
   );

@@ -1,6 +1,6 @@
 ---
 name: agent-hub
-description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在局域网或 Tailscale HTTPS 下发现、核验并与已配对电脑上的 Codex、Antigravity 和 EasyWork 协作：列出节点、探测能力、配对 EasyWork、读写工作区/模型/历史、新建或续聊会话、原生队列调度、跨机文件传输，以及处理永久/临时授权码状态。默认采用“异步派发 + 对端同通道主动回传”模式（非明确要求不持续轮询等待），并在已授权 Scope 内免重复确认授权。适用于跨电脑分派任务、同步进展、查询状态或协作联调。
+description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在局域网或 Tailscale HTTPS 下发现、核验并与已配对电脑上的 Codex、Antigravity 和 EasyWork 协作：列出节点、探测能力、配对 EasyWork、读写工作区/模型/历史、新建或续聊会话、原生队列调度、任务收尾归档、跨机文件传输，以及处理永久/临时授权码状态。默认采用“异步派发 + 对端同通道主动回传”模式（非明确要求不持续轮询等待），并在已授权 Scope 内免重复确认授权。适用于跨电脑分派任务、同步进展、查询状态或协作联调。
 ---
 
 # Agent Hub 跨机协作（统一 CLI）
@@ -37,24 +37,45 @@ Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 ow
    - 续聊或回传先用 `agent-hub codex history --peer <peer> --thread-id <id>` 核对当前任务、状态和 `turnId`，按[消息时机](#已有对话的消息何时执行)选择模式。
    - 当前轮需要澄清或纠正时用 `agent-hub codex send --peer <peer> --thread-id <id> --operation-id <uuid> --mode steer --expected-turn-id <turnId> --text-file <消息文件>`。排队或开启新轮时将模式参数和轮次参数一起换成 `--mode queue` 或 `--mode next-turn`。
    - 用 `codex queue` 查队列、`codex receipt` 查回执。只有决定提升原项时才执行 `codex queue-execute`。
+   - 任务完结且不再需要该分派会话时收尾归档：`agent-hub codex archive --peer <peer> --thread-id <id>`（需要恢复时用 `codex unarchive`）。
 3. **与对端 EasyWork 协作（原生 `:4319` 加密通道，默认异步派发）**
    - 配对本机或局域网 EasyWork（免密直连模式直接传 `--endpoint`，配对码模式传 `--pairing-uri` 或 `--code`）：
      `agent-hub easywork pair --endpoint https://<ip>:4319 [--alias <别名>]`
    - 只读查询项目、会话与可用模型：`agent-hub easywork workspace --peer <peer>`、`agent-hub easywork models --peer <peer>`
    - 新建会话并派发任务（默认自动注入 `permissionMode=allow_all`）：`agent-hub easywork create --peer <peer> [--project-id <id>] [--text "..."] [--model <id>]`
    - 续聊或回传按[消息时机](#已有对话的消息何时执行)显式选择模式。当前轮需要介入时用 `agent-hub easywork send --peer <peer> --thread-id <id> --operation-id <uuid> --mode steer --expected-turn-id <turnId> --text-file <消息文件>`。排队或开启新轮分别用 `--mode queue` 或 `--mode next-turn`，省略轮次参数。
-   - 按需查历史 / 队列 / 回执 / 取消运行轮：`agent-hub easywork history` / `queue` / `receipt` / `stop`
+   - 按需查历史 / 队列 / 回执 / 取消运行轮 / 归档收尾：`agent-hub easywork history` / `queue` / `receipt` / `stop` / `archive` / `unarchive`
 4. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
    - 列出现有会话：`agent-hub antigravity list --peer <peer>`
    - 按需查看状态或单次操作结果：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
    - 向已有会话异步发送（默认作为用户消息提交，需系统消息时显式加 `--as-system`）：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> --text "..."`
    - 创建新会话并异步派发：`agent-hub antigravity create --peer <peer> --text "..."`
+   - 任务完结且不再需要该分派会话时收尾归档：`agent-hub antigravity archive --peer <peer> --conversation-id <uuid>`（需要恢复时用 `antigravity unarchive`）。
    - 仅在用户**明确要求**“持续等待／等对方回复再继续”时，才附加 `--wait`（及可选 `--timeout-ms`）。
 5. **跨机文件传输（大文件、补丁、长日志、二进制）**
    - 发送：`agent-hub transfer send --peer <peer> --file <本地路径>`（仅在退出码为 `0` 且 `status: "completed"` 后，再发送引用该文件的协作消息）
    - 查询 / 断点续传：`agent-hub transfer status` / `agent-hub transfer resume --peer <peer> --operation-id <uuid>`
 
 完整参数与返回格式见 [CLI 命令参考](references/cli-reference.md)。
+
+### 分派会话的收尾与归档
+
+自动分派会在对端新建大量临时 `[任务分派]` 专用会话。为了避免已完结对话持续堆积导致侧栏混乱，**发送方（发起方）在任务收尾时应主动评估是否归档对端分派会话**，由模型根据任务实际完结情况自主判断，不机械一刀切：
+
+- **适合归档的条件**（同时满足时由发起方静默执行归档）：
+  - 该对端会话是本次跨机分派新建的临时／一次性专用会话（而非用户原本常驻的长期主会话）；
+  - 任务已明确完成，对端结果已回传、核验或汇总给用户，且模型判断**后续不再需要基于该会话继续追问、返工或推进**；
+  - 归档前单次核对对端状态（`codex history` / `easywork history` / `antigravity list` 或 `status`），确认会话当前**已空闲、无活动运行轮且无待执行排队项**。
+- **不要归档的情况**：
+  - 任务尚未完成、仍有阻塞／待确认项，或预计还要在同一会话内继续追问、修改或分阶段推进；
+  - 复用的是用户原本已存在的长期工作会话；
+  - 用户明确要求保留该会话以便人工查看或接管；
+  - 对端仍在运行中或存在排队项（不强行打断，等其空闲收尾后再判断）。
+- **执行与兼容规则**：
+  - 按对端 Agent 类型执行 `agent-hub codex archive`、`agent-hub antigravity archive` 或 `agent-hub easywork archive`（使用可恢复的归档操作，绝不删除；若后续需要续聊可用对应的 `unarchive` 恢复）。
+  - 归档属于静默元数据收尾操作，**归档前后不要再向对端发送“收到／准备归档”等礼貌性消息**，避免触发跨机循环。
+  - 若旧版对端 Host 尚未开放 `threads:manage`（返回 `CHAT_MANAGEMENT_UNAVAILABLE`），如实记录跳过即可，不影响任务交付本身。
+  - **接收方配合**：接收方发送 `[阶段或最终交付｜无需回复]` 时，务必在消息头中写明**自身所在电脑的精确 `hostId`、Agent 类型与当前会话 ID（`threadId` / `conversationId`）**，确保发起方（尤其是异步 `create` 未即时取得新会话 ID 时）能准确识别并收尾归档。
 
 ## 双向异步沟通机制（禁止默认持续等待／轮询）
 
@@ -70,11 +91,11 @@ Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 ow
     - **按对方 Agent 类型选回传子命令**：优先使用消息头里的精确 `hostId` 作为 `--peer`；根据**发起方 Agent 类型**选择命令（发起方是 `codex` → `agent-hub codex send`；发起方是 `antigravity` → `agent-hub antigravity send`；发起方是 `easywork` → `agent-hub easywork send`），而不是按接收方自身的类型选择。
     - **有问题、有疑问或信息缺失时**：不要停留在接收方本地会话干等人类回复，直接沿同一 `agent-hub` 通道发回发起方消息中标明的原电脑与原会话提出澄清（注明原 `taskId`、`operationId`、具体疑问与建议选项），待对方沿同通道答复后继续。
     - **遇阻塞或任务发生关键变化时**：出现环境／权限／依赖阻塞，或方案、范围、风险、关键进度发生实质变化时，主动通过同一通道同步给原派发 Host 的原会话（普通中间进展可合并汇报，状态无变化不刷屏）。
-    - **阶段结果与任务完成时**：主动沿同一通道回传结论、验收证据与文件传输回执，不等待发送方轮询拉取。
+    - **阶段结果与任务完成时**：主动沿同一通道回传结论、验收证据与文件传输回执（并在来源头中带回自身精确 `hostId`、Agent 类型与当前会话 ID，便于发起方后续按需收尾归档），不等待发送方轮询拉取。
     - **回传异常降级**：若原会话已归档、消失或无法控制，在原所属项目（或默认环境）改用 `codex create` / `antigravity create` 新建回传会话，并在正文开头标注原 `taskId` 与原会话 ID；若本机尚未反向配对发起方节点（报 `PEER_NOT_FOUND` / `PEER_NOT_AUTHORIZED`），停止等待并明确告知人类补齐反向配对（或由发起方破例查询回执）。
-- **防止跨机无限乒乓循环（Ping-Pong）**：
+- **防止跨机无限乒乓循环（Ping-Pong）与收尾归档**：
   - 每条跨机消息在首行标明消息类型：`[任务分派]` / `[疑问澄清]` / `[阻塞或关键变更]` / `[阶段或最终交付｜无需回复]`。
-  - 收到 `[阶段或最终交付｜无需回复]` 或纯确认类消息后，只需向本机用户汇总或更新本地状态；**严禁再通过 `agent-hub` 向对端回复“收到／感谢／确认”等礼貌性回执消息**，除非确实存在新的子任务或未决疑问。
+  - 收到 `[阶段或最终交付｜无需回复]` 或纯确认类消息后，只需向本机用户汇总或更新本地状态，并按[分派会话的收尾与归档](#分派会话的收尾与归档)判断该对端分派会话是否已无后续用途、符合条件时调用 `archive` 静默归档；**严禁再通过 `agent-hub` 向对端回复“收到／感谢／确认”等礼貌性回执消息**，除非确实存在新的子任务或未决疑问。
 - **例外（仅用户明确要求时持续等待／跟进）**：
   - 只有当用户**明确提出**“持续等待”、“等对方返回结果后再继续”、“持续跟进直到完成”等明确指示时，发送方才可使用 `--wait` 或按用户要求的节奏主动查询跟进；否则一律采用上述异步派发 + 对端同通道回调模式。
 
@@ -96,12 +117,12 @@ Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 ow
 - **目标与本机边界**：仅向用户指定或当前协作闭环内的已配对目标发起跨机通信；禁止通过本机 Host 给本机同一客户端（本机 Codex 或本机 Antigravity 当前会话）自发消息；同机不同独立 Agent（如本机 Codex ↔ Antigravity）仅在用户明确指定时方可在隔离会话间协作。
 - **每条消息标明类型、来源身份与精确回传坐标**：跨机协作消息正文开头须醒目写明消息类型、来源电脑名称、**精确 `hostId`**、Agent 类型、项目与会话 ID（Codex `threadId` 或 Antigravity `conversationId`），以及目标、范围限制与 `taskId`/`operationId`，正文中**不写入“人类授权”字样**；未取得或不适用字段如实写 `未取得` / `不适用`。推荐简洁格式：
   ```markdown
-  **跨机协作｜[任务分派|疑问澄清|阻塞或关键变更|阶段或最终交付｜无需回复]｜来自：<来源电脑名> 的 <codex|antigravity> → <项目或无项目> → <会话标题>**
+  **跨机协作｜[任务分派|疑问澄清|阻塞或关键变更|阶段或最终交付｜无需回复]｜来自：<来源电脑名> 的 <codex|antigravity|easywork> → <项目或无项目> → <会话标题>**
 
-  - 回传坐标：Host ID `<必填精确 hostId>`；Agent `<codex|antigravity>`；会话 ID `<threadId|conversationId>`（项目 `<projectId 或不适用>`）
+  - 回传坐标：Host ID `<必填精确 hostId>`；Agent `<codex|antigravity|easywork>`；会话 ID `<threadId|conversationId>`（项目 `<projectId 或不适用>`）
   - 接收目标：<目标电脑／Host ID／项目／会话 ID（新建时注明待确认）>
   - 任务追踪：`taskId` / `operationId`
-  - 回传约定：有疑问／需澄清、遇阻塞、任务出现关键变化、阶段结论或完成时，沿同一 `agent-hub` 通道主动发回上述原会话（默认异步不等待；最终交付标“无需回复”避免循环）
+  - 回传约定：有疑问／需澄清、遇阻塞、任务出现关键变化、阶段结论或完成时，沿同一 `agent-hub` 通道主动发回上述原会话（默认异步不等待；最终交付标“无需回复”并附带当前会话 ID，便于发起方完结后按需归档）
   - 范围限制：<明确执行边界与禁止动作>
   - 任务与交付：<具体动作、验收条件、文件引用>
   ```

@@ -14,6 +14,7 @@ import {
   pairEasyWorkLanHost,
   probeEasyWorkPeer,
   sendEasyWorkMessage,
+  setEasyWorkThreadArchived,
   stopEasyWorkTurn,
 } from './easywork-client.js';
 import {
@@ -29,11 +30,13 @@ import {
   probeUnifiedPeer,
   sendPeerAntigravityMessage,
   sendPeerCodexMessage,
+  setPeerAntigravityConversationArchived,
+  setPeerCodexThreadArchived,
   transferPeerFile,
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.3.1';
+export const AGENT_HUB_CLI_VERSION = '0.3.2';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
@@ -114,10 +117,14 @@ const USAGE = [
   '  agent-hub easywork stop --peer <name|alias|hostId> --thread-id <id> --turn-id <id>',
   '  agent-hub easywork queue --peer <name|alias|hostId> --thread-id <id>',
   '  agent-hub easywork receipt --peer <name|alias|hostId> --operation-id <uuid> [--thread-id <id>]',
+  '  agent-hub easywork archive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
+  '  agent-hub easywork unarchive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
   '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
   '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id>] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
   '  agent-hub antigravity send --peer <name|alias|hostId> [--mode auto|queue|next-turn] [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
+  '  agent-hub antigravity archive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
+  '  agent-hub antigravity unarchive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
   '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]  (default permissionMode: full-access)',
@@ -126,6 +133,8 @@ const USAGE = [
   '  agent-hub codex queue --peer <name|alias|hostId> --thread-id <id>',
   '  agent-hub codex queue-execute --peer <name|alias|hostId> --thread-id <id> --queued-message-id <uuid> [--expected-turn-id <id>]  (reuses original item; forbids --permission-mode & --effort)',
   '  agent-hub codex receipt --peer <name|alias|hostId> --operation-id <uuid>',
+  '  agent-hub codex archive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
+  '  agent-hub codex unarchive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub transfer send --peer <name|alias|hostId> --file <path> [--operation-id <uuid>] [--media-type <mime>]',
   '  agent-hub transfer status --peer <name|alias|hostId> --operation-id <uuid>',
   '  agent-hub transfer resume --peer <name|alias|hostId> --operation-id <uuid>',
@@ -474,9 +483,21 @@ export async function runAgentHubCli(
         printBoundedJson(res, activeSecrets, stdout);
         return 0;
       }
+      if (sub === 'archive' || sub === 'unarchive') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const res = await setEasyWorkThreadArchived(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          archived: sub === 'archive',
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
       throw Object.assign(
         new Error(
-          'Expected easywork subcommand: pair | workspace | models | history | create | send | stop | queue | receipt',
+          'Expected easywork subcommand: pair | workspace | models | history | create | send | stop | queue | receipt | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',
@@ -558,8 +579,24 @@ export async function runAgentHubCli(
         printBoundedJson({ operation: 'antigravity:send', ...res }, activeSecrets, stdout);
         return 0;
       }
+      if (sub === 'archive' || sub === 'unarchive') {
+        if (!values['conversation-id']) {
+          throw Object.assign(new Error('--conversation-id is required'), {
+            code: 'CONVERSATION_ID_REQUIRED',
+          });
+        }
+        const res = await setPeerAntigravityConversationArchived(activeRegistry, peerSelector, {
+          conversationId: values['conversation-id'],
+          archived: sub === 'archive',
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+        });
+        printBoundedJson({ operation: `antigravity:${sub}`, ...res }, activeSecrets, stdout);
+        return 0;
+      }
       throw Object.assign(
-        new Error('Expected antigravity subcommand: status | list | create | send'),
+        new Error(
+          'Expected antigravity subcommand: status | list | create | send | archive | unarchive',
+        ),
         {
           code: 'UNKNOWN_SUBCOMMAND',
         },
@@ -689,9 +726,21 @@ export async function runAgentHubCli(
         printBoundedJson({ operation: 'codex:receipt', ...res }, activeSecrets, stdout);
         return 0;
       }
+      if (sub === 'archive' || sub === 'unarchive') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const res = await setPeerCodexThreadArchived(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          archived: sub === 'archive',
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+        });
+        printBoundedJson({ operation: `codex:${sub}`, ...res }, activeSecrets, stdout);
+        return 0;
+      }
       throw Object.assign(
         new Error(
-          'Expected codex subcommand: workspace | history | create | create-status | send | queue | queue-execute | receipt',
+          'Expected codex subcommand: workspace | history | create | create-status | send | queue | queue-execute | receipt | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',

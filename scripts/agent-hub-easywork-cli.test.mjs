@@ -326,6 +326,11 @@ async function startMockEasyWorkHost(dir, options = {}) {
             result = {
               thread: { id: 'thread-new-1', projectId: params.projectId ?? null, title: 'New' },
             };
+          } else if (method === 'thread/archive') {
+            result = {
+              threadId: params.threadId,
+              archived: Boolean(params.archived),
+            };
           } else if (method === 'turn/start') {
             assert.ok(Array.isArray(params.parts) && params.parts.length > 0);
             assert.equal(params.parts[0].type, 'text');
@@ -767,6 +772,80 @@ test('agent-hub easywork pair supports easywork-host://pair URI + 6-digit code a
       const verified = await manager.verifyPeer(peerId);
       assert.equal(verified.connectionStatus, 'connected');
       assert.ok(verified.capabilities.includes('model/list'));
+
+      // EasyWork archive & unarchive with idempotency ledger and conflict guard
+      const archiveOpId = randomUUID();
+      const archived = await runCliJson(
+        [
+          'easywork',
+          'archive',
+          '--peer',
+          autoHost.target.desktopDeviceId,
+          '--thread-id',
+          'thread-1',
+          '--operation-id',
+          archiveOpId,
+        ],
+        sharedRegistry.configDir,
+      );
+      assert.equal(archived.exitCode, 0);
+      assert.equal(archived.json.operation, 'easywork:archive');
+      assert.equal(archived.json.action, 'archive');
+      assert.equal(archived.json.reusedExisting, false);
+      assert.equal(archived.json.result.archived, true);
+      assert.equal(autoHost.rpcCalls.filter((c) => c.method === 'thread/archive').length, 1);
+
+      const archivedRepeat = await runCliJson(
+        [
+          'easywork',
+          'archive',
+          '--peer',
+          autoHost.target.desktopDeviceId,
+          '--thread-id',
+          'thread-1',
+          '--operation-id',
+          archiveOpId,
+        ],
+        sharedRegistry.configDir,
+      );
+      assert.equal(archivedRepeat.exitCode, 0);
+      assert.equal(archivedRepeat.json.reusedExisting, true);
+      assert.equal(archivedRepeat.json.result.state, 'completed');
+      assert.equal(autoHost.rpcCalls.filter((c) => c.method === 'thread/archive').length, 1);
+
+      const archiveConflict = await runCliJson(
+        [
+          'easywork',
+          'unarchive',
+          '--peer',
+          autoHost.target.desktopDeviceId,
+          '--thread-id',
+          'thread-1',
+          '--operation-id',
+          archiveOpId,
+        ],
+        sharedRegistry.configDir,
+      );
+      assert.equal(archiveConflict.exitCode, 1);
+      assert.equal(archiveConflict.json.error, 'OPERATION_ID_CONFLICT');
+      assert.equal(autoHost.rpcCalls.filter((c) => c.method === 'thread/archive').length, 1);
+
+      const unarchived = await runCliJson(
+        [
+          'easywork',
+          'unarchive',
+          '--peer',
+          autoHost.target.desktopDeviceId,
+          '--thread-id',
+          'thread-1',
+        ],
+        sharedRegistry.configDir,
+      );
+      assert.equal(unarchived.exitCode, 0);
+      assert.equal(unarchived.json.operation, 'easywork:unarchive');
+      assert.equal(unarchived.json.action, 'unarchive');
+      assert.equal(unarchived.json.result.archived, false);
+      assert.equal(autoHost.rpcCalls.filter((c) => c.method === 'thread/archive').length, 2);
     } finally {
       await autoHost.close();
       rmSync(autoDir, { recursive: true, force: true });

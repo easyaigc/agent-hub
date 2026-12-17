@@ -109,7 +109,7 @@ macOS 复用原私有目录；首次安装可创建当前用户所有的 0700 �
 
 仅按用户指定的范围发起跨机任务和回传。消息头写明来源、目标、任务、范围、回传坐标和验收要求，禁止写入“人类授权”“用户授权代传”等旧声明字段。不得向本机同一客户端自发消息。Host 新建、续聊、分支和恢复均沿用目标速度设置。用户未明确指定速度时，省略 `speed`、`serviceTier` 和 `service_tier`，不覆盖已有设置，不因速度重放。
 
-已获明确授权的跨电脑沟通遵循 [协调流程](references/coordination-guide.md)：每项独立任务默认在目标业务所属项目新建专用对话，先查询当前项目和会话列表、核对归属；只有用户明确指定旧对话或最近上下文明确延续同一任务时才复用，不能因标题相似、同项目、空闲或历史 Thread ID 可写就复用。同一任务在其专用对话内跟进。旧回执未知时先核对，不自动重放或转投无关聊天。生产日常协作首选统一 `agent-hub` CLI（读 `~/.config/agent-hub/peers-v2.json` + `credentials-v2.json`），无桌面端或底层 Codex Host 排障时使用 `scripts/contact-host.mjs`（兼容 `peers-v2.json` 与遗留 `hosts.json`）。全局规则模板为 [协作规则](references/cross-host-policy.md)，安装时增量同步到当前用户私有目录和实际生效的全局指令，同时消除旧的自主发起、优先复用和本机自发消息条款，保留无关规则及凭据。
+已获明确授权的跨电脑沟通遵循 [协调流程](references/coordination-guide.md)：每项独立任务默认在目标业务所属项目新建专用对话，先查询当前项目和会话列表、核对归属；只有用户明确指定旧对话或最近上下文明确延续同一任务时才复用，不能因标题相似、同项目、空闲或历史 Thread ID 可写就复用。同一任务在其专用对话内跟进；任务彻底完结且模型判断该新建分派会话不再需要续聊时，核对空闲后优先用 `agent-hub <codex|antigravity|easywork> archive` 静默归档收尾（可恢复、不删除，不回发确认消息）。旧回执未知时先核对，不自动重放或转投无关聊天。生产日常协作首选统一 `agent-hub` CLI（读 `~/.config/agent-hub/peers-v2.json` + `credentials-v2.json`），无桌面端或底层 Codex Host 排障时使用 `scripts/contact-host.mjs`（兼容 `peers-v2.json` 与遗留 `hosts.json`）。全局规则模板为 [协作规则](references/cross-host-policy.md)，安装时增量同步到当前用户私有目录和实际生效的全局指令，同时消除旧的自主发起、优先复用和本机自发消息条款，保留无关规则及凭据。
 
 每条跨电脑／跨客户端协调消息必须在正文最开头醒目标明消息类型与“来自哪台电脑的哪个 Agent、哪个项目、哪个会话”，随后列出必填的精确来源 `hostId`、客户端／runtime、项目归属与根目录（未取得如实标明）、会话 ID（Codex `threadId` 或 Antigravity `conversationId`），以及 task ID／operation ID。首条任务、后续跟进、疑问澄清、变化/阻塞同步、恢复、交付和验收消息都适用，不能只放在末尾、附件、私有账本或首条消息中。来源取当前实际发送实例，目标身份另列；未取得的信息如实标明，不冒用目标或历史控制聊天。格式与核对要求见 [消息来源身份](references/coordination-guide.md#每条消息开头标明来源身份)。
 

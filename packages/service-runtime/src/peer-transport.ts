@@ -29,6 +29,7 @@ import {
 } from './peer-registry.js';
 
 const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const CHAT_ACTION_THREAD_ID_PATTERN = /^[a-zA-Z0-9_-]{8,100}$/;
 const CODEX_SEND_MODES = ['auto', 'next-turn', 'queue', 'steer'] as const;
 const CODEX_PERMISSION_MODES = ['read-only', 'guardian-approvals', 'full-access'] as const;
 const CODEX_EFFORTS = [
@@ -1926,6 +1927,302 @@ export async function fetchPeerCodexReceipt(
     operationId,
     hostId: peer.target.hostId,
     endpointUsed: result.endpointUsed,
+    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+  };
+}
+
+export async function setPeerCodexThreadArchived(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    threadId: string;
+    archived: boolean;
+    operationId?: string;
+  },
+): Promise<{
+  operationId: string;
+  hostId: string;
+  threadId: string;
+  action: 'archive' | 'unarchive';
+  endpointUsed: string;
+  reusedExisting: boolean;
+  result: Record<string, unknown>;
+}> {
+  const operationId = (options.operationId ?? randomUUID()).toLowerCase();
+  if (!UUID_PATTERN.test(operationId)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const threadId = options.threadId.trim();
+  if (!CHAT_ACTION_THREAD_ID_PATTERN.test(threadId)) {
+    throw Object.assign(new Error('INVALID_THREAD_ID'), { code: 'INVALID_THREAD_ID' });
+  }
+  const action: 'archive' | 'unarchive' = options.archived ? 'archive' : 'unarchive';
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+
+  ensurePrivateDirectory(registry.configDir);
+  ensurePrivateDirectory(registry.operationsDir);
+  const ledgerPath = join(registry.operationsDir, `codex-chat-action-${operationId}.json`);
+  if (existsSync(ledgerPath)) {
+    assertSafePrivateRead(ledgerPath);
+    const saved = JSON.parse(readFileSync(ledgerPath, 'utf8')) as {
+      hostId: string;
+      threadId: string;
+      action: string;
+    };
+    if (
+      saved.hostId !== peer.target.hostId ||
+      saved.threadId !== threadId ||
+      saved.action !== action
+    ) {
+      throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
+    }
+    const qs = new URLSearchParams({
+      hostId: peer.target.hostId,
+      threadId,
+      id: operationId,
+    });
+    const existing = await executeAuthenticatedPeerRequest(registry, peer, {
+      path: `/v1/threads/actions?${qs.toString()}`,
+      method: 'GET',
+      timeoutMs: 10_000,
+    });
+    if (existing.result.statusCode === 200) {
+      return {
+        operationId,
+        hostId: peer.target.hostId,
+        threadId,
+        action,
+        endpointUsed: existing.result.endpointUsed,
+        reusedExisting: true,
+        result: JSON.parse(existing.result.bodyText) as Record<string, unknown>,
+      };
+    }
+    if (existing.result.statusCode === 404) {
+      throw Object.assign(new Error('CODEX_CHAT_ACTION_OUTCOME_UNKNOWN'), {
+        code: 'OPERATION_OUTCOME_UNKNOWN',
+      });
+    }
+    throw createPeerHttpError(
+      existing.result.statusCode,
+      existing.result.bodyText,
+      `HTTP_${existing.result.statusCode}`,
+    );
+  }
+
+  const workspaceRes = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/workspace',
+    method: 'GET',
+    timeoutMs: 10_000,
+  });
+  if (workspaceRes.result.statusCode !== 200) {
+    throw createPeerHttpError(
+      workspaceRes.result.statusCode,
+      workspaceRes.result.bodyText,
+      `HTTP_${workspaceRes.result.statusCode}`,
+    );
+  }
+  const workspace = JSON.parse(workspaceRes.result.bodyText) as {
+    capabilities?: unknown;
+    readTarget?: unknown;
+  };
+  const capabilities = Array.isArray(workspace.capabilities)
+    ? workspace.capabilities.filter((c): c is string => typeof c === 'string')
+    : [];
+  if (!capabilities.includes('threads:manage')) {
+    throw Object.assign(
+      new Error('CHAT_MANAGEMENT_UNAVAILABLE: Target Codex Host does not advertise threads:manage'),
+      { code: 'CHAT_MANAGEMENT_UNAVAILABLE' },
+    );
+  }
+  const readTarget =
+    workspace.readTarget &&
+    typeof workspace.readTarget === 'object' &&
+    !Array.isArray(workspace.readTarget) &&
+    (workspace.readTarget as Partial<RuntimeTarget>).hostId === peer.target.hostId
+      ? (workspace.readTarget as RuntimeTarget)
+      : peer.target;
+
+  writeAtomicPrivateFile(
+    ledgerPath,
+    JSON.stringify(
+      {
+        version: 1,
+        kind: 'codex-chat-action',
+        operationId,
+        hostId: peer.target.hostId,
+        threadId,
+        action,
+        createdAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ),
+  );
+
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/threads/actions',
+    method: 'POST',
+    body: JSON.stringify({
+      hostId: peer.target.hostId,
+      target: readTarget,
+      threadId,
+      clientOperationId: operationId,
+      action,
+    }),
+    timeoutMs: 20_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+  }
+  return {
+    operationId,
+    hostId: peer.target.hostId,
+    threadId,
+    action,
+    endpointUsed: result.endpointUsed,
+    reusedExisting: false,
+    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+  };
+}
+
+export async function setPeerAntigravityConversationArchived(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    conversationId: string;
+    archived: boolean;
+    operationId?: string;
+  },
+): Promise<{
+  operationId: string;
+  hostId: string;
+  conversationId: string;
+  action: 'archive' | 'unarchive';
+  endpointUsed: string;
+  reusedExisting: boolean;
+  result: Record<string, unknown>;
+}> {
+  const operationId = (options.operationId ?? randomUUID()).toLowerCase();
+  if (!UUID_PATTERN.test(operationId)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const conversationId = options.conversationId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(conversationId)) {
+    throw Object.assign(new Error('INVALID_CONVERSATION_ID'), { code: 'INVALID_CONVERSATION_ID' });
+  }
+  const action: 'archive' | 'unarchive' = options.archived ? 'archive' : 'unarchive';
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+
+  ensurePrivateDirectory(registry.configDir);
+  ensurePrivateDirectory(registry.operationsDir);
+  const ledgerPath = join(registry.operationsDir, `antigravity-chat-action-${operationId}.json`);
+  if (existsSync(ledgerPath)) {
+    assertSafePrivateRead(ledgerPath);
+    const saved = JSON.parse(readFileSync(ledgerPath, 'utf8')) as {
+      hostId: string;
+      conversationId: string;
+      action: string;
+    };
+    if (
+      saved.hostId !== peer.target.hostId ||
+      saved.conversationId !== conversationId ||
+      saved.action !== action
+    ) {
+      throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
+    }
+    const qs = new URLSearchParams({
+      hostId: peer.target.hostId,
+      threadId: conversationId,
+      id: operationId,
+    });
+    const existing = await executeAuthenticatedPeerRequest(registry, peer, {
+      path: `/v1/antigravity/actions?${qs.toString()}`,
+      method: 'GET',
+      timeoutMs: 10_000,
+    });
+    if (existing.result.statusCode === 200) {
+      return {
+        operationId,
+        hostId: peer.target.hostId,
+        conversationId,
+        action,
+        endpointUsed: existing.result.endpointUsed,
+        reusedExisting: true,
+        result: JSON.parse(existing.result.bodyText) as Record<string, unknown>,
+      };
+    }
+    if (existing.result.statusCode === 404) {
+      throw Object.assign(new Error('ANTIGRAVITY_CHAT_ACTION_OUTCOME_UNKNOWN'), {
+        code: 'OPERATION_OUTCOME_UNKNOWN',
+      });
+    }
+    throw createPeerHttpError(
+      existing.result.statusCode,
+      existing.result.bodyText,
+      `HTTP_${existing.result.statusCode}`,
+    );
+  }
+
+  const fresh = await fetchPeerAntigravityStatus(registry, selector);
+  if (fresh.status.mode !== 'machine-v2') {
+    throw Object.assign(
+      new Error('ANTIGRAVITY_V2_REQUIRED: Target Antigravity Host does not run machine-v2 mode'),
+      { code: 'ANTIGRAVITY_V2_REQUIRED' },
+    );
+  }
+  if (!fresh.status.target) {
+    throw Object.assign(new Error('ANTIGRAVITY_BINDING_UNAVAILABLE'), {
+      code: 'ANTIGRAVITY_BINDING_UNAVAILABLE',
+    });
+  }
+  if (!fresh.status.capabilities?.includes('threads:manage')) {
+    throw Object.assign(
+      new Error(
+        'CHAT_MANAGEMENT_UNAVAILABLE: Target Antigravity Host does not advertise threads:manage',
+      ),
+      { code: 'CHAT_MANAGEMENT_UNAVAILABLE' },
+    );
+  }
+
+  writeAtomicPrivateFile(
+    ledgerPath,
+    JSON.stringify(
+      {
+        version: 1,
+        kind: 'antigravity-chat-action',
+        operationId,
+        hostId: peer.target.hostId,
+        conversationId,
+        action,
+        createdAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ),
+  );
+
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/antigravity/actions',
+    method: 'POST',
+    body: JSON.stringify({
+      hostId: peer.target.hostId,
+      target: fresh.status.target,
+      threadId: conversationId,
+      clientOperationId: operationId,
+      action,
+    }),
+    timeoutMs: 15_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+  }
+  return {
+    operationId,
+    hostId: peer.target.hostId,
+    conversationId,
+    action,
+    endpointUsed: result.endpointUsed,
+    reusedExisting: false,
     result: JSON.parse(result.bodyText) as Record<string, unknown>,
   };
 }

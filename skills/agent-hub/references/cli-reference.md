@@ -66,6 +66,10 @@ agent-hub easywork queue --peer <peer> --thread-id <threadId>
 
 # 查询 EasyWork 命令与排队回执
 agent-hub easywork receipt --peer <peer> --operation-id <uuid> [--thread-id <threadId>]
+
+# 归档／取消归档 EasyWork 会话（任务完结且无需续聊时收尾归档；重复传同一 --operation-id 仅查原回执不重放）
+agent-hub easywork archive --peer <peer> --thread-id <threadId> [--operation-id <uuid>]
+agent-hub easywork unarchive --peer <peer> --thread-id <threadId> [--operation-id <uuid>]
 ```
 
 > 说明：`easywork create` 与 `easywork send`（非 `steer` 模式）未传 `--permission-mode` 时默认显式注入 `permissionMode: allow_all`，避免无人值守任务落入交互确认阻塞；`--mode steer` 必须携带匹配的 `--expected-turn-id` 且禁止传入 `--permission-mode` 或 `--effort`。
@@ -115,6 +119,10 @@ agent-hub codex queue-execute --peer <peer> --thread-id <threadId> \
 
 # 查询单次发送回执（目前仅接受小写 UUID，不支持 first-<uuid>；查询 create 首条回复回执请用 contact-host.mjs 或查 history）
 agent-hub codex receipt --peer <peer> --operation-id <uuid>
+
+# 归档／取消归档 Codex 会话（需对端声明 threads:manage；仅在任务完结、会话空闲且无需续聊时收尾归档；重复传同一 --operation-id 仅查原回执不重放）
+agent-hub codex archive --peer <peer> --thread-id <threadId> [--operation-id <uuid>]
+agent-hub codex unarchive --peer <peer> --thread-id <threadId> [--operation-id <uuid>]
 ```
 
 > 说明：`codex create` 与 `codex send`（`--mode auto` / `next-turn` / `queue`，含 `--mode auto` 遇忙转 `queue`）未指定权限时默认**均自动注入 `permissionMode: full-access`**，同时省略 `effort`/`model`/`speed` 以保留目标现有模型与速度设置；已获准的只读评审、核对与回传不得因“不改文件”自行传 `--permission-mode read-only`。仅在用户明确要求低权限时才显式传入 `--permission-mode read-only` 或 `guardian-approvals`（原样保留）。`--mode steer` 与 `codex queue-execute` **禁止**传入 `--effort` 或 `--permission-mode`（`steer` 必须传入匹配的 `--expected-turn-id`），保留当前轮或原队列项的设置与意图。兼容旧端与旧版本账本（不重放、不改写旧回执）；若运行中桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
@@ -145,6 +153,10 @@ agent-hub antigravity create --peer <peer> \
   [--operation-id <uuid>] \
   (--text "..." | --text-file /path/to/msg.txt) \
   [--wait] [--timeout-ms 90000]
+
+# 归档／取消归档 Antigravity 会话（需对端 v2 且声明 threads:manage；仅在任务完结、会话空闲且无需续聊时收尾归档；重复传同一 --operation-id 仅查原回执不重放）
+agent-hub antigravity archive --peer <peer> --conversation-id <uuid> [--operation-id <uuid>]
+agent-hub antigravity unarchive --peer <peer> --conversation-id <uuid> [--operation-id <uuid>]
 ```
 
 默认 `auto` 在 v2 对端声明 `antigravity:queue:v1` 时使用队列，其他对端沿用原投递方式。显式 `queue` 要求队列能力，`next-turn` 保留单条在途限制。`queued` 表示已受理，运行中的会话（含 swarm_wait）可能要等到空闲才会投递。用原 ID 查状态，只有明确 `ANTIGRAVITY_REJECTED_BUSY` 且核对无远端回执、本地 `localOutcome=rejected-busy` 时，可在就绪后用完全相同的参数和 ID 重试。未知结果、旧账本无回执或 ID 冲突均不得重放。
@@ -186,6 +198,7 @@ agent-hub transfer resume --peer <peer> --operation-id <uuid>
 | `TLS_CERT_CHANGED`                                   | 目标节点 TLS 证书指纹变化（或自签名 LAN 与 Serve 路由证书不一致）；核实身份后再重新信任 |
 | `CONVERSATION_ID_REQUIRED`                           | Antigravity v2 `send` 缺少 `--conversation-id`；先查 `antigravity list` 或回传坐标      |
 | `ANTIGRAVITY_V2_REQUIRED`                            | 对端未就绪 Antigravity v2 接口；请先升级或核对对端 Host 能力                            |
+| `CHAT_MANAGEMENT_UNAVAILABLE`                        | 对端 Host 未开放 `threads:manage` 会话管理能力（旧端或受限连接）；记录后跳过归档即可    |
 | `ANTIGRAVITY_MESSAGE_TOO_LONG`                       | Antigravity 单条消息超过 4000 字符；请精简正文或改走文件传输                            |
 | `RESERVED_ANTIGRAVITY_MARKER`                        | 正文包含 Antigravity 保留标记；请移除后重试                                             |
 | `OPERATION_ID_CONFLICT`                              | 复用同一 `operationId` 但目标或正文变化；请改用新小写 UUID 或查询原回执                 |

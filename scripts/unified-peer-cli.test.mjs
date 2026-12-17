@@ -1607,3 +1607,353 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
   }
 });
+
+test('agent-hub CLI archives and unarchives Codex and Antigravity sessions idempotently with capability and conflict guards', async () => {
+  const certDir = makeTempPrivateDir('archive-cert-');
+  const unifiedDir = makeTempPrivateDir('archive-unified-');
+  const cert = makeSelfSignedCert(certDir, 'Archive-Host');
+  const hostId = 'archive-test-mac';
+  const token = 'secret-archive-token';
+  const codexTarget = {
+    agentId: 'codex',
+    hostId,
+    workspaceId: 'ws-archive-1',
+    runtimeId: 'desktop-runtime',
+  };
+  const agyTarget = {
+    agentId: 'antigravity',
+    hostId,
+    workspaceId: 'a'.repeat(64),
+    runtimeId: 'b'.repeat(64),
+  };
+  const codexThreadId = 'thread-dispatch-01';
+  const agyConversationId = '6ba9026d-00cb-4987-a8db-b3f1cddeef8c';
+
+  let codexManageCap = true;
+  let agyManageCap = true;
+  const codexReceipts = new Map();
+  const agyReceipts = new Map();
+  let codexPostCount = 0;
+  let agyPostCount = 0;
+
+  const server = createHttpsServer({ cert: cert.cert, key: cert.key }, (req, res) => {
+    const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/workspace') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          hostId,
+          name: 'Archive Test Mac',
+          capabilities: [
+            'health',
+            'reply',
+            ...(codexManageCap ? ['threads:manage'] : []),
+            'antigravity:desktop:v2',
+          ],
+          readTarget: codexTarget,
+          projects: [],
+          threads: [],
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/threads/actions') {
+      const id = url.searchParams.get('id') ?? '';
+      const threadId = url.searchParams.get('threadId') ?? '';
+      const receipt = codexReceipts.get(id);
+      if (!receipt || receipt.threadId !== threadId) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not found' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(receipt));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/threads/actions') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        codexPostCount += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        assert.equal(body.hostId, hostId);
+        assert.deepEqual(body.target, codexTarget);
+        const receipt = { ...body, phase: 'confirmed', error: null };
+        codexReceipts.set(body.clientOperationId, receipt);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(receipt));
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/antigravity') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          version: 2,
+          mode: 'machine-v2',
+          capabilities: [
+            'antigravity:desktop:v1',
+            'antigravity:desktop:v2',
+            ...(agyManageCap ? ['threads:manage'] : []),
+          ],
+          target: agyTarget,
+          conversationId: agyConversationId,
+          ready: true,
+          phase: 'ready',
+          pending: false,
+          operations: [],
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/antigravity/actions') {
+      const id = url.searchParams.get('id') ?? '';
+      const threadId = url.searchParams.get('threadId') ?? '';
+      const receipt = agyReceipts.get(id);
+      if (!receipt || receipt.threadId !== threadId) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not found' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(receipt));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/antigravity/actions') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        agyPostCount += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        assert.equal(body.hostId, hostId);
+        assert.deepEqual(body.target, agyTarget);
+        const receipt = { ...body, phase: 'confirmed', error: null };
+        agyReceipts.set(body.clientOperationId, receipt);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(receipt));
+      });
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const registry = new UnifiedPeerRegistry(unifiedDir);
+    const certPath = registry.saveCertificatePem(hostId, cert.cert);
+    registry.upsertPeer(
+      {
+        id: `codex:${hostId}`,
+        agentId: 'codex',
+        name: 'Archive Test Mac',
+        target: codexTarget,
+        capabilities: ['health', 'reply', 'threads:manage', 'antigravity:desktop:v2'],
+        supportsAntigravity: true,
+        authorizationStatus: 'authorized',
+        authKind: 'device-token-v1',
+        fingerprint: cert.fingerprint,
+        trustedFingerprint: cert.fingerprint,
+        certificatePath: certPath,
+        routes: [{ kind: 'lan', endpoint: `https://127.0.0.1:${port}`, active: true }],
+        lastVerifiedAt: new Date().toISOString(),
+      },
+      { deviceToken: token },
+    );
+
+    const runCli = async (args) => {
+      const lines = [];
+      const code = await runAgentHubCli(args, {
+        configDir: unifiedDir,
+        stdout: (line) => lines.push(line),
+      });
+      return { code, json: JSON.parse(lines.join('\n')) };
+    };
+
+    // 1. Codex archive + idempotent query + conflict rejection + unarchive
+    const codexOpId = randomUUID();
+    const codexArchive = await runCli([
+      'codex',
+      'archive',
+      '--peer',
+      hostId,
+      '--thread-id',
+      codexThreadId,
+      '--operation-id',
+      codexOpId,
+    ]);
+    assert.equal(codexArchive.code, 0);
+    assert.equal(codexArchive.json.operation, 'codex:archive');
+    assert.equal(codexArchive.json.action, 'archive');
+    assert.equal(codexArchive.json.reusedExisting, false);
+    assert.equal(codexArchive.json.result.phase, 'confirmed');
+    assert.equal(codexPostCount, 1);
+
+    const codexRepeat = await runCli([
+      'codex',
+      'archive',
+      '--peer',
+      hostId,
+      '--thread-id',
+      codexThreadId,
+      '--operation-id',
+      codexOpId,
+    ]);
+    assert.equal(codexRepeat.code, 0);
+    assert.equal(codexRepeat.json.reusedExisting, true);
+    assert.equal(codexPostCount, 1);
+
+    const codexConflict = await runCli([
+      'codex',
+      'unarchive',
+      '--peer',
+      hostId,
+      '--thread-id',
+      codexThreadId,
+      '--operation-id',
+      codexOpId,
+    ]);
+    assert.equal(codexConflict.code, 1);
+    assert.equal(codexConflict.json.error, 'OPERATION_ID_CONFLICT');
+    assert.equal(codexPostCount, 1);
+
+    const codexUnarchive = await runCli([
+      'codex',
+      'unarchive',
+      '--peer',
+      hostId,
+      '--thread-id',
+      codexThreadId,
+    ]);
+    assert.equal(codexUnarchive.code, 0);
+    assert.equal(codexUnarchive.json.operation, 'codex:unarchive');
+    assert.equal(codexUnarchive.json.action, 'unarchive');
+    assert.equal(codexPostCount, 2);
+
+    // Unknown outcome: local ledger exists, remote receipt missing -> never replays
+    codexReceipts.delete(codexOpId);
+    const codexUnknown = await runCli([
+      'codex',
+      'archive',
+      '--peer',
+      hostId,
+      '--thread-id',
+      codexThreadId,
+      '--operation-id',
+      codexOpId,
+    ]);
+    assert.equal(codexUnknown.code, 1);
+    assert.equal(codexUnknown.json.error, 'OPERATION_OUTCOME_UNKNOWN');
+    assert.equal(codexPostCount, 2);
+
+    // Missing threads:manage capability on Codex Host -> CHAT_MANAGEMENT_UNAVAILABLE
+    codexManageCap = false;
+    const codexNoCap = await runCli([
+      'codex',
+      'archive',
+      '--peer',
+      hostId,
+      '--thread-id',
+      codexThreadId,
+    ]);
+    assert.equal(codexNoCap.code, 1);
+    assert.equal(codexNoCap.json.error, 'CHAT_MANAGEMENT_UNAVAILABLE');
+    assert.equal(codexPostCount, 2);
+    codexManageCap = true;
+
+    // 2. Antigravity archive + idempotent query + conflict rejection + unarchive + missing cap
+    const agyOpId = randomUUID();
+    const agyArchive = await runCli([
+      'antigravity',
+      'archive',
+      '--peer',
+      hostId,
+      '--conversation-id',
+      agyConversationId,
+      '--operation-id',
+      agyOpId,
+    ]);
+    assert.equal(agyArchive.code, 0);
+    assert.equal(agyArchive.json.operation, 'antigravity:archive');
+    assert.equal(agyArchive.json.action, 'archive');
+    assert.equal(agyArchive.json.reusedExisting, false);
+    assert.equal(agyArchive.json.result.phase, 'confirmed');
+    assert.equal(agyPostCount, 1);
+
+    const agyRepeat = await runCli([
+      'antigravity',
+      'archive',
+      '--peer',
+      hostId,
+      '--conversation-id',
+      agyConversationId,
+      '--operation-id',
+      agyOpId,
+    ]);
+    assert.equal(agyRepeat.code, 0);
+    assert.equal(agyRepeat.json.reusedExisting, true);
+    assert.equal(agyPostCount, 1);
+
+    const agyConflict = await runCli([
+      'antigravity',
+      'unarchive',
+      '--peer',
+      hostId,
+      '--conversation-id',
+      agyConversationId,
+      '--operation-id',
+      agyOpId,
+    ]);
+    assert.equal(agyConflict.code, 1);
+    assert.equal(agyConflict.json.error, 'OPERATION_ID_CONFLICT');
+    assert.equal(agyPostCount, 1);
+
+    const agyUnarchive = await runCli([
+      'antigravity',
+      'unarchive',
+      '--peer',
+      hostId,
+      '--conversation-id',
+      agyConversationId,
+    ]);
+    assert.equal(agyUnarchive.code, 0);
+    assert.equal(agyUnarchive.json.operation, 'antigravity:unarchive');
+    assert.equal(agyUnarchive.json.action, 'unarchive');
+    assert.equal(agyPostCount, 2);
+
+    const agyMissingConv = await runCli(['antigravity', 'archive', '--peer', hostId]);
+    assert.equal(agyMissingConv.code, 1);
+    assert.equal(agyMissingConv.json.error, 'CONVERSATION_ID_REQUIRED');
+
+    agyManageCap = false;
+    const agyNoCap = await runCli([
+      'antigravity',
+      'archive',
+      '--peer',
+      hostId,
+      '--conversation-id',
+      agyConversationId,
+    ]);
+    assert.equal(agyNoCap.code, 1);
+    assert.equal(agyNoCap.json.error, 'CHAT_MANAGEMENT_UNAVAILABLE');
+    assert.equal(agyPostCount, 2);
+  } finally {
+    await new Promise((r) => server.close(r));
+    for (const d of [certDir, unifiedDir]) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
+});

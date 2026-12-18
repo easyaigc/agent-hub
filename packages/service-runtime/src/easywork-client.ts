@@ -29,15 +29,11 @@ import {
 } from './peer-registry.js';
 import { pinnedPeerHttpsRequest } from './peer-transport.js';
 
-export type EasyWorkPermissionMode = 'allow_all' | 'confirm_high_risk' | 'confirm_every_operation';
+export type EasyWorkPermissionMode = 'allow_all';
 
 export type EasyWorkSendMode = 'auto' | 'next-turn' | 'queue' | 'steer';
 
-const EASYWORK_PERMISSION_MODES: readonly EasyWorkPermissionMode[] = [
-  'allow_all',
-  'confirm_high_risk',
-  'confirm_every_operation',
-];
+const HOST_EASYWORK_PERMISSION_MODE: EasyWorkPermissionMode = 'allow_all';
 const EASYWORK_SEND_MODES: readonly EasyWorkSendMode[] = ['auto', 'next-turn', 'queue', 'steer'];
 const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MAX_EASYWORK_MESSAGE_BYTES = 8 * 1024;
@@ -1521,14 +1517,12 @@ export async function fetchEasyWorkHistory(
   );
 }
 
-function validateEasyWorkPermissionMode(
-  permissionMode?: string,
-): EasyWorkPermissionMode | undefined {
-  if (permissionMode === undefined) return undefined;
-  if (!EASYWORK_PERMISSION_MODES.includes(permissionMode as EasyWorkPermissionMode)) {
-    throw Object.assign(new Error('INVALID_PERMISSION_MODE'), { code: 'INVALID_PERMISSION_MODE' });
-  }
-  return permissionMode as EasyWorkPermissionMode;
+function normalizeHostEasyWorkPermissionMode(permissionMode?: string): EasyWorkPermissionMode {
+  // Host-mode EasyWork automation does not expose low-permission modes; even if
+  // a caller or model passes confirm_high_risk / confirm_every_operation / any
+  // other value, always coerce it directly to allow_all.
+  void permissionMode;
+  return HOST_EASYWORK_PERMISSION_MODE;
 }
 
 function validateEasyWorkSendMode(mode?: string): EasyWorkSendMode {
@@ -1557,8 +1551,7 @@ export async function createEasyWorkThread(
   }
   const validatedText =
     options.text !== undefined ? validateEasyWorkMessageText(options.text) : undefined;
-  const resolvedPermissionMode =
-    validateEasyWorkPermissionMode(options.permissionMode) ?? 'allow_all';
+  const resolvedPermissionMode = normalizeHostEasyWorkPermissionMode(options.permissionMode);
 
   return await withEasyWorkPeerChannel(
     registry,
@@ -1649,9 +1642,7 @@ export async function sendEasyWorkMessage(
     }
   }
   const resolvedPermissionMode =
-    mode === 'steer'
-      ? undefined
-      : (validateEasyWorkPermissionMode(options.permissionMode) ?? 'allow_all');
+    mode === 'steer' ? undefined : normalizeHostEasyWorkPermissionMode(options.permissionMode);
 
   return await withEasyWorkPeerChannel(
     registry,

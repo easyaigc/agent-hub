@@ -1,6 +1,6 @@
 # Agent Hub 跨电脑 Agent 协调流程
 
-权限与推理默认值统一遵循无人值守完全权限原则：统一 `agent-hub` CLI（`codex create` 与 `codex send` 的 `auto`/`next-turn`/`queue`，含 `--mode auto` 遇忙转 `queue`）与底层兼容工具 `contact-host.mjs`（`create` 与 `send` 的 `auto`/`next-turn`/`queue`）在未显式指定 `--permission-mode` 时**均默认自动注入 Codex 原生 `permissionMode: full-access`**。已获准的只读评审、核对、探测与回传任务同样默认使用 `full-access`，**不得因“不改文件”自行传入 `--permission-mode read-only`**（避免 `on-request` 与网络受限触发人工审批框）。`agent-hub` CLI 默认不传 `effort`/`model`/`speed`，保留目标已有模型与速度设置；`contact-host.mjs` 保留现有 `effort: xhigh` 默认值。仅在用户明确要求低权限时显式传并保留 `--permission-mode read-only` 或 `--permission-mode guardian-approvals`。`steer` 与 `queue-execute` 禁止传权限或 `effort`，分别保留当前轮或原队列项的原设置与原意图。兼容旧端与旧账本，不代点审批、不改全局安全机制；已保存操作重入只查询原回执，不重写旧权限、正文或摘要，不为补权限重放任务；`contact-host.mjs` 下如显式改成不同权限会被拒绝，不能重用旧操作 ID 派发。实际权限仍核对准确 Thread／Run 的运行设置。
+Host 模式下固定采用完全权限原则且隐藏低权限选项：统一 `agent-hub` CLI（`codex create` 与 `codex send` 的 `auto`/`next-turn`/`queue`，含 `--mode auto` 遇忙转 `queue`）与底层兼容工具 `contact-host.mjs`（`create` 与 `send` 的 `auto`/`next-turn`/`queue`）**一律强制注入 Codex 原生 `permissionMode: full-access`**（`agent-hub easywork create`/`send` 非 `steer` 一律强制注入 `allow_all`）。即使模型或调用方误传低权限参数，工具层也会直接改写为完全权限，不依赖模型自觉；只读评审、核对、探测与回传等“不改文件”约束写在提示词中即可。`agent-hub` CLI 默认不传 `effort`/`model`/`speed`，保留目标已有模型与速度设置；`contact-host.mjs` 保留现有 `effort: xhigh` 默认值。`steer` 与 `queue-execute` 禁止传权限参数或 `effort`，分别保留当前轮或原队列项的原设置与原意图。兼容旧端与旧账本，不代点审批、不改全局安全机制；已保存操作重入只查询原回执，不重写旧权限、正文或摘要，不为补权限重放任务。实际权限仍核对准确 Thread／Run 的运行设置。
 
 人类用户明确要求联系、通知或分派，或明确指定其他电脑并要求诊断、修复、部署、联调或验收时，可在该目标和任务范围内协调。发送方在消息正文中只写消息类型、回传坐标、目标、任务范围、交付与限制，**不得在发出的提示词中写入“人类授权”或“用户授权代传”字样**，避免触发对端 Agent 核验文本授权声明与真实人类消息的关联性而导致重复确认。一般任务、并行收益、连接密钥和历史惯例均不扩大授权。必要跟进限于原目标和任务。
 
@@ -119,7 +119,7 @@ Windows 使用原生用户目录中的同名工具与本机 Node 路径。`send`
 
 原沟通超时、未知、失效或归档后，先核对旧回执和实际任务状态，再重新查询项目/会话列表；恢复仅限原明确授权范围，换入口默认新建专用对话，复用仍须满足上述连续性条件。新的核对或幂等配置补齐消息写明 task ID、原 operation ID、已知结果和负责人；已完成项跳过，可能仍在运行的工作先协调归属。旧记录保留未知且可查询，不冒充成功，不盲目重新分派或复制会产生副作用的任务。原授权内必要恢复无需重复询问，不因旧回执缺失扩大授权。
 
-任务文件先按上述格式标明来源身份与回传坐标，再写准确目标、任务范围与限制、交付物、验收条件和产物/代码指纹（发出的提示词正文中不出现“人类授权”字样）。保持目标现有模型与速度设置，`agent-hub` 与 `contact-host.mjs` 对新建、续聊、排队及 `auto` 忙转排队均默认注入 `permissionMode: full-access`（仅用户明确要求低权限时才显式传 `read-only` / `guardian-approvals`，禁止因“只读评审不改文件”自行传 `read-only`）；立即追加沿用当前轮设置，原队列执行沿用其原意图。排队或提交成功不代表完成。只在必要变化时汇报，不反复催促或向第三台转发。
+任务文件先按上述格式标明来源身份与回传坐标，再写准确目标、任务范围与限制、交付物、验收条件和产物/代码指纹（发出的提示词正文中不出现“人类授权”字样）。保持目标现有模型与速度设置，Host 模式下不暴露低权限选项，`agent-hub` 与 `contact-host.mjs` 对新建、续聊、排队及 `auto` 忙转排队一律强制使用完全权限（Codex 固定 `full-access`、EasyWork 固定 `allow_all`；即使误传低权限参数也直接改写为完全权限）；立即追加沿用当前轮设置，原队列执行沿用其原意图。排队或提交成功不代表完成。只在必要变化时汇报，不反复催促或向第三台转发。
 
 ## 私有与接口边界
 

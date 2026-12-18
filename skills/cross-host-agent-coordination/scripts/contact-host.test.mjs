@@ -164,49 +164,60 @@ test('send selects auto, explicit next-turn and explicit queue without silently 
   assert.ok([...f.receipts.values()].every((receipt) => receipt.permissionMode === 'full-access'));
 });
 
-test('send and create preserve explicit permissions and reject changing an immutable operation', async (t) => {
-  for (const permissionMode of ['read-only', 'guardian-approvals', 'full-access']) {
+test('send and create coerce any permission-mode to full-access, hide low modes from help, and reject changing immutable text', async (t) => {
+  const helpOutputs = [];
+  await main(['--help'], { output: (value) => helpOutputs.push(String(value)) });
+  const helpText = helpOutputs.join('\n');
+  for (const hidden of ['--permission-mode', 'read-only', 'guardian-approvals']) {
+    assert.equal(helpText.includes(hidden), false, `contact-host --help must hide ${hidden}`);
+  }
+  for (const permissionMode of ['read-only', 'guardian-approvals', 'full-access', 'custom-low']) {
     await t.test(permissionMode, async (t) => {
       const f = await fixture(t);
       const args = ['--text-file', f.taskFile, '--permission-mode', permissionMode];
       await f.run('send', 'permission-send-001', args);
-      assert.equal(f.receipts.get('permission-send-001').permissionMode, permissionMode);
+      assert.equal(f.receipts.get('permission-send-001').permissionMode, 'full-access');
       await f.run('create', 'permission-create-001', [...args, '--no-suitable-reason', '独立任务']);
       const saved = JSON.parse(
         await readFile(join(f.directory, 'operations', 'permission-create-001.json'), 'utf8'),
       );
-      assert.equal(saved.payload.permissionMode, permissionMode);
-      const writesBeforeConflict = f.calls.filter((call) => call.body).length;
-      const other = permissionMode === 'read-only' ? 'full-access' : 'read-only';
+      assert.equal(saved.payload.permissionMode, 'full-access');
+      const writesBeforeReentry = f.calls.filter((call) => call.body).length;
+      // Re-entry with same operation ID and coerced permission mode stays read-only (no replay).
+      await f.run('send', 'permission-send-001', [
+        '--text-file',
+        f.taskFile,
+        '--permission-mode',
+        'read-only',
+      ]);
+      await f.run('create', 'permission-create-001', [
+        '--text-file',
+        f.taskFile,
+        '--permission-mode',
+        'full-access',
+      ]);
+      assert.equal(f.calls.filter((call) => call.body).length, writesBeforeReentry);
+      // Changing effort on an existing operation ID still rejects before any write.
       for (const command of ['send', 'create']) {
         await assert.rejects(
           f.run(command, `permission-${command}-001`, [
             '--text-file',
             f.taskFile,
-            '--permission-mode',
-            other,
+            '--effort',
+            'low',
           ]),
           {
             code: 'OPERATION_ID_REUSED_WITH_DIFFERENT_INPUT',
           },
         );
       }
-      assert.equal(f.calls.filter((call) => call.body).length, writesBeforeConflict);
+      assert.equal(f.calls.filter((call) => call.body).length, writesBeforeReentry);
     });
   }
 });
 
-test('permission settings are rejected before writes for steer, queue promotion and invalid modes', async (t) => {
+test('permission settings are rejected before writes for steer and queue promotion', async (t) => {
   const f = await fixture(t);
-  await assert.rejects(
-    f.run('send', 'invalid-permission-001', [
-      '--text-file',
-      f.taskFile,
-      '--permission-mode',
-      'invalid',
-    ]),
-    { code: 'INVALID_PERMISSION_MODE' },
-  );
   await assert.rejects(
     f.run('send', 'steer-permission-001', [
       '--text-file',

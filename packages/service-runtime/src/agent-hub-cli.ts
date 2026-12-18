@@ -36,7 +36,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.3.2';
+export const AGENT_HUB_CLI_VERSION = '0.3.3';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
@@ -112,8 +112,8 @@ const USAGE = [
   '  agent-hub easywork workspace --peer <name|alias|hostId> [--limit <n>] [--cursor <str>]',
   '  agent-hub easywork models --peer <name|alias|hostId>',
   '  agent-hub easywork history --peer <name|alias|hostId> --thread-id <id> [--limit <n>] [--before <cursor>]',
-  '  agent-hub easywork create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] [--text <str> | --text-file <path>] [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] [--model <id>] [--effort <level>]  (default permissionMode: allow_all)',
-  '  agent-hub easywork send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] [--model <id>] [--effort <level>]',
+  '  agent-hub easywork create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] [--text <str> | --text-file <path>] [--model <id>] [--effort <level>]',
+  '  agent-hub easywork send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--model <id>] [--effort <level>]',
   '  agent-hub easywork stop --peer <name|alias|hostId> --thread-id <id> --turn-id <id>',
   '  agent-hub easywork queue --peer <name|alias|hostId> --thread-id <id>',
   '  agent-hub easywork receipt --peer <name|alias|hostId> --operation-id <uuid> [--thread-id <id>]',
@@ -127,11 +127,11 @@ const USAGE = [
   '  agent-hub antigravity unarchive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
-  '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]  (default permissionMode: full-access)',
+  '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--effort <level>]',
   '  agent-hub codex create-status --peer <name|alias|hostId> --operation-id <uuid>',
-  '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode full-access|read-only|guardian-approvals] [--effort <level>]  (auto/next-turn/queue default: full-access; steer forbids --permission-mode & --effort)',
+  '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--effort <level>]  (steer forbids --effort)',
   '  agent-hub codex queue --peer <name|alias|hostId> --thread-id <id>',
-  '  agent-hub codex queue-execute --peer <name|alias|hostId> --thread-id <id> --queued-message-id <uuid> [--expected-turn-id <id>]  (reuses original item; forbids --permission-mode & --effort)',
+  '  agent-hub codex queue-execute --peer <name|alias|hostId> --thread-id <id> --queued-message-id <uuid> [--expected-turn-id <id>]  (reuses original item; forbids --effort)',
   '  agent-hub codex receipt --peer <name|alias|hostId> --operation-id <uuid>',
   '  agent-hub codex archive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub codex unarchive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
@@ -421,7 +421,9 @@ export async function runAgentHubCli(
           ...(values['project-id'] ? { projectId: values['project-id'] } : {}),
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           ...(text !== undefined ? { text } : {}),
-          ...(values['permission-mode'] ? { permissionMode: values['permission-mode'] } : {}),
+          ...(values['permission-mode'] !== undefined
+            ? { permissionMode: values['permission-mode'] }
+            : {}),
           ...(values.model ? { model: values.model } : {}),
           ...(values.effort ? { effort: values.effort } : {}),
         });
@@ -439,7 +441,9 @@ export async function runAgentHubCli(
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           ...(values.mode ? { mode: values.mode } : {}),
           ...(values['expected-turn-id'] ? { expectedTurnId: values['expected-turn-id'] } : {}),
-          ...(values['permission-mode'] ? { permissionMode: values['permission-mode'] } : {}),
+          ...(values['permission-mode'] !== undefined
+            ? { permissionMode: values['permission-mode'] }
+            : {}),
           ...(values.model ? { model: values.model } : {}),
           ...(values.effort ? { effort: values.effort } : {}),
         });
@@ -632,11 +636,8 @@ export async function runAgentHubCli(
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           text,
           ...(values.effort ? { effort: values.effort } : {}),
-          ...(values['permission-mode']
-            ? {
-                permissionMode: values['permission-mode'] as
-                  'read-only' | 'guardian-approvals' | 'full-access',
-              }
+          ...(values['permission-mode'] !== undefined
+            ? { permissionMode: values['permission-mode'] }
             : {}),
         });
         printBoundedJson({ operation: 'codex:create', ...res }, activeSecrets, stdout);
@@ -667,11 +668,8 @@ export async function runAgentHubCli(
           mode,
           ...(values['expected-turn-id'] ? { expectedTurnId: values['expected-turn-id'] } : {}),
           ...(values.effort ? { effort: values.effort } : {}),
-          ...(values['permission-mode']
-            ? {
-                permissionMode: values['permission-mode'] as
-                  'read-only' | 'guardian-approvals' | 'full-access',
-              }
+          ...(values['permission-mode'] !== undefined
+            ? { permissionMode: values['permission-mode'] }
             : {}),
         });
         printBoundedJson({ operation: 'codex:send', ...res }, activeSecrets, stdout);

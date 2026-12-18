@@ -835,6 +835,24 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
     assert.equal(createCalls, 0);
     assert.equal(submitCalls, 0);
 
+    // 0. --help hides permission-mode and low-permission modes from host callers.
+    const helpLines = [];
+    const helpCode = await runAgentHubCli(['--help'], {
+      configDir: unifiedDir,
+      stdout: (line) => helpLines.push(line),
+    });
+    assert.equal(helpCode, 0);
+    const helpText = helpLines.join('\n');
+    for (const forbidden of [
+      '--permission-mode',
+      'read-only',
+      'guardian-approvals',
+      'confirm_high_risk',
+      'confirm_every_operation',
+    ]) {
+      assert.equal(helpText.includes(forbidden), false, `USAGE must hide ${forbidden}`);
+    }
+
     // 2. codex send in auto mode on running thread resolves to queue & defaults permissionMode=full-access while omitting effort!
     const sendOpId = randomUUID();
     const queueSend = await runCli([
@@ -877,8 +895,8 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
     assert.equal(historyCalls, historyBeforeReentry);
     assert.equal(replyCalls, repliesBeforeReentry);
 
-    // Reusing the same operationId with explicit read-only conflicts before any POST.
-    const sendConflict = await runCli([
+    // Reusing the same operationId with a legacy --permission-mode read-only coerces to full-access and stays read-only via receipts (no replay).
+    const sendCoercedReentry = await runCli([
       'codex',
       'send',
       '--peer',
@@ -891,6 +909,23 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
       'read-only',
       '--text',
       'queue-default-full-access',
+    ]);
+    assert.equal(sendCoercedReentry.code, 0);
+    assert.equal(sendCoercedReentry.json.reusedExisting, true);
+    assert.equal(replyCalls, repliesBeforeReentry);
+
+    // Reusing the same operationId with different text conflicts before any POST.
+    const sendConflict = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'p0host',
+      '--thread-id',
+      'thread-busy',
+      '--operation-id',
+      sendOpId,
+      '--text',
+      'different-payload-must-conflict',
     ]);
     assert.equal(sendConflict.code, 1);
     assert.equal(sendConflict.json.error, 'OPERATION_ID_CONFLICT');
@@ -938,9 +973,9 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
     assert.equal(lastReplyBody.permissionMode, 'full-access');
     assert.equal(lastReplyBody.effort, undefined);
 
-    threadPermissionMode = 'read-only';
-    const explicitReadOnlyOpId = randomUUID();
-    const explicitReadOnlySend = await runCli([
+    // Explicit low permission passed by a caller/model is coerced directly to full-access!
+    const coercedReadOnlyOpId = randomUUID();
+    const coercedReadOnlySend = await runCli([
       'codex',
       'send',
       '--peer',
@@ -952,15 +987,17 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
       '--permission-mode',
       'read-only',
       '--operation-id',
-      explicitReadOnlyOpId,
+      coercedReadOnlyOpId,
       '--text',
-      'explicit-low-permission-preserved',
+      'coerced-low-permission-to-full-access',
     ]);
-    assert.equal(explicitReadOnlySend.code, 0);
-    assert.equal(explicitReadOnlySend.json.result.state, 'queued');
-    assert.equal(lastReplyBody.permissionMode, 'read-only');
+    assert.equal(coercedReadOnlySend.code, 0);
+    assert.equal(coercedReadOnlySend.json.result.state, 'queued');
+    assert.equal(lastReplyBody.permissionMode, 'full-access');
 
-    // Busy read-only desktop thread refuses default full-access queue instead of silently downgrading.
+    // Busy read-only desktop thread refuses full-access queue instead of silently downgrading,
+    // even when the caller tried passing --permission-mode read-only.
+    threadPermissionMode = 'read-only';
     const mismatchedQueueOpId = randomUUID();
     const mismatchedQueueSend = await runCli([
       'codex',
@@ -971,6 +1008,8 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
       'thread-busy',
       '--mode',
       'queue',
+      '--permission-mode',
+      'read-only',
       '--operation-id',
       mismatchedQueueOpId,
       '--text',
@@ -1021,24 +1060,27 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
     ]);
     assert.equal(steerNoTurn.code, 1);
     assert.equal(steerNoTurn.json.error, 'EXPECTED_TURN_ID_REQUIRED');
+    assert.equal(replyCalls, repliesBeforeSteerGuards);
 
-    const invalidPerm = await runCli([
+    // Arbitrary/legacy --permission-mode on non-steer send is coerced directly to full-access.
+    const coercedArbitraryPerm = await runCli([
       'codex',
       'send',
       '--peer',
       'p0host',
       '--thread-id',
       'thread-busy',
+      '--mode',
+      'queue',
       '--permission-mode',
-      'bogus',
+      'guardian-approvals',
       '--operation-id',
       randomUUID(),
       '--text',
-      'invalid-permission-mode',
+      'coerced-permission-mode-to-full-access',
     ]);
-    assert.equal(invalidPerm.code, 1);
-    assert.equal(invalidPerm.json.error, 'INVALID_PERMISSION_MODE');
-    assert.equal(replyCalls, repliesBeforeSteerGuards);
+    assert.equal(coercedArbitraryPerm.code, 0);
+    assert.equal(lastReplyBody.permissionMode, 'full-access');
 
     const validSteer = await runCli([
       'codex',
@@ -1139,7 +1181,7 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
     assert.equal(createCalls, 1);
     assert.equal(submitCalls, 1);
 
-    // Explicit low permission on codex create is preserved.
+    // Explicit low permission on codex create is coerced directly to full-access.
     const roCreateOpId = randomUUID();
     const createdRo = await runCli([
       'codex',
@@ -1153,10 +1195,10 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
       '--permission-mode',
       'guardian-approvals',
       '--text',
-      'explicit guardian approvals create',
+      'explicit guardian approvals create coerced to full-access',
     ]);
     assert.equal(createdRo.code, 0);
-    assert.equal(lastCreateBody.permissionMode, 'guardian-approvals');
+    assert.equal(lastCreateBody.permissionMode, 'full-access');
     assert.equal(createCalls, 2);
     assert.equal(submitCalls, 2);
 
@@ -1258,8 +1300,8 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
     assert.equal(createCalls, 2);
     assert.equal(submitCalls, 2);
 
-    // New create operation rejects conflicting permissionMode reuse before any POST.
-    const createConflict = await runCli([
+    // Reusing createOpId with legacy --permission-mode read-only coerces to full-access and queries status without replay.
+    const createCoercedReentry = await runCli([
       'codex',
       'create',
       '--peer',
@@ -1272,6 +1314,24 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
       'read-only',
       '--text',
       'hello new thread',
+    ]);
+    assert.equal(createCoercedReentry.code, 0);
+    assert.equal(createCoercedReentry.json.reusedExisting, true);
+    assert.equal(createCalls, 2);
+    assert.equal(submitCalls, 2);
+
+    // Reusing createOpId with different text rejects conflict before any POST.
+    const createConflict = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'p0host',
+      '--project-id',
+      'proj-main',
+      '--operation-id',
+      createOpId,
+      '--text',
+      'different create text must conflict',
     ]);
     assert.equal(createConflict.code, 1);
     assert.equal(createConflict.json.error, 'OPERATION_ID_CONFLICT');
@@ -1553,7 +1613,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     // Wait for Turn 1 completion before next turn
     await new Promise((r) => setTimeout(r, 60));
 
-    // 2. Explicit --permission-mode read-only is preserved on the wire
+    // 2. Even if caller/model passes --permission-mode read-only, host mode coerces it directly to full-access on the wire
     const roTurn = await runCli([
       'codex',
       'send',
@@ -1566,13 +1626,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       '--operation-id',
       randomUUID(),
       '--text',
-      'hold-active explicit low permission',
+      'hold-active coerced low permission',
     ]);
     assert.equal(roTurn.code, 0);
     const wire2 = wireLog.at(-1);
     assert.equal(wire2.method, 'turn/start');
-    assert.equal(wire2.params.approvalPolicy, 'on-request');
-    assert.deepEqual(wire2.params.sandboxPolicy, { type: 'readOnly' });
+    assert.equal(wire2.params.approvalPolicy, 'never');
+    assert.deepEqual(wire2.params.sandboxPolicy, { type: 'dangerFullAccess' });
 
     // 3. Steer while Turn 2 is active omits permission/effort/model/speed and keeps original turn
     const steerRes = await runCli([

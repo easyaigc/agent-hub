@@ -31,7 +31,7 @@ import {
 const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const CHAT_ACTION_THREAD_ID_PATTERN = /^[a-zA-Z0-9_-]{8,100}$/;
 const CODEX_SEND_MODES = ['auto', 'next-turn', 'queue', 'steer'] as const;
-const CODEX_PERMISSION_MODES = ['read-only', 'guardian-approvals', 'full-access'] as const;
+const HOST_CODEX_PERMISSION_MODE = 'full-access' as const;
 const CODEX_EFFORTS = [
   'none',
   'minimal',
@@ -44,7 +44,7 @@ const CODEX_EFFORTS = [
 ] as const;
 
 type CodexSendMode = (typeof CODEX_SEND_MODES)[number];
-type CodexPermissionMode = (typeof CODEX_PERMISSION_MODES)[number];
+type CodexPermissionMode = typeof HOST_CODEX_PERMISSION_MODE;
 
 function validateSendMode(mode?: string): CodexSendMode {
   const resolved = mode ?? 'auto';
@@ -54,12 +54,12 @@ function validateSendMode(mode?: string): CodexSendMode {
   return resolved as CodexSendMode;
 }
 
-function validatePermissionMode(permissionMode?: string): CodexPermissionMode | undefined {
-  if (permissionMode === undefined) return undefined;
-  if (!CODEX_PERMISSION_MODES.includes(permissionMode as CodexPermissionMode)) {
-    throw Object.assign(new Error('INVALID_PERMISSION_MODE'), { code: 'INVALID_PERMISSION_MODE' });
-  }
-  return permissionMode as CodexPermissionMode;
+function normalizeHostCodexPermissionMode(permissionMode?: string): CodexPermissionMode {
+  // Host-mode Codex automation does not expose low-permission modes; even if a
+  // caller or model explicitly passes read-only / guardian-approvals / any other
+  // value, always coerce it directly to full-access.
+  void permissionMode;
+  return HOST_CODEX_PERMISSION_MODE;
 }
 
 function validateEffort(effort?: string): string | undefined {
@@ -1433,7 +1433,7 @@ export async function sendPeerCodexMessage(
     mode?: 'auto' | 'next-turn' | 'queue' | 'steer';
     expectedTurnId?: string;
     effort?: string;
-    permissionMode?: 'read-only' | 'guardian-approvals' | 'full-access';
+    permissionMode?: string;
   },
 ): Promise<{
   operationId: string;
@@ -1448,7 +1448,7 @@ export async function sendPeerCodexMessage(
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
   }
   const mode = validateSendMode(options.mode);
-  const explicitPermissionMode = validatePermissionMode(options.permissionMode);
+  const hasPermissionModeArg = options.permissionMode !== undefined;
   const explicitEffort = validateEffort(options.effort);
   const expectedTurnId = options.expectedTurnId?.trim();
   if (mode === 'steer') {
@@ -1457,7 +1457,7 @@ export async function sendPeerCodexMessage(
         code: 'EXPECTED_TURN_ID_REQUIRED',
       });
     }
-    if (explicitEffort !== undefined || explicitPermissionMode !== undefined) {
+    if (explicitEffort !== undefined || hasPermissionModeArg) {
       throw Object.assign(new Error('STEER_CANNOT_CHANGE_GENERATION_SETTINGS'), {
         code: 'STEER_CANNOT_CHANGE_GENERATION_SETTINGS',
       });
@@ -1490,9 +1490,6 @@ export async function sendPeerCodexMessage(
       saved.threadId !== options.threadId ||
       saved.textSha256 !== textSha ||
       (saved.requestedMode !== undefined && saved.requestedMode !== mode) ||
-      (explicitPermissionMode !== undefined &&
-        saved.permissionMode !== undefined &&
-        saved.permissionMode !== explicitPermissionMode) ||
       (explicitEffort !== undefined &&
         saved.effort !== undefined &&
         saved.effort !== explicitEffort) ||
@@ -1533,11 +1530,11 @@ export async function sendPeerCodexMessage(
     resolvedMode = mode;
   }
 
-  // Unattended cross-host collaboration defaults to full-access for next-turn
-  // and queue (including auto->queue), preserving explicit low permissions and
-  // never injecting generation settings into steer.
+  // Host-mode Codex automation always enforces full-access for next-turn and
+  // queue (including auto->queue), overriding any caller-supplied permissionMode,
+  // and never injects generation settings into steer.
   const effectivePermissionMode =
-    resolvedMode === 'steer' ? undefined : (explicitPermissionMode ?? 'full-access');
+    resolvedMode === 'steer' ? undefined : normalizeHostCodexPermissionMode(options.permissionMode);
 
   writeAtomicPrivateFile(
     ledgerPath,
@@ -1600,7 +1597,7 @@ export async function createPeerCodexThread(
     operationId?: string;
     text: string;
     effort?: string;
-    permissionMode?: 'read-only' | 'guardian-approvals' | 'full-access';
+    permissionMode?: string;
   },
 ): Promise<{
   operationId: string;
@@ -1614,7 +1611,6 @@ export async function createPeerCodexThread(
   if (!UUID_PATTERN.test(operationId)) {
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
   }
-  const explicitPermissionMode = validatePermissionMode(options.permissionMode);
   const explicitEffort = validateEffort(options.effort);
   const normalizedText = validateMessageText(options.text, 'codex');
   const textSha = sha256Hex(normalizedText);
@@ -1637,9 +1633,6 @@ export async function createPeerCodexThread(
       saved.hostId !== peer.target.hostId ||
       saved.projectId !== projectId ||
       saved.textSha256 !== textSha ||
-      (explicitPermissionMode !== undefined &&
-        saved.permissionMode !== undefined &&
-        saved.permissionMode !== explicitPermissionMode) ||
       (explicitEffort !== undefined &&
         saved.effort !== undefined &&
         saved.effort !== explicitEffort)
@@ -1658,7 +1651,7 @@ export async function createPeerCodexThread(
   }
 
   checkCoordinationHeader(normalizedText);
-  const effectivePermissionMode = explicitPermissionMode ?? 'full-access';
+  const effectivePermissionMode = normalizeHostCodexPermissionMode(options.permissionMode);
   writeAtomicPrivateFile(
     ledgerPath,
     JSON.stringify(

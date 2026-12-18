@@ -232,7 +232,7 @@ export async function main(args = process.argv.slice(2), options = {}) {
   const command = positionals[0];
   if (values.help) {
     writeOutput(
-      'probe|workspace|history|queue|send|queue-execute|receipt|open|open-status|create|create-status|create-submit --host-id ID [--thread-id ID] [--operation-id ID] [--text-file PATH] [--mode auto|next-turn|queue|steer] [--expected-turn-id ID] [--queued-message-id ID] [--effort xhigh (send/create default; forbidden for steer)] [--permission-mode read-only|guardian-approvals|full-access (send/create default: full-access; forbidden for steer)] [--limit 1..50] [--offset N]; queue-execute uses a NEW operation ID and the ORIGINAL queued-message-id; text <=8192 UTF-8 bytes; files: transfer-host.mjs',
+      'probe|workspace|history|queue|send|queue-execute|receipt|open|open-status|create|create-status|create-submit --host-id ID [--thread-id ID] [--operation-id ID] [--text-file PATH] [--mode auto|next-turn|queue|steer] [--expected-turn-id ID] [--queued-message-id ID] [--effort xhigh (send/create default; forbidden for steer)] [--limit 1..50] [--offset N]; queue-execute uses a NEW operation ID and the ORIGINAL queued-message-id; text <=8192 UTF-8 bytes; files: transfer-host.mjs',
     );
     return;
   }
@@ -286,11 +286,9 @@ export async function main(args = process.argv.slice(2), options = {}) {
     values['permission-mode'] === undefined || ['send', 'create'].includes(command),
     'PERMISSION_MODE_ONLY_FOR_NEW_INPUT',
   );
-  const permissionMode = values['permission-mode'] ?? 'full-access';
-  requireValue(
-    ['read-only', 'guardian-approvals', 'full-access'].includes(permissionMode),
-    'INVALID_PERMISSION_MODE',
-  );
+  // Host mode always enforces full-access; even if a caller or model passes a
+  // lower or legacy --permission-mode, coerce it directly to full-access.
+  const permissionMode = 'full-access';
   const effort = values.effort ?? 'xhigh';
   requireValue(values['host-id'], 'EXPLICIT_HOST_ID_REQUIRED');
   await privatePath(root, true);
@@ -577,8 +575,6 @@ export async function main(args = process.argv.slice(2), options = {}) {
           (command === 'create-submit' ||
             (saved.textSha256 === digest(text) &&
               saved.payload.effort === effort &&
-              (values['permission-mode'] === undefined ||
-                saved.payload.permissionMode === permissionMode) &&
               saved.payload.projectId === (values['project-id'] ?? null))),
         'OPERATION_ID_REUSED_WITH_DIFFERENT_INPUT',
       );
@@ -619,8 +615,6 @@ export async function main(args = process.argv.slice(2), options = {}) {
           (command !== 'send' ||
             (saved.textSha256 === digest(text) &&
               saved.payload.effort === (values.mode === 'steer' ? undefined : effort) &&
-              (values['permission-mode'] === undefined ||
-                saved.payload.permissionMode === permissionMode) &&
               (saved.requestedMode ?? 'auto') === values.mode &&
               saved.payload.expectedTurnId === values['expected-turn-id'])) &&
           (command !== 'queue-execute' ||

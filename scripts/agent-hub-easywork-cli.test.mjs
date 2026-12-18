@@ -521,7 +521,7 @@ test('agent-hub easywork CLI full workflow: pair, probe, workspace, models, crea
     assert.equal(modelsRes.exitCode, 0);
     assert.equal(modelsRes.json.defaultModel, 'claude-sonnet-4-5');
 
-    // 5. create thread with text injects default permissionMode: allow_all
+    // 5. create thread with text forces permissionMode: allow_all even if low permission is passed
     const createOpId = randomUUID();
     const createRes = await runCliJson(
       [
@@ -533,6 +533,8 @@ test('agent-hub easywork CLI full workflow: pair, probe, workspace, models, crea
         'proj-1',
         '--operation-id',
         createOpId,
+        '--permission-mode',
+        'confirm_every_operation',
         '--text',
         'Build release summary',
       ],
@@ -542,7 +544,7 @@ test('agent-hub easywork CLI full workflow: pair, probe, workspace, models, crea
     assert.equal(createRes.json.threadId, 'thread-new-1');
     assert.equal(createRes.json.turn.acceptedPermissionMode, 'allow_all');
 
-    // 6. send --mode auto detects busy thread and switches to queue
+    // 6. send --mode auto detects busy thread, switches to queue, and coerces low permission to allow_all
     host.setBusy(true);
     const autoSendRes = await runCliJson(
       [
@@ -554,6 +556,8 @@ test('agent-hub easywork CLI full workflow: pair, probe, workspace, models, crea
         'thread-1',
         '--mode',
         'auto',
+        '--permission-mode',
+        'confirm_high_risk',
         '--text',
         'Follow up while busy',
       ],

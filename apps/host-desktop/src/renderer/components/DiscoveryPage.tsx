@@ -1,9 +1,5 @@
 import { useState } from 'react';
-import type {
-  DiscoverySessionDto,
-  NetworkModeSnapshotDto,
-  PeerComputerDto,
-} from '../../shared/ipc-contract.js';
+import type { DiscoverySessionDto, PeerComputerDto } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import { groupComputerPeers } from '../../shared/peer-groups.js';
 import { PeerTable } from './PeerTable.js';
@@ -12,11 +8,9 @@ import type { PeerAgentKind, PeerPrimaryActionKind, VerifyButtonStatus } from '.
 interface Props {
   discovery: DiscoverySessionDto;
   peers: readonly PeerComputerDto[];
-  networkSnapshot: NetworkModeSnapshotDto | null;
   verifyStatuses: Record<string, VerifyButtonStatus>;
   checkingPeerIds: ReadonlySet<string>;
   onStartScan: () => void;
-  onStopScan: () => void;
   onProbeManual: (url: string) => Promise<void>;
   onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
   onPeerAction: (
@@ -31,11 +25,9 @@ interface Props {
 export function DiscoveryPage({
   discovery,
   peers,
-  networkSnapshot,
   verifyStatuses,
   checkingPeerIds,
   onStartScan,
-  onStopScan,
   onProbeManual,
   onSelectPeer,
   onPeerAction,
@@ -47,13 +39,6 @@ export function DiscoveryPage({
   const [probeError, setProbeError] = useState<string | null>(null);
   const groups = groupComputerPeers(discovery.candidates);
   const knownById = new Map(peers.map((p) => [p.id, p]));
-  const currentMode = networkSnapshot?.config.networkMode ?? 'direct';
-  const modeBadgeLabel =
-    currentMode === 'relay'
-      ? '纯中继模式'
-      : currentMode === 'hybrid'
-        ? '混合模式（直连 + 中继）'
-        : '局域网直连模式';
 
   const handleProbe = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -71,33 +56,6 @@ export function DiscoveryPage({
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">
-            {currentMode === 'direct' ? '局域网发现' : '跨网与局域网发现'}
-          </h1>
-          <p className="page-subtitle">
-            {currentMode === 'relay'
-              ? '仅从当前已配置的中继隔离房间拉取在线主机（不广播局域网 mDNS），首次配对须核对完整目标与证书指纹。'
-              : currentMode === 'hybrid'
-                ? '同时扫描局域网并拉取中继隔离房间在线主机，按完整目标合并路线（优先直连，中继自动兜底）。'
-                : '发现局域网内的 Mac / Windows 电脑及其 Codex、Antigravity 和 EasyWork 客户端，或手动录入 HTTPS 地址核验。'}
-          </p>
-        </div>
-        <div className="header-actions" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span className="pill pill-neutral">{modeBadgeLabel}</span>
-          {discovery.scanning ? (
-            <button type="button" className="btn" onClick={onStopScan}>
-              停止扫描
-            </button>
-          ) : (
-            <button type="button" className="btn btn-primary" onClick={onStartScan}>
-              {currentMode === 'relay' ? '刷新中继房间' : '开始扫描'}
-            </button>
-          )}
-        </div>
-      </div>
-
       {discovery.permissionStatus === 'policy_denied' && (
         <div className="banner banner-warn">
           <div>

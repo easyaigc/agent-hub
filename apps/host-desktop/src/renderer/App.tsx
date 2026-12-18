@@ -64,6 +64,8 @@ const INITIAL_GRANTS: AccessGrantsSnapshotDto = {
 export function App() {
   const windowsChrome = window.hostDesktop.platform === 'win32';
   const [tab, setTab] = useState<NavTab>('overview');
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
+  const [contentScrolled, setContentScrolled] = useState(false);
   const [installation, setInstallation] = useState<LocalInstallationDto | null>(null);
   const [networkSnapshot, setNetworkSnapshot] = useState<NetworkModeSnapshotDto | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -734,6 +736,122 @@ export function App() {
   const selectedPeer =
     peers.find((p) => p.id === selectedPeerId || p.target.hostId === selectedPeerId) ?? null;
   const savedPeers = peers.filter((p) => p.discoveryStatus === 'saved');
+  const currentNetworkMode = networkSnapshot?.config.networkMode ?? 'direct';
+  const modeBadgeLabel =
+    currentNetworkMode === 'relay'
+      ? '纯中继模式'
+      : currentNetworkMode === 'hybrid'
+        ? '混合模式（直连 + 中继）'
+        : '局域网直连模式';
+
+  useEffect(() => {
+    if (contentScrollRef.current) {
+      contentScrollRef.current.scrollTop = 0;
+    }
+    setContentScrolled(false);
+  }, [tab]);
+
+  const pageHeader = (() => {
+    switch (tab) {
+      case 'overview':
+        return {
+          title: '总览',
+          subtitle:
+            currentNetworkMode === 'relay'
+              ? '管理本机 Host 与中继隔离房间内电脑上的 Codex、Antigravity 连接。'
+              : currentNetworkMode === 'hybrid'
+                ? '管理局域网和中继房间中的电脑。EasyWork 使用局域网直连。'
+                : '管理本机和局域网电脑上的 Codex、Antigravity 与 EasyWork 连接。',
+          actions: (
+            <>
+              {discovery.scanning ? (
+                <button type="button" className="btn" onClick={() => void handleStopScan()}>
+                  停止扫描
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void handleStartScan()}
+                >
+                  {currentNetworkMode === 'relay'
+                    ? '刷新中继房间'
+                    : currentNetworkMode === 'hybrid'
+                      ? '扫描设备'
+                      : '扫描局域网'}
+                </button>
+              )}
+              <button type="button" className="btn" onClick={() => void refreshAll()}>
+                刷新状态
+              </button>
+            </>
+          ),
+        };
+      case 'service':
+        return {
+          title: '本机服务',
+          subtitle: '独立管理本机监听与登录自启偏好、局域网/远程路线、上游运行时就绪度及脱敏诊断。',
+          actions: (
+            <button type="button" className="btn" onClick={() => void refreshAll()}>
+              刷新状态
+            </button>
+          ),
+        };
+      case 'discovery':
+        return {
+          title: currentNetworkMode === 'direct' ? '局域网发现' : '跨网与局域网发现',
+          subtitle:
+            currentNetworkMode === 'relay'
+              ? '仅从当前已配置的中继隔离房间拉取在线主机（不广播局域网 mDNS），首次配对须核对完整目标与证书指纹。'
+              : currentNetworkMode === 'hybrid'
+                ? '同时扫描局域网并拉取中继隔离房间在线主机，按完整目标合并路线（优先直连，中继自动兜底）。'
+                : '发现局域网内的 Mac / Windows 电脑及其 Codex、Antigravity 和 EasyWork 客户端，或手动录入 HTTPS 地址核验。',
+          actions: (
+            <>
+              <span className="pill pill-neutral">{modeBadgeLabel}</span>
+              {discovery.scanning ? (
+                <button type="button" className="btn" onClick={() => void handleStopScan()}>
+                  停止扫描
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void handleStartScan()}
+                >
+                  {currentNetworkMode === 'relay' ? '刷新中继房间' : '开始扫描'}
+                </button>
+              )}
+              <button type="button" className="btn" onClick={() => void refreshAll()}>
+                刷新状态
+              </button>
+            </>
+          ),
+        };
+      case 'authorization':
+        return {
+          title: '授权管理',
+          subtitle:
+            '生成与管理本机的永久 / 临时授权码、控制访问范围与到期时间，以及管理本机出入站设备授权。',
+          actions: (
+            <>
+              <button type="button" className="btn" onClick={() => void refreshAll()}>
+                刷新状态
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="open-create-grant-btn"
+                disabled={!grants.supported}
+                onClick={() => setShowCreateGrantModal(true)}
+              >
+                + 生成授权码
+              </button>
+            </>
+          ),
+        };
+    }
+  })();
 
   return (
     <div className={`app-shell${windowsChrome ? ' app-shell-windows' : ''}`}>
@@ -850,147 +968,150 @@ export function App() {
       </aside>
 
       <main className="main-area">
-        <div className={tab === 'overview' ? 'overview-toast' : 'topbar'}>
-          <div className="topbar-actions">
-            {toast && (
-              <span
-                className={`pill ${
-                  toast.tone === 'danger'
-                    ? 'pill-danger'
-                    : toast.tone === 'neutral'
-                      ? 'pill-neutral'
-                      : 'pill-success'
-                }`}
-              >
-                {toast.text}
-              </span>
+        <header className="page-header main-header" data-testid="main-header">
+          <div className="main-header-copy">
+            <h1 className="page-title">{pageHeader.title}</h1>
+          </div>
+          <div className="header-actions">{pageHeader.actions}</div>
+        </header>
+
+        <div className={`main-surface${contentScrolled ? ' is-scrolled' : ''}`}>
+          <div
+            ref={contentScrollRef}
+            className="content-scroll"
+            onScroll={(event) => {
+              const scrolled = event.currentTarget.scrollTop > 2;
+              setContentScrolled((prev) => (prev === scrolled ? prev : scrolled));
+            }}
+          >
+            <p className="page-intro">{pageHeader.subtitle}</p>
+            {updateState?.reconciledNotice &&
+              dismissedNoticeAt !== updateState.reconciledNotice.observedAt && (
+                <div
+                  data-banner="reconciled-notice"
+                  className={`banner ${
+                    updateState.reconciledNotice.outcome === 'succeeded'
+                      ? 'banner-success'
+                      : 'banner-warn'
+                  }`}
+                >
+                  <div>
+                    <strong>
+                      {updateState.reconciledNotice.outcome === 'succeeded'
+                        ? `已完成升级（v${updateState.reconciledNotice.fromVersion} → v${updateState.reconciledNotice.targetVersion}）`
+                        : '上次更新未能完成'}
+                    </strong>
+                    <div>{updateState.reconciledNotice.message}</div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        setDismissedNoticeAt(updateState.reconciledNotice?.observedAt ?? null)
+                      }
+                    >
+                      知道了
+                    </button>
+                  </div>
+                </div>
+              )}
+            {tab === 'overview' && (
+              <OverviewPage
+                installation={installation}
+                networkSnapshot={networkSnapshot}
+                initialLoading={initialLoading}
+                discovery={discovery}
+                peers={peers}
+                companion={companion}
+                agentInstallStates={agentInstallStates}
+                verifyStatuses={verifyStatuses}
+                checkingPeerIds={checkingPeerIds}
+                busyAction={busyAction}
+                onToggleListening={(enabled) => void handleToggleListening(enabled)}
+                onSelectPeer={handleSelectPeer}
+                onPeerAction={handlePeerAction}
+                onOpenInstall={() => void handleOpenInstall()}
+                onOpenCreateGrant={() => setShowCreateGrantModal(true)}
+                onOpenAgentInstall={handleOpenAgentInstall}
+                onOpenAgentSetup={handleOpenAgentSetup}
+                onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
+                onOpenPermissionGuide={() => setShowPermissionModal(true)}
+              />
             )}
-            {tab !== 'overview' && (
-              <button type="button" className="btn btn-sm" onClick={() => void refreshAll()}>
-                刷新状态
-              </button>
+
+            {tab === 'service' && (
+              <LocalServicePage
+                installation={installation}
+                networkSnapshot={networkSnapshot}
+                diagnostics={diagnostics}
+                busyAction={busyAction}
+                onToggleListening={(enabled) => void handleToggleListening(enabled)}
+                onToggleAutostart={(enabled) => void handleToggleAutostart(enabled)}
+                onUpdateNetworkMode={handleUpdateNetworkMode}
+                onOpenInstall={() => void handleOpenInstall()}
+                onUninstallHost={(purgeState) => void handleUninstallHost(purgeState)}
+                onOpenEasyWork={() => void handleOpenEasyWork()}
+                onOpenAntigravity={() => handleOpenAntigravity()}
+                onOpenAgentInstall={handleOpenAgentInstall}
+                onOpenAgentSetup={handleOpenAgentSetup}
+                onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
+                onExportDiagnostics={() => void handleExportDiagnostics()}
+              />
+            )}
+
+            {tab === 'discovery' && (
+              <DiscoveryPage
+                discovery={discovery}
+                peers={peers}
+                verifyStatuses={verifyStatuses}
+                checkingPeerIds={checkingPeerIds}
+                onStartScan={() => void handleStartScan()}
+                onProbeManual={handleProbeManual}
+                onSelectPeer={handleSelectPeer}
+                onPeerAction={handlePeerAction}
+                onOpenPermissionGuide={() => setShowPermissionModal(true)}
+                onOpenLocalNetworkSettings={() => void handleOpenLocalNetworkSettings()}
+              />
+            )}
+
+            {tab === 'authorization' && (
+              <AuthorizationPage
+                inbound={inbound}
+                grants={grants}
+                savedPeers={savedPeers}
+                verifyStatuses={verifyStatuses}
+                checkingPeerIds={checkingPeerIds}
+                onExtendGrant={handleExtendGrant}
+                onRevokeGrant={handleRevokeGrant}
+                onPruneGrants={handlePruneGrants}
+                onRevokeInbound={handleRevokeInbound}
+                onExtendInboundBinding={handleExtendInboundBinding}
+                onSetInboundAlias={handleSetInboundAlias}
+                onPeerAction={handlePeerAction}
+                onDisconnectPeer={(peerId) => void handleDisconnectPeer(peerId)}
+                onForgetPeer={(peerId) => void handleForgetPeer(peerId)}
+                onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
+              />
             )}
           </div>
         </div>
 
-        <div className="content-scroll">
-          {updateState?.reconciledNotice &&
-            dismissedNoticeAt !== updateState.reconciledNotice.observedAt && (
-              <div
-                data-banner="reconciled-notice"
-                className={`banner ${
-                  updateState.reconciledNotice.outcome === 'succeeded'
-                    ? 'banner-success'
-                    : 'banner-warn'
-                }`}
-              >
-                <div>
-                  <strong>
-                    {updateState.reconciledNotice.outcome === 'succeeded'
-                      ? `已完成升级（v${updateState.reconciledNotice.fromVersion} → v${updateState.reconciledNotice.targetVersion}）`
-                      : '上次更新未能完成'}
-                  </strong>
-                  <div>{updateState.reconciledNotice.message}</div>
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      setDismissedNoticeAt(updateState.reconciledNotice?.observedAt ?? null)
-                    }
-                  >
-                    知道了
-                  </button>
-                </div>
-              </div>
-            )}
-          {tab === 'overview' && (
-            <OverviewPage
-              installation={installation}
-              networkSnapshot={networkSnapshot}
-              initialLoading={initialLoading}
-              discovery={discovery}
-              peers={peers}
-              companion={companion}
-              agentInstallStates={agentInstallStates}
-              verifyStatuses={verifyStatuses}
-              checkingPeerIds={checkingPeerIds}
-              busyAction={busyAction}
-              onToggleListening={(enabled) => void handleToggleListening(enabled)}
-              onStartScan={() => void handleStartScan()}
-              onStopScan={() => void handleStopScan()}
-              onRefresh={() => void refreshAll()}
-              onSelectPeer={handleSelectPeer}
-              onPeerAction={handlePeerAction}
-              onOpenInstall={() => void handleOpenInstall()}
-              onOpenCreateGrant={() => setShowCreateGrantModal(true)}
-              onOpenAgentInstall={handleOpenAgentInstall}
-              onOpenAgentSetup={handleOpenAgentSetup}
-              onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
-              onOpenPermissionGuide={() => setShowPermissionModal(true)}
-            />
-          )}
-
-          {tab === 'service' && (
-            <LocalServicePage
-              installation={installation}
-              networkSnapshot={networkSnapshot}
-              diagnostics={diagnostics}
-              busyAction={busyAction}
-              onToggleListening={(enabled) => void handleToggleListening(enabled)}
-              onToggleAutostart={(enabled) => void handleToggleAutostart(enabled)}
-              onUpdateNetworkMode={handleUpdateNetworkMode}
-              onOpenInstall={() => void handleOpenInstall()}
-              onUninstallHost={(purgeState) => void handleUninstallHost(purgeState)}
-              onOpenEasyWork={() => void handleOpenEasyWork()}
-              onOpenAntigravity={() => handleOpenAntigravity()}
-              onOpenAgentInstall={handleOpenAgentInstall}
-              onOpenAgentSetup={handleOpenAgentSetup}
-              onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
-              onExportDiagnostics={() => void handleExportDiagnostics()}
-            />
-          )}
-
-          {tab === 'discovery' && (
-            <DiscoveryPage
-              discovery={discovery}
-              peers={peers}
-              networkSnapshot={networkSnapshot}
-              verifyStatuses={verifyStatuses}
-              checkingPeerIds={checkingPeerIds}
-              onStartScan={() => void handleStartScan()}
-              onStopScan={() => void handleStopScan()}
-              onProbeManual={handleProbeManual}
-              onSelectPeer={handleSelectPeer}
-              onPeerAction={handlePeerAction}
-              onOpenPermissionGuide={() => setShowPermissionModal(true)}
-              onOpenLocalNetworkSettings={() => void handleOpenLocalNetworkSettings()}
-            />
-          )}
-
-          {tab === 'authorization' && (
-            <AuthorizationPage
-              inbound={inbound}
-              grants={grants}
-              savedPeers={savedPeers}
-              verifyStatuses={verifyStatuses}
-              checkingPeerIds={checkingPeerIds}
-              onRefreshInbound={() => void refreshAll()}
-              onOpenCreateGrant={() => setShowCreateGrantModal(true)}
-              onExtendGrant={handleExtendGrant}
-              onRevokeGrant={handleRevokeGrant}
-              onPruneGrants={handlePruneGrants}
-              onRevokeInbound={handleRevokeInbound}
-              onExtendInboundBinding={handleExtendInboundBinding}
-              onSetInboundAlias={handleSetInboundAlias}
-              onPeerAction={handlePeerAction}
-              onDisconnectPeer={(peerId) => void handleDisconnectPeer(peerId)}
-              onForgetPeer={(peerId) => void handleForgetPeer(peerId)}
-              onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
-            />
-          )}
-        </div>
+        {toast && (
+          <div className="app-toast" role="status" aria-live="polite">
+            <span
+              className={`pill ${
+                toast.tone === 'danger'
+                  ? 'pill-danger'
+                  : toast.tone === 'neutral'
+                    ? 'pill-neutral'
+                    : 'pill-success'
+              }`}
+            >
+              {toast.text}
+            </span>
+          </div>
+        )}
       </main>
 
       {selectedPeer && (

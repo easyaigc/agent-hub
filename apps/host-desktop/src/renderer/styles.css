@@ -53,6 +53,7 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
+  background: var(--bg-sidebar);
 }
 
 .app-shell-windows {
@@ -104,7 +105,6 @@ body,
   width: 212px;
   flex-shrink: 0;
   background: var(--bg-sidebar);
-  border-right: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
   user-select: none;
@@ -120,6 +120,10 @@ body,
 
 .sidebar-brand {
   padding: 2px 14px 12px;
+}
+
+.app-shell:not(.app-shell-windows) .sidebar-brand {
+  -webkit-app-region: drag;
 }
 
 .app-shell-windows .sidebar-brand {
@@ -315,75 +319,132 @@ body,
 
 /* Main Content */
 .main-area {
-  --content-top: 18px;
   --content-gutter: 24px;
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--bg-window);
+  background: var(--bg-sidebar);
 }
 
-.topbar {
-  height: 44px;
+.main-header {
   flex-shrink: 0;
-  -webkit-app-region: drag;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  padding: 0 22px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: rgba(245, 245, 247, 0.85);
+  justify-content: space-between;
+  gap: 16px;
+  height: 50px;
+  margin: 0;
+  padding: 0 var(--content-gutter);
+  background: var(--bg-sidebar);
+  position: relative;
+  z-index: 2;
 }
 
-.overview-toast {
-  position: fixed;
-  right: 24px;
-  bottom: 18px;
-  z-index: 1;
+.main-header::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 13px;
+  bottom: 13px;
+  border-left: 1px dashed rgba(0, 0, 0, 0.16);
   pointer-events: none;
 }
 
-.overview-header {
+.app-shell-windows .main-header::before {
+  top: 11px;
+  bottom: 11px;
+}
+
+.main-header .pill-neutral {
+  background: rgba(0, 0, 0, 0.065);
+  color: var(--text-secondary);
+}
+
+.app-shell:not(.app-shell-windows) .main-header {
   -webkit-app-region: drag;
+  user-select: none;
 }
 
-.overview-header .header-actions {
+.app-shell:not(.app-shell-windows) .main-header .header-actions {
   -webkit-app-region: no-drag;
 }
 
-.topbar-actions {
+.app-shell-windows .main-header {
+  height: 46px;
+  padding: 0 var(--content-gutter);
   -webkit-app-region: no-drag;
+}
+
+.main-header-copy {
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
+}
+
+.main-header .page-title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.main-surface {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-window);
+  border-top: 1px solid var(--border-hairline);
+  border-left: 1px solid var(--border-hairline);
+  border-top-left-radius: 12px;
+  position: relative;
+}
+
+.main-surface::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 10px;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.045), transparent);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 1;
+  transition: opacity 140ms ease;
+}
+
+.main-surface.is-scrolled::before {
+  opacity: 1;
+}
+
+.app-toast {
+  position: fixed;
+  right: 24px;
+  bottom: 18px;
+  z-index: 30;
+  pointer-events: none;
+}
+
+.app-toast .pill {
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
 }
 
 .content-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: var(--content-top) var(--content-gutter) 28px;
+  padding: 12px var(--content-gutter) 28px;
 }
 
-/* Keep the overview's top inset draggable even when the header scrolls away.
-   Windows already has its own title bar outside the scroller. */
-.app-shell:not(.app-shell-windows) .main-area:has(.overview-header) {
-  &::before {
-    content: '';
-    flex: 0 0 var(--content-top);
-    -webkit-app-region: drag;
-  }
-
-  .content-scroll {
-    padding-top: 0;
-  }
-
-  .overview-header {
-    margin-inline: calc(-1 * var(--content-gutter));
-    padding-inline: var(--content-gutter);
-    user-select: none;
-  }
+.page-intro {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .page-header {
@@ -392,6 +453,11 @@ body,
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 16px;
+}
+
+.page-header.main-header {
+  align-items: center;
+  margin-bottom: 0;
 }
 
 .page-title {
@@ -797,6 +863,7 @@ body,
   display: flex;
   justify-content: flex-end;
   z-index: 40;
+  -webkit-app-region: no-drag;
 }
 
 .drawer-panel {
@@ -847,6 +914,7 @@ body,
   align-items: center;
   justify-content: center;
   z-index: 50;
+  -webkit-app-region: no-drag;
 }
 
 .modal-card {

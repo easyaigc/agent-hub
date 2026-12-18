@@ -22,8 +22,6 @@ interface Props {
   savedPeers: readonly PeerComputerDto[];
   verifyStatuses: Record<string, VerifyButtonStatus>;
   checkingPeerIds: ReadonlySet<string>;
-  onRefreshInbound: () => void;
-  onOpenCreateGrant: () => void;
   onExtendGrant: (grantId: string, nextExpiresAtIso: string) => Promise<void>;
   onRevokeGrant: (grantId: string) => Promise<void>;
   onPruneGrants: () => Promise<void>;
@@ -117,8 +115,6 @@ export function AuthorizationPage({
   savedPeers,
   verifyStatuses,
   checkingPeerIds,
-  onRefreshInbound,
-  onOpenCreateGrant,
   onExtendGrant,
   onRevokeGrant,
   onPruneGrants,
@@ -202,29 +198,6 @@ export function AuthorizationPage({
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">授权管理</h1>
-          <p className="page-subtitle">
-            生成与管理本机的永久 / 临时授权码、控制访问范围与到期时间，以及管理本机出入站设备授权。
-          </p>
-        </div>
-        <div className="header-actions">
-          <button type="button" className="btn" onClick={onRefreshInbound}>
-            刷新状态
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            data-testid="open-create-grant-btn"
-            disabled={!grants.supported}
-            onClick={onOpenCreateGrant}
-          >
-            + 生成授权码
-          </button>
-        </div>
-      </div>
-
       {actionNotice && (
         <div className="banner banner-info">
           <div>{actionNotice}</div>

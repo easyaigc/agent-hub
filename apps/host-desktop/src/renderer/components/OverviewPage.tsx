@@ -46,9 +46,6 @@ interface Props {
   checkingPeerIds: ReadonlySet<string>;
   busyAction: string | null;
   onToggleListening: (enabled: boolean) => void;
-  onStartScan: () => void;
-  onStopScan: () => void;
-  onRefresh: () => void;
   onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
   onPeerAction: (
     peer: PeerComputerDto,
@@ -94,9 +91,6 @@ export function OverviewPage({
   checkingPeerIds,
   busyAction,
   onToggleListening,
-  onStartScan,
-  onStopScan,
-  onRefresh,
   onSelectPeer,
   onPeerAction,
   onOpenInstall,
@@ -150,37 +144,6 @@ export function OverviewPage({
 
   return (
     <div>
-      <div className="page-header overview-header">
-        <div>
-          <h1 className="page-title">总览</h1>
-          <p className="page-subtitle">
-            {networkSnapshot?.config.networkMode === 'relay'
-              ? '管理本机 Host 与中继隔离房间内电脑上的 Codex、Antigravity 连接。'
-              : networkSnapshot?.config.networkMode === 'hybrid'
-                ? '管理局域网和中继房间中的电脑。EasyWork 使用局域网直连。'
-                : '管理本机和局域网电脑上的 Codex、Antigravity 与 EasyWork 连接。'}
-          </p>
-        </div>
-        <div className="header-actions">
-          {discovery.scanning ? (
-            <button type="button" className="btn" onClick={onStopScan}>
-              停止扫描
-            </button>
-          ) : (
-            <button type="button" className="btn btn-primary" onClick={onStartScan}>
-              {networkSnapshot?.config.networkMode === 'relay'
-                ? '刷新中继房间'
-                : networkSnapshot?.config.networkMode === 'hybrid'
-                  ? '扫描设备'
-                  : '扫描局域网'}
-            </button>
-          )}
-          <button type="button" className="btn" onClick={onRefresh}>
-            刷新状态
-          </button>
-        </div>
-      </div>
-
       {/* Local Host Summary Card */}
       <div className="card local-hero-card">
         <div className="card-header" style={{ marginBottom: 12 }}>

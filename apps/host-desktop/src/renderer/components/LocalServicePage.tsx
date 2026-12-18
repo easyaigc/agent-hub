@@ -290,15 +290,6 @@ export function LocalServicePage({
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">本机服务</h1>
-          <p className="page-subtitle">
-            独立管理本机监听与登录自启偏好、局域网/远程路线、上游运行时就绪度及脱敏诊断。
-          </p>
-        </div>
-      </div>
-
       {installation.warnings.length > 0 && (
         <div className="banner banner-warn">
           <div>

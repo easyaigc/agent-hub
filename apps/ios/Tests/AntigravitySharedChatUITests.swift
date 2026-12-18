@@ -34,6 +34,37 @@ final class AntigravitySharedChatUITests: XCTestCase {
     return item
   }
 
+  @MainActor private func dismissSystemPasswordOffer(_ app: XCUIApplication) {
+    let roots = [XCUIApplication(bundleIdentifier: "com.apple.springboard"), app]
+    let title = NSPredicate(format: "label CONTAINS '保存密码' OR label CONTAINS 'Save Password'")
+    var presenter: XCUIApplication?
+    let offered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+      presenter = roots.first { $0.staticTexts.matching(title).firstMatch.exists }
+      return presenter != nil
+    }, object: app)
+    if XCTWaiter.wait(for: [offered], timeout: 10) == .completed, let presenter {
+      let offer = presenter.staticTexts.matching(title).firstMatch
+      let later = presenter.buttons.matching(NSPredicate(
+        format: "label == '以后' OR label == 'Not Now'")).firstMatch
+      for _ in 0..<2 {
+        var previousFrame = CGRect.null
+        let stable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+          guard later.exists, later.isHittable, later.isEnabled else { return false }
+          let frame = later.frame
+          let unchanged = frame == previousFrame && !frame.isEmpty
+          previousFrame = frame
+          return unchanged
+        }, object: later)
+        if XCTWaiter.wait(for: [stable], timeout: 10) == .completed {
+          later.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+          let dismissed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: offer)
+          if XCTWaiter.wait(for: [dismissed], timeout: 3) == .completed { return }
+        }
+      }
+    }
+  }
+
   @MainActor private func allowLocalNetworkPermission() {
     #if !targetEnvironment(simulator)
     let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
@@ -159,6 +190,7 @@ final class AntigravitySharedChatUITests: XCTestCase {
         predicate: NSPredicate(format: "exists == false"),
         object: app.secureTextFields["client-token"])
       XCTAssertEqual(XCTWaiter.wait(for: [paired], timeout: 30), .completed)
+      dismissSystemPasswordOffer(app)
     }
 
     // Confirm Codex initial history loaded
@@ -173,6 +205,7 @@ final class AntigravitySharedChatUITests: XCTestCase {
     let agyCard = app.buttons["client-antigravity-\(hostId)"]
     XCTAssertTrue(codexCard.waitForExistence(timeout: 15))
     XCTAssertTrue(agyCard.waitForExistence(timeout: 15))
+    for _ in 0..<5 where !agyCard.isHittable { app.swipeUp() }
     agyCard.tap()
 
     // Ensure Antigravity Desktop Form sheet is NOT presented; instead shared toolbar displays Antigravity
@@ -264,6 +297,9 @@ final class AntigravitySharedChatUITests: XCTestCase {
 
     // 4. Switch to Beta conversation, read history, send plain text with standard semantics
     app.buttons["open-sidebar"].tap()
+    let alphaAfterSwitch = app.buttons["thread-\(convAlpha)"].exists ? app.buttons["thread-\(convAlpha)"] : app.buttons["recent-thread-\(convAlpha)"]
+    XCTAssertTrue(alphaAfterSwitch.waitForExistence(timeout: 15))
+    XCTAssertEqual(alphaAfterSwitch.label, "Antigravity Alpha", "Selected thread title must remain visible immediately after switching")
     let betaRow = app.buttons["thread-\(convBeta)"].exists ? app.buttons["thread-\(convBeta)"] : app.buttons["recent-thread-\(convBeta)"]
     XCTAssertTrue(betaRow.waitForExistence(timeout: 15))
     betaRow.tap()

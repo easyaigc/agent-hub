@@ -1010,10 +1010,14 @@ struct EasyWorkAgentClient: AgentClient {
       }
     }
     #endif
-    var summary = conversation(client, thread); summary.state = state
-    if cursor == nil, client.readingScopeId != nil, try await EasyWorkReadingCapabilities.shared.supports(channel) {
-      let reading = try await EasyWorkReading.read(channel, client: client, threadId: threadId)
-      summary.readState = reading.state; summary.readAuthorityRevision = reading.counter
+    var summary: Conversation?
+    if cursor == nil {
+      var built = conversation(client, thread); built.state = state
+      if client.readingScopeId != nil, try await EasyWorkReadingCapabilities.shared.supports(channel) {
+        let reading = try await EasyWorkReading.read(channel, client: client, threadId: threadId)
+        built.readState = reading.state; built.readAuthorityRevision = reading.counter
+      }
+      summary = built
     }
     return HistorySnapshot(readTarget: readingTarget(channel.target), hostId: client.id, threadId: threadId, thread: summary, messages: messages, nextCursor: value["hasEarlier"] as? Bool == true ? value["before"] as? String : nil, runtime: runtime, epoch: await channel.epoch, cursor: await channel.eventSequence, historyWindow: HistoryWindow(version: 1, kind: cursor == nil ? "latest" : "earlier"), historyRevision: revision)
   }

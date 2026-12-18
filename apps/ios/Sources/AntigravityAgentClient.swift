@@ -251,7 +251,8 @@ struct AntigravityAgentClient: AgentClient {
         cursor: seq,
         historyWindow: historyWindow,
         synchronization: nil,
-        historyRevision: historyRevision)
+        historyRevision: historyRevision,
+        threadMetadataPartial: projectedThread != nil ? true : nil)
     } catch HostServiceError.rejected(404, _) {
       // Backward-compatible fallback for Hosts without /v1/antigravity/history
       let snapshot = try await HostService.antigravitySnapshot(client)
@@ -326,7 +327,8 @@ struct AntigravityAgentClient: AgentClient {
         cursor: nextSeq,
         historyWindow: snapshot.historyWindow,
         synchronization: snapshot.synchronization,
-        historyRevision: snapshot.historyRevision)
+        historyRevision: snapshot.historyRevision,
+        threadMetadataPartial: snapshot.threadMetadataPartial)
       events.append(HostEvent(threadId: threadId, snapshot: alignedSnapshot))
     }
     let caps = await state.capabilities(for: client.id)

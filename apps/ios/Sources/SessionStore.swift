@@ -1669,8 +1669,24 @@ private var userRequestedWorkspaceGeneration: UUID?
       }
     }
   }
-  private func mergeReadingSummary(_ incoming: Conversation, prior: Conversation?) -> Conversation {
+  private func mergeReadingSummary(_ incoming: Conversation, prior: Conversation?, partial: Bool = false) -> Conversation {
     var result = incoming
+    if let prior {
+      // History/read-state projections omit catalog metadata; keep existing
+      // title and catalog fields instead of clearing them until the next refresh.
+      if (partial || result.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+        !prior.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        result.title = prior.title
+      }
+      if partial {
+        if result.projectId == nil { result.projectId = prior.projectId }
+        if result.projectIds == nil { result.projectIds = prior.projectIds }
+        if result.hasUnreadTurn == nil { result.hasUnreadTurn = prior.hasUnreadTurn }
+        if result.pendingAsyncQuestionCount == nil { result.pendingAsyncQuestionCount = prior.pendingAsyncQuestionCount }
+        if result.archiveUnavailableReason == nil { result.archiveUnavailableReason = prior.archiveUnavailableReason }
+        if result.lastTurnStatus == nil { result.lastTurnStatus = prior.lastTurnStatus }
+      }
+    }
     if result.archived == nil { result.archived = prior?.archived }
     // Losing the owner cannot confirm that an outstanding question was answered.
     if incoming.state == "unknown", let pending = prior?.pendingAsyncQuestionCount {
@@ -4605,7 +4621,8 @@ private var userRequestedWorkspaceGeneration: UUID?
           hostId: result.hostId, threadId: result.threadId, thread: result.thread,
           messages: Array(existing[..<boundary]) + result.messages,
           nextCursor: result.nextCursor, runtime: result.runtime,
-          epoch: result.epoch, cursor: result.cursor))
+          epoch: result.epoch, cursor: result.cursor,
+          threadMetadataPartial: result.threadMetadataPartial))
       } else {
         apply(result, historyPage: more, beforePrepend: more ? beforePrepend : nil)
       }
@@ -4995,7 +5012,7 @@ private var userRequestedWorkspaceGeneration: UUID?
       var workspace = snapshotHost.flatMap({ currentWorkspace(for: $0, agentId: snapshotAgent) }),
       let index = workspace.threads.firstIndex(where: { $0.id == summary.id })
     {
-      let merged = mergeReadingSummary(summary, prior: workspace.threads[index])
+      let merged = mergeReadingSummary(summary, prior: workspace.threads[index], partial: snapshot.threadMetadataPartial == true)
       if workspace.threads[index] != merged {
         workspace.threads[index] = merged
         setWorkspace(workspace, for: snapshot.hostId, agentId: snapshotAgent)

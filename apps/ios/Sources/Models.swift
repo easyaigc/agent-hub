@@ -175,7 +175,7 @@ struct Project: Identifiable, Codable, Equatable {
 struct Conversation: Identifiable, Codable, Equatable {
   let id: String
   let hostId: String
-  let projectId: String?
+  var projectId: String?
   var title: String
   var state: String
   var projectIds: [String]? = nil
@@ -658,6 +658,7 @@ struct HistorySnapshot: Codable {
   var historyWindow: HistoryWindow? = nil
   var synchronization: ConversationSynchronization? = nil
   var historyRevision: Int? = nil
+  var threadMetadataPartial: Bool? = nil
 }
 
 struct HistoryWindow: Codable {
@@ -1094,7 +1095,7 @@ struct ProjectCreationReceipt: Decodable {
   let name: String
   let directory: String
   let state: String
-  let projectId: String?
+  var projectId: String?
   let requestName: String?
   let requestDirectory: String?
 }

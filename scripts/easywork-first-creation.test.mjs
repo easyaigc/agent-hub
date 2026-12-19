@@ -62,6 +62,7 @@ test(
       swift,
       `import Foundation
 import CryptoKit
+import UniformTypeIdentifiers
 enum L10n { static func tr(_ text: String) -> String { text } }
 enum HostServiceError: Error { case invalidResponse, wrongHost, message(String) }
 struct Conversation { let id: String; let projectId: String? }

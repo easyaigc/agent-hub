@@ -164,6 +164,7 @@ export function antigravityDesktop(
             ANTIGRAVITY_STRICT_WRITE_CAPABILITY,
             ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
             ANTIGRAVITY_QUEUE_CAPABILITY,
+            ...(live?.effortModels?.length ? ['antigravity:effort:v1'] : []),
             ...(hookReady ? [ANTIGRAVITY_STEER_CAPABILITY, ANTIGRAVITY_STOP_CAPABILITY] : []),
             ...(supportsSidecarHandler(live, 'thread-creations')
               ? ['threads:create', 'threads:create:projectless']
@@ -389,7 +390,13 @@ export function antigravityDesktop(
           }
           verifyOptionalTarget(parsedTarget);
         }
-        return { models: [...ANTIGRAVITY_MODELS] };
+        // Older apps ignore effort on send. Keep their model list separate.
+        const effortModels =
+          binding.mode === 'machine-v2' ? readHeartbeat(binding)?.effortModels : undefined;
+        return {
+          models: [...ANTIGRAVITY_MODELS],
+          ...(effortModels?.length ? { effortModels } : {}),
+        };
       }
 
       if (url.pathname === '/v1/antigravity/threads') {
@@ -1213,6 +1220,7 @@ export function antigravityDesktop(
           'conversationId',
           'title',
           'model',
+          'effort',
           'projectId',
           'asUser',
           'mode',
@@ -1303,6 +1311,17 @@ export function antigravityDesktop(
           }
           mode = data.mode;
         }
+        const effort = data.effort;
+        if (
+          effort !== undefined &&
+          (!isV3 ||
+            !model ||
+            typeof effort !== 'string' ||
+            !/^[a-z][a-z0-9_]{0,23}$/.test(effort) ||
+            mode === 'steer' ||
+            (action === 'send' && asUser !== true))
+        )
+          throw new BridgeError(400, 'Invalid Antigravity effort selection');
         let expectedTurnId: string | undefined;
         if (data.expectedTurnId !== undefined) {
           if (
@@ -1350,6 +1369,7 @@ export function antigravityDesktop(
           ...(action === 'send' ? { conversationId: data.conversationId as string } : {}),
           ...(title ? { title } : {}),
           ...(model ? { model } : {}),
+          ...(effort !== undefined ? { effort } : {}),
           ...(projectId ? { projectId } : {}),
           ...(asUser !== undefined ? { asUser } : {}),
           ...(mode ? { mode } : {}),

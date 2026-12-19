@@ -351,6 +351,7 @@ data class AntigravityDesktopSend(
     val expectedTurnId: String? = null,
     val attachmentIds: List<String> = emptyList(),
     val strictV3: Boolean = false,
+    val effort: String? = null,
 ) {
     fun payload(hostId: String): JSONObject {
         val values = JSONObject()
@@ -366,6 +367,10 @@ data class AntigravityDesktopSend(
                 values.put("action", "send")
                 if (asUser != null) values.put("asUser", asUser)
                 model?.trim()?.takeIf { it.isNotEmpty() }?.let { values.put("model", it) }
+                effort?.let {
+                    require(strictV3 && asUser == true && deliveryMode != "steer" && !model.isNullOrBlank())
+                    values.put("effort", it)
+                }
                 deliveryMode?.trim()?.takeIf { it.isNotEmpty() }?.let { values.put("mode", it) }
                 expectedTurnId?.trim()?.takeIf { it.isNotEmpty() }?.let { values.put("expectedTurnId", it) }
                 if (attachmentIds.isNotEmpty()) values.put("attachmentIds", JSONArray(attachmentIds))
@@ -544,8 +549,8 @@ class AntigravityAgentClient(
             )
             if (basic) {
                 val after = reads.antigravitySnapshot(client)
-                require(after.mode == AntigravityDesktopMode.MACHINE && after.target == snapshot.target &&
-                    (directory.target == null || directory.target == snapshot.target))
+                require(after.mode == AntigravityDesktopMode.MACHINE && sameScope(after.target, snapshot.target) &&
+                    (directory.target == null || sameScope(directory.target, snapshot.target))) { "Antigravity 目录目标不匹配" }
             }
             nextThreadCursor = directory.nextCursor
             sidebarJson = directory.sidebar
@@ -931,6 +936,7 @@ class AntigravityAgentClient(
             text = intent.text,
             asUser = if (snapshot.mode == AntigravityDesktopMode.MACHINE) true else null,
             model = if (intent.mode != "steer") intent.settings.model else null,
+            effort = if (intent.mode != "steer") intent.settings.effort else null,
             deliveryMode = sendMode,
             expectedTurnId = if (snapshot.mode == AntigravityDesktopMode.MACHINE) intent.expectedTurnId else null,
             attachmentIds = intent.attachmentIds,

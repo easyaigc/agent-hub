@@ -358,6 +358,9 @@ const hostServer = createServer(async (req, res) => {
           'antigravity:desktop:v1',
           'antigravity:desktop:v2',
           'antigravity:history:v1',
+          'generation-settings',
+          'antigravity:write:v3',
+          'antigravity:effort:v1',
           'antigravity:queue:v1',
           'antigravity:steer:v1',
           'antigravity:stop:v1',
@@ -373,11 +376,34 @@ const hostServer = createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && url.pathname === '/v1/antigravity/models') {
+    assert.equal(url.searchParams.get('hostId'), hostId);
+    assert.deepEqual(JSON.parse(url.searchParams.get('target')), agyTarget);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        models: [{ id: 'flash', name: 'Gemini Flash', isDefault: true, supportedEfforts: [] }],
+        effortModels: [
+          {
+            id: 'gemini-4-carbon',
+            name: 'Gemini Carbon',
+            isDefault: false,
+            supportedEfforts: ['low', 'medium', 'high'],
+            defaultEffort: 'medium',
+          },
+        ],
+      }),
+    );
+    return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/v1/antigravity/conversations') {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
       JSON.stringify({
-        version: 1,
+        version: 2,
+        hostId,
+        target: agyTarget,
         mode: 'machine-v2',
         ready: true,
         projects: [
@@ -580,6 +606,15 @@ const hostServer = createServer(async (req, res) => {
     const raw = (await readBody(req)).toString('utf8');
     const body = JSON.parse(raw);
     recorded.antigravityPosts.push(body);
+    if (recorded.antigravityPosts.length === 1) {
+      assert.equal(body.version, 3);
+      assert.deepEqual(body.target, agyTarget);
+      assert.equal(body.model, 'gemini-4-carbon');
+      assert.equal(body.effort, 'high');
+      console.log(
+        'Verified Antigravity user POST with Gemini Carbon / high on the selected target.',
+      );
+    }
     const convId = body.conversationId;
     const opId = String(body.operationId).toLowerCase();
     if (body.mode === 'queue') {
@@ -814,6 +849,7 @@ try {
   assert(output.includes('OK (1 test)'), 'Expected AndroidJUnitRunner OK (1 test)');
   assert(recorded.antigravityPosts.length >= 4);
   assert.equal(recorded.antigravityPosts[0].asUser, true);
+  assert.equal('effort' in recorded.antigravityPosts[1], false);
   assert.equal('asUser' in recorded.antigravityPosts[1], false);
   assert(
     recorded.antigravityPosts.some((p) => p.conversationId === convGamma && p.mode === 'queue'),

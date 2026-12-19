@@ -20,6 +20,7 @@ import {
 import {
   createPeerCodexThread,
   executePeerCodexQueuedMessage,
+  fetchPeerAntigravityModels,
   fetchPeerAntigravityStatus,
   fetchPeerCodexCreationStatus,
   fetchPeerCodexHistory,
@@ -36,7 +37,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.3.3';
+export const AGENT_HUB_CLI_VERSION = '0.4.0';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
@@ -120,9 +121,10 @@ const USAGE = [
   '  agent-hub easywork archive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub easywork unarchive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
+  '  agent-hub antigravity models --peer <name|alias|hostId>  (see supportedEfforts for each model)',
   '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
-  '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id>] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
-  '  agent-hub antigravity send --peer <name|alias|hostId> [--mode auto|queue|next-turn] [--conversation-id <uuid>] [--title <str>] [--model <id>] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
+  '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id> [--effort <level>]] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
+  '  agent-hub antigravity send --peer <name|alias|hostId> [--mode auto|queue|next-turn] [--conversation-id <uuid>] [--title <str>] [--model <id> [--effort <level>]] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
   '  agent-hub antigravity archive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub antigravity unarchive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
@@ -512,6 +514,19 @@ export async function runAgentHubCli(
     if (cmd === 'antigravity') {
       if (!peerSelector)
         throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
+      if (
+        values.effort !== undefined &&
+        (values['as-system'] || (sub !== 'create' && sub !== 'send'))
+      ) {
+        throw Object.assign(new Error('--effort requires antigravity create or user send'), {
+          code: 'INVALID_ARGUMENT',
+        });
+      }
+      if (sub === 'models') {
+        const res = await fetchPeerAntigravityModels(activeRegistry, peerSelector);
+        printBoundedJson({ operation: 'antigravity:models', ...res }, activeSecrets, stdout);
+        return 0;
+      }
       if (sub === 'status') {
         const res = await fetchPeerAntigravityStatus(
           activeRegistry,
@@ -545,6 +560,7 @@ export async function runAgentHubCli(
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           ...(values.title ? { title: values.title } : {}),
           ...(values.model ? { model: values.model } : {}),
+          ...(values.effort !== undefined ? { effort: values.effort } : {}),
           ...(values['project-id'] ? { projectId: values['project-id'] } : {}),
           text,
           waitForCompletion: values.wait === true,
@@ -574,6 +590,7 @@ export async function runAgentHubCli(
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           ...(values.title ? { title: values.title } : {}),
           ...(values.model ? { model: values.model } : {}),
+          ...(values.effort !== undefined ? { effort: values.effort } : {}),
           asUser,
           mode,
           text,
@@ -599,7 +616,7 @@ export async function runAgentHubCli(
       }
       throw Object.assign(
         new Error(
-          'Expected antigravity subcommand: status | list | create | send | archive | unarchive',
+          'Expected antigravity subcommand: status | models | list | create | send | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',

@@ -693,6 +693,7 @@ struct AntigravityDesktopSend: Codable {
   let text: String
   var asUser: Bool? = nil
   var model: String? = nil
+  var effort: String? = nil
   var deliveryMode: String? = nil
   var expectedTurnId: String? = nil
   var attachmentIds: [String] = []
@@ -714,6 +715,12 @@ struct AntigravityDesktopSend: Codable {
       }
       if let asUser { values["asUser"] = asUser }
       if asUser == true, let model, !model.isEmpty { values["model"] = model }
+      if let effort {
+        guard strictV3, asUser == true, deliveryMode != "steer", model != nil else {
+          throw HostServiceError.invalidResponse
+        }
+        values["effort"] = effort
+      }
       if let deliveryMode, !deliveryMode.isEmpty { values["mode"] = deliveryMode }
       if let expectedTurnId, !expectedTurnId.isEmpty { values["expectedTurnId"] = expectedTurnId }
       if !attachmentIds.isEmpty { values["attachmentIds"] = attachmentIds.map { $0.lowercased() } }

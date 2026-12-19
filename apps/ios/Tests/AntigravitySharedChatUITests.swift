@@ -305,6 +305,16 @@ final class AntigravitySharedChatUITests: XCTestCase {
     betaRow.tap()
     XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Existing beta reply")).firstMatch.waitForExistence(timeout: 20))
 
+    openChatMenuItem(app, id: "模型、推理与权限", label: "模型、推理与权限").tap()
+    XCTAssertTrue(modelPicker.waitForExistence(timeout: 10))
+    modelPicker.tap()
+    let carbon = app.buttons["Gemini Carbon"].firstMatch
+    XCTAssertTrue(carbon.waitForExistence(timeout: 5))
+    carbon.tap()
+    app.descendants(matching: .any).matching(identifier: "effort-picker").firstMatch.tap()
+    app.buttons["高"].firstMatch.tap()
+    genDone.tap()
+
     let input = app.descendants(matching: .any).matching(identifier: "composer-input").firstMatch
     XCTAssertTrue(input.waitForExistence(timeout: 15))
     input.tap()

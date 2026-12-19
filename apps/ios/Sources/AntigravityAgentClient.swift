@@ -432,6 +432,7 @@ struct AntigravityAgentClient: AgentClient {
       text: reply.text,
       asUser: snapshot.connectionMode == .machine ? true : nil,
       model: snapshot.connectionMode == .machine && reply.mode != "steer" ? reply.model : nil,
+      effort: reply.mode != "steer" ? reply.effort : nil,
       deliveryMode: sendMode,
       expectedTurnId: snapshot.connectionMode == .machine ? reply.expectedTurnId : nil,
       attachmentIds: reply.attachmentIds,
@@ -553,12 +554,17 @@ struct AntigravityAgentClient: AgentClient {
   }
 
   func models(_ client: Client) async throws -> ModelList {
+    struct Directory: Decodable {
+      let models: [CodexModel]
+      let effortModels: [CodexModel]?
+    }
     let (_, snapshot, _) = try await resolvedTarget(client)
-    return try await HostService.load(HostService.request(
+    let directory: Directory = try await HostService.load(HostService.request(
       try HostService.url(client, "v1/antigravity/models", [
         "target": try encodedTarget(snapshot.target),
       ]),
       token: CredentialVault.token(client.id)))
+    return ModelList(models: directory.models + (directory.effortModels ?? []))
   }
 
   func acknowledgeRead(_ client: Client, threadId: String, readerId: String, position: ReadPosition)

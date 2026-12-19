@@ -766,6 +766,8 @@ HTTPS/WSS 提供传输保护；内容端到端加密另行设计与验证。选�
 
 ## Antigravity 原桌面
 
+机器模式的 Sidecar 通过桌面只读 `GetAvailableModels` 获取模型组，交叉核对可选模型 ID、思考能力和档位，仅在实时心跳中传递精简目录。Host 通过 `antigravity:effort:v1` 和模型列表的可选 `effortModels` 提供分档能力。CLI 和双端发送使用带完整目标的 v3 请求。Host 将模型组、强度和精确模型 ID 绑定到原操作，投递前由 Sidecar 复核，实际回复模型由同轮桌面记录独立给出。详见[接入说明](integrations/antigravity-desktop-v1.md)。
+
 [桌面管理器](design/host-desktop-manager.md#64-桌面端自动更新链路与安装包边界)按随包程序摘要同步 Host 与已配置的桌面桥接。Host 本机管理健康响应的可选字段 `runtimeDirectory` 说明实际加载的目录。Antigravity 机器模式按实时心跳分别确认新建和会话管理能力。升级前未获旧桥接处理的操作保留原记录，等待核对。
 
 旧机器模式没有能力表时，移动端首次只读目录查询只带电脑 ID 和条数，前后复核同一目标。具备能力表或使用翻页游标时保留完整目标和阅读标识。此兼容路径不重试命令、不重放输入。

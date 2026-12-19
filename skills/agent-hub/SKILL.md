@@ -46,6 +46,7 @@ Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 ow
    - 续聊或回传按[消息时机](#已有对话的消息何时执行)显式选择模式。当前轮需要介入时用 `agent-hub easywork send --peer <peer> --thread-id <id> --operation-id <uuid> --mode steer --expected-turn-id <turnId> --text-file <消息文件>`。排队或开启新轮分别用 `--mode queue` 或 `--mode next-turn`，省略轮次参数。
    - 按需查历史 / 队列 / 回执 / 取消运行轮 / 归档收尾：`agent-hub easywork history` / `queue` / `receipt` / `stop` / `archive` / `unarchive`
 4. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
+   - 指定模型和推理强度时，先用 `agent-hub antigravity models --peer <peer>` 核对目标返回的 `id` 和 `supportedEfforts`。例如目录确认 Gemini Carbon 有 High 时，新建或用户续聊加 `--model gemini-4-carbon --effort high`。不可用时报告具体限制，禁止改发默认模型、把档位写进提示词代替参数或重放原操作。回执的 `resolvedModel` 是投递目标，实际模型看 `completion.observedModel` 与 `completion.modelMatched`，缺失时仍未确认。
    - 列出现有会话：`agent-hub antigravity list --peer <peer>`
    - 按需查看状态或单次操作结果：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
    - 向已有会话异步发送（默认作为用户消息提交，需系统消息时显式加 `--as-system`）：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> --text "..."`

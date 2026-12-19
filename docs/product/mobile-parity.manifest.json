@@ -27558,6 +27558,30 @@
         "apps/ios/Sources/SessionStore.swift": "c970c20f28ba8a3a1f0afbd278edb4dfa3276389abcd2e5f3088b237f18d8e6d",
         "apps/ios/Tests/CodexManageUITests.swift": "2cc12e98e0a715e99ca9baa622d5a3ffca76e625fdfadc030c7daae610d163e9"
       }
+    },
+    {
+      "id": "antigravity-reasoning-effort-20261220",
+      "baseCommit": "20ae5ba8c42e21d1d8d1f8ba74b4e2bd7f59ae47",
+      "features": ["F10", "F34"],
+      "summary": "按 Antigravity 真实目录提供推理强度，CLI 和双端发送显式选择，Host 固定具体模型并核对回执。",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/AntigravitySharedChatAcceptanceTest.kt": "bcf866754751423d59ca0575661b9b05a24d2914b15b239a595568ca1080c072",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "a3ee8aee8969daecb80e5ec04c8232c419823fe10d93797dc40629012cfcc22d",
+        "apps/android/src/main/kotlin/com/agenthub/android/HostReads.kt": "5369b4677bcf2dc8fd769ae82901618e1850623c2704160361e5bde6e71e95f4",
+        "apps/host-agent/src/antigravity/bridge.ts": "f68a6199d7431971e9643ac61cc6f6e24ec702774a9eaf7e18434342166fb512",
+        "apps/host-agent/src/antigravity/model-catalog.ts": "71e4e21fdfcea6bf9500a610e4f2129e5eb55dda14ab39cc6a7c91f5050793ec",
+        "apps/host-agent/src/antigravity/routes.ts": "e3c17074c8635bf7de12244872ba15d00c3ccc42f381fd6afbf523e4096d1353",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "564db6039b19d549a2eb21e4617eb057a2111098dbfeb6da81b92004c7b418c9",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "159b0330e33e96c0c45a13bc3e52723fb6eb363bee4ab643f1ee258642fbad72",
+        "apps/ios/Sources/HostService.swift": "c617e5f4224b2c153e0aabc42615abc3ba2193bd9f4cb1e2f6691d8a1bd576fa",
+        "apps/ios/Tests/AntigravitySharedChatUITests.swift": "bce521a10dcda0d063c796eb4261b8e5b249415574bd0ae20b38e58052bc9714",
+        "packages/service-runtime/src/agent-hub-cli.ts": "f300fbd1c1cbf96aab1fa2d6709ec16938fb3a64458b56e4b1f3e734621112ac",
+        "packages/service-runtime/src/peer-transport.ts": "d6f9ea03270120e32a4a30bd77ef3b17583045ea0cb267f0ffe20b0ba73f59db",
+        "scripts/antigravity-shared-chat-ios-acceptance.mjs": "6c8bbcd82caf45ee7e69137251913ed53584f32f0679623b27a35bbdd7d08f2f",
+        "scripts/antigravity-v2-machine-mode.test.mjs": "44c4fd37729e9c8911a40158fcb281b9e7531f6894899315ba8350896f962a54",
+        "scripts/mobile/antigravity-shared-chat-android-acceptance.mjs": "e13e53d1cb5892bc23442bb1b6a7d0f49a30c31d93e7e1bba1b18e0b039a08f8",
+        "scripts/unified-peer-cli.test.mjs": "7ec11fd25dc48f8ca780979096fe76b84a750a9b32819107004b0e39c1fd29db"
+      }
     }
   ]
 }

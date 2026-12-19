@@ -94,6 +94,11 @@ test('Antigravity v2 machine-level mode: zero-UUID binding, dynamic list/create/
   ]);
 
   let createCallCount = 0;
+  let createdModel;
+  let catalogAvailable = true;
+  const carbon = 'gemini-4-carbon';
+  const high = carbon + '-high';
+  const low = carbon + '-low';
   let incompletePosts = 0;
   let incomplete = false;
 
@@ -112,6 +117,31 @@ test('Antigravity v2 machine-level mode: zero-UUID binding, dynamic list/create/
     req.on('end', () => {
       const payload = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
       res.setHeader('content-type', 'application/json');
+      if (req.url === '/exa.language_server_pb.LanguageServerService/GetAvailableModels') {
+        res.end(
+          JSON.stringify({
+            response: catalogAvailable
+              ? {
+                  models: {
+                    [high]: { supportsThinking: true },
+                    [low]: { supportsThinking: true },
+                    [carbon + '-medium']: { supportsThinking: true },
+                  },
+                  agentModelSorts: [{ groups: [{ modelIds: [low, high, carbon + '-xhigh'] }] }],
+                  groupedModels: {
+                    [carbon]: {
+                      displayName: 'Gemini Carbon',
+                      supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh', 'high'].map(
+                        (thinkingSuffix) => ({ thinkingSuffix }),
+                      ),
+                    },
+                  },
+                }
+              : {},
+          }),
+        );
+        return;
+      }
       if (req.url === '/product.v1.ConversationService/ListConversations') {
         res.writeHead(200);
         res.end(JSON.stringify({ conversations: [...conversations.values()] }));
@@ -130,6 +160,7 @@ test('Antigravity v2 machine-level mode: zero-UUID binding, dynamic list/create/
       }
       if (req.url === '/product.v1.ConversationService/CreateConversation') {
         createCallCount += 1;
+        createdModel = payload.model;
         const newId = randomUUID();
         const promptText = payload.prompt?.[0]?.text ?? '';
         const conv = {
@@ -161,6 +192,7 @@ test('Antigravity v2 machine-level mode: zero-UUID binding, dynamic list/create/
               source: 'MODEL',
               type: 'PLANNER_RESPONSE',
               status: 'DONE',
+              model: payload.model,
               content: `Created reply for: ${payload.title || 'no-title'}`,
             },
           ]);
@@ -193,13 +225,13 @@ if (sub === 'send-message') {
   const positional = args.slice(1).filter((a) => !a.startsWith('--'));
   const convId = positional[0];
   const content = positional[1];
-  fs.appendFileSync(sendLogFile, JSON.stringify({ sub, asUser, convId, content }) + '\\n');
+  fs.appendFileSync(sendLogFile, JSON.stringify({ sub, asUser, convId, content, model: args.find(a => a.startsWith('--model=')) }) + '\\n');
   const logsDir = path.join(dataRoot, 'brain', convId, '.system_generated', 'logs');
   fs.mkdirSync(logsDir, { recursive: true });
   const file = path.join(logsDir, 'transcript.jsonl');
   const steps = [
     { step_index: 10, source: asUser ? 'USER_EXPLICIT' : 'SYSTEM', type: asUser ? 'USER_INPUT' : 'SYSTEM_MESSAGE', status: 'DONE', content },
-    { step_index: 11, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Follow-up reply (asUser=' + asUser + ')' },
+    { step_index: 11, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'unexpected-fallback', content: 'Follow-up reply (asUser=' + asUser + ')' },
   ];
   fs.appendFileSync(file, steps.map((s) => JSON.stringify(s)).join('\\n') + '\\n');
   process.exit(0);
@@ -263,7 +295,11 @@ process.exit(1);
       );
       return;
     }
-    if (url.pathname === '/v1/antigravity' || url.pathname === '/v1/antigravity/conversations') {
+    if (
+      url.pathname === '/v1/antigravity' ||
+      url.pathname === '/v1/antigravity/conversations' ||
+      url.pathname === '/v1/antigravity/models'
+    ) {
       try {
         if (incomplete && req.method === 'POST') {
           incompletePosts++;
@@ -340,7 +376,8 @@ process.exit(1);
       return (
         probe.exitCode === 0 &&
         probe.json.antigravity?.ready === true &&
-        probe.json.antigravity?.conversationCount === 1
+        probe.json.antigravity?.conversationCount === 1 &&
+        agyRouter.capabilities.includes('antigravity:effort:v1')
       );
     });
 
@@ -362,6 +399,27 @@ process.exit(1);
     assert.equal(listRes.json.count, 1);
     assert.equal(listRes.json.conversations[0].id, existingConvId);
     assert.equal(listRes.json.conversations[0].title, 'Existing Workspace Chat');
+
+    const directory = await runCli(['antigravity', 'models', '--peer', 'v2-host']);
+    assert.equal(directory.exitCode, 0, JSON.stringify(directory.json));
+    assert.deepEqual(directory.json.models.find((m) => m.id === carbon).supportedEfforts, [
+      'low',
+      'high',
+    ]);
+    assert.deepEqual(directory.json.models.find((m) => m.id === 'flash').supportedEfforts, []);
+    const createFlags = ['antigravity', 'create', '--peer', 'v2-host', '--text', 'test'];
+    for (const flags of [
+      ['--effort', 'high'],
+      ['--model', carbon, '--effort', ''],
+      ['--model', carbon, '--effort', 'high', '--as-system'],
+    ])
+      assert.equal((await runCli([...createFlags, ...flags])).json.error, 'INVALID_ARGUMENT');
+    for (const id of ['flash', high, carbon]) {
+      assert.equal(
+        (await runCli([...createFlags, '--model', id, '--effort', 'xhigh'])).json.error,
+        'ANTIGRAVITY_EFFORT_UNSUPPORTED',
+      );
+    }
 
     // C. Send without --conversation-id on machine-v2 fails explicitly (no accidental stray conv!)
     const missingConvRes = await runCli([
@@ -387,6 +445,10 @@ process.exit(1);
       createOpId,
       '--title',
       'Zero UUID Task',
+      '--model',
+      carbon,
+      '--effort',
+      'High',
       '--text',
       'Hello Antigravity v2',
       '--wait',
@@ -402,6 +464,28 @@ process.exit(1);
     assert.equal(createRes.json.receipt.completion?.reply, 'Created reply for: Zero UUID Task');
     assert.equal(createCallCount, 1);
     const createdConvId = createRes.json.conversationId;
+    assert.equal(createdModel, high);
+    assert.equal(createRes.json.receipt.effort, 'high');
+    assert.equal(createRes.json.receipt.resolvedModel, high);
+    assert.equal(createRes.json.receipt.completion.observedModel, high);
+    assert.equal(createRes.json.receipt.completion.modelMatched, true);
+    const differentEffort = await runCli([
+      'antigravity',
+      'create',
+      '--peer',
+      'v2-host',
+      '--operation-id',
+      createOpId,
+      '--title',
+      'Zero UUID Task',
+      '--text',
+      'Hello Antigravity v2',
+      '--model',
+      carbon,
+      '--effort',
+      'low',
+    ]);
+    assert.equal(differentEffort.json.error, 'OPERATION_ID_CONFLICT');
 
     // E. Idempotent re-entry with same operationId returns existing receipt without second CreateConversation!
     const replayRes = await runCli([
@@ -413,6 +497,10 @@ process.exit(1);
       createOpId,
       '--title',
       'Zero UUID Task',
+      '--model',
+      carbon,
+      '--effort',
+      'High',
       '--text',
       'Hello Antigravity v2',
       '--wait',
@@ -447,12 +535,18 @@ process.exit(1);
       createdConvId,
       '--text',
       'Continue the task',
+      '--model',
+      carbon,
+      '--effort',
+      'low',
       '--wait',
       '--timeout-ms',
       '10000',
     ]);
     assert.equal(sendRes.exitCode, 0, JSON.stringify(sendRes.json));
     assert.equal(sendRes.json.action, 'send');
+    assert.equal(sendRes.json.receipt.completion.modelMatched, false);
+    assert.equal(sendRes.json.receipt.completion.observedModel, 'unexpected-fallback');
     assert.equal(sendRes.json.conversationId, createdConvId);
     assert.equal(sendRes.json.receipt.completion?.outcome, 'completed');
     assert.equal(sendRes.json.receipt.completion?.reply, 'Follow-up reply (asUser=true)');
@@ -517,6 +611,9 @@ process.exit(1);
       .map((l) => JSON.parse(l));
     assert.equal(loggedSends.length, 3);
     assert.equal(loggedSends[0].asUser, true);
+    assert.equal(loggedSends[0].model, '--model=' + low);
+    assert.equal(loggedSends[1].model, undefined);
+    assert.equal(loggedSends[2].model, undefined);
     assert.equal(loggedSends[0].convId, createdConvId);
     assert.equal(loggedSends[1].asUser, false);
     assert.equal(loggedSends[1].convId, createdConvId);
@@ -572,6 +669,63 @@ process.exit(1);
       'completed',
       JSON.stringify(recovered.json),
     );
+    assert.equal(count(), 6);
+
+    // Preserve a queued selection. No injection or fallback if the model disappears.
+    state.runState = 'RUN_STATE_RUNNING';
+    const pinned = randomUUID();
+    const flags = ['--model', carbon, '--effort', 'high'];
+    assert.equal(
+      (await send(randomUUID(), ...flags, '--as-system')).json.error,
+      'INVALID_ARGUMENT',
+    );
+    const accepted = await send(pinned, ...flags);
+    assert.equal(accepted.json.receipt.state, 'queued');
+    assert.equal(accepted.json.receipt.canExecuteNow, false);
+    const direct = {
+      hostId,
+      target: agyRouter.target,
+      version: 3,
+      operationId: pinned,
+      action: 'send',
+      conversationId: existingConvId,
+      mode: 'queue',
+      asUser: true,
+      text: 'swarm_wait feedback',
+      model: carbon,
+      effort: 'high',
+    };
+    const post = (input) =>
+      agyRouter.respond(
+        { method: 'POST' },
+        new URL('https://localhost/v1/antigravity?hostId=' + hostId),
+        async () => Buffer.from(JSON.stringify(input)),
+      );
+    await assert.rejects(post({ ...direct, effort: 'low' }), /different message/);
+    for (const patch of [
+      { version: 2 },
+      { mode: 'steer' },
+      { asUser: false },
+      { effort: null },
+      { model: undefined },
+    ]) {
+      await assert.rejects(
+        post({ ...direct, operationId: randomUUID(), ...patch }),
+        /Invalid Antigravity effort/,
+      );
+    }
+    await assert.rejects(
+      post({ ...direct, operationId: randomUUID(), effort: 'xhigh' }),
+      /EFFORT_UNAVAILABLE/,
+    );
+    catalogAvailable = false;
+    state.runState = 'RUN_STATE_IDLE';
+    await waitFor(async () => (await status(pinned)).json.status.operations[0]?.completion);
+    const failed = (await send(pinned, ...flags)).json;
+    assert.equal(failed.reusedExisting, true);
+    assert.equal(failed.receipt.completion.error, 'ANTIGRAVITY_EFFORT_UNAVAILABLE');
+    assert.equal((await post(direct)).state, 'failed');
+    assert.equal((await send(randomUUID(), ...flags)).json.error, 'ANTIGRAVITY_EFFORT_UNAVAILABLE');
     assert.equal(count(), 6);
 
     // H. List conversations now reflects both conversations!

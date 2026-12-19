@@ -359,6 +359,19 @@ test('Desktop Manager pairing syncs revocable deviceToken to unified config dir;
       'queue on v1',
     ]);
     assert.equal(unavailable.json.error, 'ANTIGRAVITY_QUEUE_UNAVAILABLE');
+    const legacyEffort = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'mac64',
+      '--model',
+      'gemini-4-carbon',
+      '--effort',
+      'high',
+      '--text',
+      'no silent fallback on v1',
+    ]);
+    assert.equal(legacyEffort.json.error, 'ANTIGRAVITY_EFFORT_UNAVAILABLE');
     assert.equal(agyPostCount, 0);
     const agySend1 = await runCli([
       'antigravity',

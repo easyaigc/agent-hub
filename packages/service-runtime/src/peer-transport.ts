@@ -747,11 +747,17 @@ export interface AntigravityStatusResponse {
   operations: Array<{
     operationId: string;
     action?: 'send' | 'create';
+    model?: string;
+    effort?: string;
+    resolvedModel?: string;
     conversationId: string | null;
     acceptedAt: string;
     state: string;
     completion?: {
-      outcome: 'completed' | 'failed' | 'interrupted';
+      outcome: 'completed' | 'failed' | 'interrupted' | 'cancelled';
+      observedModel?: string;
+      modelMatched?: boolean;
+      error?: string;
       reply: string;
       finishedAt: string;
     };
@@ -911,6 +917,69 @@ export async function fetchPeerAntigravityStatus(
   };
 }
 
+interface AntigravityModel {
+  id: string;
+  name: string;
+  supportedEfforts: string[];
+  defaultEffort?: string;
+}
+
+function supportsAntigravityEffort(status: AntigravityStatusResponse) {
+  return (
+    status.mode === 'machine-v2' &&
+    status.capabilities?.includes('antigravity:effort:v1') &&
+    status.capabilities.includes('antigravity:write:v3')
+  );
+}
+
+async function readAntigravityModels(
+  registry: UnifiedPeerRegistry,
+  peer: UnifiedPeerEntry,
+  status: AntigravityStatusResponse,
+) {
+  const { target } = status;
+  if (
+    target?.agentId !== 'antigravity' ||
+    target.hostId !== peer.target.hostId ||
+    !target.workspaceId ||
+    !target.runtimeId
+  ) {
+    throw Object.assign(new Error('ANTIGRAVITY_BINDING_UNAVAILABLE'), {
+      code: 'ANTIGRAVITY_BINDING_UNAVAILABLE',
+    });
+  }
+  const qs = new URLSearchParams({ hostId: peer.target.hostId, target: JSON.stringify(target) });
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/antigravity/models?${qs}`,
+    method: 'GET',
+    timeoutMs: 8000,
+  });
+  if (result.statusCode !== 200) {
+    throw Object.assign(new Error(`ANTIGRAVITY_MODELS_HTTP_${result.statusCode}`), {
+      code: `ANTIGRAVITY_HTTP_${result.statusCode}`,
+    });
+  }
+  const data = JSON.parse(result.bodyText) as {
+    models: AntigravityModel[];
+    effortModels?: AntigravityModel[];
+  };
+  const groups =
+    supportsAntigravityEffort(status) && Array.isArray(data.effortModels) ? data.effortModels : [];
+  return { aliases: data.models, groups };
+}
+
+export async function fetchPeerAntigravityModels(registry: UnifiedPeerRegistry, selector: string) {
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const { status } = await fetchPeerAntigravityStatus(registry, selector);
+  const { aliases, groups } = await readAntigravityModels(registry, peer, status);
+  return {
+    hostId: peer.target.hostId,
+    ready: status.ready,
+    mode: status.mode,
+    models: [...aliases, ...groups],
+  };
+}
+
 export async function listPeerAntigravityConversations(
   registry: UnifiedPeerRegistry,
   selector: string,
@@ -996,6 +1065,7 @@ export async function sendPeerAntigravityMessage(
     conversationId?: string;
     title?: string;
     model?: string;
+    effort?: string;
     projectId?: string;
     asUser?: boolean;
     text: string;
@@ -1024,6 +1094,18 @@ export async function sendPeerAntigravityMessage(
       code: 'INVALID_ARGUMENT',
     });
   }
+  const effort = options.effort?.toLowerCase();
+  if (
+    effort !== undefined &&
+    (!options.model ||
+      !/^[A-Za-z0-9._-]{1,64}$/.test(options.model) ||
+      !/^[a-z][a-z0-9_]{0,23}$/.test(effort) ||
+      options.asUser === false)
+  ) {
+    throw Object.assign(new Error('Use --model <id> --effort <level> with create or user send'), {
+      code: 'INVALID_ARGUMENT',
+    });
+  }
   const normalizedText = validateMessageText(options.text, 'antigravity');
   const textSha = sha256Hex(normalizedText);
   const peer = registry.resolvePeer(selector, { agentId: 'codex' });
@@ -1043,6 +1125,8 @@ export async function sendPeerAntigravityMessage(
       options.action === 'send' ? (options.asUser ?? true) : options.asUser,
       mode,
       textSha,
+      // Do not change the fingerprint of pre-effort requests.
+      ...(effort !== undefined ? [effort] : []),
     ]),
   );
   let ledger: AntigravityLedgerRecord | undefined;
@@ -1051,6 +1135,7 @@ export async function sendPeerAntigravityMessage(
     ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as AntigravityLedgerRecord;
     if (
       ledger.operationId !== operationId ||
+      (effort !== undefined && !ledger.intentSha256) ||
       (ledger.intentSha256 !== undefined && ledger.intentSha256 !== intentSha256) ||
       ledger.hostId !== peer.target.hostId ||
       ledger.textSha256 !== textSha ||
@@ -1120,6 +1205,21 @@ export async function sendPeerAntigravityMessage(
   }
 
   const isV2 = fresh.status.mode === 'machine-v2';
+  if (effort !== undefined) {
+    if (!supportsAntigravityEffort(fresh.status)) {
+      throw Object.assign(new Error('Antigravity Host or sidecar has no active effort catalog'), {
+        code: 'ANTIGRAVITY_EFFORT_UNAVAILABLE',
+      });
+    }
+    const { groups } = await readAntigravityModels(registry, peer, fresh.status);
+    const selected = groups.find((group) => group.id === options.model);
+    if (!Array.isArray(selected?.supportedEfforts) || !selected.supportedEfforts.includes(effort)) {
+      throw Object.assign(
+        new Error('Choose a supported pair from agent-hub antigravity models --peer <hostId>'),
+        { code: 'ANTIGRAVITY_EFFORT_UNSUPPORTED' },
+      );
+    }
+  }
   const canQueue = isV2 && fresh.status.capabilities?.includes('antigravity:queue:v1');
   if (mode === 'queue' && !canQueue) {
     throw Object.assign(new Error('ANTIGRAVITY_QUEUE_UNAVAILABLE'), {
@@ -1147,7 +1247,9 @@ export async function sendPeerAntigravityMessage(
     }
     const resolvedAsUser = resolvedAction === 'send' ? (options.asUser ?? true) : options.asUser;
     payload = JSON.stringify({
-      version: 2,
+      ...(effort !== undefined
+        ? { version: 3, target: fresh.status.target, effort }
+        : { version: 2 }),
       hostId: peer.target.hostId,
       action: resolvedAction,
       ...(resolvedAction === 'send' && canQueue && mode !== 'next-turn' ? { mode: 'queue' } : {}),

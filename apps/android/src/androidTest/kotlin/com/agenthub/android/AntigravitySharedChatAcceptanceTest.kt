@@ -78,6 +78,17 @@ class AntigravitySharedChatAcceptanceTest {
         }
     }
 
+    // LazyColumn may not compose an expanded project's off-screen rows.
+    private fun selectProjectThread(project: String, thread: String) {
+        waitForTag("sidebar-list")
+        val list = ui.onNodeWithTag("sidebar-list")
+        list.performScrollToNode(hasTestTag("project-$project"))
+        if (!session.projectExpanded(project)) ui.onNodeWithTag("project-$project").performClick()
+        val row = "project-thread-$project-$thread"
+        list.performScrollToNode(hasTestTag(row))
+        ui.onNodeWithTag(row).performClick()
+    }
+
     private fun waitForText(text: String, substring: Boolean = true, timeoutMs: Long = 20_000L) {
         try {
             ui.waitUntil(timeoutMs) {
@@ -192,11 +203,7 @@ class AntigravitySharedChatAcceptanceTest {
         waitForTag("project-$projectBeta")
         waitForText("Antigravity · 实时连接")
 
-        if (!hasTag("project-thread-$projectBeta-$convBeta")) {
-            ui.onNodeWithTag("project-$projectBeta").performClick()
-        }
-        waitForTag("project-thread-$projectBeta-$convBeta")
-        ui.onNodeWithTag("project-thread-$projectBeta-$convBeta").performClick()
+        selectProjectThread(projectBeta, convBeta)
 
         // Verify beta conversation loaded & header displays Antigravity · Beta Workspace
         waitForText("Existing beta prompt")
@@ -205,6 +212,13 @@ class AntigravitySharedChatAcceptanceTest {
 
         // 3. Send plain text on convBeta -> approve first-time AI Sharing for Antigravity if prompted -> send -> verify live reply via /v1/antigravity/events
         ui.waitUntil(15_000) { session.canCompose && session.selectedThread == convBeta }
+        ui.waitUntil(15_000) { session.models.any { it.id == "gemini-4-carbon" } }
+        ui.onNodeWithTag("generation-settings").performClick()
+        for (tag in listOf("model-picker", "model-gemini-4-carbon", "effort-picker", "effort-high")) {
+            waitForTag(tag)
+            ui.onNodeWithTag(tag).performScrollTo().performClick()
+        }
+        ui.onNodeWithTag("sheet-done").performClick()
         ui.onNodeWithTag("message-input").performTextReplacement("Hello Antigravity shared chat")
         ui.waitUntil(10_000) { session.decision.action == "send" && session.decision.enabled }
         ui.onNodeWithTag("send-message").performClick()
@@ -221,20 +235,13 @@ class AntigravitySharedChatAcceptanceTest {
 
         // 4. Draft isolation between convAlpha & convBeta
         ui.onNodeWithTag("open-sidebar").performClick()
-        if (!hasTag("project-thread-$projectAlpha-$convAlpha")) {
-            ui.onNodeWithTag("project-$projectAlpha").performClick()
-        }
-        waitForTag("project-thread-$projectAlpha-$convAlpha")
-        ui.onNodeWithTag("project-thread-$projectAlpha-$convAlpha").performClick()
+        selectProjectThread(projectAlpha, convAlpha)
         waitForText("Existing alpha reply")
         ui.onNodeWithTag("message-input").performTextReplacement("Alpha isolated draft")
         ui.waitUntil(10_000) { session.text == "Alpha isolated draft" }
 
         ui.onNodeWithTag("open-sidebar").performClick()
-        if (!hasTag("project-thread-$projectBeta-$convBeta")) {
-            ui.onNodeWithTag("project-$projectBeta").performClick()
-        }
-        ui.onNodeWithTag("project-thread-$projectBeta-$convBeta").performClick()
+        selectProjectThread(projectBeta, convBeta)
         ui.waitUntil(10_000) { session.selectedThread == convBeta }
         assertEquals("", session.text)
 
@@ -249,9 +256,18 @@ class AntigravitySharedChatAcceptanceTest {
             ui.onAllNodesWithTag("antigravity-send").fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithTag("antigravity-send").performScrollTo().performClick()
-        ui.waitUntil(25_000) {
-            ui.onAllNodesWithText("已完成", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        // The Carbon grant does not cover the coordination form's "follow computer" scope.
+        fun bothCompleted() = ui.onAllNodesWithText("已完成", useUnmergedTree = true).fetchSemanticsNodes().size == 2
+        ui.waitUntil(10_000) { hasTag("ai-sharing-allow") || bothCompleted() }
+        if (hasTag("ai-sharing-allow")) {
+            val beforeConsent = runBlocking { withContext(Dispatchers.IO) { fetchJson(evidenceUrl, token) } }
+            assertEquals(1, beforeConsent.getJSONArray("antigravityPosts").length())
+            ui.onNodeWithTag("ai-sharing-allow").performScrollTo().performClick()
+            waitForTag("antigravity-message")
+            ui.onNodeWithTag("antigravity-message").performScrollTo().performTextReplacement("Coordination probe message")
+            ui.onNodeWithTag("antigravity-send").performScrollTo().assertIsEnabled().performClick()
         }
+        ui.waitUntil(25_000) { bothCompleted() }
         ui.onNodeWithTag("sheet-done").performClick()
 
         // 6. Verify unknown operationId lookup queries GET /v1/antigravity?operationId=... and never replays
@@ -272,7 +288,9 @@ class AntigravitySharedChatAcceptanceTest {
         val posts = evidence.getJSONArray("antigravityPosts")
         assertEquals("Expected exactly 2 POST /v1/antigravity calls (no replay on unknown op)", 2, posts.length())
         val sharedChatPost = posts.getJSONObject(0)
-        assertEquals(2, sharedChatPost.getInt("version"))
+        assertEquals(3, sharedChatPost.getInt("version"))
+        assertEquals("gemini-4-carbon", sharedChatPost.getString("model"))
+        assertEquals("high", sharedChatPost.getString("effort"))
         assertEquals("send", sharedChatPost.getString("action"))
         assertEquals(true, sharedChatPost.getBoolean("asUser"))
         assertEquals(convBeta, sharedChatPost.getString("conversationId"))
@@ -295,11 +313,7 @@ class AntigravitySharedChatAcceptanceTest {
         // 7b. Verify running Antigravity conversation: queue, cancel, promote (hook steer), and soft-stop
         if (!convGamma.isNullOrBlank()) {
             ui.onNodeWithTag("open-sidebar").performClick()
-            if (!hasTag("project-thread-$projectBeta-$convGamma")) {
-                ui.onNodeWithTag("project-$projectBeta").performClick()
-            }
-            waitForTag("project-thread-$projectBeta-$convGamma")
-            ui.onNodeWithTag("project-thread-$projectBeta-$convGamma").performClick()
+            selectProjectThread(projectBeta, convGamma)
             waitForText("Long running desktop task")
             ui.waitUntil(15_000) { session.running && session.canStop }
             waitForTag("stop-turn")
@@ -357,11 +371,7 @@ class AntigravitySharedChatAcceptanceTest {
 
         ui.onNodeWithTag("open-sidebar").performClick()
         waitForTag("project-codex-proj")
-        if (!hasTag("project-thread-codex-proj-$codexThreadId")) {
-            ui.onNodeWithTag("project-codex-proj").performClick()
-        }
-        waitForTag("project-thread-codex-proj-$codexThreadId")
-        ui.onNodeWithTag("project-thread-codex-proj-$codexThreadId").performClick()
+        selectProjectThread("codex-proj", codexThreadId)
         waitForText("Codex regression prompt")
         waitForText("Codex regression reply")
         ui.onNodeWithTag("message-input").performTextReplacement("Codex isolated draft")
@@ -373,10 +383,7 @@ class AntigravitySharedChatAcceptanceTest {
         ui.onNodeWithTag("client-antigravity-$hostId").performClick()
         ui.waitUntil(10_000) { session.isAntigravityActive }
         ui.onNodeWithTag("open-sidebar").performClick()
-        if (!hasTag("project-thread-$projectAlpha-$convAlpha")) {
-            ui.onNodeWithTag("project-$projectAlpha").performClick()
-        }
-        ui.onNodeWithTag("project-thread-$projectAlpha-$convAlpha").performClick()
+        selectProjectThread(projectAlpha, convAlpha)
         ui.waitUntil(10_000) { session.selectedThread == convAlpha && session.text == "Alpha isolated draft" }
 
         ui.onNodeWithTag("client-selector").performClick()

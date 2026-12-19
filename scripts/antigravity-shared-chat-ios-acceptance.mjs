@@ -130,6 +130,16 @@ function writeHeartbeat() {
     mode: 'machine-v2',
     startedAt: Date.now(),
     hasConversationService: true,
+    handlers: ['thread-creations', 'chat-actions'],
+    effortModels: [
+      {
+        id: 'gemini-4-carbon',
+        name: 'Gemini Carbon',
+        isDefault: false,
+        supportedEfforts: ['low', 'medium', 'high'],
+        defaultEffort: 'medium',
+      },
+    ],
   });
 }
 writeHeartbeat();
@@ -1008,6 +1018,8 @@ try {
     assert.equal(matchedPost.target?.agentId, 'antigravity');
     assert.equal(matchedPost.action, 'send');
     assert.equal(matchedPost.asUser, true);
+    assert.equal(matchedPost.model, 'gemini-4-carbon');
+    assert.equal(matchedPost.effort, 'high');
     assert.ok(
       recorded.chatActions.some((a) => a.threadId === convBeta && a.action === 'pin'),
       'Expected Host to record Antigravity pin action from physical iPhone',
@@ -1100,6 +1112,8 @@ try {
     assert.equal(matchedPost.target?.agentId, 'antigravity');
     assert.equal(matchedPost.action, 'send');
     assert.equal(matchedPost.asUser, true);
+    assert.equal(matchedPost.model, 'gemini-4-carbon');
+    assert.equal(matchedPost.effort, 'high');
     assert.ok(
       recorded.chatActions.some((a) => a.threadId === convBeta && a.action === 'pin'),
       'Expected Host to record Antigravity pin action',

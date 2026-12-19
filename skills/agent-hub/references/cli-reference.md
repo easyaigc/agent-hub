@@ -129,6 +129,9 @@ agent-hub codex unarchive --peer <peer> --thread-id <threadId> [--operation-id <
 Antigravity v2 直接对接对端桌面本机服务，无需在目标机新建合成 UUID 占位会话。默认采用**异步发送（不加 `--wait`）**，投递受理后即返回，由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动反馈到发起方原会话；仅在用户明确要求“持续等待／持续跟进”时才传入 `--wait`。
 
 ```bash
+# 查看目标电脑可选的模型与推理强度
+agent-hub antigravity models --peer <peer>
+
 # 列出现有会话（默认返回 50 条，最大 100；按更新时间汇总标题与状态）
 agent-hub antigravity list --peer <peer> [--limit 50]
 
@@ -139,13 +142,13 @@ agent-hub antigravity status --peer <peer> [--operation-id <uuid>]
 agent-hub antigravity send --peer <peer> [--mode auto|queue|next-turn] \
   --conversation-id <uuid> \
   [--operation-id <uuid>] \
-  [--title "..."] [--model <modelId>] [--as-system | --as-user] \
+  [--title "..."] [--model <modelId> [--effort <level>]] [--as-system | --as-user] \
   (--text "..." | --text-file /path/to/msg.txt) \
   [--wait] [--timeout-ms 90000]
 
 # 新建 Antigravity 会话并异步发送首条消息（异步受理时 conversationId 暂为 null，取得 operationId 即可结束等待；仅用户明确要求等待时才加 --wait）
 agent-hub antigravity create --peer <peer> \
-  [--project-id <id>] [--title "..."] [--model <modelId>] \
+  [--project-id <id>] [--title "..."] [--model <modelId> [--effort <level>]] \
   [--operation-id <uuid>] \
   (--text "..." | --text-file /path/to/msg.txt) \
   [--wait] [--timeout-ms 90000]
@@ -154,6 +157,10 @@ agent-hub antigravity create --peer <peer> \
 agent-hub antigravity archive --peer <peer> --conversation-id <uuid> [--operation-id <uuid>]
 agent-hub antigravity unarchive --peer <peer> --conversation-id <uuid> [--operation-id <uuid>]
 ```
+
+指定推理强度时，使用 `models` 中的模型组 ID 和该组 `supportedEfforts` 内的值。例如目标支持 Gemini Carbon High 时，在 `create` 或用户 `send` 后加 `--model gemini-4-carbon --effort high`。系统消息不支持指定强度。未指定模型时省略两个参数。原有 `flash`、`pro`、`flash_lite` 和完整模型 ID 仍可单独使用，不能凭名称拼接未经目录核实的模型 ID。
+
+目标未提供可用目录时会返回 `ANTIGRAVITY_EFFORT_UNAVAILABLE`，不支持指定组合时会返回 `ANTIGRAVITY_EFFORT_UNSUPPORTED`。请核对目标端 Host Manager 和反重力桥接程序已更新、桌面已登录并就绪。排队期间档位失效时原操作结束为 `failed`，不降档、不自动重发。查询原 ID 的 `resolvedModel` 可看到请求投递的具体模型。仅当同轮记录返回 `completion.observedModel` 且 `completion.modelMatched` 为真时，才有本轮回复模型匹配的证据。未记录时标记未核实，发现不一致时报告实际值。
 
 默认 `auto` 在 v2 对端声明 `antigravity:queue:v1` 时使用队列，其他对端沿用原投递方式。显式 `queue` 要求队列能力，`next-turn` 保留单条在途限制。`queued` 表示已受理，运行中的会话（含 swarm_wait）可能要等到空闲才会投递。用原 ID 查状态，只有明确 `ANTIGRAVITY_REJECTED_BUSY` 且核对无远端回执、本地 `localOutcome=rejected-busy` 时，可在就绪后用完全相同的参数和 ID 重试。未知结果、旧账本无回执或 ID 冲突均不得重放。
 

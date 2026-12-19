@@ -465,7 +465,7 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
             require(json.getInt("version") == 2 && json.getString("hostId") == client.id)
             AntigravityDesktopDirectory.decode(json).also {
                 require(it.mode == AntigravityDesktopMode.MACHINE)
-                if (target != null && it.target != null) require(it.target == target)
+                if (target != null && it.target != null) require(sameScope(it.target, target)) { "Antigravity 目录目标不匹配" }
             }
         }
     }
@@ -532,7 +532,10 @@ class NativeHostReads(private val token: (String) -> String) : HostReads, Antigr
             mapOf("hostId" to client.id, "target" to CodexCommandCodec.target(target).toString()),
         )
         return withContext(Dispatchers.Default) {
-            CodexCommandCodec.models(JSONObject(wire))
+            val directory = JSONObject(wire)
+            val models = CodexCommandCodec.models(directory)
+            val groups = directory.optJSONArray("effortModels") ?: return@withContext models
+            models + CodexCommandCodec.models(JSONObject().put("models", groups))
         }
     }
     override suspend fun antigravityEvents(client: MobileClient, conversationId: String, after: String?): AntigravityDesktopEventBatch {

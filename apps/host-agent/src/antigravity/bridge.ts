@@ -1,3 +1,4 @@
+import { resolveVariant, type EffortModel } from './model-catalog.js';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
@@ -146,6 +147,8 @@ export interface Command {
   conversationId?: string;
   title?: string;
   model?: string;
+  modelGroup?: string;
+  effort?: string;
   projectId?: string;
   asUser?: boolean;
   attachmentIds?: string[];
@@ -179,6 +182,9 @@ export interface Observation {
 }
 
 export interface Completion {
+  error?: string;
+  observedModel?: string;
+  modelMatched?: boolean;
   outcome: 'completed' | 'failed' | 'interrupted' | 'cancelled';
   reply: string;
   finishedAt: string;
@@ -598,7 +604,7 @@ export function claimNextHookInjection(
   const candidates = commands(binding)
     .filter((cmd) => {
       if ((cmd.action ?? (cmd.conversationId ? 'send' : 'create')) !== 'send') return false;
-      if (cmd.conversationId !== conversationId) return false;
+      if (cmd.conversationId !== conversationId || cmd.effort) return false;
       const dir = operationPath(binding, cmd.operationId);
       if (existsSync(join(dir, 'claim')) || existsSync(join(dir, 'completion.json'))) return false;
       return cmd.mode === 'steer' || Boolean(readPromoteRecord(binding, cmd.operationId));
@@ -687,6 +693,9 @@ export function promoteQueuedCommand(
   if (!command || resolvedCommandConversationId(binding, command) !== conversationId) {
     throw new BridgeError(404, '未找到对应的排队指令');
   }
+  if (command.effort) {
+    throw new BridgeError(409, '已指定推理强度的消息须在下一轮执行，不能追加到当前轮');
+  }
   if (isCommandCancelled(binding, operationId)) {
     throw new BridgeError(409, '该排队指令已取消');
   }
@@ -759,7 +768,7 @@ export function receipt(binding: Binding, command: Command) {
       ? {
           queueSource: ANTIGRAVITY_QUEUE_SOURCE,
           queuePresent: isQueuedCommand,
-          canExecuteNow: isQueuedCommand && isAntigravityHookConfigured(binding),
+          canExecuteNow: isQueuedCommand && !command.effort && isAntigravityHookConfigured(binding),
           text: command.text,
           attachmentIds: command.attachmentIds ?? [],
         }
@@ -771,6 +780,9 @@ export function receipt(binding: Binding, command: Command) {
     ...(command.mode ? { mode: command.mode } : {}),
     acceptedAt: command.acceptedAt,
     state,
+    ...(command.effort
+      ? { model: command.modelGroup, effort: command.effort, resolvedModel: command.model }
+      : {}),
     ...queueFields,
     ...(completion ? { completion } : {}),
   };
@@ -783,6 +795,7 @@ export interface HeartbeatRecord {
   hasConversationService?: boolean;
   entryPath?: string;
   handlers?: string[];
+  effortModels?: EffortModel[];
 }
 
 export function readHeartbeat(binding: Binding): HeartbeatRecord | undefined {
@@ -2331,7 +2344,7 @@ function projectConversationReceipts(
       attachmentIds: cmd.attachmentIds ?? [],
       queueSource: ANTIGRAVITY_QUEUE_SOURCE,
       queuePresent: true,
-      canExecuteNow: hookReady,
+      canExecuteNow: hookReady && !cmd.effort,
     }));
 
   return queued;
@@ -2685,6 +2698,7 @@ export function accept(
     conversationId?: string;
     title?: string;
     model?: string;
+    effort?: string;
     projectId?: string;
     asUser?: boolean;
     mode?: AntigravityDeliveryMode;
@@ -2719,7 +2733,8 @@ export function accept(
         previous.targetKey !== input.targetKey) ||
       (previous.projectId ?? undefined) !== (input.projectId ?? undefined) ||
       (previous.title ?? undefined) !== (input.title ?? undefined) ||
-      (previous.model ?? undefined) !== (input.model ?? undefined) ||
+      (previous.modelGroup ?? previous.model) !== input.model ||
+      previous.effort !== input.effort ||
       (previous.asUser ?? undefined) !== (input.asUser ?? undefined) ||
       (previous.mode ?? undefined) !== (input.mode ?? undefined) ||
       (previous.expectedTurnId ?? undefined) !== (input.expectedTurnId ?? undefined) ||
@@ -2728,6 +2743,29 @@ export function accept(
       throw new BridgeError(409, 'Operation ID already belongs to a different message');
     }
     return receipt(binding, previous);
+  }
+
+  let resolvedModel = input.model;
+  if (input.effort !== undefined) {
+    if (
+      binding.mode !== 'machine-v2' ||
+      !input.model ||
+      input.mode === 'steer' ||
+      (action === 'send' && input.asUser !== true)
+    ) {
+      throw new BridgeError(400, 'Invalid Antigravity effort selection');
+    }
+    resolvedModel = resolveVariant(
+      readHeartbeat(binding)?.effortModels ?? [],
+      input.model,
+      input.effort,
+    );
+    if (!resolvedModel) throw new BridgeError(409, 'ANTIGRAVITY_EFFORT_UNAVAILABLE');
+  } else if (
+    input.model &&
+    readHeartbeat(binding)?.effortModels?.some((m) => m.id === input.model)
+  ) {
+    throw new BridgeError(400, '请选择该模型支持的推理强度');
   }
 
   const existingCommands = commands(binding);
@@ -2807,7 +2845,8 @@ export function accept(
     ...(input.targetKey ? { targetKey: input.targetKey } : {}),
     ...(targetConv ? { conversationId: targetConv } : {}),
     ...(input.title ? { title: input.title } : {}),
-    ...(input.model ? { model: input.model } : {}),
+    ...(resolvedModel ? { model: resolvedModel } : {}),
+    ...(input.effort ? { modelGroup: input.model!, effort: input.effort } : {}),
     ...(input.projectId ? { projectId: input.projectId } : {}),
     ...(input.asUser !== undefined ? { asUser: input.asUser } : {}),
     ...(input.mode ? { mode: input.mode } : {}),

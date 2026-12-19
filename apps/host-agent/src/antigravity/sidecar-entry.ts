@@ -1,3 +1,4 @@
+import { projectEffortModels, resolveVariant, type EffortModel } from './model-catalog.js';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
@@ -72,13 +73,22 @@ if (binding.mode === 'machine-v2' && process.env.ANTIGRAVITY_DISABLE_AUTO_HOOK !
   }
 }
 
-async function callConversationService<T>(
-  method: string,
+async function callDesktopService<T>(
+  method:
+    | 'GetAvailableModels'
+    | 'ListConversations'
+    | 'GetConversation'
+    | 'CreateConversation'
+    | 'UpdateConversation',
   payload: Record<string, unknown>,
   timeoutMs = 10_000,
 ): Promise<T | undefined> {
   if (!lsAddress || !csrfToken) return undefined;
-  const parsed = new URL(`http://${lsAddress}/product.v1.ConversationService/${method}`);
+  const service =
+    method === 'GetAvailableModels'
+      ? 'exa.language_server_pb.LanguageServerService'
+      : 'product.v1.ConversationService';
+  const parsed = new URL(`http://${lsAddress}/${service}/${method}`);
   const body = JSON.stringify(payload);
   return await new Promise<T | undefined>((resolveReq) => {
     const req = httpRequest(
@@ -96,6 +106,7 @@ async function callConversationService<T>(
         timeout: timeoutMs,
       },
       (res) => {
+        res.on('error', () => resolveReq(undefined));
         const chunks: Buffer[] = [];
         let size = 0;
         res.on('data', (chunk: Buffer) => {
@@ -103,7 +114,7 @@ async function callConversationService<T>(
           if (size <= 2 * 1024 * 1024) chunks.push(chunk);
         });
         res.on('end', () => {
-          if ((res.statusCode ?? 0) !== 200) {
+          if (size > 2 * 1024 * 1024 || (res.statusCode ?? 0) !== 200) {
             resolveReq(undefined);
             return;
           }
@@ -162,6 +173,24 @@ function toSummary(raw: RawConversation): AntigravityConversationSummary | null 
   };
 }
 
+let effortModels: EffortModel[] = [];
+let refreshingModels: Promise<EffortModel[]> | undefined;
+function refreshModels(): Promise<EffortModel[]> {
+  if (binding.mode !== 'machine-v2' || !hasConversationService) return Promise.resolve([]);
+  refreshingModels ??= callDesktopService('GetAvailableModels', {}, 5000)
+    .then(projectEffortModels)
+    .catch(() => [])
+    .then((models) => {
+      effortModels = models;
+      heartbeat();
+      return models;
+    })
+    .finally(() => {
+      refreshingModels = undefined;
+    });
+  return refreshingModels;
+}
+
 const heartbeat = () =>
   putObject(join(binding.directory, 'heartbeat.json'), {
     mode: binding.mode,
@@ -169,6 +198,7 @@ const heartbeat = () =>
     startedAt,
     hasConversationService,
     entryPath: fileURLToPath(import.meta.url),
+    ...(effortModels.length ? { effortModels } : {}),
     handlers: hasConversationService ? ['thread-creations', 'chat-actions'] : [],
   });
 
@@ -257,7 +287,7 @@ async function syncConversations() {
     let pageToken: string | undefined;
     const seenTokens = new Set<string>();
     for (let page = 0; page < 5; page += 1) {
-      const res = await callConversationService<{
+      const res = await callDesktopService<{
         conversations?: RawConversation[];
         nextPageToken?: string;
       }>('ListConversations', {
@@ -329,7 +359,7 @@ async function dispatchOne(pending: ReturnType<typeof commands>[number]) {
   if (binding.mode === 'bound-v1') {
     let readyToSend = observation(binding)?.phase === 'idle';
     if (!readyToSend && hasConversationService && pending.conversationId) {
-      const conv = await callConversationService<RawConversation>('GetConversation', {
+      const conv = await callDesktopService<RawConversation>('GetConversation', {
         conversationId: pending.conversationId,
       });
       readyToSend = conv?.state?.runState === 'RUN_STATE_IDLE';
@@ -338,7 +368,7 @@ async function dispatchOne(pending: ReturnType<typeof commands>[number]) {
   } else if (action === 'send' && hasConversationService && pending.conversationId) {
     const stopReq = readStopRequest(binding, pending.conversationId);
     if (stopReq && !stopReq.consumed) return;
-    const conv = await callConversationService<RawConversation>('GetConversation', {
+    const conv = await callDesktopService<RawConversation>('GetConversation', {
       conversationId: pending.conversationId,
     });
     // Only dispatch on explicitly confirmed RUN_STATE_IDLE; never submit during
@@ -358,6 +388,21 @@ async function dispatchOne(pending: ReturnType<typeof commands>[number]) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
       throw error;
     }
+    // A queued request can outlive its account's model list. Never let
+    // agentapi substitute Flash for a selection we can no longer verify.
+    if (pending.effort) {
+      const models = await refreshModels().catch(() => []);
+      const exact = resolveVariant(models, pending.modelGroup ?? '', pending.effort);
+      if (!exact || exact !== pending.model) {
+        putObject(join(directory, 'completion.json'), {
+          outcome: 'failed',
+          error: 'ANTIGRAVITY_EFFORT_UNAVAILABLE',
+          reply: '',
+          finishedAt: new Date().toISOString(),
+        });
+        return;
+      }
+    }
     let ok = false;
     let createdConversationId: string | undefined;
 
@@ -366,7 +411,7 @@ async function dispatchOne(pending: ReturnType<typeof commands>[number]) {
         // Choose ONE transport before invocation; never fall back to CLI new-conversation
         // after calling CreateConversation, which could create a duplicate conversation.
         if (hasConversationService) {
-          const created = await callConversationService<{ conversation?: RawConversation }>(
+          const created = await callDesktopService<{ conversation?: RawConversation }>(
             'CreateConversation',
             {
               ...(pending.title ? { title: pending.title } : {}),
@@ -484,7 +529,7 @@ async function reconcileActiveOperations() {
       if (!existsSync(startedFile)) {
         putObject(startedFile, { at: Date.now() });
       }
-      const conv = await callConversationService<RawConversation>('GetConversation', {
+      const conv = await callDesktopService<RawConversation>('GetConversation', {
         conversationId: convId,
       });
       if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
@@ -521,6 +566,12 @@ async function reconcileActiveOperations() {
         if (reply) {
           putObject(join(directory, 'completion.json'), {
             outcome: 'completed',
+            ...(command.effort && typeof result?.model === 'string' && result.model.trim()
+              ? {
+                  observedModel: result.model.trim(),
+                  modelMatched: result.model.trim() === command.model,
+                }
+              : {}),
             reply,
             finishedAt: new Date().toISOString(),
           });
@@ -563,7 +614,7 @@ async function dispatchThreadCreations() {
         continue;
       mkdirSync(join(dir, 'claim'), { mode: 0o700 });
       try {
-        const res = await callConversationService<{ conversation?: RawConversation }>(
+        const res = await callDesktopService<{ conversation?: RawConversation }>(
           'CreateConversation',
           {
             ...(req.projectId ? { projectId: req.projectId } : {}),
@@ -645,9 +696,7 @@ async function dispatchChatActions() {
                 ? { archived: false }
                 : { title: record.title ?? '' };
       try {
-        const res = await callConversationService<
-          RawConversation & { conversation?: RawConversation }
-        >(
+        const res = await callDesktopService<RawConversation & { conversation?: RawConversation }>(
           'UpdateConversation',
           {
             conversationId: record.threadId,
@@ -678,6 +727,8 @@ async function dispatchChatActions() {
 }
 
 heartbeat();
+void refreshModels().catch(() => {});
+setInterval(() => void refreshModels().catch(() => {}), 60_000);
 void syncConversations();
 setInterval(heartbeat, 2000);
 setInterval(() => void syncConversations().catch(() => {}), 2500);

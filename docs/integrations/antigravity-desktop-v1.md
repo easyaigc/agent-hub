@@ -36,7 +36,9 @@ Host 在 `antigravity:desktop:v2` 基础上按能力通告 `antigravity:history:
 - **新建、会话管理、模型、已读与独立目标通知（Batch 2A–2B，源码与辅助集成测试已实现，真机实测另计）**：
   - `POST/GET /v1/antigravity/threads` 通过 Sidecar 调用无 `prompt` 的 `ConversationService/CreateConversation` 创建空会话（支持项目与无项目 `null`），带 `clientOperationId` 幂等持久化并回读校验项目归属；
   - `POST/GET /v1/antigravity/actions` 支持 `pin`/`unpin`/`archive`/`unarchive`/`rename`（仅提交变更字段；永久 `delete` 默认拒绝返回 403），幂等回执并支持断线查询；
-  - `GET /v1/antigravity/models` 开放已核实的档位别名（`flash`、`pro`、`flash_lite`），`asUser: true` 续聊透传 `model`，历史回显 `PLANNER_RESPONSE.model`；
+  - `GET /v1/antigravity/models` 保留 `models` 中的 `flash`、`pro`、`flash_lite`。机器模式的实时心跳有可验证目录时，额外返回 `effortModels` 并声明 `antigravity:effort:v1`。旧客户端继续只读原列表。Sidecar 每分钟刷新一次，并在指定档位的操作投递前重新读取。只采用桌面 `GetAvailableModels` 返回的 `groupedModels.supportedThinkingLevels`、可用且支持思考的模型和 `agentModelSorts` 的交集，排除废弃 ID。桌面登录和模型凭据留在原进程。
+  - 显式分档使用 v3 完整目标、`model` 模型组和 `effort`，适用于 `create` 或 `asUser: true` 的新轮及排队。例为 `gemini-4-carbon` 加 `high`，目录确认后向 `CreateConversation.model` 或 `agentapi send-message --as-user --model` 传入 `gemini-4-carbon-high`。原始别名或具体模型 ID 不附加强度时保留旧路径。v1、系统消息及当前轮插队不能选档。操作 ID 绑定原选择，已受理后只查原回执。投递前档位失效以 `failed` 和 `ANTIGRAVITY_EFFORT_UNAVAILABLE` 结束。
+  - 回执分别展示请求的 `model`、`effort` 和解析出的 `resolvedModel`。当操作标记之后且下一轮边界之前的最终回复带有 `PLANNER_RESPONSE.model`，完成回执记录 `observedModel` 和 `modelMatched`。无值时不得推定实际使用了请求档位。
   - `POST /v1/antigravity/read` 与 `readerId` 投影提供按完整 `target` + `readerId` 隔离的独立手机已读状态（`threads:read-state`）；
   - Host 为 Antigravity 维护独立 `NotificationPublisher` 实例（独立状态文件与真实 `agentId: "antigravity"` target、真实会话标题与摘要、首次基线去重），并通过带 `target` 的 `/v1/notifications/*` 接通订阅与偏好管理。
 - **深度阅读、子 Agent、搜索与受控文件链接（Batch 3A，源码与辅助集成测试已实现，真机实测另计）**：

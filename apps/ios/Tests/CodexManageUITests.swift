@@ -1341,6 +1341,7 @@ final class CodexManageUITests: XCTestCase {
     if name.contains("testHistoryFileReferencesReadOnlyDEV") { return }
     if name.contains("testThermal") { return }
     if name.contains("testWindowsConversationSyncReadOnlyDEV") { return }
+    if name.contains("testLongMarkdownReadingAndReturnToLatest") { return }
     if name.contains("testHistoryContinuousScrollPerformance") || name.contains("testHistoryContinuousScrollOriginalDesktopDEV") || name.contains("testHistoryRemotePrependOriginalDesktopDEV") || name.contains("testHistoryShortListPrependKeepsPosition") || name.contains("testHistoryInstalledAppReadOnlyDEV") { return }
     if name.contains("testRealtimeVoice") { return }
     if name.contains("testEasyWorkRealDEV") || name.contains("testEasyWorkOrdinaryAppDEV") || name.contains("testCodexMachineIdentityLegacySelectionSurvivesRestore") || name.contains("testEasyWorkReceivePerformanceDEV") { return }
@@ -5503,6 +5504,67 @@ final class CodexManageUITests: XCTestCase {
     switchClient("demo-studio"); XCTAssertFalse((composer.value as? String ?? "").contains(prompt))
     composer.tap(); typeComposerText("isolated-second-draft")
     switchClient("demo-mac"); XCTAssertEqual(composer.value as? String, prompt)
+  }
+
+  @MainActor func testLongMarkdownReadingAndReturnToLatest() throws {
+    #if !targetEnvironment(simulator)
+    // Use only the isolated acceptance build. UI testing resets the demo store.
+    app = XCUIApplication(bundleIdentifier: "com.easyai.agenthub.historyfollow")
+    #endif
+    app.launchArguments = ["-ui-testing", "-history-follow-fixture"]
+    app.launchChineseTest()
+    let advance = app.buttons["history-advance"]
+    let latest = app.buttons["scroll-latest"]
+    let measure = app.buttons["history-measure"]
+    XCTAssertTrue(advance.waitForExistence(timeout: 20))
+    func step(_ n: Int) {
+      advance.tap()
+      XCTAssertTrue(advance.wait(for: \.label, toEqual: "Step \(n)", timeout: 5))
+    }
+    func viewport() throws -> (top: Double, gap: Double, height: Double) {
+      measure.tap()
+      let raw = try XCTUnwrap(measure.value as? String)
+      let values = raw.split(separator: ",").compactMap { Double($0) }
+      print("MARKDOWN_VIEWPORT", advance.label, raw)
+      guard values.count == 3 else { throw NSError(domain: "MissingHistoryViewport", code: 1) }
+      XCTAssertGreaterThan(values[2], Double(app.frame.height))
+      return (values[0], values[1], values[2])
+    }
+    func atEnd() throws {
+      XCTAssertTrue(latest.waitForNonExistence(timeout: 5))
+      let measurement = try viewport()
+      XCTAssertEqual(measurement.gap, 0, accuracy: 24)
+    }
+    let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.32))
+    let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.64))
+    step(1); let original = try viewport()
+    XCTAssertEqual(original.gap, 0, accuracy: 24)
+    step(2); try atEnd()
+    XCTAssertGreaterThan(try viewport().height, original.height)
+    top.press(forDuration: 0.05, thenDragTo: bottom, withVelocity: .fast, thenHoldForDuration: 0)
+    XCTAssertTrue(latest.waitForExistence(timeout: 5))
+    let anchor = try viewport()
+    XCTAssertLessThan(anchor.top, 0)
+    XCTAssertGreaterThan(anchor.gap, 120)
+    for n in 3...5 { // streaming, completion, then a refresh of the completed answer
+      step(n)
+      XCTAssertTrue(latest.exists)
+      let current = try viewport()
+      XCTAssertEqual(current.top, anchor.top, accuracy: 3)
+      XCTAssertGreaterThan(current.gap, 120)
+    }
+    composer.tap()
+    XCTAssertTrue(latest.exists)
+    XCTAssertGreaterThan(try viewport().gap, 120)
+    if app.buttons["composer-dismiss-keyboard"].exists { app.buttons["composer-dismiss-keyboard"].tap() }
+    latest.tap()
+    try atEnd()
+    step(6); try atEnd()
+    top.press(forDuration: 0.05, thenDragTo: bottom, withVelocity: .slow, thenHoldForDuration: 0.3)
+    XCTAssertTrue(latest.waitForExistence(timeout: 5))
+    bottom.press(forDuration: 0.05, thenDragTo: top, withVelocity: .fast, thenHoldForDuration: 0)
+    try atEnd()
+    step(7); try atEnd()
   }
 
   @MainActor func testHistoryContinuousScrollPerformance() throws {

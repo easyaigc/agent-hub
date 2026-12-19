@@ -1,5 +1,16 @@
 # 双端一致性验收场景与记录规范
 
+### 长 Markdown 的自动跟随（F17、F18、F19，2026-12-19）
+
+同一条回复从 36 节追加到 40 节（iOS）或 42 节（Android），检查视口实际到底。手滑到中间，记录屏内位置。生成中追加、任务完成、完成后再次刷新三次检查原位置。点击向下箭头、手动滑回末尾后分别再追加，确认每次都跟随最新。此场景使用合成数据，不提交模型任务。
+
+- Android 模拟器在首次追加时两次发现仍显示“回到最新”。仅延后一帧不足以覆盖 Markdown 后台解析完成后的再次排版。监听末条消息实际高度并复核滚动状态后，原生触摸测试通过（1 项，4.48 秒），三次位置误差均不超过 1 dp。产品 `AgentHubApp.kt` SHA-256 为 `3e58bde04975b1464d0e5de712dce19fb8f2d22f633a53305e4bc915a3e7f789`。模拟器执行的是隔离包 `MobileExecutionTest.longMarkdownFollowsOnlyWhileReadingLatest`，后将相同交互断言移至 `MobileMarkdownFollowTest`，在固定验收包上使用独立会话并复核默认资料。
+- Mac mini 64 连接的小米 M2007J1SC（Android 13，API 33）用 AndroidJUnitRunner 执行 `MobileMarkdownFollowTest#longMarkdownFollowsOnlyWhileReadingLatest`，1 项通过，6.167 秒。Compose 注入滑动，三次阅读偏移变化均不超过 1 dp，两种回底方式均恢复跟随。默认草稿、附件等 11 项专项检查通过。目录整体摘要发生变化，采集范围未核实，不能据此判断所有数据逐字节一致。
+- 固定验收包对由目标机用原安装测试证书重签，应用和测试包分别有 617、93 个非签名条目，全部匹配。原位更新后读回 SHA-256 分别为 `4a6000e57797eb65192cc821387134b0ca546f4174184117b08ecfe8faf67f81`、`80a41d6e70a8f8ff5e1e328f87f87902e4881e448aef8b685073944a7596c26a`。保留固定验收安装，未清数据。远端证据目录 `markdown-android-e2cad0a7-5de6-4eb4-ba86-83e3d8951f06` 内保留 `runner.txt`、`case-verification.txt`、`default-storage-proof.json`、`test-model.json` 和 `result.txt`。
+- iOS 的 `CodexManageUITests.testLongMarkdownReadingAndReturnToLatest` 另测输入框获焦和手势惯性。Xcode 27.3 组件初始化后恢复设备识别。首次模拟器断言依赖流式回复中不存在的标题元素，改由原生滚动视图测距。随后复现完成时正文高度从 4265.67 pt 降至 3080 pt，阅读位置被推到最底，消息顶端偏移改变 175.33 pt。生成和完成沿用同一套 Markdown 排版后，首次复测通过（45.558 秒），三次刷新前后均为 −1284.67 pt。
+- 最终版仅观察末条消息的排版高度，避免展开早期工具详情触发跟随。iPhone 15 Pro Max 模拟器（iOS 26.0）3 项原生 UI 测试通过。长 Markdown 用例耗时 42.551 秒，惯性滑动停止后、追加、完成、刷新及输入框获焦时的消息顶端均为 −1284.33 pt。点击箭头、手滑回底后再次追加，末尾均只余 12 pt 内边距。浮动按钮避开输入区、短列表加载更早消息保持原位置及回到底部也通过。产品 `RootView.swift` SHA-256 为 `5335061a637ef3d39174b66deaa919c490417a34b9d83c75e08b95ffe4740490`。
+- iPhone 15 Pro Max 通过 Wi-Fi 连接。首次真机测试构建通过，Xcode 启动 UI 测试运行器时明确报告设备锁定。已移除该次临时运行器并核对独立验收应用及运行器均未留装。最终构建 118 及测试运行器签名校验通过，CoreDevice 复核仍为 `passcodeRequired: true`，未安装最终候选，真机手势未执行。
+
 2026-11-28 EasyWork 局域网真机录像（F06／F39）。iPhone 15 Pro Max 使用原装独立 build 116，在 Xcode Device Hub 镜像中通过隔离 EasyWork 桌面生成的直连二维码配对（桌面源码 `651e4efa`）。桌面独立核对只有该手机建立绑定，手机读到双方同名的合成工作区 LAN Demo 1128。连接暂停后曾选中 USB 链路，该次未提交任务。拔除数据线后重新确认同一 Wi-Fi 网段的 4319 会话。手机完成所选桌面的数据共享授权后保留草稿，主动提交一次纯文字 `14-1`。桌面查得各一条已完成的会话创建和任务执行回执，两个窗口均显示 `14 − 1 = 13`。录像保留实际交互，剪去等待并遮挡配对链接。隔离直连已关闭，测试进程结束后 4318 和 4319 无监听。
 
 2026-11-04 F62／UI06：分支成功卡片与当前项目归属分离，双端实现、原版反例、辅助检查与本次原生交互结果见[专项记录](fork-project-drift-20261104.md)。原有整项、物理设备与其他平台状态不由此升级，A6 保持暂停。

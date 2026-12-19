@@ -166,15 +166,39 @@ private final class RunningTaskSymbolView: UIImageView {
   }
 }
 
+#if DEBUG
+/// Let XCTest advance the same answer between physical gestures, without timers.
+private struct HistoryFollowFixture: View {
+  let store: SessionStore
+  let position: EarlierHistoryPosition
+  @State private var step = 0
+  @State private var measurement = ""
+  var body: some View {
+    Button("Measure") { measurement = position.followFixtureMeasurement() }
+      .buttonStyle(.borderedProminent).accessibilityIdentifier("history-measure")
+      .accessibilityValue(measurement)
+    Button("Step \(step)") {
+      step += 1
+      let running = step < 4
+      let text = (1...(32 + 4 * step)).map { "## Section \($0)\n\nReading **paragraph** `\($0)`." }
+        .joined(separator: "\n\n")
+      let key = store.targetKey
+      store.saved.history[key] = [ChatMessage(id: "long-markdown", role: "assistant",
+        text: text, status: running ? "inProgress" : "completed", runId: "history-follow")]
+      store.saved.runtimes?[key] = ThreadRuntime(state: running ? "running" : "idle",
+        turnId: running ? "history-follow" : nil, plan: [], approvals: [], receipts: [])
+    }.buttonStyle(.borderedProminent).accessibilityIdentifier("history-advance")
+  }
+}
+#endif
+
 private struct ChatBottomVisibility: Equatable {
   let targetKey: String
   let isVisible: Bool
-  let isNearBottom: Bool
 
   init(targetKey: String, bottom: CGFloat, visibleBottom: CGFloat) {
     self.targetKey = targetKey
     isVisible = bottom > 0 && bottom <= visibleBottom + 24
-    isNearBottom = bottom > 0 && bottom < visibleBottom + 120
   }
 }
 
@@ -188,34 +212,6 @@ private struct ChatBottomPosition: PreferenceKey {
 private struct ChatScrollLayout: Equatable {
   let viewportHeight: CGFloat
   let composerHeight: CGFloat
-}
-
-private struct NativeUserScrollPhaseObserver:ViewModifier {
-  let enabled:Bool
-  let update:(Bool,Bool?)->Void
-  @State private var userDriven=false
-  @available(iOS 18.0,*) private func nearBottom(_ geometry:ScrollGeometry)->Bool {
-    let bottom=max(-geometry.contentInsets.top,
-      geometry.contentSize.height-geometry.containerSize.height+geometry.contentInsets.bottom)
-    return geometry.contentOffset.y>=bottom-120
-  }
-  @ViewBuilder func body(content:Content)->some View {
-    if #available(iOS 18.0,*),enabled {
-      content
-        .onScrollPhaseChange { old,phase,context in
-          let active=phase == .tracking || phase == .interacting || phase == .decelerating
-          let wasActive=old == .tracking || old == .interacting || old == .decelerating
-          userDriven=active
-          // Preference delivery can happen after the gesture has ended. Use
-          // the native geometry on that final transition too; programmatic
-          // scrolling and streaming growth must not disable automatic follow.
-          update(active,active || wasActive ? nearBottom(context.geometry):nil)
-        }
-        .onScrollGeometryChange(for:Bool.self,of:nearBottom) { _,near in
-          if userDriven { update(true,near) }
-        }
-    }else{content}
-  }
 }
 
 @MainActor private final class EarlierHistoryPosition {
@@ -232,14 +228,22 @@ private struct NativeUserScrollPhaseObserver:ViewModifier {
   private var settleDeadline: CFTimeInterval = 0
   private var settleMaximum: CFTimeInterval = 0
   private var bookmarkTask: Task<Void, Never>?
-  func whenSettled(_ handler: @escaping @MainActor () -> Void) {
+  // The finger can lift near the bottom while inertia carries the reader several
+  // screens away. Sample the native viewport only after the entire pan settles.
+  func whenSettled(_ handler: @escaping @MainActor (_ atBottom: Bool) -> Void) {
     bookmarkTask?.cancel()
     bookmarkTask = Task { [weak self] in
       do {
         repeat {
-          try await Task.sleep(for: .milliseconds(150))
+          try await Task.sleep(for: .milliseconds(32))
           guard let self, let scroll = self.scroll else { return }
-          if !scroll.isDragging && !scroll.isDecelerating { handler(); return }
+          if !scroll.isDragging && !scroll.isDecelerating {
+            let end = max(-scroll.adjustedContentInset.top,
+              scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+            // Allow for the bottom padding and rounding, not several lines of text.
+            handler(scroll.contentOffset.y >= end - 24)
+            return
+          }
         } while !Task.isCancelled
       } catch { }
     }
@@ -273,6 +277,13 @@ private struct NativeUserScrollPhaseObserver:ViewModifier {
     }
   }
   #if DEBUG
+  // Read the same native geometry before and after plain streaming text turns
+  // into rich Markdown. Neither text representation needs an accessibility ID.
+  func followFixtureMeasurement() -> String {
+    guard let scroll, let rect = anchorRect("message-long-markdown", in: scroll) else { return "missing" }
+    let gap = scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom - scroll.contentOffset.y
+    return "\(rect.minY - scroll.contentOffset.y),\(gap),\(rect.height)"
+  }
   private var positionTrace: [[String: Double]] = []
   func markAttempt(_ phase: Double, loading: Bool, local: Bool) {
     trace(phase, details: ["loading": loading ? 1 : 0, "local": local ? 1 : 0])
@@ -474,6 +485,7 @@ private final class HistoryRowAnchorView: UIView {
 private struct EarlierHistoryPullControl: UIViewRepresentable {
   let canLoad: Bool
   let position: EarlierHistoryPosition
+  let onPan: @MainActor (Bool) -> Void
   let action: @MainActor () async -> Void
 
   func makeUIView(context: Context) -> EarlierHistoryPullView { EarlierHistoryPullView() }
@@ -481,6 +493,7 @@ private struct EarlierHistoryPullControl: UIViewRepresentable {
   func updateUIView(_ view: EarlierHistoryPullView, context: Context) {
     view.canLoad = canLoad
     view.position = position
+    view.onPan = onPan
     view.action = action
     view.attach()
   }
@@ -526,6 +539,7 @@ private struct EarlierHistoryPullControl: UIViewRepresentable {
 private final class EarlierHistoryPullView: UIView {
   var canLoad = false
   var position: EarlierHistoryPosition?
+  var onPan: (@MainActor (Bool) -> Void)?
   var action: (@MainActor () async -> Void)?
   private weak var scroll: UIScrollView?
   private var startedAtTop = false
@@ -583,6 +597,7 @@ private final class EarlierHistoryPullView: UIView {
     switch pan.state {
     case .began:
       position?.cancel(returnToTop: false)
+      onPan?(true)
       startedAtTop = pull >= -1
       maximumPull = max(0, pull)
       requestedThisPull = false
@@ -592,7 +607,10 @@ private final class EarlierHistoryPullView: UIView {
       #endif
     case .changed:
       maximumPull = max(maximumPull, pull)
+    case .cancelled, .failed:
+      onPan?(false)
     case .ended:
+      onPan?(false)
       let movement = pan.translation(in: scroll)
       #if DEBUG
       position?.markPan(-11, pull: pull, maximum: maximumPull, movement: movement.y,
@@ -1561,7 +1579,7 @@ struct RootView: View {
   #endif
   @State private var revealedEarlierHistory = false
   @State private var composerHeight: CGFloat = 104
-  @State private var userScrolling = false
+  private var canFollowLatest: Bool { followsLatest && !nativeUserScrolling }
   @State private var nativeUserScrolling = false
   @State private var sidebarSearchVisible = false
   @State private var sidebarRefreshRequest: UUID?
@@ -1881,7 +1899,7 @@ struct RootView: View {
       earlierHistoryBottomSlack = 0
       revealedEarlierHistory = false
       followsLatest = store.historyViewportBookmark?.followsLatest ?? true
-      userScrolling = false
+      nativeUserScrolling = false
       store.projectGitContext = nil
     }
     .task(id: store.modelLoadingKey) { if store.modelLoadingKey != nil { await store.loadModels() } }
@@ -2164,6 +2182,7 @@ struct RootView: View {
       ScrollViewReader { proxy in
         GeometryReader { viewport in
           let target = store.targetKey
+          let lastMessageID = store.messages.last?.id
           let latestReservedHeight:CGFloat = store.usesNativeEasyWorkUI && !followsLatest ? 68:0
           let timeline = timelineCache.project(targetKey: target, messages: store.messages, messageLimit: visibleMessageLimit,
             activeRunId: store.runtime?.turnId, isRunning: store.isRunning || store.runtime?.state == "paused", focusedMessageId: store.chatSearchJump?.message.id)
@@ -2192,6 +2211,14 @@ struct RootView: View {
                       case .message, .compaction:
                         HistoryRowAnchor(key: item.id, position: earlierHistoryPosition)
                       default: EmptyView()
+                      }
+                      // Late Markdown layout can grow the last reply after the
+                      // update. Expanding an older tool or message must not jump.
+                      if case .message(let message) = item, message.id == lastMessageID {
+                        Color.clear.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                          guard store.targetKey == target, canFollowLatest else { return }
+                          proxy.scrollTo("bottom", anchor: .bottom)
+                        }
                       }
                     }
                 }
@@ -2232,6 +2259,14 @@ struct RootView: View {
                   canLoad: earlierHistoryRequest == nil
                     && (timeline.hasEarlierMessages || store.historyCursor != nil),
                   position: earlierHistoryPosition,
+                  onPan: { active in
+                    guard store.targetKey == target else { return }
+                    if active {
+                      nativeUserScrolling = true
+                    } else {
+                      saveSettledReadingPosition(afterPan: true)
+                    }
+                  },
                   action: { await loadEarlierHistory(timeline: timeline) })
                   .frame(width: 0, height: 0)
               }
@@ -2277,22 +2312,7 @@ struct RootView: View {
                 || latestMessageVisibility?.isVisible != visibility.isVisible {
                 latestMessageVisibility = visibility
               }
-              let nativeGeometry:Bool
-              if #available(iOS 18.0,*) {nativeGeometry=store.usesNativeEasyWorkUI}else{nativeGeometry=false}
-              if userScrolling && !nativeGeometry {
-                let follows = visibility.isNearBottom
-                if followsLatest != follows { followsLatest = follows }
-              }
             }
-            .simultaneousGesture(
-              DragGesture().onChanged { _ in if !userScrolling { userScrolling = true } }
-                .onEnded { _ in userScrolling = false; saveSettledReadingPosition() }
-            )
-            .modifier(NativeUserScrollPhaseObserver(enabled:store.usesNativeEasyWorkUI){active,near in
-              nativeUserScrolling=active
-              if let near,followsLatest != near {followsLatest=near}
-              if !active { saveSettledReadingPosition() }
-            })
             .task(id: readingVisibilityKey) {
               await Task.yield()
               // A read that starts during drawer settlement must resume after it,
@@ -2303,8 +2323,7 @@ struct RootView: View {
               store.recordVisibleContent()
             }
             .onAppear {
-              if !restoreHistoryViewport(proxy) {
-                followsLatest = true
+              if !restoreHistoryViewport(proxy), canFollowLatest {
                 proxy.scrollTo("bottom", anchor: .bottom)
               }
             }
@@ -2332,37 +2351,23 @@ struct RootView: View {
                 }
               }
             }
-            .onChange(of: store.selectedThreadId) { _, _ in
-              nativeUserScrolling = false
-              if !restoreHistoryViewport(proxy) {
-                followsLatest = true
-                proxy.scrollTo("bottom", anchor: .bottom)
-              }
+            .onChange(of: store.messages.last) { _, _ in
+              if canFollowLatest { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            .onChange(of: store.messages.last?.id) { _, _ in
-              if followsLatest { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: store.messages.last?.text) { _, _ in
-              if followsLatest { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: store.messages.last?.detail) { _, _ in
-              if followsLatest { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: store.messages.last?.status) { _, _ in
-              if followsLatest { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: store.isRunning) { _, _ in
+              if canFollowLatest { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: store.pendingDesktopCreation?.clientOperationId) { _, _ in
-              if followsLatest { proxy.scrollTo("bottom", anchor: .bottom) }
+              if canFollowLatest { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: store.runtime?.approvals.count) { _, _ in
-              if followsLatest { proxy.scrollTo("bottom", anchor: .bottom) }
+              if canFollowLatest { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: composerFocused) { _, focused in
-              if focused { earlierHistoryPosition.cancel() }
-              if focused {
-                withAnimation(store.usesNativeEasyWorkUI && reduceMotion ? nil : .default) {
-                  proxy.scrollTo("bottom", anchor: .bottom)
-                }
+              guard focused, canFollowLatest else { return }
+              earlierHistoryPosition.cancel()
+              withAnimation(store.usesNativeEasyWorkUI && reduceMotion ? nil : .default) {
+                proxy.scrollTo("bottom", anchor: .bottom)
               }
             }
             .onChange(of: followsLatest) { _, follows in
@@ -2372,7 +2377,7 @@ struct RootView: View {
               // Wait for the new keyboard/expanded-input layout before resolving
               // the bottom anchor. Switching chats cancels this view's task.
               await Task.yield()
-              guard !Task.isCancelled, followsLatest else { return }
+              guard !Task.isCancelled, store.targetKey == target, canFollowLatest else { return }
               proxy.scrollTo("bottom", anchor: .bottom)
             }
             .overlay(alignment: .bottomTrailing) {
@@ -2380,7 +2385,13 @@ struct RootView: View {
                 AssistedContentButton(native:store.usesNativeEasyWorkUI,identifier:"scroll-latest",label:L10n.tr("跳转最新消息")) {
                   Image(systemName: "arrow.down").frame(width: 44, height: 44)
                     .floatingSurface()
-                } action:{followsLatest=true;proxy.scrollTo("bottom",anchor:.bottom)}
+                } action: {
+                  earlierHistoryPosition.cancel()
+                  nativeUserScrolling = false
+                  followsLatest = true
+                  proxy.scrollTo("bottom", anchor: .bottom)
+                  saveSettledReadingPosition()
+                }
                   .frame(width:44,height:44)
                   .accessibilityLabel(L10n.tr("跳转最新消息")).padding(.horizontal, 12)
                   .padding(.bottom, composerHeight + 8)
@@ -2388,6 +2399,10 @@ struct RootView: View {
             }
             #if DEBUG
             .overlay(alignment: .topLeading) {
+              if store.client?.isDemo == true, ProcessInfo.processInfo.arguments.contains("-ui-testing"),
+                ProcessInfo.processInfo.arguments.contains("-history-follow-fixture") {
+                VStack { HistoryFollowFixture(store: store, position: earlierHistoryPosition) }.padding(.top, 90)
+              }
               if HistoryScrollProbe.enabled {
                 HistoryScrollEvidenceView(availableMessages: store.messages.count, messageLimit: visibleMessageLimit,
                   targetMatches: HistoryScrollProbe.matches(host: store.client?.id, thread: store.selectedThreadId),
@@ -2404,10 +2419,15 @@ struct RootView: View {
     }
   }
 
-  private func saveSettledReadingPosition() {
+  private func saveSettledReadingPosition(afterPan: Bool = false) {
     let key = store.targetKey
-    earlierHistoryPosition.whenSettled {
-      guard store.targetKey == key, scenePhase == .active,
+    earlierHistoryPosition.whenSettled { atBottom in
+      guard store.targetKey == key else { return }
+      if afterPan {
+        nativeUserScrolling = false
+        followsLatest = atBottom && earlierHistoryRequest == nil
+      }
+      guard scenePhase == .active,
         let bookmark = earlierHistoryPosition.bookmark(messageLimit: visibleMessageLimit, followsLatest: followsLatest) else { return }
       store.rememberHistoryViewport(bookmark, for: key)
     }
@@ -2455,7 +2475,8 @@ struct RootView: View {
     revealedEarlierHistory = visibleMessageLimit > RootView.initialHistoryWindow
     Task { @MainActor in
       await Task.yield()
-      guard store.targetKey == target, restoredViewportTarget == target else { return }
+      guard store.targetKey == target, restoredViewportTarget == target,
+        !nativeUserScrolling, followsLatest == bookmark.followsLatest else { return }
       if bookmark.followsLatest { proxy.scrollTo("bottom", anchor: .bottom) }
       else {
         proxy.scrollTo(bookmark.anchorId, anchor: .top)
@@ -3181,11 +3202,9 @@ struct MessageView: View, Equatable {
             .foregroundStyle(Palette.secondary)
             .accessibilityIdentifier("system-message-badge-\(message.id)")
         }
-        if message.status == "inProgress" {
-          Text(verbatim: message.text).textSelection(.enabled).lineSpacing(4)
-        } else {
-          MarkdownBody(text: message.text,native:(client?.isEasyWorkAgent == true)).equatable()
-        }
+        // Keep the same paragraph layout when a stream finishes. Replacing a
+        // long plain Text with shorter Markdown can clamp the viewport to the end.
+        MarkdownBody(text: message.text, native: client?.isEasyWorkAgent == true).equatable()
         if message.status == "inProgress" {
           HStack(spacing: 4) {
             Circle().fill(Color.primary).frame(width: 5, height: 5)
@@ -3993,7 +4012,7 @@ struct MarkdownTextParagraph: View {
         #endif
       }
       .task(id: text) {
-        // Partial streams stay plain; completed Markdown is parsed away from the UI thread.
+        // Only reparse the changed paragraph, away from the UI thread.
         let input = text
         let parsed = await Task.detached(priority: .userInitiated) {
           try? AttributedString(

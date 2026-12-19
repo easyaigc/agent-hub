@@ -581,6 +581,9 @@ import com.agenthub.core.*
     // second capped scroller that clips the approval heading on button focus.
     val toolApprovals=if(inlineToolApprovals) session.runtime?.approvals.orEmpty().filter { it.kind!="question" } else emptyList()
     val messageCount=timeline.rows.size+(if(pending!=null)1 else 0)+toolApprovals.size
+    // Keep reading intent across remeasurement. A growing last Markdown row can
+    // make canScrollForward true before the content effect runs.
+    var followsLatest by remember(session.targetKey) { mutableStateOf(true) }
     var initiallyLoaded by remember(session.targetKey) { mutableStateOf(false) }
     var appliedSearchToken by remember(session.targetKey) { mutableStateOf<String?>(null) }
     var paging by remember(session.targetKey) { mutableStateOf(false) }
@@ -589,6 +592,7 @@ import com.agenthub.core.*
         val target=session.targetKey
         val boundary=session.timeline.rows.firstOrNull()
         val firstId=boundary?.indices?.firstOrNull()?.let { session.messages[it].id }
+        followsLatest=false
         // Set before launching so repeated pulls and taps cannot start the same page.
         paging=true
         scope.launch {
@@ -610,22 +614,32 @@ import com.agenthub.core.*
     }
     val earlierAction by rememberUpdatedState(::loadEarlier)
     val density=LocalDensity.current
-    LaunchedEffect(session.scrollToLatestRevision) {
-        if(session.scrollToLatestRevision>0 && messageCount>0) {
-            withFrameNanos { }
-            val historyControl=if(timeline.hasEarlierMessages || session.historyCursor!=null || paging || session.revealedEarlier) 1 else 0
-            list.requestScrollToItem(messageCount+historyControl)
+    // Markdown parses off the main thread. Its new measured height may arrive
+    // after the message update. Observe size, never the per-frame scroll offset.
+    val tailKey=messages.lastOrNull()?.let { session.targetKey+":message:"+it.id }
+    val tailLayout by remember(list,tailKey) {
+        derivedStateOf {
+            val layout=list.layoutInfo
+            layout.viewportSize.height to layout.visibleItemsInfo.lastOrNull { it.key==tailKey }?.size
         }
     }
-    LaunchedEffect(session.targetKey,messages.size,messages.lastOrNull()?.text,pending?.message?.id,toolApprovals) {
-        if(!paging && messageCount>0 && (session.chatSearchJump==null||session.chatSearchJump?.token==appliedSearchToken) && (!initiallyLoaded || !list.canScrollForward)) {
-            // BoxWithConstraints may subcompose this effect during measurement.
-            // Request the next layout instead of forcing a nested measure pass.
+    // A late send acknowledgement is a content update, never a navigation action.
+    LaunchedEffect(session.targetKey,messages.size,messages.lastOrNull(),messageCount,pending?.message?.id,
+        toolApprovals,session.scrollToLatestRevision,session.running,tailLayout) {
+        if(!paging && messageCount>0 && (session.chatSearchJump==null||session.chatSearchJump?.token==appliedSearchToken)
+            && (!initiallyLoaded || followsLatest && !list.isScrollInProgress)) {
+            // BoxWithConstraints can start this effect during measurement. Resolve
+            // the actual bottom spacer after the new text and controls have laid out.
+            val target=session.targetKey
+            withFrameNanos { }
+            if(session.targetKey!=target || paging || list.isScrollInProgress || initiallyLoaded && !followsLatest)
+                return@LaunchedEffect
             val bookmark=session.historyViewport(session.targetKey).takeIf { !initiallyLoaded && it?.followsLatest==false }
             val anchor=bookmark?.let { saved -> timeline.rows.indexOfFirst { it.kind+":"+it.id==saved.anchorId }.takeIf { it>=0 } }
             val control=if(timeline.hasEarlierMessages || session.historyCursor!=null || paging || session.revealedEarlier) 1 else 0
+            followsLatest=anchor==null
             if(anchor!=null) list.requestScrollToItem(anchor+control,bookmark!!.offset)
-            else list.requestScrollToItem(messageCount+control)
+            else list.scrollToItem((list.layoutInfo.totalItemsCount-1).coerceAtLeast(0))
             initiallyLoaded=true
         }
     }
@@ -636,6 +650,7 @@ import com.agenthub.core.*
         val index=session.timeline.rows.indexOfFirst { it.id==jump.message.id&&it.kind=="message" }
         if(index>=0) {
             val historyControl=if(session.timeline.hasEarlierMessages||session.historyCursor!=null||paging||session.revealedEarlier)1 else 0
+            followsLatest=false
             list.requestScrollToItem(index+historyControl);initiallyLoaded=true;appliedSearchToken=jump.token
         }
     }
@@ -643,13 +658,19 @@ import com.agenthub.core.*
     val latestTimeline by rememberUpdatedState(timeline)
     LaunchedEffect(session.targetKey,list) {
         val target=session.targetKey
-        snapshotFlow { Triple(list.firstVisibleItemIndex,list.firstVisibleItemScrollOffset,list.canScrollForward) to list.isScrollInProgress }.collect { (_,moving) ->
+        var wasMoving=false
+        snapshotFlow { Triple(list.firstVisibleItemIndex,list.firstVisibleItemScrollOffset,list.canScrollForward) to list.isScrollInProgress }.collect { (position,moving) ->
+            if(session.targetKey==target && initiallyLoaded && !paging && (moving || wasMoving)) {
+                // Include the last fling frame. Layout-only changes cannot resume following.
+                followsLatest=!position.third
+            }
+            wasMoving=moving
             if(session.targetKey==target && session.usageForeground && initiallyLoaded && !paging) {
                 val rows=latestTimeline.rows.associateBy { row -> target+":"+row.kind+":"+row.id }
                 val item=list.layoutInfo.visibleItemsInfo.firstOrNull { it.key is String && it.key in rows }
                 val row=item?.let { rows[it.key] }
                 if(item!=null && row!=null) session.rememberHistoryViewport(target,NativeHistoryViewportBookmark(row.kind+":"+row.id,
-                    -item.offset,session.visibleMessageLimit,!list.canScrollForward),settled=!moving)
+                    -item.offset,session.visibleMessageLimit,followsLatest),settled=!moving)
             }
         }
     }
@@ -704,7 +725,11 @@ import com.agenthub.core.*
             item(key=session.targetKey+":history-bottom") { Spacer(Modifier.height(1.dp).testTag("history-bottom")) }
         }
         }
-        if(!atBottom && maxHeight>=72.dp) Surface(shape=CircleShape,color=MaterialTheme.colorScheme.surface,shadowElevation=2.dp,modifier=Modifier.align(Alignment.BottomEnd).padding(12.dp)) { IconAction("down",productText("回到最新"),"scroll-latest") { scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount-1) } } }
+        if(!atBottom && maxHeight>=72.dp) Surface(shape=CircleShape,color=MaterialTheme.colorScheme.surface,shadowElevation=2.dp,modifier=Modifier.align(Alignment.BottomEnd).padding(12.dp)) { IconAction("down",productText("回到最新"),"scroll-latest") { scope.launch {
+            val target=session.targetKey
+            list.animateScrollToItem(list.layoutInfo.totalItemsCount-1)
+            if(session.targetKey==target && !list.canScrollForward) followsLatest=true
+        } } }
     }
 }
 @Composable internal fun MessageContent(session: MobileSession,message: MobileMessage,dark: Boolean,targetKey: String,reading: NativeVisiblePhoneReading?=null,onReadingMarker: (Rect)->Unit={}) = MessageLinkOpening(session,message) {

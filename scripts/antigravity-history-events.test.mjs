@@ -9,6 +9,7 @@ import {
   ANTIGRAVITY_HISTORY_CAPABILITY,
   localBinding,
   readConversationHistory,
+  readSubagentConversationHistory,
 } from '../apps/host-agent/dist/antigravity/bridge.js';
 import { antigravityDesktop } from '../apps/host-agent/dist/antigravity/routes.js';
 import { spawn } from 'node:child_process';
@@ -336,6 +337,422 @@ if (process.argv[2] === 'get-conversation-metadata') {
     router?.close();
     sidecarProc?.kill('SIGTERM');
     lsServer.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity history folds internal runtime SYSTEM_MESSAGE notifications, unwraps envelopes, and preserves genuine Agent Hub system messages', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-folding-unit-'));
+  const dataRoot = join(root, 'data');
+  const bridgeDir = join(root, 'bridge');
+  const bindingFile = join(root, 'binding.json');
+  const convId = '44444444-4444-4444-8444-444444444444';
+  const subagentId = '55555555-5555-4555-8555-555555555555';
+  const agHubOpId = '66666666-6666-4666-8666-666666666666';
+
+  try {
+    const logsDir = join(dataRoot, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    mkdirSync(bridgeDir, { recursive: true });
+    writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+    writePrivateJson(join(bridgeDir, 'conversations.json'), {
+      updatedAt: Date.now(),
+      conversations: [
+        {
+          id: convId,
+          title: 'Folding Audit',
+          runState: 'RUN_STATE_RUNNING',
+          updateTime: '2026-12-18T08:40:43Z',
+        },
+      ],
+    });
+
+    const hugeBgLog = '=== RUN TestSomething\n--- PASS: TestSomething (0.01s)\n'.repeat(200);
+    const compactSteps = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        content:
+          'Comments on artifact URI: file:///tmp/plan.md\n\nThe user has approved this document.\n\n\n<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-18T16:40:00+08:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nModel changed\n</USER_SETTINGS_CHANGE>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        thinking: 'Line 1 of thinking\nLine 2 detailed reasoning',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/tmp/a.go' } },
+          { name: 'search_web', args: { query: 'go test flags' } },
+          { name: 'edit_file', args: { Path: '/tmp/a.go' } },
+        ],
+      },
+      {
+        step_index: 2,
+        type: 'SYSTEM_MESSAGE',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:37:38Z sender=44444444-4444-4444-8444-444444444444/task-479 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: go test ./...\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 3,
+        type: 'SYSTEM_MESSAGE',
+        truncated_fields: ['content'],
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:40:43Z sender=44444444-4444-4444-8444-444444444444/task-479 priority=MESSAGE_PRIORITY_HIGH content=Task "44444444-4444-4444-8444-444444444444/task-479" finished with result:\nCommand exited with code 1.\nCommand output:\nFAIL pkg/foo',
+      },
+      {
+        step_index: 4,
+        type: 'SYSTEM_MESSAGE',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:41:00Z sender=${subagentId} priority=MESSAGE_PRIORITY_HIGH content=COMPLETED / subagent summary\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 5,
+        type: 'SYSTEM_MESSAGE',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:41:01Z sender=system priority=MESSAGE_PRIORITY_LOW content=[BROWSER_HOST_FACTS subagent=55555555-5555-4555-8555-555555555555] visited_origins: http://127.0.0.1\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 6,
+        type: 'SYSTEM_MESSAGE',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[board] the latest message is #12 (you have read up to #11).\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 7,
+        type: 'SYSTEM_MESSAGE',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[quota] model gemini-4-neon-high is low on quota (15% remaining)\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 8,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'read output',
+      },
+      {
+        step_index: 9,
+        type: 'PLANNER_RESPONSE',
+        content:
+          '正在回收临时目录。\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:41:10Z sender=44444444-4444-4444-8444-444444444444/task-480 priority=MESSAGE_PRIORITY_HIGH content=Task "44444444-4444-4444-8444-444444444444/task-480" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 10,
+        type: 'GENERIC',
+        status: 'ERROR',
+        content:
+          'Created At: 2026-12-18T08:41:11Z\nCompleted At: 2026-12-18T08:41:12Z\nEncountered error in step execution: file does not exist',
+      },
+      {
+        step_index: 11,
+        type: 'SYSTEM_MESSAGE',
+        truncated_fields: ['content'],
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:41:20Z sender=system priority=MESSAGE_PRIORITY_HIGH content=来自：MacBook 128G／Codex 截断预览...',
+      },
+      {
+        step_index: 12,
+        type: 'SYSTEM_MESSAGE',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:41:30Z sender=44444444-4444-4444-8444-444444444444/task-499 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 30s: pnpm check\n</SYSTEM_MESSAGE>',
+      },
+    ];
+    const fullSteps = [
+      {
+        step_index: 3,
+        type: 'SYSTEM_MESSAGE',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:40:43Z sender=44444444-4444-4444-8444-444444444444/task-479 priority=MESSAGE_PRIORITY_HIGH content=Task "44444444-4444-4444-8444-444444444444/task-479" finished with result:\nCommand exited with code 1.\n${hugeBgLog}\nSHOULD_NOT_BE_HYDRATED_MARKER\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 11,
+        type: 'SYSTEM_MESSAGE',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:41:20Z sender=system priority=MESSAGE_PRIORITY_HIGH content=来自：MacBook 128G／Codex 完整跨机回传内容\n\n[Agent Hub operation ${agHubOpId}]\n</SYSTEM_MESSAGE>`,
+      },
+    ];
+    writeJsonl(join(logsDir, 'transcript.jsonl'), compactSteps);
+    writeJsonl(join(logsDir, 'transcript_full.jsonl'), fullSteps);
+
+    const binding = localBinding(bindingFile);
+    const history = readConversationHistory(binding, convId);
+
+    // 1. User approval prefix preserved, raw XML metadata completely stripped
+    const userMsg = history.messages.find((m) => m.id === 'agy-user-0');
+    assert.ok(userMsg);
+    assert.ok(userMsg.text.includes('The user has approved this document.'));
+    assert.ok(!userMsg.text.includes('<USER_REQUEST>'));
+    assert.ok(!userMsg.text.includes('<ADDITIONAL_METADATA>'));
+    assert.ok(!userMsg.text.includes('<USER_SETTINGS_CHANGE>'));
+
+    // 2. Tool kinds & thinking detail
+    const thinkMsg = history.messages.find((m) => m.id === 'agy-think-1');
+    assert.equal(thinkMsg?.text, 'Line 1 of thinking');
+    assert.ok(thinkMsg?.detail?.includes('Line 2 detailed reasoning'));
+    assert.equal(history.messages.find((m) => m.id === 'agy-tool-1-0')?.kind, 'tool'); // read_file is NOT fileChange
+    assert.equal(history.messages.find((m) => m.id === 'agy-tool-1-1')?.kind, 'webSearch');
+    assert.equal(history.messages.find((m) => m.id === 'agy-tool-1-2')?.kind, 'fileChange');
+    // Internal runtime SYSTEM_MESSAGE between tool_calls and GENERIC must NOT break pending tool pairing
+    assert.equal(history.messages.find((m) => m.id === 'agy-tool-1-0')?.detail, 'read output');
+
+    // 3. All internal runtime SYSTEM_MESSAGEs projected as collapsible role:'tool'
+    const bgRunningHist = history.messages.find((m) => m.id === 'agy-rt-2');
+    assert.equal(bgRunningHist?.role, 'tool');
+    assert.equal(bgRunningHist?.kind, 'commandExecution');
+    assert.equal(bgRunningHist?.status, 'completed'); // historical still-running must NOT stay inProgress
+    assert.ok(bgRunningHist?.text.includes('后台命令运行中 (120s)'));
+
+    const bgFinished = history.messages.find((m) => m.id === 'agy-rt-3');
+    assert.equal(bgFinished?.role, 'tool');
+    assert.equal(bgFinished?.kind, 'commandExecution');
+    assert.equal(bgFinished?.status, 'failed');
+    assert.ok(bgFinished?.text.includes('退出码 1'));
+    assert.ok(bgFinished?.text.includes('task-479'));
+    // Must skip hydrating giant runtime log from transcript_full.jsonl
+    assert.ok(!bgFinished?.detail?.includes('SHOULD_NOT_BE_HYDRATED_MARKER'));
+
+    const subagentNotice = history.messages.find((m) => m.id === 'agy-rt-4');
+    assert.equal(subagentNotice?.role, 'tool');
+    assert.equal(subagentNotice?.kind, 'tool');
+    assert.ok(subagentNotice?.text.startsWith('[子 Agent 通知]'));
+
+    const browserFacts = history.messages.find((m) => m.id === 'agy-rt-5');
+    assert.equal(browserFacts?.role, 'tool');
+    assert.equal(browserFacts?.kind, 'tool');
+    assert.ok(browserFacts?.text.includes('浏览器状态'));
+
+    const boardNotice = history.messages.find((m) => m.id === 'agy-rt-6');
+    assert.equal(boardNotice?.role, 'tool');
+    assert.ok(boardNotice?.text.startsWith('[协作通知]'));
+
+    const quotaNotice = history.messages.find((m) => m.id === 'agy-rt-7');
+    assert.equal(quotaNotice?.role, 'tool');
+    assert.ok(quotaNotice?.text.startsWith('[配额提示]'));
+
+    // 4. Embedded <SYSTEM_MESSAGE> spliced inside PLANNER_RESPONSE split cleanly
+    const assistantMsg = history.messages.find((m) => m.id === 'agy-msg-9');
+    assert.equal(assistantMsg?.role, 'assistant');
+    assert.equal(assistantMsg?.text, '正在回收临时目录。');
+    const embeddedRt = history.messages.find((m) => m.id === 'agy-rt-9-emb-0');
+    assert.equal(embeddedRt?.role, 'tool');
+    assert.equal(embeddedRt?.kind, 'commandExecution');
+    assert.equal(embeddedRt?.status, 'completed');
+    assert.ok(embeddedRt?.text.includes('task-480'));
+
+    // 5. Unmatched GENERIC error folded as role:'tool', kind:'tool', status:'failed' (not uncollapsed 'error')
+    const unmatchedErr = history.messages.find((m) => m.id === 'agy-err-10');
+    assert.equal(unmatchedErr?.role, 'tool');
+    assert.equal(unmatchedErr?.kind, 'tool');
+    assert.equal(unmatchedErr?.status, 'failed');
+    assert.ok(unmatchedErr?.text.includes('file does not exist'));
+
+    // 6. Genuine truncated Agent Hub asUser:false SYSTEM_MESSAGE IS hydrated, unwrapped, and op-tag stripped
+    const genuineSys = history.messages.find((m) => m.id === `agy-sys-${agHubOpId}`);
+    assert.equal(genuineSys?.role, 'assistant');
+    assert.equal(genuineSys?.kind, 'systemMessage');
+    assert.equal(genuineSys?.text, '来自：MacBook 128G／Codex 完整跨机回传内容');
+    assert.ok(!genuineSys?.text.includes('<SYSTEM_MESSAGE>'));
+    assert.ok(!genuineSys?.text.includes('[Agent Hub operation'));
+
+    // 7. Live tail background command still running stays inProgress, and activeTurnId stays bound to step 11 (not step 12)
+    const liveTail = history.messages.find((m) => m.id === 'agy-rt-12');
+    assert.equal(liveTail?.role, 'tool');
+    assert.equal(liveTail?.kind, 'commandExecution');
+    assert.equal(liveTail?.status, 'inProgress');
+    assert.equal(history.activeTurnId, `agy-turn-${convId.slice(0, 8)}-11`);
+
+    // 8. Zero uncollapsed <SYSTEM_MESSAGE> noise remains in assistant/user bubbles
+    const uncollapsedLeaks = history.messages.filter(
+      (m) => m.role !== 'tool' && m.text.includes('<SYSTEM_MESSAGE>'),
+    );
+    assert.equal(uncollapsedLeaks.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity aligns invoke_subagent, swarm workers, async run_command, update_steps, and CHECKPOINT to native App interactions', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-native-align-'));
+  const dataRoot = join(root, 'data');
+  const bridgeDir = join(root, 'bridge');
+  const bindingFile = join(root, 'binding.json');
+  const convId = '77777777-7777-4777-8777-777777777777';
+  const browserChildId = '88888888-8888-4888-8888-888888888888';
+  const swarmChildId = '99999999-9999-4999-8999-999999999999';
+
+  try {
+    const parentLogs = join(dataRoot, 'brain', convId, '.system_generated', 'logs');
+    const browserChildLogs = join(dataRoot, 'brain', browserChildId, '.system_generated', 'logs');
+    const swarmChildLogs = join(dataRoot, 'brain', swarmChildId, '.system_generated', 'logs');
+    mkdirSync(parentLogs, { recursive: true });
+    mkdirSync(browserChildLogs, { recursive: true });
+    mkdirSync(swarmChildLogs, { recursive: true });
+    mkdirSync(bridgeDir, { recursive: true });
+    writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+    writePrivateJson(join(bridgeDir, 'conversations.json'), {
+      updatedAt: Date.now(),
+      conversations: [
+        {
+          id: convId,
+          title: 'Native Alignment Test',
+          runState: 'RUN_STATE_RUNNING',
+          updateTime: '2026-12-19T02:00:00Z',
+        },
+      ],
+    });
+
+    writeJsonl(join(browserChildLogs, 'transcript.jsonl'), [
+      {
+        step_index: 0,
+        type: 'SYSTEM_MESSAGE',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T02:00:01Z sender=${convId} priority=MESSAGE_PRIORITY_HIGH content=Verify home page\n</SYSTEM_MESSAGE>`,
+      },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Verified with 0 console errors' },
+    ]);
+    writeJsonl(join(swarmChildLogs, 'transcript.jsonl'), [
+      { step_index: 0, type: 'USER_INPUT', content: 'Review architecture' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Architecture review done' },
+    ]);
+
+    writeJsonl(join(parentLogs, 'transcript.jsonl'), [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\nRun full audit\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { title: 'Inspect UI', status: 'in_progress' },
+                { title: 'Run tests', status: 'pending' },
+              ]),
+            },
+          },
+          {
+            name: 'invoke_subagent',
+            args: {
+              Role: '"Gateway Web UI Verifier"',
+              TypeName: '"browser"',
+              Prompt: '"Check http://127.0.0.1:5189/"',
+            },
+          },
+          {
+            name: 'swarm',
+            args: {
+              action: '"add"',
+              name: '"carbon-reviewer"',
+              brief: '"Review the architecture carefully"',
+            },
+          },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: '"go test ./..."',
+            },
+          },
+        ],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'OK' },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Created the following subagent:\n{"conversationId":"${browserChildId}"}`,
+      },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `{"status":"added","name":"carbon-reviewer","conversation_id":"${swarmChildId}"}`,
+      },
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Tool is running as a background task with task id: ${convId}/task-5`,
+      },
+      {
+        step_index: 6,
+        type: 'SYSTEM_MESSAGE',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T02:00:10Z sender=system priority=MESSAGE_PRIORITY_LOW content=[BROWSER_HOST_FACTS subagent=${browserChildId}] visited_origins: http://127.0.0.1:5189\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 7,
+        type: 'SYSTEM_MESSAGE',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T02:00:11Z sender=${browserChildId} priority=MESSAGE_PRIORITY_HIGH content=COMPLETED / Verified 0 errors\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 8,
+        type: 'SYSTEM_MESSAGE',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T02:00:15Z sender=${convId}/task-5 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 30s: go test ./...\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 9,
+        type: 'SYSTEM_MESSAGE',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T02:00:25Z sender=${convId}/task-5 priority=MESSAGE_PRIORITY_HIGH content=Task "${convId}/task-5" finished with result:\nCommand exited with code 1.\nFAIL pkg/wallet\n</SYSTEM_MESSAGE>`,
+      },
+      { step_index: 10, type: 'CHECKPOINT', content: '# Resuming from a compaction' },
+      {
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'swarm', args: { action: '"kill"', name: '"carbon-reviewer"' } }],
+      },
+      {
+        step_index: 12,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: '{"status":"killed","name":"carbon-reviewer"}',
+      },
+    ]);
+
+    const binding = localBinding(bindingFile);
+    const history = readConversationHistory(binding, convId);
+
+    // 1. JSON-encoded update_steps properly populates native plan
+    assert.deepEqual(history.plan, [
+      { step: 'Inspect UI', status: 'inProgress' },
+      { step: 'Run tests', status: 'pending' },
+    ]);
+
+    // 2. invoke_subagent unquoted, merged BROWSER_HOST_FACTS + reply into the SAME subAgent card (no duplicate rows!)
+    const browserSub = history.messages.find((m) => m.id === 'agy-subagent-1-1');
+    assert.equal(browserSub?.kind, 'subAgent');
+    assert.equal(browserSub?.text, 'Gateway Web UI Verifier');
+    assert.equal(browserSub?.status, 'completed');
+    assert.ok(browserSub?.detail?.includes('BROWSER_HOST_FACTS'));
+    assert.ok(browserSub?.detail?.includes('Verified 0 errors'));
+    assert.ok(!history.messages.some((m) => m.id === 'agy-rt-6' || m.id === 'agy-rt-7'));
+
+    // 3. swarm add projected as native subAgent, linked to child transcript, and killed -> interrupted
+    const swarmSub = history.messages.find((m) => m.id === 'agy-subagent-1-2');
+    assert.equal(swarmSub?.kind, 'subAgent');
+    assert.equal(swarmSub?.text, 'carbon-reviewer');
+    assert.equal(swarmSub?.status, 'interrupted');
+
+    const browserDrill = readSubagentConversationHistory(binding, convId, 'agy-subagent-1-1');
+    assert.equal(browserDrill.childId, browserChildId);
+    assert.equal(browserDrill.messages.length, 2);
+    assert.equal(browserDrill.messages[0].role, 'user');
+    assert.equal(browserDrill.messages[0].kind, 'userMessage');
+    assert.equal(browserDrill.messages[0].text, 'Verify home page');
+    const swarmDrill = readSubagentConversationHistory(binding, convId, 'agy-subagent-1-2');
+    assert.equal(swarmDrill.childId, swarmChildId);
+    assert.equal(swarmDrill.children[0].status, 'interrupted');
+    assert.equal(swarmDrill.messages.length, 2);
+
+    // 4. Async run_command merged heartbeat + exit-1 completion directly into original commandExecution item
+    const bgCmd = history.messages.find((m) => m.id === 'agy-tool-1-3');
+    assert.equal(bgCmd?.kind, 'commandExecution');
+    assert.equal(bgCmd?.text, '[run_command] go test ./...');
+    assert.equal(bgCmd?.status, 'failed');
+    assert.ok(bgCmd?.detail?.includes('FAIL pkg/wallet'));
+    assert.ok(!history.messages.some((m) => m.id === 'agy-rt-8' || m.id === 'agy-rt-9'));
+
+    // 5. CHECKPOINT mapped to native contextCompaction
+    const compact = history.messages.find((m) => m.id === 'agy-compact-10');
+    assert.equal(compact?.role, 'tool');
+    assert.equal(compact?.kind, 'contextCompaction');
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -27501,6 +27501,20 @@
         "apps/ios/Sources/CodexDiscovery.swift": "e33634151e865f41b87160f204864402656e674118d159b8699066002a07d0bc",
         "scripts/antigravity-protocol-alignment.test.mjs": "d1c53af89213335f41c09dfd8fef3333f1afcf5db4bf6fcac809449444276d2c"
       }
+    },
+    {
+      "id": "antigravity-runtime-noise-folding-20261218",
+      "baseCommit": "2547014c890025b8ccbb8c834c90ffc720cfd883",
+      "features": ["F10", "F72"],
+      "summary": "将 Antigravity 内部运行时 <SYSTEM_MESSAGE> 通知、子 Agent/Swarm 运行态、异步后台命令、上下文压缩与任务计划统一对齐到原生 App 交互并剥离元数据外框，同时在双端共享层兼容旧版 Host。",
+      "files": {
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "64d037f1fa4586f074d46656b522932c40da5a45ed8fe5ed8fc905027282ff9c",
+        "apps/host-agent/src/antigravity/bridge.ts": "a9b81234f5b7f2202ac0ea8af663f488315e8e41251d91849c34eadd8460fdef",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "319bc8377e716d73c383d7e0a5e9891c62e2d2b9b1254495e73f779a8b81016d",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/AntigravityPolicy.kt": "f74a7c5679c6f5e23c0b53ea3eab33e686c5c0cb4a5aa81a4cff51cc06756dc3",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/AntigravityPolicyTest.kt": "890abbdea3bbec74b4d7a837dc84dbc892c3e6d288255a4830e5501458c3a10b",
+        "scripts/antigravity-history-events.test.mjs": "ec5425eada66ff044a940b25436fd21331eabce082926521f0a25640ba4445c2"
+      }
     }
   ]
 }

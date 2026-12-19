@@ -210,6 +210,52 @@ struct AntigravityAgentClient: AgentClient {
       readTarget: snapshot.target)
   }
 
+  static func normalizeMessages(_ messages: [ChatMessage], running: Bool) -> [ChatMessage] {
+    var result: [ChatMessage] = []
+    result.reserveCapacity(messages.count)
+    for (index, message) in messages.enumerated() {
+      let isLiveTail = running && index == messages.count - 1
+      let normalized = AntigravityPolicy.shared.normalizeHistoryMessage(
+        id: message.id,
+        role: message.role,
+        kind: message.kind,
+        text: message.text,
+        detail: message.detail,
+        status: message.status,
+        isLiveTail: isLiveTail)
+      for item in normalized {
+        if item.preservesSourceExtras {
+          result.append(ChatMessage(
+            id: item.id,
+            role: item.role,
+            text: item.text,
+            files: message.files,
+            kind: item.kind,
+            status: item.status,
+            detail: item.detail,
+            attachments: message.attachments,
+            blocks: message.blocks,
+            runId: message.runId,
+            replyPhase: message.replyPhase,
+            replyMessageId: message.replyMessageId,
+            readingProjection: message.readingProjection,
+            planArtifact: message.planArtifact))
+        } else {
+          result.append(ChatMessage(
+            id: item.id,
+            role: item.role,
+            text: item.text,
+            files: [],
+            kind: item.kind,
+            status: item.status,
+            detail: item.detail,
+            runId: message.runId))
+        }
+      }
+    }
+    return result
+  }
+
   func history(_ client: Client, threadId: String, cursor: String?) async throws -> HistorySnapshot {
     let epoch = Self.epoch(for: threadId)
     do {
@@ -239,12 +285,15 @@ struct AntigravityAgentClient: AgentClient {
       let historyRevision = windowSpec.revision == HistoryWindowPolicy.shared.ABSENT_REVISION
         ? nil
         : Int(windowSpec.revision)
+      let normalizedMessages = Self.normalizeMessages(
+        remote.messages,
+        running: remote.runState == "RUN_STATE_RUNNING")
       return HistorySnapshot(
         readTarget: remote.target,
         hostId: client.id,
         threadId: threadId,
         thread: projectedThread,
-        messages: remote.messages,
+        messages: normalizedMessages,
         nextCursor: remote.nextCursor,
         runtime: runtime,
         epoch: epoch,
@@ -884,7 +933,9 @@ struct AntigravityAgentClient: AgentClient {
         hostId: client.id,
         threadId: threadId,
         thread: nil,
-        messages: remote.messages,
+        messages: Self.normalizeMessages(
+          remote.messages,
+          running: remote.runState == "RUN_STATE_RUNNING"),
         nextCursor: remote.nextCursor,
         runtime: nil,
         epoch: Self.epoch(for: threadId),
@@ -913,7 +964,19 @@ struct AntigravityAgentClient: AgentClient {
     else {
       throw HostServiceError.wrongHost
     }
-    return value
+    return SubagentHistorySnapshot(
+      version: value.version,
+      hostId: value.hostId,
+      readTarget: value.readTarget,
+      parentThreadId: value.parentThreadId,
+      messageId: value.messageId,
+      children: value.children,
+      childId: value.childId,
+      threadId: value.threadId,
+      association: value.association,
+      source: value.source,
+      messages: Self.normalizeMessages(value.messages, running: false),
+      nextCursor: value.nextCursor)
   }
 
   func resolveMessageFile(

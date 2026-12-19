@@ -1007,6 +1007,55 @@ function readJsonlBounded(
   }
 }
 
+const SYSTEM_MESSAGE_TAG_REGEX = /<SYSTEM_MESSAGE>\r?\n([\s\S]*?)(?:\r?\n<\/SYSTEM_MESSAGE>|$)/;
+const SYSTEM_MESSAGE_PREAMBLE_REGEX =
+  /^The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\r?\n*/i;
+const RUNTIME_MESSAGE_HEADER_REGEX =
+  /^\[Message\]\s+timestamp=[^\s]+\s+sender=([^\s]+)\s+priority=[^\s]+\s+content=([\s\S]*)$/;
+
+interface UnwrappedSystemMessage {
+  wrapped: boolean;
+  body: string;
+  sender?: string;
+}
+
+function unwrapSystemMessageEnvelope(raw: string): UnwrappedSystemMessage {
+  const tagMatch = SYSTEM_MESSAGE_TAG_REGEX.exec(raw);
+  let wrapped = false;
+  let inner = raw.trim();
+  if (tagMatch?.[1] !== undefined) {
+    wrapped = true;
+    inner = tagMatch[1].trim();
+  } else if (SYSTEM_MESSAGE_PREAMBLE_REGEX.test(raw)) {
+    wrapped = true;
+    inner = raw.replace(SYSTEM_MESSAGE_PREAMBLE_REGEX, '').trim() || raw.trim();
+  }
+  const msgMatch = RUNTIME_MESSAGE_HEADER_REGEX.exec(inner);
+  if (msgMatch) {
+    const sender = msgMatch[1]?.trim();
+    const body = (msgMatch[2] ?? '').trim();
+    return { wrapped: true, body, ...(sender ? { sender } : {}) };
+  }
+  return { wrapped, body: inner };
+}
+
+const KNOWN_INTERNAL_RUNTIME_BODY_REGEX =
+  /^(?:Task(?:\s+id)?\s+"[^"]+"\s+(?:finished with result:|was canceled with result:|has been cancelled)|Background command is still running|\[BROWSER_HOST_FACTS|\[Browser Step \d+\]|<latest_browser_step_result|\[board\]|\[swarm\]|\[monitor\]|\[quota\]|\[Notice\]|Stop hook blocked termination|Subagent\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s+went idle|(?:The coordinator |You )?switched (?:you )?to the model)/i;
+
+function isKnownInternalRuntimeSystemPreview(content: unknown): boolean {
+  if (typeof content !== 'string') return false;
+  if (content.includes('[Agent Hub operation ') || content.includes(stopNoticeMarker)) {
+    return false;
+  }
+  const unwrapped = unwrapSystemMessageEnvelope(content);
+  if (!unwrapped.wrapped) return false;
+  if (unwrapped.sender) {
+    if (/\/task-\d+$/i.test(unwrapped.sender)) return true;
+    if (uuid(unwrapped.sender.toLowerCase())) return true;
+  }
+  return KNOWN_INTERNAL_RUNTIME_BODY_REGEX.test(unwrapped.body);
+}
+
 export function readTranscriptSteps(dataRoot: string, conversationId: string): TranscriptStep[] {
   if (!uuid(conversationId)) return [];
   const logsDir = join(dataRoot, 'brain', conversationId, '.system_generated', 'logs');
@@ -1018,13 +1067,13 @@ export function readTranscriptSteps(dataRoot: string, conversationId: string): T
   }
   const hydrateIndices = new Set<number>();
   compact.forEach((step, idx) => {
-    if (
+    const wantsHydrate =
       (step.type === 'USER_INPUT' ||
-        step.type === 'SYSTEM_MESSAGE' ||
-        step.type === 'PLANNER_RESPONSE') &&
+        step.type === 'PLANNER_RESPONSE' ||
+        (step.type === 'SYSTEM_MESSAGE' && !isKnownInternalRuntimeSystemPreview(step.content))) &&
       Array.isArray(step.truncated_fields) &&
-      (step.truncated_fields.includes('content') || step.truncated_fields.includes('thinking'))
-    ) {
+      (step.truncated_fields.includes('content') || step.truncated_fields.includes('thinking'));
+    if (wantsHydrate) {
       hydrateIndices.add(typeof step.step_index === 'number' ? step.step_index : idx);
     }
   });
@@ -1139,10 +1188,41 @@ function mapPlanStepStatus(raw: unknown): AntigravityPlanStep['status'] {
   }
 }
 
+function unwrapTranscriptArgString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed === 'string') return parsed.trim() || undefined;
+    } catch {
+      // Keep original string if not valid JSON
+    }
+  }
+  return trimmed;
+}
+
+function unwrapTranscriptArgArray(raw: unknown): unknown[] | undefined {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+        // Ignore malformed JSON array
+      }
+    }
+  }
+  return undefined;
+}
+
 function extractPlanSteps(call: TranscriptToolCall): AntigravityPlanStep[] | undefined {
   if (call.name !== 'update_steps') return undefined;
-  const rawSteps = call.args?.steps;
-  if (!Array.isArray(rawSteps)) return undefined;
+  const rawSteps = unwrapTranscriptArgArray(call.args?.steps);
+  if (!rawSteps) return undefined;
   const result: AntigravityPlanStep[] = [];
   for (const entry of rawSteps) {
     if (!entry || typeof entry !== 'object') continue;
@@ -1171,13 +1251,250 @@ function extractChildConversationIds(text: string | undefined, parentId: string)
   return ids;
 }
 
-const operationTagRegex = /\r?\n\r?\n\[Agent Hub operation ([a-f0-9-]{36})\]\s*$/;
-const userRequestEnvelopeRegex = /^\s*<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/;
+const operationTagRegex = /\r?\n+\[Agent Hub operation ([a-f0-9-]{36})\]\s*$/;
+const userRequestEnvelopeRegex = /<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/;
+const userNoiseTagBlockRegex =
+  /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SKILL|EPHEMERAL_MESSAGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SKILL|EPHEMERAL_MESSAGE)>/g;
+const userTrailingUnclosedMetaRegex =
+  /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SKILL|EPHEMERAL_MESSAGE)>[\s\S]*$/;
 const stopNoticeMarker = '[Agent Hub] The user explicitly stopped the previous turn.';
+const embeddedSystemMessageRegex =
+  /\r?\n(?:user\r?\n)?The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\r?\n+<SYSTEM_MESSAGE>\r?\n([\s\S]*?)(?:\r?\n<\/SYSTEM_MESSAGE>|$)/g;
+
+function firstLinePreview(raw: string, maxChars = 90): string {
+  const line =
+    raw
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .find(Boolean) ?? '';
+  const compact = line.replace(/\s+/g, ' ').trim();
+  if (compact.length <= maxChars) return compact;
+  return compact.slice(0, maxChars - 1) + '…';
+}
+
+function shortTaskLabel(rawTaskId: string): string {
+  const trimmed = rawTaskId.trim();
+  const slash = trimmed.lastIndexOf('/');
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+}
+
+function projectInternalRuntimeNotification(
+  id: string,
+  body: string,
+  sender: string | undefined,
+  isLiveTail: boolean,
+): AntigravityChatMessage {
+  const detail = sanitizeToolDetail(body, 2000);
+  const taskFinished = /^Task(?:\s+id)?\s+"([^"]+)"\s+finished with result:/i.exec(body);
+  if (taskFinished) {
+    const taskName = shortTaskLabel(taskFinished[1] ?? 'task');
+    const exitMatch = /Command exited with code (\d+)/i.exec(body);
+    const exitCode = exitMatch?.[1];
+    const failed =
+      (exitCode !== undefined && exitCode !== '0') || /^Error:/m.test(body.slice(0, 300));
+    const text =
+      exitCode !== undefined && exitCode !== '0'
+        ? `后台任务失败 (退出码 ${exitCode}) · ${taskName}`
+        : `后台任务完成 · ${taskName}`;
+    return {
+      id,
+      role: 'tool',
+      kind: 'commandExecution',
+      text,
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: failed ? 'failed' : 'completed',
+    };
+  }
+
+  const bgRunning = /^Background command is still running after ([^:]+):\s*([\s\S]*)/i.exec(body);
+  if (bgRunning) {
+    const duration = (bgRunning[1] ?? '').trim();
+    const cmdPreview = firstLinePreview(bgRunning[2] ?? '', 70);
+    return {
+      id,
+      role: 'tool',
+      kind: 'commandExecution',
+      text: cmdPreview
+        ? `后台命令运行中 (${duration}) · ${cmdPreview}`
+        : `后台命令运行中 (${duration})`,
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: isLiveTail ? 'inProgress' : 'completed',
+    };
+  }
+
+  const taskCanceled = /^Task(?:\s+id)?\s+"([^"]+)"\s+(?:was canceled|has been cancelled)/i.exec(
+    body,
+  );
+  if (
+    taskCanceled ||
+    /(?:background tasks have been stopped|Task canceled\.?)/i.test(body.slice(0, 200))
+  ) {
+    const taskName = taskCanceled?.[1] ? shortTaskLabel(taskCanceled[1]) : undefined;
+    return {
+      id,
+      role: 'tool',
+      kind: 'commandExecution',
+      text: taskName ? `后台任务已取消 · ${taskName}` : '后台任务已停止',
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'interrupted',
+    };
+  }
+
+  if (
+    (sender && uuid(sender.toLowerCase())) ||
+    /^Subagent\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i.test(body)
+  ) {
+    const preview = firstLinePreview(body, 80);
+    return {
+      id,
+      role: 'tool',
+      kind: 'tool',
+      text: preview ? `[子 Agent 通知] ${preview}` : '[子 Agent 通知]',
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'completed',
+    };
+  }
+
+  if (body.includes('[BROWSER_HOST_FACTS')) {
+    return {
+      id,
+      role: 'tool',
+      kind: 'tool',
+      text: '[浏览器状态] Host 事实记录',
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'completed',
+    };
+  }
+
+  const browserStep = /^\[Browser Step (\d+)\]|^<latest_browser_step_result\s+step=(\d+)>/i.exec(
+    body,
+  );
+  if (browserStep) {
+    const num = browserStep[1] ?? browserStep[2] ?? '';
+    return {
+      id,
+      role: 'tool',
+      kind: 'tool',
+      text: num ? `[浏览器步骤] Step ${num}` : '[浏览器步骤]',
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'completed',
+    };
+  }
+
+  if (/^\[monitor\]\s*tick:/i.test(body)) {
+    return {
+      id,
+      role: 'tool',
+      kind: 'tool',
+      text: `[定时巡检] ${firstLinePreview(body, 80)}`,
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'completed',
+    };
+  }
+
+  if (/^\[(?:board|swarm)\]|^Stop hook blocked termination/i.test(body)) {
+    return {
+      id,
+      role: 'tool',
+      kind: 'tool',
+      text: `[协作通知] ${firstLinePreview(body, 80)}`,
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'completed',
+    };
+  }
+
+  if (/^\[quota\]/i.test(body)) {
+    return {
+      id,
+      role: 'tool',
+      kind: 'tool',
+      text: `[配额提示] ${firstLinePreview(body, 80)}`,
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'completed',
+    };
+  }
+
+  if (/^(?:The coordinator |You )?switched (?:you )?to the model/i.test(body)) {
+    return {
+      id,
+      role: 'tool',
+      kind: 'tool',
+      text: `[模型切换] ${firstLinePreview(body, 80)}`,
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'completed',
+    };
+  }
+
+  if (sender && /\/task-\d+$/i.test(sender)) {
+    return {
+      id,
+      role: 'tool',
+      kind: 'tool',
+      text: `[后台定时触发] ${firstLinePreview(body, 80)}`,
+      ...(detail ? { detail } : {}),
+      files: [],
+      status: 'completed',
+    };
+  }
+
+  const preview = firstLinePreview(body, 85);
+  return {
+    id,
+    role: 'tool',
+    kind: 'tool',
+    text: preview ? `[系统通知] ${preview}` : '[系统通知]',
+    ...(detail ? { detail } : {}),
+    files: [],
+    status: 'completed',
+  };
+}
+
+function splitEmbeddedSystemMessages(raw: string): {
+  cleanAssistantText: string;
+  embedded: UnwrappedSystemMessage[];
+} {
+  if (!raw.includes('<SYSTEM_MESSAGE>')) {
+    return { cleanAssistantText: raw.trim(), embedded: [] };
+  }
+  const embedded: UnwrappedSystemMessage[] = [];
+  let firstMatchIndex = -1;
+  embeddedSystemMessageRegex.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = embeddedSystemMessageRegex.exec(raw)) !== null) {
+    if (firstMatchIndex < 0) firstMatchIndex = match.index;
+    const rawBlock = `<SYSTEM_MESSAGE>\n${match[1] ?? ''}\n</SYSTEM_MESSAGE>`;
+    embedded.push(unwrapSystemMessageEnvelope(rawBlock));
+  }
+  if (firstMatchIndex < 0) {
+    return { cleanAssistantText: raw.trim(), embedded: [] };
+  }
+  return {
+    cleanAssistantText: raw.slice(0, firstMatchIndex).trim(),
+    embedded,
+  };
+}
 
 function unwrapUserRequestEnvelope(raw: string): string {
-  const match = userRequestEnvelopeRegex.exec(raw);
-  return match?.[1] !== undefined ? match[1] : raw;
+  const withoutNoise = raw
+    .replace(userNoiseTagBlockRegex, '')
+    .replace(userTrailingUnclosedMetaRegex, '');
+  const match = userRequestEnvelopeRegex.exec(withoutNoise);
+  if (match && match[1] !== undefined) {
+    const before = withoutNoise.slice(0, match.index).trim();
+    const inner = match[1].trim();
+    return [before, inner].filter(Boolean).join('\n\n');
+  }
+  return withoutNoise.trim();
 }
 
 function stripOperationTag(raw: string): { text: string; operationId?: string } {
@@ -1225,28 +1542,82 @@ function toolKindForCall(name: string): string {
     return 'commandExecution';
   }
   if (
-    lower.includes('file') ||
+    lower === 'search_web' ||
+    lower === 'web_search' ||
+    lower === 'read_url_content' ||
+    lower === 'fetch_url'
+  ) {
+    return 'webSearch';
+  }
+  if (
+    lower === 'read_file' ||
+    lower === 'view_file' ||
+    lower === 'view_file_outline' ||
+    lower === 'view_code_item' ||
+    lower === 'list_dir' ||
+    lower === 'find_by_name' ||
+    lower === 'grep_search'
+  ) {
+    return 'tool';
+  }
+  if (
     lower.includes('write') ||
     lower.includes('edit') ||
-    lower.includes('replace')
+    lower.includes('replace') ||
+    lower.includes('create_file') ||
+    lower.includes('delete_file') ||
+    lower.includes('patch')
   ) {
     return 'fileChange';
   }
   return 'tool';
 }
 
-function summarizeToolCall(call: TranscriptToolCall): string {
+function summarizeToolCall(
+  call: TranscriptToolCall,
+  resolveSubagentTitle?: (id: string) => string | undefined,
+): string {
   const name = typeof call.name === 'string' && call.name.trim() ? call.name.trim() : 'tool';
   const args = call.args && typeof call.args === 'object' ? call.args : undefined;
   if (!args) return `[${name}]`;
+  const str = (key: string) => unwrapTranscriptArgString(args[key]);
+  const mcpServer = str('ServerName');
+  const mcpTool = str('ToolName');
+  const mcpTarget =
+    name === 'call_mcp_tool' && mcpServer && mcpTool ? `${mcpServer}/${mcpTool}` : undefined;
+  const swarmAction = str('action');
+  const swarmName = str('name');
+  const swarmTarget =
+    name === 'swarm' && swarmAction
+      ? [swarmAction, swarmName].filter(Boolean).join(' ')
+      : undefined;
+  const sendRecipient = name === 'send_message' ? str('Recipient') : undefined;
+  const sendMessage = name === 'send_message' ? str('Message') : undefined;
+  const sendTarget =
+    name === 'send_message' && sendRecipient
+      ? [
+          resolveSubagentTitle?.(sendRecipient.toLowerCase()) ?? sendRecipient.slice(0, 8),
+          sendMessage ? firstLinePreview(sendMessage, 80) : '',
+        ]
+          .filter(Boolean)
+          .join(': ')
+      : undefined;
   const target =
-    (typeof args.TargetFile === 'string' && args.TargetFile) ||
-    (typeof args.AbsolutePath === 'string' && args.AbsolutePath) ||
-    (typeof args.Path === 'string' && args.Path) ||
-    (typeof args.CommandLine === 'string' && args.CommandLine) ||
-    (typeof args.Query === 'string' && args.Query) ||
-    (typeof args.SearchPath === 'string' && args.SearchPath) ||
-    (typeof args.toolSummary === 'string' && args.toolSummary);
+    mcpTarget ||
+    swarmTarget ||
+    sendTarget ||
+    str('TargetFile') ||
+    str('AbsolutePath') ||
+    str('Path') ||
+    str('CommandLine') ||
+    str('Query') ||
+    str('query') ||
+    str('SearchPath') ||
+    str('toolSummary') ||
+    str('focus') ||
+    str('Action') ||
+    str('url') ||
+    str('Prompt');
   if (!target) return `[${name}]`;
   const compactTarget = target.replace(/\s+/g, ' ').trim().slice(0, 120);
   return `[${name}] ${compactTarget}`;
@@ -1285,10 +1656,42 @@ export function transcriptSignature(binding: Binding, conversationId: string): s
   return `${fileSig}|${conv?.runState ?? 'UNKNOWN'}|${conv?.updateTime ?? ''}|${activeOps}|${stopSig}`;
 }
 
+const BG_TASK_LAUNCH_ID_REGEX =
+  /Tool is running as a background task with task id:\s*([^\s\r\n]+)/i;
+const BROWSER_HOST_FACTS_SUBAGENT_REGEX = /\[BROWSER_HOST_FACTS\s+subagent=([a-f0-9-]{36})]/i;
+const SUBAGENT_IDLE_ID_REGEX =
+  /^Subagent\s+([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\s+went idle\b/i;
+
+function hasSubagentTranscriptOnDisk(dataRoot: string, childId: string): boolean {
+  if (!uuid(childId)) return false;
+  const logsDir = join(dataRoot, 'brain', childId, '.system_generated', 'logs');
+  return (
+    existsSync(join(logsDir, 'transcript.jsonl')) ||
+    existsSync(join(logsDir, 'transcript_full.jsonl'))
+  );
+}
+
+function inferSubagentReplyStatus(body: string): 'completed' | 'failed' | 'interrupted' {
+  const head = body.trim().slice(0, 120);
+  if (/^(?:FAILED|ERROR)\b/i.test(head)) return 'failed';
+  if (/^(?:CANCELLED|CANCELED|INTERRUPTED)\b/i.test(head)) return 'interrupted';
+  return 'completed';
+}
+
+function mapSwarmWorkerState(
+  state: unknown,
+  killed: unknown,
+): 'inProgress' | 'completed' | 'interrupted' {
+  if (killed === true || state === 'killed') return 'interrupted';
+  if (state === 'working') return 'inProgress';
+  return 'completed';
+}
+
 function projectTranscriptMessages(
   binding: Binding,
   conversationId: string,
   runState: AntigravityConversationSummary['runState'],
+  parentConversationId?: string,
 ): {
   messages: AntigravityChatMessage[];
   plan: AntigravityPlanStep[];
@@ -1297,6 +1700,11 @@ function projectTranscriptMessages(
   subagentLinks: Map<string, AntigravitySubagentChildRef[]>;
 } {
   const steps = readTranscriptSteps(binding.dataRoot, conversationId);
+  const convSnapshot = readConversationsSnapshot(binding);
+  const convRunStateById = new Map<string, AntigravityConversationSummary['runState']>();
+  for (const item of convSnapshot.conversations) {
+    convRunStateById.set(item.id.toLowerCase(), item.runState);
+  }
   const convCommands = commands(binding);
   const commandsByOpId = new Map<string, Command>();
   for (const cmd of convCommands) {
@@ -1307,15 +1715,182 @@ function projectTranscriptMessages(
   const messages: AntigravityChatMessage[] = [];
   const seenOpIds = new Set<string>();
   const subagentLinks = new Map<string, AntigravitySubagentChildRef[]>();
+  const subagentByChildId = new Map<string, { msgIndex: number; msgId: string; title: string }>();
+  const subagentByWorkerName = new Map<
+    string,
+    { msgIndex: number; msgId: string; title: string; childIds: string[] }
+  >();
+  const workerNameByMsgId = new Map<string, string>();
+  const bgTaskByTaskKey = new Map<string, number>();
   let latestPlan: AntigravityPlanStep[] = [];
   let lastTurnBoundaryStepId: number | undefined;
   let pendingToolMessageIndices: number[] = [];
   let pendingToolCursor = 0;
 
+  const appendSubagentDetail = (msg: AntigravityChatMessage, extra: string) => {
+    const clean = sanitizeToolDetail(extra, 2000);
+    if (!clean) return;
+    msg.detail = msg.detail ? sanitizeToolDetail(`${msg.detail}\n\n${clean}`, 2000) : clean;
+  };
+
+  const applyInternalRuntimeNotification = (
+    id: string,
+    body: string,
+    sender: string | undefined,
+    isLiveTail: boolean,
+  ) => {
+    // 1. Merge sub-agent replies, idle notices, and BROWSER_HOST_FACTS directly into
+    //    the native subAgent interaction (same card + child history drill-down).
+    const senderLower = sender?.toLowerCase();
+    const parentLower = parentConversationId?.toLowerCase();
+    if (senderLower && parentLower && senderLower === parentLower) {
+      // Inside a child sub-agent transcript, a message from its parent conversation is
+      // the delegated task prompt (not a recursive nested sub-agent).
+      messages.push({
+        id: `agy-parent-task-${id}`,
+        role: 'user',
+        kind: 'userMessage',
+        text: body,
+        files: [],
+        status: 'completed',
+      });
+      return;
+    }
+    if (senderLower && uuid(senderLower)) {
+      const existing = subagentByChildId.get(senderLower);
+      const replyStatus = inferSubagentReplyStatus(body);
+      if (existing) {
+        const targetMsg = messages[existing.msgIndex];
+        if (targetMsg) {
+          targetMsg.status = replyStatus;
+          appendSubagentDetail(targetMsg, body);
+        }
+        return;
+      }
+      if (hasSubagentTranscriptOnDisk(binding.dataRoot, senderLower)) {
+        const title = firstLinePreview(body, 60) || '子 Agent';
+        const msgIndex = messages.length;
+        messages.push({
+          id,
+          role: 'tool',
+          kind: 'subAgent',
+          text: title,
+          ...(body ? { detail: sanitizeToolDetail(body, 2000) } : {}),
+          files: [],
+          status: replyStatus,
+        });
+        subagentByChildId.set(senderLower, { msgIndex, msgId: id, title });
+        subagentLinks.set(id, [{ id: senderLower, title, status: replyStatus }]);
+        return;
+      }
+    }
+
+    const idleMatch = SUBAGENT_IDLE_ID_REGEX.exec(body);
+    if (idleMatch?.[1]) {
+      const childId = idleMatch[1].toLowerCase();
+      const existing = subagentByChildId.get(childId);
+      if (existing) {
+        const targetMsg = messages[existing.msgIndex];
+        if (targetMsg) {
+          if (targetMsg.status === 'inProgress') targetMsg.status = 'completed';
+          appendSubagentDetail(targetMsg, body);
+        }
+        return;
+      }
+    }
+
+    const browserFactsMatch = BROWSER_HOST_FACTS_SUBAGENT_REGEX.exec(body);
+    if (browserFactsMatch?.[1]) {
+      const childId = browserFactsMatch[1].toLowerCase();
+      const existing = subagentByChildId.get(childId);
+      if (existing) {
+        const targetMsg = messages[existing.msgIndex];
+        if (targetMsg) {
+          appendSubagentDetail(targetMsg, body);
+        }
+        return;
+      }
+    }
+
+    if (/all your (?:subagents and )?background tasks have been stopped/i.test(body)) {
+      for (const msg of messages) {
+        if (msg.role === 'tool' && msg.status === 'inProgress') {
+          msg.status = 'interrupted';
+        }
+      }
+    }
+
+    // 2. Merge background command heartbeats, completions, and cancellations directly
+    //    into the original run_command (commandExecution) tool item when present.
+    const taskFinished = /^Task(?:\s+id)?\s+"([^"]+)"\s+finished with result:/i.exec(body);
+    if (taskFinished?.[1]) {
+      const taskKey = shortTaskLabel(taskFinished[1]);
+      const targetIndex = bgTaskByTaskKey.get(taskKey);
+      if (targetIndex !== undefined) {
+        const targetMsg = messages[targetIndex];
+        if (targetMsg) {
+          const exitMatch = /Command exited with code (\d+)/i.exec(body);
+          const exitCode = exitMatch?.[1];
+          const failed =
+            (exitCode !== undefined && exitCode !== '0') || /^Error:/m.test(body.slice(0, 300));
+          targetMsg.status = failed ? 'failed' : 'completed';
+          targetMsg.detail = sanitizeToolDetail(body, 2000);
+          return;
+        }
+      }
+    }
+
+    const bgRunning = /^Background command is still running after ([^:]+):/i.exec(body);
+    if (bgRunning && sender) {
+      const taskKey = shortTaskLabel(sender);
+      const targetIndex = bgTaskByTaskKey.get(taskKey);
+      if (targetIndex !== undefined) {
+        const targetMsg = messages[targetIndex];
+        if (targetMsg) {
+          targetMsg.status = isLiveTail ? 'inProgress' : targetMsg.status;
+          return;
+        }
+      }
+    }
+
+    const taskCanceled = /^Task(?:\s+id)?\s+"([^"]+)"\s+(?:was canceled|has been cancelled)/i.exec(
+      body,
+    );
+    if (taskCanceled?.[1]) {
+      const taskKey = shortTaskLabel(taskCanceled[1]);
+      const targetIndex = bgTaskByTaskKey.get(taskKey);
+      if (targetIndex !== undefined) {
+        const targetMsg = messages[targetIndex];
+        if (targetMsg) {
+          targetMsg.status = 'interrupted';
+          targetMsg.detail = sanitizeToolDetail(body, 2000);
+          return;
+        }
+      }
+    }
+
+    // 3. Fallback for runtime notifications whose origin is outside the transcript
+    //    window or which are standalone system notices (board/monitor/quota/etc.).
+    messages.push(projectInternalRuntimeNotification(id, body, sender, isLiveTail));
+  };
+
   for (let idx = 0; idx < steps.length; idx += 1) {
     const step = steps[idx];
     if (!step) continue;
     const stepId = typeof step.step_index === 'number' ? step.step_index : idx;
+
+    if (step.type === 'CHECKPOINT') {
+      messages.push({
+        id: `agy-compact-${stepId}`,
+        role: 'tool',
+        kind: 'contextCompaction',
+        text: '已压缩上下文',
+        files: [],
+        status: 'completed',
+      });
+      continue;
+    }
+
     if (step.type === 'USER_INPUT' && typeof step.content === 'string') {
       lastTurnBoundaryStepId = stepId;
       const stripped = stripOperationTag(step.content);
@@ -1342,38 +1917,62 @@ function projectTranscriptMessages(
     }
 
     if (step.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string') {
-      lastTurnBoundaryStepId = stepId;
-      const stripped = stripOperationTag(step.content);
-      if (stripped.operationId) seenOpIds.add(stripped.operationId);
-      const matchedCmd = stripped.operationId
-        ? commandsByOpId.get(stripped.operationId)
-        : undefined;
-      const cleanText = stripVerifiedAttachmentBlock(stripped.text, matchedCmd);
-      const cmdAttachments = matchedCmd?.attachments;
-      if (cleanText || (cmdAttachments && cmdAttachments.length > 0)) {
-        messages.push({
-          id: stripped.operationId ? `agy-sys-${stripped.operationId}` : `agy-sys-${stepId}`,
-          role: 'assistant',
-          kind: 'systemMessage',
-          text: cleanText,
-          files: cmdAttachments ? cmdAttachments.map((a) => a.name) : [],
-          ...(cmdAttachments && cmdAttachments.length > 0 ? { attachments: cmdAttachments } : {}),
-          status: 'completed',
-        });
+      const isLastStep = idx === steps.length - 1;
+      const isStopNotice = step.content.includes(stopNoticeMarker);
+      const unwrapped = unwrapSystemMessageEnvelope(step.content);
+      const stripped = stripOperationTag(unwrapped.body);
+      const isExplicitAgentHubSystemMessage = isStopNotice || Boolean(stripped.operationId);
+
+      if (isExplicitAgentHubSystemMessage || !unwrapped.wrapped) {
+        lastTurnBoundaryStepId = stepId;
+        if (stripped.operationId) seenOpIds.add(stripped.operationId);
+        const matchedCmd = stripped.operationId
+          ? commandsByOpId.get(stripped.operationId)
+          : undefined;
+        const cleanText = stripVerifiedAttachmentBlock(stripped.text, matchedCmd);
+        const cmdAttachments = matchedCmd?.attachments;
+        if (cleanText || (cmdAttachments && cmdAttachments.length > 0)) {
+          messages.push({
+            id: stripped.operationId ? `agy-sys-${stripped.operationId}` : `agy-sys-${stepId}`,
+            role: 'assistant',
+            kind: 'systemMessage',
+            text: cleanText,
+            files: cmdAttachments ? cmdAttachments.map((a) => a.name) : [],
+            ...(cmdAttachments && cmdAttachments.length > 0 ? { attachments: cmdAttachments } : {}),
+            status: 'completed',
+          });
+        }
+        pendingToolMessageIndices = [];
+        pendingToolCursor = 0;
+        continue;
       }
-      pendingToolMessageIndices = [];
-      pendingToolCursor = 0;
+
+      // Internal Antigravity runtime <SYSTEM_MESSAGE> notifications either merge back
+      // into their owning native subAgent / commandExecution item or collapse into tool
+      // groups, and never reset the active turn boundary or pending tool pairings.
+      if (unwrapped.body) {
+        applyInternalRuntimeNotification(
+          `agy-rt-${stepId}`,
+          unwrapped.body,
+          unwrapped.sender,
+          isLastStep && runState === 'RUN_STATE_RUNNING',
+        );
+      }
       continue;
     }
 
     if (step.type === 'PLANNER_RESPONSE') {
       const isLastStep = idx === steps.length - 1;
       if (typeof step.thinking === 'string' && step.thinking.trim()) {
+        const trimmedThinking = step.thinking.trim();
+        const thinkingSummary = firstLinePreview(trimmedThinking, 160);
+        const thinkingDetail = sanitizeToolDetail(trimmedThinking, 4000);
         messages.push({
           id: `agy-think-${stepId}`,
           role: 'tool',
           kind: 'reasoning',
-          text: step.thinking.trim(),
+          text: thinkingSummary,
+          ...(thinkingDetail ? { detail: thinkingDetail } : {}),
           files: [],
           status: 'completed',
         });
@@ -1384,20 +1983,18 @@ function projectTranscriptMessages(
         pendingToolCursor = 0;
         calls.forEach((call, callIdx) => {
           const name = typeof call.name === 'string' ? call.name : 'tool';
+          const args = call.args && typeof call.args === 'object' ? call.args : undefined;
           const extractedPlan = extractPlanSteps(call);
           if (extractedPlan) {
             latestPlan = extractedPlan;
           }
           if (name === 'invoke_subagent') {
-            const args = call.args && typeof call.args === 'object' ? call.args : undefined;
             const roleTitle =
-              (typeof args?.Role === 'string' && args.Role.trim()) ||
-              (typeof args?.TypeName === 'string' && args.TypeName.trim()) ||
+              unwrapTranscriptArgString(args?.Role) ||
+              unwrapTranscriptArgString(args?.TypeName) ||
               '子 Agent';
-            const promptDetail =
-              typeof args?.Prompt === 'string' && args.Prompt.trim()
-                ? sanitizeToolDetail(args.Prompt, 600)
-                : undefined;
+            const rawPrompt = unwrapTranscriptArgString(args?.Prompt);
+            const promptDetail = rawPrompt ? sanitizeToolDetail(rawPrompt, 800) : undefined;
             const msgId = `agy-subagent-${stepId}-${callIdx}`;
             pendingToolMessageIndices.push(messages.length);
             messages.push({
@@ -1407,16 +2004,90 @@ function projectTranscriptMessages(
               text: roleTitle.slice(0, 120),
               ...(promptDetail ? { detail: promptDetail } : {}),
               files: [],
-              status: 'completed',
+              status: 'inProgress',
             });
             return;
+          }
+          if (name === 'swarm') {
+            const swarmAction = unwrapTranscriptArgString(args?.action)?.toLowerCase();
+            const workerName = unwrapTranscriptArgString(args?.name);
+            if (swarmAction === 'add') {
+              const roleTitle = workerName || 'Swarm Worker';
+              const rawBrief = unwrapTranscriptArgString(args?.brief);
+              const briefDetail = rawBrief ? sanitizeToolDetail(rawBrief, 800) : undefined;
+              const msgId = `agy-subagent-${stepId}-${callIdx}`;
+              const msgIndex = messages.length;
+              pendingToolMessageIndices.push(msgIndex);
+              messages.push({
+                id: msgId,
+                role: 'tool',
+                kind: 'subAgent',
+                text: roleTitle.slice(0, 120),
+                ...(briefDetail ? { detail: briefDetail } : {}),
+                files: [],
+                status: 'inProgress',
+              });
+              if (workerName) {
+                workerNameByMsgId.set(msgId, workerName);
+                subagentByWorkerName.set(workerName, {
+                  msgIndex,
+                  msgId,
+                  title: roleTitle.slice(0, 120),
+                  childIds: [],
+                });
+              }
+              return;
+            }
+            if (swarmAction === 'kill' && workerName) {
+              const target = subagentByWorkerName.get(workerName);
+              if (target) {
+                const targetMsg = messages[target.msgIndex];
+                if (targetMsg) targetMsg.status = 'interrupted';
+              }
+            }
+          }
+          if (name === 'send_message') {
+            const recipient = unwrapTranscriptArgString(args?.Recipient)?.toLowerCase();
+            if (recipient) {
+              const target = subagentByChildId.get(recipient);
+              if (target) {
+                const targetMsg = messages[target.msgIndex];
+                if (targetMsg) targetMsg.status = 'inProgress';
+              }
+            }
+          }
+          if (name === 'manage_subagents') {
+            const subAction = unwrapTranscriptArgString(args?.Action)?.toLowerCase();
+            if (subAction === 'kill_all') {
+              for (const entry of subagentByChildId.values()) {
+                const targetMsg = messages[entry.msgIndex];
+                if (targetMsg && targetMsg.status === 'inProgress') {
+                  targetMsg.status = 'interrupted';
+                }
+              }
+            } else if (subAction === 'kill') {
+              const ids = unwrapTranscriptArgArray(args?.ConversationIds) ?? [];
+              for (const rawId of ids) {
+                const cid = unwrapTranscriptArgString(rawId)?.toLowerCase();
+                if (!cid) continue;
+                const entry = subagentByChildId.get(cid);
+                if (entry) {
+                  const targetMsg = messages[entry.msgIndex];
+                  if (targetMsg) targetMsg.status = 'interrupted';
+                }
+              }
+            }
           }
           pendingToolMessageIndices.push(messages.length);
           messages.push({
             id: `agy-tool-${stepId}-${callIdx}`,
             role: 'tool',
             kind: toolKindForCall(name),
-            text: summarizeToolCall(call),
+            text: summarizeToolCall(call, (id) =>
+              parentConversationId && id === parentConversationId.toLowerCase()
+                ? '父 Agent'
+                : subagentByChildId.get(id)?.title,
+            ),
             files: [],
             status: 'completed',
           });
@@ -1427,16 +2098,28 @@ function projectTranscriptMessages(
       }
       if (typeof step.content === 'string' && step.content.trim()) {
         const streaming = isLastStep && runState === 'RUN_STATE_RUNNING';
-        messages.push({
-          id: `agy-msg-${stepId}`,
-          role: 'assistant',
-          kind: 'agentMessage',
-          text: step.content.trim(),
-          files: [],
-          ...(typeof step.model === 'string' && step.model.trim()
-            ? { model: step.model.trim() }
-            : {}),
-          status: streaming ? 'inProgress' : 'completed',
+        const { cleanAssistantText, embedded } = splitEmbeddedSystemMessages(step.content);
+        if (cleanAssistantText) {
+          messages.push({
+            id: `agy-msg-${stepId}`,
+            role: 'assistant',
+            kind: 'agentMessage',
+            text: cleanAssistantText,
+            files: [],
+            ...(typeof step.model === 'string' && step.model.trim()
+              ? { model: step.model.trim() }
+              : {}),
+            status: streaming && embedded.length === 0 ? 'inProgress' : 'completed',
+          });
+        }
+        embedded.forEach((item, embIdx) => {
+          if (!item.body) return;
+          applyInternalRuntimeNotification(
+            `agy-rt-${stepId}-emb-${embIdx}`,
+            item.body,
+            item.sender,
+            streaming && embIdx === embedded.length - 1,
+          );
         });
         pendingToolMessageIndices = [];
         pendingToolCursor = 0;
@@ -1452,7 +2135,7 @@ function projectTranscriptMessages(
           ];
         pendingToolCursor += 1;
         const targetMsg = targetIndex !== undefined ? messages[targetIndex] : undefined;
-        if (targetMsg) {
+        if (targetMsg && targetIndex !== undefined) {
           if (step.status === 'ERROR') {
             targetMsg.status = 'failed';
           }
@@ -1462,41 +2145,126 @@ function projectTranscriptMessages(
               const childIds = extractChildConversationIds(step.content, conversationId);
               if (childIds.length > 0) {
                 const refs = subagentLinks.get(targetMsg.id) ?? [];
+                const workerName = workerNameByMsgId.get(targetMsg.id);
+                const workerEntry = workerName ? subagentByWorkerName.get(workerName) : undefined;
                 for (const cid of childIds) {
+                  subagentByChildId.set(cid, {
+                    msgIndex: targetIndex,
+                    msgId: targetMsg.id,
+                    title: targetMsg.text || '子 Agent',
+                  });
+                  if (workerEntry && !workerEntry.childIds.includes(cid)) {
+                    workerEntry.childIds.push(cid);
+                  }
                   if (!refs.some((r) => r.id === cid)) {
                     refs.push({
                       id: cid,
                       title: targetMsg.text || '子 Agent',
-                      status: targetMsg.status === 'failed' ? 'failed' : 'completed',
+                      status: targetMsg.status === 'failed' ? 'failed' : targetMsg.status,
                     });
                   }
                 }
                 subagentLinks.set(targetMsg.id, refs);
               }
+              if (step.status === 'ERROR' || !targetMsg.detail) {
+                appendSubagentDetail(targetMsg, safeDetail);
+              }
+            } else {
+              if (targetMsg.kind === 'commandExecution') {
+                const bgTaskMatch = BG_TASK_LAUNCH_ID_REGEX.exec(step.content);
+                if (bgTaskMatch?.[1]) {
+                  bgTaskByTaskKey.set(shortTaskLabel(bgTaskMatch[1]), targetIndex);
+                  if (step.status !== 'ERROR') {
+                    targetMsg.status = 'inProgress';
+                  }
+                }
+              }
+              if (targetMsg.text.startsWith('[swarm] status')) {
+                const jsonStart = step.content.indexOf('{');
+                if (jsonStart >= 0) {
+                  try {
+                    const parsed = JSON.parse(step.content.slice(jsonStart)) as {
+                      members?: Array<{ name?: string; state?: string; killed?: boolean }>;
+                    };
+                    for (const member of parsed.members ?? []) {
+                      if (!member?.name) continue;
+                      const entry = subagentByWorkerName.get(member.name);
+                      if (!entry) continue;
+                      const subMsg = messages[entry.msgIndex];
+                      if (subMsg) {
+                        subMsg.status = mapSwarmWorkerState(member.state, member.killed);
+                      }
+                    }
+                  } catch {
+                    // Ignore partial or truncated status JSON
+                  }
+                }
+              }
               if (safeDetail) {
                 targetMsg.detail = targetMsg.detail
-                  ? sanitizeToolDetail(`${targetMsg.detail}\n\n${safeDetail}`, 2000)
+                  ? sanitizeToolDetail(`${targetMsg.detail}\n${safeDetail}`, 2000)
                   : safeDetail;
               }
-            } else if (safeDetail) {
-              targetMsg.detail = targetMsg.detail
-                ? sanitizeToolDetail(`${targetMsg.detail}\n${safeDetail}`, 2000)
-                : safeDetail;
             }
           }
         }
         continue;
       }
       if (step.status === 'ERROR' && typeof step.content === 'string' && step.content.trim()) {
+        const safeDetail = sanitizeToolDetail(step.content, 1200);
+        const errorLine =
+          step.content
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((line) => line && !/^(?:Created|Completed)\s+At:/i.test(line)) ??
+          firstLinePreview(step.content, 90);
         messages.push({
           id: `agy-err-${stepId}`,
           role: 'tool',
-          kind: 'error',
-          text: sanitizeToolDetail(step.content, 1200),
+          kind: 'tool',
+          text: errorLine ? `[步骤错误] ${errorLine.slice(0, 100)}` : '[步骤错误]',
+          ...(safeDetail ? { detail: safeDetail } : {}),
           files: [],
           status: 'failed',
         });
       }
+    }
+  }
+
+  // Final lifecycle reconciliation: align subAgent and background commandExecution
+  // statuses with live conversations.json runStates so running children genuinely show
+  // inProgress while finished historical chats never stay spinning.
+  for (const msg of messages) {
+    if (msg.kind === 'subAgent') {
+      const refs = subagentLinks.get(msg.id);
+      if (refs && refs.length > 0) {
+        const childStates = refs.map((r) => convRunStateById.get(r.id));
+        if (childStates.some((s) => s === 'RUN_STATE_RUNNING')) {
+          msg.status = 'inProgress';
+        } else if (
+          msg.status === 'inProgress' &&
+          (childStates.some((s) => s === 'RUN_STATE_IDLE') || runState !== 'RUN_STATE_RUNNING')
+        ) {
+          msg.status = 'completed';
+        }
+        for (const ref of refs) {
+          const cs = convRunStateById.get(ref.id);
+          ref.status =
+            cs === 'RUN_STATE_RUNNING'
+              ? 'inProgress'
+              : cs === 'RUN_STATE_IDLE' && msg.status === 'inProgress'
+                ? 'completed'
+                : msg.status;
+        }
+      } else if (msg.status === 'inProgress' && runState !== 'RUN_STATE_RUNNING') {
+        msg.status = 'completed';
+      }
+    } else if (
+      msg.kind === 'commandExecution' &&
+      msg.status === 'inProgress' &&
+      runState !== 'RUN_STATE_RUNNING'
+    ) {
+      msg.status = 'completed';
     }
   }
 
@@ -1697,7 +2465,12 @@ export function readSubagentConversationHistory(
   if (!selected) {
     throw new BridgeError(404, '指定的子 Agent 会话不属于当前消息');
   }
-  const childTranscript = projectTranscriptMessages(binding, selected.id, 'UNKNOWN').messages;
+  const childTranscript = projectTranscriptMessages(
+    binding,
+    selected.id,
+    'UNKNOWN',
+    parentConversationId,
+  ).messages;
   const clampedLimit = Math.max(1, Math.min(limit, 200));
   const parsedEnd = cursor !== undefined ? Number(cursor) : childTranscript.length;
   if (

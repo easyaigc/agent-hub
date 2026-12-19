@@ -668,6 +668,49 @@ class AntigravityAgentClient(
         return snapshot to caps
     }
 
+    private fun normalizeMessages(messages: List<MobileMessage>, running: Boolean): List<MobileMessage> {
+        val result = ArrayList<MobileMessage>(messages.size)
+        messages.forEachIndexed { index, message ->
+            val isLiveTail = running && index == messages.lastIndex
+            val normalized = AntigravityPolicy.normalizeHistoryMessage(
+                id = message.id,
+                role = message.role,
+                kind = message.kind,
+                text = message.text,
+                detail = message.detail,
+                status = message.status,
+                isLiveTail = isLiveTail,
+            )
+            for (item in normalized) {
+                if (item.preservesSourceExtras) {
+                    result.add(
+                        message.copy(
+                            id = item.id,
+                            role = item.role,
+                            kind = item.kind,
+                            text = item.text,
+                            detail = item.detail,
+                            status = item.status,
+                        ),
+                    )
+                } else {
+                    result.add(
+                        MobileMessage(
+                            id = item.id,
+                            role = item.role,
+                            text = item.text,
+                            status = item.status,
+                            kind = item.kind,
+                            detail = item.detail,
+                            runId = message.runId,
+                        ),
+                    )
+                }
+            }
+        }
+        return result
+    }
+
     override suspend fun history(client: MobileClient, threadId: String, cursor: String?): MobileHistory {
         val epoch = epochFor(threadId)
         try {
@@ -703,7 +746,9 @@ class AntigravityAgentClient(
                 historyRevision = windowSpec.revision.takeIf { it != HistoryWindowPolicy.ABSENT_REVISION },
                 readState = remote.readState,
             )
-            return HostReadCodec.history(wire.toString()).copy(messages = remote.messages)
+            return HostReadCodec.history(wire.toString()).copy(
+                messages = normalizeMessages(remote.messages, running = remote.runState == "RUN_STATE_RUNNING"),
+            )
         } catch (error: Exception) {
             val status = when (error) {
                 is HostReadError -> error.status
@@ -819,7 +864,9 @@ class AntigravityAgentClient(
                     .put("canControl", JSONObject.NULL),
                 windowKind = null,
             )
-            HostReadCodec.history(wire.toString()).copy(messages = remote.messages)
+            HostReadCodec.history(wire.toString()).copy(
+                messages = normalizeMessages(remote.messages, running = remote.runState == "RUN_STATE_RUNNING"),
+            )
         } catch (error: HostReadError) {
             if (error.status == 404) history(client, threadId, cursor) else throw error
         }
@@ -827,7 +874,8 @@ class AntigravityAgentClient(
 
     override suspend fun subagentHistory(client: MobileClient, request: MobileSubagentHistoryRequest): MobileSubagentHistory {
         val (snapshot, _) = resolvedSnapshot(client)
-        return reads.antigravitySubagentHistory(client, request, snapshot.target)
+        val raw = reads.antigravitySubagentHistory(client, request, snapshot.target)
+        return raw.copy(messages = normalizeMessages(raw.messages, running = false))
     }
 
     override suspend fun models(client: MobileClient): List<CodexModel> {

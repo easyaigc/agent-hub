@@ -105,4 +105,92 @@ class AntigravityPolicyTest {
         assertEquals("空闲", AntigravityPolicy.coordinationStatusKey(ready = true, canSend = true, phase = "idle"))
         assertEquals("结果未知", AntigravityPolicy.coordinationStatusKey(ready = true, canSend = false, phase = "unknown"))
     }
+
+    @Test
+    fun normalizesLegacyHostRuntimeSystemMessagesIntoCollapsibleToolRows() {
+        val bgFinished = AntigravityPolicy.normalizeHistoryMessage(
+            id = "agy-sys-479",
+            role = "assistant",
+            kind = "systemMessage",
+            text = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:40:43Z sender=6841c83c-8862-4c9a-aced-e2aa938e3634/task-479 priority=MESSAGE_PRIORITY_HIGH content=Task \"task-479\" finished with result:\nCommand exited with code 1.\nFAIL pkg/foo\n</SYSTEM_MESSAGE>",
+            detail = null,
+            status = "completed",
+        )
+        assertEquals(1, bgFinished.size)
+        assertEquals("tool", bgFinished[0].role)
+        assertEquals("commandExecution", bgFinished[0].kind)
+        assertEquals("failed", bgFinished[0].status)
+        assertTrue(bgFinished[0].text.contains("退出码 1"))
+        assertTrue(bgFinished[0].detail.orEmpty().contains("FAIL pkg/foo"))
+
+        val bgRunningHist = AntigravityPolicy.normalizeHistoryMessage(
+            id = "agy-sys-478",
+            role = "assistant",
+            kind = "systemMessage",
+            text = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:37:38Z sender=6841c83c-8862-4c9a-aced-e2aa938e3634/task-479 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: go test ./...\n</SYSTEM_MESSAGE>",
+            detail = null,
+            status = "completed",
+            isLiveTail = false,
+        )
+        assertEquals("tool", bgRunningHist[0].role)
+        assertEquals("commandExecution", bgRunningHist[0].kind)
+        assertEquals("completed", bgRunningHist[0].status)
+
+        // Genuine Agent Hub system message keeps systemMessage badge and unwraps envelope + op tag
+        val genuineSys = AntigravityPolicy.normalizeHistoryMessage(
+            id = "agy-sys-op",
+            role = "assistant",
+            kind = "systemMessage",
+            text = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T08:41:20Z sender=system priority=MESSAGE_PRIORITY_HIGH content=来自：MacBook 128G 汇报\n\n[Agent Hub operation 2c7b6bc0-0c70-4039-898e-802f1cd978f7]\n</SYSTEM_MESSAGE>",
+            detail = null,
+            status = "completed",
+        )
+        assertEquals(1, genuineSys.size)
+        assertEquals("assistant", genuineSys[0].role)
+        assertEquals("systemMessage", genuineSys[0].kind)
+        assertEquals("来自：MacBook 128G 汇报", genuineSys[0].text)
+
+        // Plain synthetic system message stays untouched
+        val plainSys = AntigravityPolicy.normalizeHistoryMessage(
+            id = "alpha-sys-0",
+            role = "assistant",
+            kind = "systemMessage",
+            text = "System instruction header",
+            detail = null,
+            status = "completed",
+        )
+        assertEquals("assistant", plainSys[0].role)
+        assertEquals("systemMessage", plainSys[0].kind)
+        assertEquals("System instruction header", plainSys[0].text)
+
+        // Embedded <SYSTEM_MESSAGE> inside assistant message splits into clean prose + collapsed tool row
+        val split = AntigravityPolicy.normalizeHistoryMessage(
+            id = "agy-msg-9",
+            role = "assistant",
+            kind = "agentMessage",
+            text = "继续等待测试完成。\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[board] the latest message is #12\n</SYSTEM_MESSAGE>",
+            detail = null,
+            status = "completed",
+        )
+        assertEquals(2, split.size)
+        assertEquals("assistant", split[0].role)
+        assertEquals("继续等待测试完成。", split[0].text)
+        assertEquals("tool", split[1].role)
+        assertEquals("tool", split[1].kind)
+
+        // Verify MessageProjection actually collapses normalized runtime notifications into a single tools row
+        val timeline = MessageProjection.project(
+            messages = listOf(
+                TimelineMessage("u1", "user", "run tests", "userMessage", "completed", null, null, null),
+                TimelineMessage(bgRunningHist[0].id, bgRunningHist[0].role, bgRunningHist[0].text, bgRunningHist[0].kind, bgRunningHist[0].status, null, null, null),
+                TimelineMessage(bgFinished[0].id, bgFinished[0].role, bgFinished[0].text, bgFinished[0].kind, bgFinished[0].status, null, null, null),
+                TimelineMessage("a1", "assistant", "Done.", "agentMessage", "completed", null, null, null),
+            ),
+            messageLimit = 50,
+            activeRunId = null,
+            running = false,
+        )
+        assertEquals(listOf("message", "tools", "message", "replyActions"), timeline.rows.map { it.kind })
+        assertEquals(listOf(1, 2), timeline.rows[1].indices)
+    }
 }

@@ -64,7 +64,7 @@ class MobileAttachmentPanelTest {
     @Test fun groupedPanelHasAccessibleIconsAndScrollableActionsWithoutReadingClipboardOrRequestingPermission() {
         val before=NativeRecentPhotos(activity).access();val draft=session.text;open()
         ui.onNodeWithTag("attachment-panel-title").assertTextEquals(text.tr("添加附件"));owned.dialogShot("panel-recent-section")
-        val expected=listOf("take-photo" to "拍照","choose-photos" to "选择图片","choose-files" to "选择文件","paste-files" to "粘贴图片或文件","clear-composer-draft" to "清空草稿")
+        val expected=listOf("take-photo" to "拍照","choose-photos" to "选择照片或视频","choose-files" to "选择文件","paste-files" to "粘贴图片或文件","clear-composer-draft" to "清空草稿")
         for((tag,key)in expected) {
             val row=row(tag).assertIsEnabled().assertTextContains(text.tr(key))
             ui.onNodeWithTag("$tag-icon",useUnmergedTree=true).assertExists()

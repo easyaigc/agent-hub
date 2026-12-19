@@ -88,7 +88,7 @@ internal class NativeRecentPhotoLibrary(val source: NativeRecentPhotoSource,priv
                         require(value.keys().asSequence().toSet()==setOf("version","ignored")&&value.getInt("version")==1)
                         val rows=value.getJSONArray("ignored");require(rows.length()<=256)
                         (0 until rows.length()).map { index -> rows.getString(index).also { id ->
-                            require(id.matches(Regex("content://media/external/images/media/[0-9]{1,20}")))
+                            require(id.matches(Regex("content://media/external/(images|video)/media/[0-9]{1,20}")))
                         } }.also { require(it.distinct().size==it.size) }
                     } ?: emptyList()
                     ignored to storage.prepareRestorePublication(restore)
@@ -150,7 +150,8 @@ internal class NativeRecentPhotoLibrary(val source: NativeRecentPhotoSource,priv
             finally { if(flight==epoch)loading=false }
         }
     }
-    private fun qualifies(photo: NativeRecentPhoto,known: Boolean)=AttachmentPreparationRules.canSuggest(true,access==NativePhotoAccess.FULL,known,
+    private fun qualifies(photo: NativeRecentPhoto,known: Boolean)=!photo.isOversizedForChat&&
+        AttachmentPreparationRules.canSuggest(true,access==NativePhotoAccess.FULL,known,
         photo.id in ignored,photo.addedAtSeconds,nowSeconds())
     private fun expire(hint: NativeRecentPhotoHint) {
         expiryJob?.cancel()

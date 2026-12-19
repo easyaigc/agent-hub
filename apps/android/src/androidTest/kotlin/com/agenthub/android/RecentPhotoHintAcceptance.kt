@@ -33,20 +33,39 @@ internal class HintPhotoSource(private val activity: MainActivity): NativeRecent
     override fun permissions()=emptyArray<String>()
     override fun observe(changed: ()->Unit): ()->Unit {observers.add(changed);return {observers.remove(changed);Unit}}
     override suspend fun snapshot(limit: Int): List<NativeRecentPhoto> { snapshotCalls.incrementAndGet();lastLimit=limit;return rows.take(limit) }
-    override suspend fun page(after: NativePhotoCursor?,limit: Int): NativePhotoPage {
+    override suspend fun page(after: NativePhotoCursor?,limit: Int): NativePhotoPage = page(after,limit,NativeMediaFilter.ALL)
+    override suspend fun page(after: NativePhotoCursor?,limit: Int,filter: NativeMediaFilter): NativePhotoPage {
         pageCalls.incrementAndGet()
         if(after!=null&&pageFailOnceAfter==after.id) {pageFailOnceAfter=null;throw IllegalStateException("owned catalogue failure")}
-        val offset=if(after==null)0 else rows.indexOfFirst {it.cursor==after}.also {check(it>=0)}+1
-        val values=rows.drop(offset).take(limit)
-        return NativePhotoPage(values,if(offset+values.size<rows.size)values.last().cursor else null)
+        val filtered=when(filter) {
+            NativeMediaFilter.ALL -> rows
+            NativeMediaFilter.IMAGES -> rows.filter { !it.isVideo }
+            NativeMediaFilter.VIDEOS -> rows.filter { it.isVideo }
+        }
+        val offset=if(after==null)0 else filtered.indexOfFirst {it.cursor==after}.also {check(it>=0)}+1
+        val values=filtered.drop(offset).take(limit)
+        return NativePhotoPage(values,if(offset+values.size<filtered.size)values.last().cursor else null)
     }
     override suspend fun thumbnail(photo: NativeRecentPhoto): Bitmap? = withContext(Dispatchers.IO) {
+        if(photo.isVideo)return@withContext Bitmap.createBitmap(16,16,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.DKGRAY) }
         files[photo.id]?.let { activity.contentResolver.openInputStream(it)?.use(BitmapFactory::decodeStream) }
     }
     override suspend fun input(photo: NativeRecentPhoto): LocalAttachmentInput {
         val original=checkNotNull(files[photo.id]);inputCalls.incrementAndGet();gate?.await();failure?.let { throw it }
         if(failOnceId==photo.id) {failOnceId=null;throw NativeFileIntakeFailure(NativePhotoIntake.UNREADABLE)}
+        if(photo.isOversizedForChat)throw NativeFileIntakeFailure(NativePhotoIntake.VIDEO_TOO_LARGE)
+        if(photo.isVideo)return NativePhotoIntake.readVideo(activity.contentResolver,original,"video/mp4",activity.cacheDir)
         return NativePhotoIntake.read(activity.contentResolver,original)
+    }
+    fun video(id: Int,added: Double=System.currentTimeMillis()/1000.0,durationMs: Long=8_000L,sizeBytes: Long?=null,payload: ByteArray=ByteArray(4096) { (it % 251).toByte() }): NativeRecentPhoto {
+        val uri=Uri.parse("content://media/external/video/media/$id")
+        if(!files.containsKey(uri.toString())) {
+            val directory=File(activity.cacheDir,"resources/hint-video-${UUID.randomUUID()}").apply { mkdirs() };paths.add(directory)
+            val file=File(directory,"clip-$id.mp4");paths.add(0,file)
+            file.writeBytes(payload)
+            files[uri.toString()]=FileProvider.getUriForFile(activity,activity.packageName+".resources",file)
+        }
+        return NativeRecentPhoto(uri=uri,addedAtSeconds=added,name="clip-$id.mp4",kind=NativeMediaKind.VIDEO,durationMs=durationMs,sizeBytes=sizeBytes ?: payload.size.toLong())
     }
     fun photo(id: Int,added: Double=System.currentTimeMillis()/1000.0): NativeRecentPhoto {
         val uri=Uri.parse("content://media/external/images/media/$id")
@@ -65,7 +84,7 @@ internal class HintPhotoSource(private val activity: MainActivity): NativeRecent
 }
 
 internal class RecentPhotoHintAcceptance(val activity: MainActivity,private val wait: (()->Boolean)->Unit,source: NativeRecentPhotoSource?=null) {
-    val owned=OwnedControlAcceptance(activity,"recent-photo-hint")
+    val owned=runBlocking(Dispatchers.Main) { OwnedControlAcceptance(activity,"recent-photo-hint") }
     val session get()=owned.session
     val fake=source as? HintPhotoSource ?: if(source==null)HintPhotoSource(activity)else null
     val reader=source ?: fake!!

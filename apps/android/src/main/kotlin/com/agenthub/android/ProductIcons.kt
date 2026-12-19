@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
             "clipboard" -> { path(7f,4f,3f,4f,3f,22f,21f,22f,21f,4f,17f,4f);path(7f,2f,17f,2f,17f,7f,7f,7f,7f,2f);line(7f,12f,17f,12f);line(7f,17f,14f,17f) }
             "tray" -> { path(3f,13f,3f,21f,21f,21f,21f,13f,16f,13f,14f,17f,10f,17f,8f,13f,3f,13f);path(12f,2f,12f,11f);path(8f,7f,12f,11f,16f,7f) }
             "photo" -> { drawRoundRect(color,Offset(2f*u,3f*u),Size(20f*u,18f*u),androidx.compose.ui.geometry.CornerRadius(2f*u),style=stroke);drawCircle(color,2f*u,Offset(8f*u,8f*u),style=stroke);path(3f,19f,10f,12f,14f,16f,17f,13f,21f,17f) }
+            "video" -> { drawRoundRect(color,Offset(2f*u,5f*u),Size(14f*u,14f*u),androidx.compose.ui.geometry.CornerRadius(2f*u),style=stroke);path(16f,10f,22f,7f,22f,17f,16f,14f,16f,10f) }
             "question" -> { drawRoundRect(color,Offset(2f*u,2f*u),Size(20f*u,16f*u),androidx.compose.ui.geometry.CornerRadius(3f*u),style=stroke); path(7f,18f,7f,22f,12f,18f); drawArc(color,190f,270f,false,Offset(9f*u,5f*u),Size(6f*u,6f*u),style=stroke); line(12f,10f,12f,12f); drawCircle(color,.8f*u,Offset(12f*u,15f*u)) }
             "shield" -> { path(12f,2f,3f,6f,4f,15f,7f,19f,12f,22f,17f,19f,20f,15f,21f,6f,12f,2f) }
             "privacy" -> path(8f,22f,4f,18f,2f,13f,4f,12f,7f,15f,7f,5f,9f,5f,9f,12f,9f,2f,11f,2f,11f,11f,11f,1f,13f,1f,13f,11f,13f,3f,15f,3f,15f,13f,17f,8f,19f,9f,18f,17f,15f,22f,8f,22f)

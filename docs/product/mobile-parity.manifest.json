@@ -27515,6 +27515,49 @@
         "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/AntigravityPolicyTest.kt": "890abbdea3bbec74b4d7a837dc84dbc892c3e6d288255a4830e5501458c3a10b",
         "scripts/antigravity-history-events.test.mjs": "ec5425eada66ff044a940b25436fd21331eabce082926521f0a25640ba4445c2"
       }
+    },
+    {
+      "id": "mobile-album-video-20261219",
+      "baseCommit": "0d548adf0e0bd8d30989af68f55ef57a69b71c7f",
+      "features": ["F59", "F71"],
+      "summary": "双端相册、最近横条、推荐与系统选择器支持视频，聊天附件保持 20 MB 上限并引导超限视频直达文件互传，文件互传新增相册照片/视频入口。",
+      "files": {
+        "apps/android/src/androidTest/assets/localization-catalog.json": "3a418c734dc645248f5f1840afea2701652ff029e5f83d6d309d9d64cac9a001",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/MobileAlbumVideoAcceptanceTest.kt": "e08d26fb63fe30ecdcb72509b51c0b8e52876334dea2cbc9f0c844b64125802d",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/MobileAttachmentPanelTest.kt": "03de21df07d48234388bd4cef71f91639325f72323cf05c0e54353680d12a831",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/RecentPhotoHintAcceptance.kt": "8cfc24c8f42ecd63336e50199e1ec0232bd1f6119293fa99fda10c6a619ea283",
+        "apps/android/src/main/AndroidManifest.xml": "d25f4e3786ec7f7f07e4a5c86532bd2410f53f3d40f886f54c3858875a6b03dd",
+        "apps/android/src/main/kotlin/com/agenthub/android/AgentHubApp.kt": "4e7d6f8af31e004f724d1e6fd0008aa39a408e4e936854bb217da8138b735337",
+        "apps/android/src/main/kotlin/com/agenthub/android/DraftAttachmentStrip.kt": "0d746d6d85da7cece29cd3b8fc8f1a45ce2a926f6b6e33bb68be144191d6ed66",
+        "apps/android/src/main/kotlin/com/agenthub/android/LocalAttachmentPreparation.kt": "33cbeb96665dbc24ae8089a0a75513c4c535adc23e16089e9bfbd028ef3f8db3",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "ac5832f817e9453d34c350081685f56fc7b12df79603a183b6333a56f391b153",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeAttachmentImageViewer.kt": "0f9fbaaf91ed9986f62c686ae71873e4b614e6e65052fc97fe93ad4e9b30a9ff",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeAttachmentPanel.kt": "84abd3a824cab8d100368c289de8e3040eea910009caa41ee3676597fdf219bc",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeComputerFilesPage.kt": "c3941912c039471e01f55f89cfe0276e3dcc0b1d90e043f3d414a6231a882601",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativePhotoCatalog.kt": "9ba90ea62315660f7ac1aec60bd8ebade0658f072797236f4aea535a3327a5e0",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativePhotoIntake.kt": "3c2e57c6ae0ced063815b96915629faa8ef1aa9165771d6a50685adaf1e51e75",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativePhotoOrigins.kt": "396448b613fb485335e2d4917467c1c899227d90452c421318e5a2e231473325",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativePhotoPicker.kt": "510ce8937fe48790a58b61008d74457175339d1447872ade178cab98feb5c387",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativePhotoStaging.kt": "cec9e54e009f596f55c7fef7bb52c7c4f04676f49d33a43a211f7860273aa544",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeRecentPhotoLibrary.kt": "f107848e1e54776763c29e9f4d69e794b8df1d1d8283958c8c6a33d1a42c8ac9",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeRecentPhotoViews.kt": "d7d17c00dd6483a9149f7ea60c56f3bbe371ababa43e4b3e9297f352c695053d",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeRecentPhotos.kt": "ff5b1c40ec324f426a9700f349382bb31c09702f7806eb71ca58174761ecfcc2",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeSelectionKind.kt": "184c53247e538dd40301d2990f480daeadd822a2b9f4474af875aaf224da7682",
+        "apps/android/src/main/kotlin/com/agenthub/android/ProductIcons.kt": "f2a15d3ed93d0876c12c87e814c6b385404802c9df65bc53dfb708166efc9f49",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "652a12cd284ce0b4628b05dc47af2a58e599c81c66d8c7ebc6968f24e08477ce",
+        "apps/android/src/main/res/values/product_strings.xml": "d1c8639acf6875f0a5e976a9beff7c00e33d76f91aa3b6bc73367d37937f018e",
+        "apps/ios/Resources/en.lproj/Localizable.strings": "2f0fb751ee0ca19190a5b7c83a2a0dc59c73d276b2c9d3a1b5231132760c44de",
+        "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "8153c5ba8cfa750f2dfd10db8c2f0aeb2aa11cd5d39360437f050ba02efb9c7d",
+        "apps/ios/Sources/AttachmentImagePreview.swift": "15fc3c42b92bfa8070435862f7b77eb1342a5f39d8693442a6302b51c3b4488a",
+        "apps/ios/Sources/FileTransfers.swift": "1a69ca2a7c902045ab883a9c7101797e2841c28d09936861503d4ec227938c7a",
+        "apps/ios/Sources/LocalAttachmentPreparation.swift": "b4c286f7e5feeb49a389a3874689fdfccee23d44d057b696b373fcda85935630",
+        "apps/ios/Sources/Models.swift": "8b78af87e0fcc40aa633c1431c1b0665da91ae93c4c56ed0fe8f691d97fa9146",
+        "apps/ios/Sources/QuickAttachmentViews.swift": "6c28be1ab145e2a749851fa6aba0eacc7eb0a46e75cc12aed7516d7b2f26d9a4",
+        "apps/ios/Sources/RecentAttachmentPhotos.swift": "93be976e77989b324e1751b2708ec8187cf71e6a1abbd3cfb7282fd46f1359ab",
+        "apps/ios/Sources/RootView.swift": "18dfcaeab2478a6b78c18499a496e1cb2b8d4f661cf6c12f9ebb9fd1a1e8f971",
+        "apps/ios/Sources/SessionStore.swift": "c970c20f28ba8a3a1f0afbd278edb4dfa3276389abcd2e5f3088b237f18d8e6d",
+        "apps/ios/Tests/CodexManageUITests.swift": "2cc12e98e0a715e99ca9baa622d5a3ffca76e625fdfadc030c7daae610d163e9"
+      }
     }
   ]
 }

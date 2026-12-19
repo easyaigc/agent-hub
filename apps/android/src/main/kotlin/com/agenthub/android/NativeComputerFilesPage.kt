@@ -2,6 +2,7 @@ package com.agenthub.android
 
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -26,6 +27,10 @@ import androidx.compose.ui.unit.dp
         val owner=pickerOwner;pickerOwner=null
         if(uris.isNotEmpty()&&owner==model.presentationId&&model.isCurrent)model.importFiles(uris)
     }
+    val mediaPicker=rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(32)) {uris->
+        val owner=pickerOwner;pickerOwner=null
+        if(uris.isNotEmpty()&&owner==model.presentationId&&model.isCurrent)model.importFiles(uris)
+    }
     fun size(value: Long)=Formatter.formatFileSize(context,value)
     val completed=model.completed
     Column(Modifier.fillMaxSize()) {
@@ -45,7 +50,17 @@ import androidx.compose.ui.unit.dp
                     modifier=Modifier.fillMaxWidth().testTag("choose-transfer-files")) {
                     ProductIcon("file-upload");Spacer(Modifier.width(8.dp));Text(t.tr("选择文件上传"))
                 }
-                Text(t.tr(if(model.catalog?.uploadAvailable==false)"此连接暂不支持独立上传，可接收电脑提供的文件。" else "手机 → 电脑 · 同名文件会保留独立副本。"),style=MaterialTheme.typography.bodySmall)
+                OutlinedButton(
+                    onClick={
+                        pickerOwner=model.presentationId
+                        mediaPicker.launch(PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.ImageAndVideo).setMaxItems(32).setOrderedSelection(true).build())
+                    },
+                    enabled=model.canChoose&&pickerOwner==null,
+                    modifier=Modifier.fillMaxWidth().testTag("choose-transfer-media"),
+                ) {
+                    ProductIcon("photo");Spacer(Modifier.width(8.dp));Text(t.tr("从相册选择照片或视频"))
+                }
+                Text(t.tr(if(model.catalog?.uploadAvailable==false)"此连接暂不支持独立上传，可接收电脑提供的文件。" else "手机 → 电脑 · 支持大视频分块续传，完成后可复制电脑路径在对话中使用；同名文件会保留独立副本。"),style=MaterialTheme.typography.bodySmall)
                 Text(t.tr("当前电脑目标最多保留 32 个待完成文件，累计本地额度：%@。",size(NativeComputerFileStore.MAX_TOTAL_BYTES)),style=MaterialTheme.typography.bodySmall)
                 OutlinedButton(onClick={model.refresh()},enabled=current&&!model.busy,modifier=Modifier.testTag("refresh-transfer-files")) {
                     ProductIcon("refresh");Spacer(Modifier.width(8.dp));Text(t.tr("刷新传输记录"))

@@ -26,14 +26,19 @@ internal class NativePhotoCatalog(private val source: NativeRecentPhotoSource,pr
     var failed by mutableStateOf(false);private set
     var finished by mutableStateOf(false);private set
     var mediaRevision by mutableIntStateOf(0);private set
+    var filter by mutableStateOf(NativeMediaFilter.ALL);private set
     private var revision=0L;private var job: Job?=null
+    fun selectFilter(value: NativeMediaFilter) {
+        if(filter==value)return
+        filter=value;refresh()
+    }
     fun refresh() {mediaRevision++;revision++;job?.cancel();photos=emptyList();next=null;failed=false;finished=false;loading=false;loadMore()}
     fun loadMore(retry: Boolean=false) {
         if(loading||finished||failed&&!retry)return
-        val original=revision;val cursor=next;loading=true;failed=false
+        val original=revision;val cursor=next;val activeFilter=filter;loading=true;failed=false
         job=scope.launch {
             try {
-                val page=source.page(cursor)
+                val page=source.page(cursor,60,activeFilter)
                 ensureActive();if(original!=revision)return@launch
                 require(page.photos.size<=64&&page.photos.map {it.id}.distinct().size==page.photos.size)
                 require(page.next==null||page.photos.isNotEmpty()&&page.next!=cursor&&page.next==page.photos.last().cursor)
@@ -50,7 +55,7 @@ internal class NativePhotoCatalog(private val source: NativeRecentPhotoSource,pr
 
 @Composable internal fun NativePhotoCatalogView(source: NativeRecentPhotoSource,staging: NativePhotoStaging,enabled: Boolean,current: ()->Boolean,
     added: (NativeRecentPhoto)->Boolean,toggle: (NativeRecentPhoto)->Unit,add: ()->Unit,back: ()->Unit,cancel: ()->Unit,manage: ()->Unit,
-    preview: (NativeRecentPhoto,List<NativeRecentPhoto>)->Unit) {
+    preview: (NativeRecentPhoto,List<NativeRecentPhoto>)->Unit,openFileTransfers: (()->Unit)?=null) {
     val scope=rememberCoroutineScope();val catalog=remember(source) {NativePhotoCatalog(source,scope)}
     val lifecycle=LocalLifecycleOwner.current
     var active by remember {mutableStateOf(lifecycle.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))}
@@ -72,8 +77,22 @@ internal class NativePhotoCatalog(private val source: NativeRecentPhotoSource,pr
             Column(Modifier.safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     TextButton(onClick={if(valid())back()},modifier=Modifier.heightIn(min=48.dp).testTag("photo-catalog-back")){Text(productText("返回"))}
-                    Text(productText("选择图片"),Modifier.weight(1f))
+                    Text(productText("选择照片或视频"),Modifier.weight(1f))
                     TextButton(onClick={if(valid())cancel()},modifier=Modifier.heightIn(min=48.dp).testTag("photo-catalog-cancel")){Text(productText("取消"))}
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=4.dp).testTag("attachment-media-filter"),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        Triple(NativeMediaFilter.ALL,"全部","media-filter-all"),
+                        Triple(NativeMediaFilter.IMAGES,"图片","media-filter-images"),
+                        Triple(NativeMediaFilter.VIDEOS,"视频","media-filter-videos"),
+                    ).forEach { (item,label,tag) ->
+                        FilterChip(
+                            selected=catalog.filter==item,
+                            onClick={ if(valid())catalog.selectFilter(item) },
+                            label={ Text(productText(label)) },
+                            modifier=Modifier.testTag(tag),
+                        )
+                    }
                 }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                     val columns=((maxWidth.value-12)/108).toInt().coerceIn(1,3)
@@ -88,7 +107,11 @@ internal class NativePhotoCatalog(private val source: NativeRecentPhotoSource,pr
                                     catalog.loading->CircularProgressIndicator(Modifier.padding(16.dp).testTag("photo-catalog-loading"))
                                     catalog.failed->Unit
                                     !catalog.finished->{LaunchedEffect(catalog.next) {if(valid())catalog.loadMore()};TextButton(onClick={if(valid())catalog.loadMore()},modifier=Modifier.heightIn(min=48.dp).testTag("photo-catalog-more")){Text(productText("加载更多"))}}
-                                    catalog.photos.isEmpty()->Text(productText("暂无可访问的图片"),Modifier.padding(16.dp).testTag("photo-catalog-empty"))
+                                    catalog.photos.isEmpty()->Text(productText(when(catalog.filter) {
+                                        NativeMediaFilter.VIDEOS -> "暂无可访问的视频"
+                                        NativeMediaFilter.IMAGES -> "暂无可访问的图片"
+                                        NativeMediaFilter.ALL -> "暂无可访问的照片或视频"
+                                    }),Modifier.padding(16.dp).testTag("photo-catalog-empty"))
                                 }
                             }
                         }
@@ -99,7 +122,7 @@ internal class NativePhotoCatalog(private val source: NativeRecentPhotoSource,pr
                     TextButton(onClick={if(valid())catalog.loadMore(retry=true)},modifier=Modifier.heightIn(min=48.dp).testTag("photo-catalog-retry")){Text(productText("重试"))}
                 }
                 if(access==NativePhotoAccess.LIMITED)TextButton(onClick={if(valid()&&enabled)manage()},modifier=Modifier.heightIn(min=48.dp).testTag("photo-catalog-manage")){Text(productText("管理可访问的照片"))}
-                PhotoSelectionFooter(staging,enabled&&valid(),{if(valid())add()},tag="photo-catalog-add")
+                PhotoSelectionFooter(staging,enabled&&valid(),{if(valid())add()},tag="photo-catalog-add",openFileTransfers=openFileTransfers)
             }
         }
     }

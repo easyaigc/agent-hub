@@ -20456,4 +20456,75 @@ extension CodexManageUITests {
     XCUIDevice.shared.press(.home)
     XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
   }
+
+  @MainActor func testAlbumVideosFilterAndOversizedGuard() throws {
+    app.launchArguments = ["-ui-testing", "-demo-mode"]
+    app.launchChineseTest()
+    let menu = app.buttons["attachment-menu"]
+    XCTAssertTrue(menu.waitForExistence(timeout: 20), app.debugDescription)
+    menu.tap()
+    quickAttachmentAllowPermission()
+    let strip = app.scrollViews["recent-attachments-strip"]
+    XCTAssertTrue(strip.waitForExistence(timeout: 20), app.debugDescription)
+    shot("ios-video-recent-strip")
+
+    // Open full album grid and verify All / Photos / Videos filter segmented control
+    let libraryButton = app.buttons["attachment-photo-library"]
+    XCTAssertTrue(libraryButton.waitForExistence(timeout: 10), app.debugDescription)
+    libraryButton.tap()
+    let grid = app.scrollViews["attachment-photo-grid"]
+    XCTAssertTrue(grid.waitForExistence(timeout: 10), app.debugDescription)
+    let filter = app.segmentedControls["attachment-media-filter"]
+    XCTAssertTrue(filter.waitForExistence(timeout: 10), app.debugDescription)
+    shot("ios-video-album-all")
+
+    // Switch to Videos tab and verify videos exist (small 6s + large 12s)
+    filter.buttons["视频"].tap()
+    let selectButtons = grid.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "select-photo-"))
+    XCTAssertTrue(selectButtons.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+    let videoCount = selectButtons.count
+    XCTAssertGreaterThanOrEqual(videoCount, 2, "Expected at least 2 videos (small + large) in Videos tab")
+    shot("ios-video-album-videos")
+
+    // Switch to Photos tab and verify photos exist
+    filter.buttons["图片"].tap()
+    XCTAssertTrue(selectButtons.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+    shot("ios-video-album-photos")
+
+    // Switch back to Videos tab: tap each video's select button; the >20MB video shows error, the <=20MB video gets selected!
+    filter.buttons["视频"].tap()
+    XCTAssertTrue(selectButtons.firstMatch.waitForExistence(timeout: 10))
+    var sawOversizedError = false
+    var selectedSmall = false
+    for idx in 0..<min(selectButtons.count, 4) {
+      let btn = selectButtons.element(boundBy: idx)
+      guard btn.exists && btn.isHittable else { continue }
+      btn.tap()
+      if app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "超过 20 MB")).firstMatch.waitForExistence(timeout: 2) {
+        sawOversizedError = true
+        shot("ios-video-oversized-guard")
+      } else if (btn.value as? String) == "1" {
+        selectedSmall = true
+      }
+    }
+    XCTAssertTrue(sawOversizedError, "Expected >20MB video to display File Transfers guidance")
+    XCTAssertTrue(selectedSmall, "Expected <=20MB video to be selectable")
+
+    // Add selected <=20MB video to draft
+    let addButton = app.buttons["attachment-add-selected"]
+    XCTAssertTrue(addButton.isEnabled)
+    addButton.tap()
+    XCTAssertTrue(app.staticTexts["已添加 · 待发送"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+    shot("ios-video-in-draft")
+
+    // Tap the draft video item to verify local AVPlayer preview opens and renders
+    let draftPreview = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "preview-draft-attachment-")).firstMatch
+    XCTAssertTrue(draftPreview.waitForExistence(timeout: 10))
+    draftPreview.tap()
+    XCTAssertTrue(app.buttons["attachment-preview-done"].waitForExistence(timeout: 15), app.debugDescription)
+    XCTAssertTrue(app.descendants(matching: .any)["attachment-video-preview"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+    Thread.sleep(forTimeInterval: 1.0)
+    shot("ios-video-draft-preview")
+    app.buttons["attachment-preview-done"].tap()
+  }
 }

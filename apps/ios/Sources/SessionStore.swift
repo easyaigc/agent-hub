@@ -6653,10 +6653,15 @@ private var userRequestedWorkspaceGeneration: UUID?
 }
 
 enum AttachmentError: LocalizedError {
-  case tooLarge, unsupportedImage, tooMany
+  case tooLarge, videoTooLargeForChat, unsupportedImage, unsupportedMedia, tooMany
   var errorDescription: String? {
-    if self == .tooMany { return L10n.tr("单条消息最多添加 10 个附件。") }
-    return self == .tooLarge ? L10n.tr("请选择非空且不超过 20 MB 的文件。") : L10n.tr("无法读取这张图片，请选择可预览的静态图片。")
+    switch self {
+    case .tooMany: return L10n.tr("单条消息最多添加 10 个附件。")
+    case .tooLarge: return L10n.tr("请选择非空且不超过 20 MB 的文件。")
+    case .videoTooLargeForChat: return L10n.tr("视频超过 20 MB，请改用「文件互传」发送到电脑，再复制电脑路径在对话中使用。")
+    case .unsupportedImage: return L10n.tr("无法读取这张图片，请选择可预览的静态图片。")
+    case .unsupportedMedia: return L10n.tr("无法读取所选媒体，请重新选择图片或视频。")
+    }
   }
 }
 enum ClientFormError: LocalizedError {

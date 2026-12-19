@@ -18,7 +18,8 @@ internal typealias NativePhotoRequest=NativeAttachmentRequest
 
 /** One outstanding OS request survives Activity recreation with its retained Session. */
 internal class NativePhotoPicker(context: Context,private var session: MobileSession,storage: NativeSessionStorage?=null): NativeSelectionOwner {
-    private val resolver=context.applicationContext.contentResolver
+    private val appContext=context.applicationContext
+    private val resolver=appContext.contentResolver
     override var pending by mutableStateOf<NativePhotoRequest?>(null)
         private set
     internal val recovery=storage?.let { NativeSelectionRecovery(context,session,it,this,NativeSelectionKind.PHOTO) }
@@ -46,7 +47,7 @@ internal class NativePhotoPicker(context: Context,private var session: MobileSes
         val sources=uris.map { Uri.parse(it.toString()) }.distinct()
         if(sources.size>NativePhotoIntake.MAXIMUM_PHOTOS) { fail(original,text.tr("一次最多选择 5 张图片。"));return }
         session.importAttachments(original.destination,sources.map { uri -> {
-            try { NativePhotoIntake.read(resolver,uri) }
+            try { NativePhotoIntake.read(resolver,uri,appContext.cacheDir) }
             catch(error: NativeFileIntakeFailure) { throw IllegalStateException(text.tr(error.key),error) }
         } },errorAtStart=original.errorGeneration)
     }
@@ -84,7 +85,7 @@ internal class NativePhotoPicker(context: Context,private var session: MobileSes
                 withFrameNanos { }
                 if(picker.retireBeforeLaunch(original))return@LaunchedEffect
                 original.launched=true
-                try { launcher.launch(PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly).setMaxItems(NativePhotoIntake.MAXIMUM_PHOTOS).setOrderedSelection(true).build()) }
+                try { launcher.launch(PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.ImageAndVideo).setMaxItems(NativePhotoIntake.MAXIMUM_PHOTOS).setOrderedSelection(true).build()) }
                 catch(error: Exception) { picker.launchFailed(original,text,error) }
             }
         }

@@ -2,4 +2,4 @@
 "NSLocalNetworkUsageDescription" = "Discover and connect to your local task service and computers to manage projects, tasks, Agent conversations, and attachments.";
 "NSMicrophoneUsageDescription" = "Record audio for transcription on your selected computer or phone, then return the text to your message draft.";
 "NSSpeechRecognitionUsageDescription" = "Turn speech into draft text using system recognition when local transcription is selected or computer transcription is unavailable.";
-"NSPhotoLibraryUsageDescription" = "Show recent photos for quick selection. Photos stay on your phone until you send the message.";
+"NSPhotoLibraryUsageDescription" = "Show recent photos and videos for quick selection. Items stay on your phone until you send them.";

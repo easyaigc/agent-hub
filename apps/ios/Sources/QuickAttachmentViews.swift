@@ -11,14 +11,16 @@ struct RecentAttachmentHint: View {
       HStack(spacing: 8) {
         Button { preview = photo } label: { AttachmentPhotoThumbnail(photo: photo).frame(width: 48, height: 52) }
           .buttonStyle(.plain)
-          .accessibilityLabel(L10n.tr("预览最近图片"))
+          .accessibilityLabel(L10n.tr(photo.isVideo ? "预览最近视频" : "预览最近图片"))
         VStack(alignment: .leading, spacing: 3) {
-          Text(L10n.tr("要添加这张图片吗？")).font(.subheadline)
-          Text(L10n.tr("最近新增的图片")).font(.caption).foregroundStyle(Palette.secondary)
+          Text(L10n.tr(photo.isVideo ? "要添加这段视频吗？" : "要添加这张图片吗？")).font(.subheadline)
+          Text(photo.isVideo
+            ? "\(L10n.tr("最近新增的视频")) · \(AttachmentMediaFormat.durationText(photo.duration))"
+            : L10n.tr("最近新增的图片")).font(.caption).foregroundStyle(Palette.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading)
         Button(L10n.tr("添加")) { add(photo) }.buttonStyle(RecentAttachmentAddStyle())
           .disabled(store.isImporting || store.localRecoveryRequired).accessibilityIdentifier("recent-attachment-add")
-        IconButton(symbol: "xmark", label: L10n.tr("忽略这张图片"), id: "recent-attachment-dismiss") { library.dismiss(photo) }
+        IconButton(symbol: "xmark", label: L10n.tr(photo.isVideo ? "忽略这段视频" : "忽略这张图片"), id: "recent-attachment-dismiss") { library.dismiss(photo) }
       }.padding(8).floatingSurface(cornerRadius: 16).padding(.horizontal, 12)
         .fullScreenCover(item: $preview) { photo in
           AttachmentImageViewer(items: [AttachmentPreviewItem(photo: photo)], selection: .constant(photo.id),
@@ -67,6 +69,7 @@ struct QuickAttachmentPresentation: ViewModifier {
   @ObservedObject var library: RecentAttachmentPhotos
   let request: QuickAttachmentRequest?
   @Binding var isPresenting: Bool
+  var openFileTransfers: (() -> Void)? = nil
   @State private var panel = false
   @State private var showPhotos = false
   @State private var showFiles = false
@@ -84,7 +87,7 @@ struct QuickAttachmentPresentation: ViewModifier {
   @State private var previewPhotos: AttachmentPhotoPreviewRequest?
   @StateObject private var photoSelection = AttachmentPhotoSelection()
   @StateObject private var photoCatalog = AttachmentPhotoCatalog()
-  private enum Action { case photos, files, camera, received, shareTest(URL) }
+  private enum Action { case photos, files, camera, received, fileTransfers, shareTest(URL) }
   func body(content: Content) -> some View {
     content
       .onChange(of: request) { _, request in
@@ -94,6 +97,7 @@ struct QuickAttachmentPresentation: ViewModifier {
         importId = request.id
         photoSelection.photos = []
         photoSelection.error = nil
+        photoSelection.oversizedPrompt = false
         addingPhotos = false
         previewPhotos = nil
         browsingPhotos = false
@@ -109,7 +113,7 @@ struct QuickAttachmentPresentation: ViewModifier {
         panel = false
         #endif
       }
-      .photosPicker(isPresented: $showPhotos, selection: $selectedPhotos, maxSelectionCount: 5, matching: .images)
+      .photosPicker(isPresented: $showPhotos, selection: $selectedPhotos, maxSelectionCount: 5, matching: .any(of: [.images, .videos]))
       .onChange(of: selectedPhotos) { _, photos in
         guard !photos.isEmpty, let target = destination else { return }
         let operation = importId
@@ -117,10 +121,15 @@ struct QuickAttachmentPresentation: ViewModifier {
         Task {
           await store.addLocalAttachments(to: target, importId: operation, loaders: photos.map { item in
             {
-              guard let image = try await item.loadTransferable(type: PickedLocalImage.self) else {
-                throw AttachmentError.unsupportedImage
+              guard let media = try await item.loadTransferable(type: PickedLocalMedia.self) else {
+                throw AttachmentError.unsupportedMedia
               }
-              return .data(image.data, name: image.name, image: true)
+              switch media.content {
+              case let .image(data, name):
+                return .data(data, name: name, image: true)
+              case let .video(url, name):
+                return .videoFile(url, name: name, identifier: nil, deleteAfterCopy: true)
+              }
             }
           })
         }
@@ -166,12 +175,12 @@ struct QuickAttachmentPresentation: ViewModifier {
               }.frame(height: 96).scrollIndicators(.hidden)
                 .accessibilityIdentifier("recent-attachments-strip")
             } else if library.baselineEstablished {
-              Text(L10n.tr("暂无可访问的图片")).foregroundStyle(Palette.secondary)
+              Text(L10n.tr("暂无可访问的照片或视频")).foregroundStyle(Palette.secondary)
             } else {
               ProgressView().frame(maxWidth: .infinity)
             }
           } else if library.authorization == .denied || library.authorization == .restricted {
-            Text(L10n.tr("允许读取照片后可显示最近图片，也可以继续使用系统选图器。"))
+            Text(L10n.tr("允许读取相册后可显示最近照片与视频，也可以继续使用系统相册选择器。"))
               .font(.caption).foregroundStyle(Palette.secondary)
             if library.authorization == .denied {
               Button(L10n.tr("打开系统设置")) {
@@ -182,7 +191,7 @@ struct QuickAttachmentPresentation: ViewModifier {
           if library.authorization == .limited {
             Button(L10n.tr("管理可访问的照片")) { library.manageLimitedAccess() }
           }
-        } header: { Text(L10n.tr("最近图片")) } footer: { Text(L10n.tr("点图片预览，点圆圈快速选择；添加到草稿后，发送时再上传。")) }
+        } header: { Text(L10n.tr("最近照片与视频")) } footer: { Text(L10n.tr("点缩略图预览，点圆圈快速选择；聊天附件上限 20 MB，大视频请使用「文件互传」。")) }
         Section {
           if ((try? AttachmentInbox.pending()) ?? []).isEmpty == false {
             Button(L10n.tr("来自其他应用的附件"), systemImage: "tray.and.arrow.down") { nextAction = .received; panel = false }
@@ -190,7 +199,7 @@ struct QuickAttachmentPresentation: ViewModifier {
           }
           Button(L10n.tr("拍照"), systemImage: "camera") { nextAction = .camera; panel = false }
             .accessibilityIdentifier("attachment-camera")
-          Button(L10n.tr("选择图片"), systemImage: "photo") {
+          Button(L10n.tr("选择照片或视频"), systemImage: "photo.on.rectangle") {
             if library.readable { browsingPhotos = true }
             else { nextAction = .photos; panel = false }
           }.accessibilityIdentifier("attachment-photo-library")
@@ -250,6 +259,12 @@ struct QuickAttachmentPresentation: ViewModifier {
         .fullScreenCover(item: $previewPhotos) { request in
           AttachmentPhotoSelectionPreview(request: request, selection: photoSelection,
             alreadyAdded: addedPhotoIds, maximum: remainingPhotoCount, adding: addingPhotos,
+            oversizedIds: photoCatalog.oversizedIds,
+            openFileTransfers: openFileTransfers == nil ? nil : {
+              previewPhotos = nil
+              nextAction = .fileTransfers
+              panel = false
+            },
             add: addSelectedPhotos)
         }
     }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
@@ -265,29 +280,39 @@ struct QuickAttachmentPresentation: ViewModifier {
     return max(0, 5 - (store.drafts.values[destination.key]?.attachments.count ?? 0))
   }
   private func photoTile(_ photo: RecentAttachmentPhoto, in photos: [RecentAttachmentPhoto]) -> some View {
-    AttachmentPhotoTile(photo: photo, order: photoSelection.photos.firstIndex(where: { $0.id == photo.id }).map { $0 + 1 },
-      alreadyAdded: addedPhotoIds.contains(photo.id), preview: {
+    let oversized = photo.isOversizedForChat || photoCatalog.oversizedIds.contains(photo.id)
+    return AttachmentPhotoTile(photo: photo, order: photoSelection.photos.firstIndex(where: { $0.id == photo.id }).map { $0 + 1 },
+      alreadyAdded: addedPhotoIds.contains(photo.id), oversized: oversized, preview: {
         previewPhotos = AttachmentPhotoPreviewRequest(photos: photos, initialId: photo.id)
-      }, select: { photoSelection.toggle(photo, maximum: remainingPhotoCount) })
+      }, select: { photoSelection.toggle(photo, maximum: remainingPhotoCount, oversizedOverride: oversized) })
       .disabled(addingPhotos)
   }
   private var photoLibrary: some View {
-    ScrollView {
-      LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
-        ForEach(photoCatalog.photos) { photo in
-          photoTile(photo, in: photoCatalog.photos).aspectRatio(1, contentMode: .fit)
+    VStack(spacing: 0) {
+      Picker(L10n.tr("媒体类型"), selection: $photoCatalog.filter) {
+        ForEach(AttachmentMediaFilter.allCases) { item in
+          Text(item.title).tag(item)
         }
-        if photoCatalog.hasMore {
-          ProgressView().frame(height: 44).onAppear { photoCatalog.loadMore() }
+      }.pickerStyle(.segmented).padding(.horizontal, 12).padding(.vertical, 8)
+        .accessibilityIdentifier("attachment-media-filter")
+      ScrollView {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
+          ForEach(photoCatalog.photos) { photo in
+            photoTile(photo, in: photoCatalog.photos).aspectRatio(1, contentMode: .fit)
+          }
+          if photoCatalog.hasMore {
+            ProgressView().frame(height: 44).onAppear { photoCatalog.loadMore() }
+          }
+        }.padding(3)
+        if photoCatalog.photos.isEmpty {
+          Text(L10n.tr(photoCatalog.filter == .videos ? "暂无可访问的视频" : photoCatalog.filter == .images ? "暂无可访问的图片" : "暂无可访问的照片或视频"))
+            .foregroundStyle(Palette.secondary).padding()
         }
-      }.padding(3)
-      if photoCatalog.photos.isEmpty {
-        Text(L10n.tr("暂无可访问的图片")).foregroundStyle(Palette.secondary).padding()
-      }
-      if library.authorization == .limited {
-        Button(L10n.tr("管理可访问的照片")) { library.manageLimitedAccess() }.frame(minHeight: 44)
-      }
-    }.navigationTitle(L10n.tr("选择图片")).navigationBarTitleDisplayMode(.inline)
+        if library.authorization == .limited {
+          Button(L10n.tr("管理可访问的照片")) { library.manageLimitedAccess() }.frame(minHeight: 44)
+        }
+      }.accessibilityIdentifier("attachment-photo-grid")
+    }.navigationTitle(L10n.tr("选择照片或视频")).navigationBarTitleDisplayMode(.inline)
       .navigationBarBackButtonHidden(true)
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
@@ -297,13 +322,18 @@ struct QuickAttachmentPresentation: ViewModifier {
           Button(L10n.tr("取消")) { panel = false }.accessibilityIdentifier("attachment-photo-library-cancel")
         }
       }
-      .accessibilityIdentifier("attachment-photo-grid")
       .safeAreaInset(edge: .bottom) { photoSelectionFooter }
       .task { photoCatalog.load() }
+      .onChange(of: photoCatalog.filter) { _, _ in photoCatalog.load() }
       .onChange(of: library.recent.map(\.id)) { _, _ in photoCatalog.load() }
   }
   private var photoSelectionFooter: some View {
-    AttachmentPhotoSelectionFooter(selection: photoSelection, adding: addingPhotos, add: addSelectedPhotos)
+    AttachmentPhotoSelectionFooter(selection: photoSelection, adding: addingPhotos,
+      openFileTransfers: openFileTransfers == nil ? nil : {
+        nextAction = .fileTransfers
+        panel = false
+      },
+      add: addSelectedPhotos)
       .background(Palette.background)
   }
   private func addSelectedPhotos() {
@@ -311,6 +341,8 @@ struct QuickAttachmentPresentation: ViewModifier {
     let photos = photoSelection.photos
     let requestID = importId
     addingPhotos = true
+    photoSelection.error = nil
+    photoSelection.oversizedPrompt = false
     Task {
       await store.addLocalAttachments(to: target, importId: UUID().uuidString,
         loaders: photos.map { photo in { try await library.input(for: photo) } })
@@ -323,7 +355,10 @@ struct QuickAttachmentPresentation: ViewModifier {
       photoSelection.photos = photos.filter { !saved.contains($0.id) }
       addingPhotos = false
       if photoSelection.photos.isEmpty { previewPhotos = nil; panel = false }
-      else { photoSelection.error = L10n.tr("部分图片未能添加，请重试。") }
+      else if store.error == AttachmentError.videoTooLargeForChat.localizedDescription {
+        photoSelection.oversizedPrompt = true
+        photoSelection.error = AttachmentError.videoTooLargeForChat.localizedDescription
+      } else { photoSelection.error = L10n.tr("部分照片或视频未能添加，请重试。") }
     }
   }
 
@@ -337,6 +372,9 @@ struct QuickAttachmentPresentation: ViewModifier {
     case .received:
       isPresenting = false
       NotificationCenter.default.post(name: Notification.Name("AgentHubShowReceivedAttachments"), object: nil)
+    case .fileTransfers:
+      isPresenting = false
+      openFileTransfers?()
     case .photos: showPhotos = true
     case .files: showFiles = true
     case .camera:

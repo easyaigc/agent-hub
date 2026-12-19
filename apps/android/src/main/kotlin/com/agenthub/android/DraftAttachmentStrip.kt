@@ -33,17 +33,40 @@ private val draftThumbnailWork=Semaphore(2)
 
 /** Local draft display and explicit read-only preview; never an upload. */
 @Composable internal fun DraftAttachmentStrip(session: MobileSession,interactive: Boolean) {
+    val context=LocalContext.current
     val destination=session.attachmentDestination()
     key(destination.key,destination.selection) {
         var preview by remember { mutableStateOf<String?>(null) }
-        val images=session.attachments.filter { it.manifest.mediaType.startsWith("image/") }
-        val signature=images.map { it.manifest }
-        val sources=remember(signature,destination) { images.map { file -> NativeAttachmentImage(file.manifest.id,file.manifest.name,load={ session.draftAttachmentImage(file,destination) },thumbnail={ session.draftAttachmentThumbnail(file,destination)?.let { BitmapFactory.decodeByteArray(it,0,it.size) } }) } }
-        LaunchedEffect(signature) { if(preview!=null&&images.none { it.manifest.id==preview })preview=images.firstOrNull()?.manifest?.id }
+        val mediaFiles=session.attachments.filter { it.manifest.mediaType.startsWith("image/")||it.manifest.mediaType.startsWith("video/") }
+        val signature=mediaFiles.map { it.manifest }
+        val sources=remember(signature,destination) {
+            mediaFiles.map { file ->
+                val isVideo=file.manifest.mediaType.startsWith("video/")
+                val tempHolder=java.util.concurrent.atomic.AtomicReference<java.io.File?>(null)
+                NativeAttachmentImage(
+                    id=file.manifest.id,
+                    name=file.manifest.name,
+                    load={ if(isVideo) null else session.draftAttachmentImage(file,destination) },
+                    thumbnail={
+                        if(isVideo) session.draftAttachmentVideoThumbnail(context,file,destination)
+                        else session.draftAttachmentThumbnail(file,destination)?.let { BitmapFactory.decodeByteArray(it,0,it.size) }
+                    },
+                    isVideo=isVideo,
+                    videoUri=if(isVideo) ({
+                        tempHolder.getAndSet(null)?.delete()
+                        val staged=session.draftAttachmentVideoFile(context,file,destination)
+                        tempHolder.set(staged)
+                        staged?.let { android.net.Uri.fromFile(it) }
+                    }) else null,
+                    onVideoReleased=if(isVideo) ({ tempHolder.getAndSet(null)?.delete() }) else null,
+                )
+            }
+        }
+        LaunchedEffect(signature) { if(preview!=null&&mediaFiles.none { it.manifest.id==preview })preview=mediaFiles.firstOrNull()?.manifest?.id }
         val opened=preview
         if(opened!=null&&sources.isNotEmpty())key(destination,opened) {
             NativeAttachmentImageViewer(sources,opened,{session.isCurrent(destination)&&preview==opened},close={if(preview==opened)preview=null}) { active,valid ->
-                val original=images.firstOrNull { it.manifest.id==active.id }
+                val original=mediaFiles.firstOrNull { it.manifest.id==active.id }
                 if(original!=null) androidx.compose.material3.TextButton(onClick={if(valid()&&preview==opened&&session.isCurrent(destination))session.removeAttachment(original.manifest.id,destination)},enabled=interactive&&session.canRemoveDraftAttachment,
                     modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("draft-image-preview-remove")) { Text(productText("移除 %@",original.manifest.name),color=androidx.compose.ui.graphics.Color(0xFFFF6B6B),maxLines=2,overflow=TextOverflow.Ellipsis) }
             }
@@ -59,12 +82,17 @@ private val draftThumbnailWork=Semaphore(2)
 
 @Composable private fun DraftAttachment(session: MobileSession,file: LocalDraftFile,destination: DraftDestination,interactive: Boolean,preview: ()->Unit) {
     val context=LocalContext.current
+    val isImage=file.manifest.mediaType.startsWith("image/")
+    val isVideo=file.manifest.mediaType.startsWith("video/")
     val thumbnail by produceState<Bitmap?>(null,session,file,destination) {
-        if(file.manifest.mediaType.startsWith("image/")) {
+        if(isImage||isVideo) {
             value=try {
                 draftThumbnailWork.withPermit {
-                    val bytes=session.draftAttachmentThumbnail(file,destination)
-                    if(bytes==null) null else withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes,0,bytes.size) }
+                    if(isVideo) session.draftAttachmentVideoThumbnail(context,file,destination)
+                    else {
+                        val bytes=session.draftAttachmentThumbnail(file,destination)
+                        if(bytes==null) null else withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes,0,bytes.size) }
+                    }
                 }
             } catch(cancel: CancellationException) { throw cancel }
             catch(_: Exception) { null }
@@ -74,9 +102,16 @@ private val draftThumbnailWork=Semaphore(2)
     Row(Modifier.background(colors.surface,RoundedCornerShape(12.dp)).padding(start=8.dp).testTag("draft-attachment-${file.manifest.id}"),
         horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically) {
         val image=thumbnail
-        if(image!=null) Image(image.asImageBitmap(),contentDescription=null,contentScale=ContentScale.Crop,
-            modifier=Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)).testTag("draft-attachment-image-${file.manifest.id}").clickable(onClick=preview))
-        else ProductIcon("document",Modifier.size(48.dp).testTag("draft-attachment-document-${file.manifest.id}").then(if(file.manifest.mediaType.startsWith("image/"))Modifier.clickable(onClick=preview) else Modifier))
+        if(image!=null) {
+            Box(Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)).testTag("draft-attachment-image-${file.manifest.id}").clickable(onClick=preview),contentAlignment=Alignment.Center) {
+                Image(image.asImageBitmap(),contentDescription=null,contentScale=ContentScale.Crop,modifier=Modifier.fillMaxSize())
+                if(isVideo)Text("▶",color=androidx.compose.ui.graphics.Color.White,fontSize=12.sp,modifier=Modifier.background(androidx.compose.ui.graphics.Color.Black.copy(alpha=.55f),RoundedCornerShape(999.dp)).padding(horizontal=5.dp,vertical=2.dp))
+            }
+        } else if(isVideo) {
+            Box(Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)).background(colors.onSurface.copy(alpha=.08f)).testTag("draft-attachment-video-${file.manifest.id}").clickable(onClick=preview),contentAlignment=Alignment.Center) {
+                ProductIcon("video",Modifier.size(22.dp),colors.onSurfaceVariant)
+            }
+        } else ProductIcon("document",Modifier.size(48.dp).testTag("draft-attachment-document-${file.manifest.id}").then(if(isImage)Modifier.clickable(onClick=preview) else Modifier))
         Column {
             Text(file.manifest.name,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
             Text(Formatter.formatShortFileSize(context,file.manifest.sizeBytes),fontSize=11.sp,color=colors.onSurfaceVariant,

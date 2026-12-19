@@ -16,6 +16,7 @@ enum LocalAttachmentInput: @unchecked Sendable {
   case file(URL, name: String? = nil)
   case image(UIImage)
   case photo(Data, name: String, identifier: String)
+  case videoFile(URL, name: String, identifier: String?, deleteAfterCopy: Bool)
 }
 
 enum LocalAttachmentDiagnostics {
@@ -107,6 +108,11 @@ enum LocalAttachmentPreparation {
         let bytes = value.jpegData(compressionQuality: 0.92) else { throw AttachmentError.unsupportedImage }
       raw = bytes; name = "photo.jpg"; image = true
       alreadyNormalized = true
+    case let .videoFile(url, title, identifier, deleteAfterCopy):
+      defer { if deleteAfterCopy { try? FileManager.default.removeItem(at: url) } }
+      return try prepareFile(url, name: title, directory: directory, destination: destination,
+        attachmentId: attachmentId, photoAssetId: identifier, maximumBytes: maximumBytes,
+        oversizedError: AttachmentError.videoTooLargeForChat)
     }
     guard !raw.isEmpty, raw.count <= maximumBytes else { throw AttachmentError.tooLarge }
     let (bytes, normalizedName) = alreadyNormalized ? (raw, name) : try normalize(raw, name: name, image: image)
@@ -131,10 +137,14 @@ enum LocalAttachmentPreparation {
   }
   /// Files remain immutable byte snapshots; image decoding keeps its separate render budget.
   private static func prepareFile(_ source: URL, name: String, directory: URL,
-    destination: AttachmentDraftDestination?, attachmentId: String?) throws -> PreparedLocalAttachment {
+    destination: AttachmentDraftDestination?, attachmentId: String?,
+    photoAssetId: String? = nil, maximumBytes: Int? = nil,
+    oversizedError: Error = AttachmentError.tooLarge) throws -> PreparedLocalAttachment {
     let scoped = source.startAccessingSecurityScopedResource()
     defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-    guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw AttachmentError.tooLarge }
+    let values = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    guard values.isRegularFile == true else { throw AttachmentError.tooLarge }
+    if let limit = maximumBytes, let declared = values.fileSize, declared > limit { throw oversizedError }
     let id = attachmentId ?? UUID().uuidString, filename = UUID().uuidString
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let url = directory.appendingPathComponent(filename)
@@ -145,10 +155,13 @@ enum LocalAttachmentPreparation {
     let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
     var hash = SHA256(), count = 0
     while let data = try handle.read(upToCount: 256 * 1024), !data.isEmpty {
-      try Task.checkCancellation(); count += data.count; hash.update(data: data)
+      try Task.checkCancellation(); count += data.count
+      if let limit = maximumBytes, count > limit { throw oversizedError }
+      hash.update(data: data)
     }
     guard count > 0 else { throw AttachmentError.tooLarge }
-    let file = LocalAttachment(id: id, name: (name as NSString).lastPathComponent, size: count, fileName: filename, isImage: false)
+    let file = LocalAttachment(id: id, name: (name as NSString).lastPathComponent, size: count,
+      fileName: filename, isImage: false, photoAssetId: photoAssetId)
     var journal: URL?
     if let destination {
       let journals = directory.appendingPathComponent("Prepared", isDirectory: true)
@@ -171,6 +184,36 @@ struct PickedLocalImage: Transferable, Sendable {
   static var transferRepresentation: some TransferRepresentation {
     FileRepresentation(importedContentType: .image) { received in
       PickedLocalImage(data: try LocalAttachmentPreparation.read(received.file), name: received.file.lastPathComponent)
+    }
+  }
+}
+
+/// Supports both images and videos from PhotosPicker without loading videos into memory.
+struct PickedLocalMedia: Transferable, Sendable {
+  enum Content: Sendable {
+    case image(Data, name: String)
+    case video(URL, name: String)
+  }
+  let content: Content
+
+  static var transferRepresentation: some TransferRepresentation {
+    FileRepresentation(importedContentType: .movie) { received in
+      let values = try received.file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+      guard values.isRegularFile == true, let size = values.fileSize, size > 0 else {
+        throw AttachmentError.unsupportedMedia
+      }
+      guard size <= LocalAttachmentPreparation.maximumBytes else {
+        throw AttachmentError.videoTooLargeForChat
+      }
+      let rawName = received.file.lastPathComponent
+      let name = (rawName as NSString).pathExtension.isEmpty ? rawName + ".mp4" : rawName
+      let staged = FileManager.default.temporaryDirectory
+        .appendingPathComponent("picked-video-\(UUID().uuidString)-\(name)")
+      try FileManager.default.copyItem(at: received.file, to: staged)
+      return PickedLocalMedia(content: .video(staged, name: name))
+    }
+    FileRepresentation(importedContentType: .image) { received in
+      PickedLocalMedia(content: .image(try LocalAttachmentPreparation.read(received.file), name: received.file.lastPathComponent))
     }
   }
 }

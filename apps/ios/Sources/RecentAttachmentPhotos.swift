@@ -1,13 +1,68 @@
 import Foundation
 import SwiftUI
 @preconcurrency import Photos
+import AVFoundation
 import MobileCore
+
+enum AttachmentMediaFilter: String, CaseIterable, Identifiable {
+  case all, images, videos
+  var id: String { rawValue }
+  var title: String {
+    switch self {
+    case .all: return L10n.tr("全部")
+    case .images: return L10n.tr("图片")
+    case .videos: return L10n.tr("视频")
+    }
+  }
+  var predicate: NSPredicate {
+    switch self {
+    case .all:
+      return NSPredicate(format: "mediaType == %d || mediaType == %d",
+        PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+    case .images:
+      return NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+    case .videos:
+      return NSPredicate(format: "mediaType == %d", PHAssetMediaType.video.rawValue)
+    }
+  }
+}
+
+enum AttachmentMediaFormat {
+  static func durationText(_ seconds: TimeInterval) -> String {
+    guard seconds.isFinite, seconds > 0 else { return "0:00" }
+    let total = Int(seconds.rounded())
+    let hours = total / 3600
+    let minutes = (total % 3600) / 60
+    let secs = total % 60
+    if hours > 0 { return String(format: "%d:%02d:%02d", hours, minutes, secs) }
+    return String(format: "%d:%02d", minutes, secs)
+  }
+}
 
 struct RecentAttachmentPhoto: Identifiable, @unchecked Sendable {
   let id: String
   let asset: PHAsset
   let addedAt: Date?
   let thumbnail: UIImage?
+  let isVideo: Bool
+  let duration: TimeInterval
+  let sizeBytes: Int64?
+
+  init(id: String, asset: PHAsset, addedAt: Date?, thumbnail: UIImage?,
+    isVideo: Bool? = nil, duration: TimeInterval? = nil, sizeBytes: Int64? = nil) {
+    self.id = id
+    self.asset = asset
+    self.addedAt = addedAt
+    self.thumbnail = thumbnail
+    let video = isVideo ?? (asset.mediaType == .video)
+    self.isVideo = video
+    self.duration = duration ?? (video ? asset.duration : 0)
+    self.sizeBytes = sizeBytes
+  }
+
+  var isOversizedForChat: Bool {
+    isVideo && (sizeBytes.map { $0 > Int64(LocalAttachmentPreparation.maximumBytes) } ?? false)
+  }
 }
 
 @MainActor final class RecentAttachmentPhotos: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
@@ -86,14 +141,14 @@ struct RecentAttachmentPhoto: Identifiable, @unchecked Sendable {
       baselineEstablished = true
       recent = snapshot.photos
       if let candidate = suggestion,
-        !AttachmentPreparationRules.shared.canSuggest(enabled: true, readable: readable, baselineKnown: true,
+        candidate.isOversizedForChat || !AttachmentPreparationRules.shared.canSuggest(enabled: true, readable: readable, baselineKnown: true,
           ignored: ignored.contains(candidate.id), addedAtSeconds: candidate.addedAt.map { KotlinDouble(value: $0.timeIntervalSince1970) },
           nowSeconds: Date().timeIntervalSince1970) { suggestion = nil }
       // A bounded window cannot prove old additions on earlier OS versions.
       // Manual recent selection remains available, without inventing a date.
       if suggestion == nil {
         suggestion = snapshot.photos.first { photo in
-          !previous.contains(photo.id) && AttachmentPreparationRules.shared.canSuggest(enabled: true, readable: readable,
+          !photo.isOversizedForChat && !previous.contains(photo.id) && AttachmentPreparationRules.shared.canSuggest(enabled: true, readable: readable,
             baselineKnown: known && authorization == .authorized, ignored: ignored.contains(photo.id),
             addedAtSeconds: photo.addedAt.map { KotlinDouble(value: $0.timeIntervalSince1970) }, nowSeconds: Date().timeIntervalSince1970)
         }
@@ -111,12 +166,32 @@ struct RecentAttachmentPhoto: Identifiable, @unchecked Sendable {
     }
   }
 
+  nonisolated static func localVideoSizeBytes(for asset: PHAsset) -> Int64? {
+    guard asset.mediaType == .video else { return nil }
+    let semaphore = DispatchSemaphore(value: 0)
+    var resolved: Int64?
+    let options = PHVideoRequestOptions()
+    options.isNetworkAccessAllowed = false
+    options.deliveryMode = .fastFormat
+    options.version = .current
+    PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+      if let urlAsset = avAsset as? AVURLAsset,
+        let size = try? urlAsset.url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+        resolved = Int64(size)
+      }
+      semaphore.signal()
+    }
+    _ = semaphore.wait(timeout: .now() + .milliseconds(200))
+    return resolved
+  }
+
   nonisolated private static func snapshot() -> (ids: [String], photos: [RecentAttachmentPhoto]) {
     let options = PHFetchOptions()
     options.fetchLimit = 64
+    options.predicate = AttachmentMediaFilter.all.predicate
     if #available(iOS 26, *) { options.sortDescriptors = [NSSortDescriptor(key: "addedDate", ascending: false)] }
     else { options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)] }
-    let result = PHAsset.fetchAssets(with: .image, options: options)
+    let result = PHAsset.fetchAssets(with: options)
     var ids: [String] = [], photos: [RecentAttachmentPhoto] = []
     for index in 0..<result.count {
       guard !Task.isCancelled else { break }
@@ -142,7 +217,9 @@ struct RecentAttachmentPhoto: Identifiable, @unchecked Sendable {
       }
       let addedAt: Date?
       if #available(iOS 26, *) { addedAt = asset.addedDate } else { addedAt = nil }
-      photos.append(RecentAttachmentPhoto(id: asset.localIdentifier, asset: asset, addedAt: addedAt, thumbnail: thumbnail))
+      let sizeBytes = asset.mediaType == .video ? localVideoSizeBytes(for: asset) : nil
+      photos.append(RecentAttachmentPhoto(id: asset.localIdentifier, asset: asset, addedAt: addedAt,
+        thumbnail: thumbnail, isVideo: asset.mediaType == .video, duration: asset.duration, sizeBytes: sizeBytes))
     }
     return (ids, photos)
   }
@@ -150,12 +227,113 @@ struct RecentAttachmentPhoto: Identifiable, @unchecked Sendable {
   func input(for photo: RecentAttachmentPhoto) async throws -> LocalAttachmentInput {
     guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized ||
       PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited,
-      let asset = PHAsset.fetchAssets(withLocalIdentifiers: [photo.id], options: nil).firstObject,
-      let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo || $0.type == .fullSizePhoto }) else {
+      let asset = PHAsset.fetchAssets(withLocalIdentifiers: [photo.id], options: nil).firstObject else {
+      throw AttachmentError.unsupportedMedia
+    }
+    if asset.mediaType == .video {
+      if let known = photo.sizeBytes, known > Int64(LocalAttachmentPreparation.maximumBytes) {
+        throw AttachmentError.videoTooLargeForChat
+      }
+      let resources = PHAssetResource.assetResources(for: asset)
+      guard let resource = resources.first(where: { $0.type == .fullSizeVideo })
+        ?? resources.first(where: { $0.type == .video }) else {
+        throw AttachmentError.unsupportedMedia
+      }
+      let rawName = resource.originalFilename
+      let filename = (rawName as NSString).pathExtension.isEmpty ? (rawName.isEmpty ? "video.mp4" : rawName + ".mp4") : rawName
+      let staged = try await VideoAttachmentFileWriter.write(resource, filename: filename)
+      return .videoFile(staged, name: filename, identifier: photo.id, deleteAfterCopy: true)
+    }
+    guard let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo || $0.type == .fullSizePhoto }) else {
       throw AttachmentError.unsupportedImage
     }
     let data = try await PhotoAttachmentBytes.read(resource)
     return .photo(data, name: resource.originalFilename, identifier: photo.id)
+  }
+}
+
+private final class VideoAttachmentFileWriter: @unchecked Sendable {
+  private let lock = NSLock()
+  private let url: URL
+  private var handle: FileHandle?
+  private var written = 0
+  private var oversized = false
+  private var cancelled = false
+  private var writeError: Error?
+  private var requestId: PHAssetResourceDataRequestID?
+
+  private init(url: URL) throws {
+    self.url = url
+    FileManager.default.createFile(atPath: url.path, contents: nil,
+      attributes: [.protectionKey: FileProtectionType.completeUnlessOpen])
+    self.handle = try FileHandle(forWritingTo: url)
+  }
+  private func cancel() {
+    lock.lock(); cancelled = true; let id = requestId; lock.unlock()
+    if let id { PHAssetResourceManager.default().cancelDataRequest(id) }
+  }
+  private func setRequest(_ id: PHAssetResourceDataRequestID) {
+    lock.lock(); requestId = id; let stop = oversized || cancelled || writeError != nil; lock.unlock()
+    if stop { PHAssetResourceManager.default().cancelDataRequest(id) }
+  }
+  private func receive(_ chunk: Data) {
+    lock.lock()
+    if chunk.count > LocalAttachmentPreparation.maximumBytes - written {
+      oversized = true
+    } else if !oversized && !cancelled && writeError == nil {
+      do {
+        try handle?.write(contentsOf: chunk)
+        written += chunk.count
+      } catch {
+        writeError = error
+      }
+    }
+    let id = (oversized || cancelled || writeError != nil) ? requestId : nil
+    lock.unlock()
+    if let id { PHAssetResourceManager.default().cancelDataRequest(id) }
+  }
+  private func finish(_ error: Error?) -> Result<URL, Error> {
+    lock.lock(); defer { lock.unlock() }
+    try? handle?.close(); handle = nil
+    if oversized {
+      try? FileManager.default.removeItem(at: url)
+      return .failure(AttachmentError.videoTooLargeForChat)
+    }
+    if cancelled {
+      try? FileManager.default.removeItem(at: url)
+      return .failure(CancellationError())
+    }
+    if let writeError {
+      try? FileManager.default.removeItem(at: url)
+      return .failure(writeError)
+    }
+    if let error {
+      try? FileManager.default.removeItem(at: url)
+      return .failure(error)
+    }
+    guard written > 0 else {
+      try? FileManager.default.removeItem(at: url)
+      return .failure(AttachmentError.unsupportedMedia)
+    }
+    return .success(url)
+  }
+  static func write(_ resource: PHAssetResource, filename: String) async throws -> URL {
+    try Task.checkCancellation()
+    let staged = FileManager.default.temporaryDirectory
+      .appendingPathComponent("photo-video-\(UUID().uuidString)-\(filename)")
+    let writer = try VideoAttachmentFileWriter(url: staged)
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true // Only reached after the user taps Add.
+        let id = PHAssetResourceManager.default().requestData(for: resource, options: options) { chunk in
+          writer.receive(chunk)
+        } completionHandler: { error in
+          continuation.resume(with: writer.finish(error))
+        }
+        writer.setRequest(id)
+      }
+    } onCancel: { writer.cancel() }
   }
 }
 

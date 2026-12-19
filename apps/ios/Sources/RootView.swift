@@ -5086,7 +5086,8 @@ private struct ComposerView: View,Equatable {
       showsGhost: store.draft.text.isEmpty && available != nil, action: action)
     return composer(presentation)
       .modifier(QuickAttachmentPresentation(store: store, library: attachmentPhotos,
-        request: attachmentRequest, isPresenting: $attachmentModalPresented))
+        request: attachmentRequest, isPresenting: $attachmentModalPresented,
+        openFileTransfers: store.fileTransferClient != nil ? { store.sheet = .fileTransfers } : nil))
       .fullScreenCover(item: $draftImagePreview, onDismiss: { attachmentModalPresented = false }) { request in
         DraftAttachmentImagePreview(store: store, drafts: drafts, request: request)
       }
@@ -5355,7 +5356,7 @@ private struct ComposerView: View,Equatable {
             ForEach(store.draft.attachments) { file in
               HStack(spacing: 6) {
                 Button {
-                  guard file.isImage else { return }
+                  guard file.isImage || file.isVideo else { return }
                   composerFocused = false
                   attachmentModalPresented = true
                   draftImagePreview = DraftAttachmentPreviewRequest(destination: store.attachmentDestination(), initialId: file.id)
@@ -5368,6 +5369,9 @@ private struct ComposerView: View,Equatable {
                   Image(uiImage: image).resizable().scaledToFill().frame(
                     width: 32, height: 32
                   ).clipped().clipShape(RoundedRectangle(cornerRadius: 6))
+                } else if file.isVideo {
+                  DraftVideoThumbnail(url: store.attachmentURL(file), name: file.name)
+                    .frame(width: 32, height: 32)
                 } else {
                   Image(systemName: "doc").frame(width: 24)
                 }
@@ -5380,8 +5384,8 @@ private struct ComposerView: View,Equatable {
                   ).font(.caption2).foregroundStyle(Palette.secondary)
                 }
                   }
-                }.buttonStyle(.plain).disabled(!file.isImage)
-                  .accessibilityLabel(L10n.tr("预览图片") + " " + file.name)
+                }.buttonStyle(.plain).disabled(!(file.isImage || file.isVideo))
+                  .accessibilityLabel(L10n.tr(file.isVideo ? "预览视频" : "预览图片") + " " + file.name)
                   .accessibilityIdentifier("preview-draft-attachment-" + file.id)
                 IconButton(
                   symbol: "xmark", label: L10n.tr("移除 \(file.name)"),

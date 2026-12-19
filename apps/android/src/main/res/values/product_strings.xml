@@ -1976,6 +1976,36 @@
     <string name="product_dc29ba8ff5076752be0ed901" formatted="false">"No valid pairing info or access code found."</string>
     <string name="product_e0d3ff69b1f11e9a36e74a5d" formatted="false">"Filled pairing info from computer"</string>
     <string name="product_698baaa9f564f9af90c9fd88" formatted="false">"Or paste full computer share info here"</string>
+    <string name="product_c20f7618d330a854e70c9187" formatted="false">"Videos"</string>
+    <string name="product_296225a8ac50bbe989321696" formatted="false">"Media type"</string>
+    <string name="product_1ccff0a824fbc62fd3439545" formatted="false">"Preview video"</string>
+    <string name="product_825fde3baf7e426cc0b23464" formatted="false">"Select video"</string>
+    <string name="product_7542ed01dfd1cf48f8720236" formatted="false">"Deselect video"</string>
+    <string name="product_296e7f2b31de3e236119f02d" formatted="false">"Select this video"</string>
+    <string name="product_4a8d2ca84313853bad9ddd31" formatted="false">"Preview recent video"</string>
+    <string name="product_179832499d537b6018617081" formatted="false">"Add this video?"</string>
+    <string name="product_26272810fecb6368e915d4fa" formatted="false">"Recently added video"</string>
+    <string name="product_d59e90d5b50e5c3c6542aac4" formatted="false">"Dismiss this video"</string>
+    <string name="product_6c7ff8fd5aaed5f159f0bd93" formatted="false">"Recent video"</string>
+    <string name="product_731d53782628f6a5797e029e" formatted="false">"Recent photos &amp; videos"</string>
+    <string name="product_19d4f942d08db2c3ee62740a" formatted="false">"No accessible photos or videos"</string>
+    <string name="product_22cee7f87d43227e606d6841" formatted="false">"No accessible videos"</string>
+    <string name="product_ea6c105c58be6c01adc490b5" formatted="false">"Allow photo library access to show recent photos and videos, or continue using the system media picker."</string>
+    <string name="product_826ffce4eaaf02747decf65e" formatted="false">"Allow library access"</string>
+    <string name="product_1210a2ba1a2df26f0428e2ea" formatted="false">"Allow video access"</string>
+    <string name="product_719fde6f59a387ce26d1c5de" formatted="false">"Choose photos or videos"</string>
+    <string name="product_4ab94ca15d883f6bff2006eb" formatted="false">"Use system media picker"</string>
+    <string name="product_f27cb0f0b980dace9b1a9b3b" formatted="false">"Tap thumbnail to preview, circle to select. Chat attachments are limited to 20 MB; use File Transfers for larger videos."</string>
+    <string name="product_950e4813406065149a02c7d0" formatted="false">"Chat attachments are limited to 20 MB per file; use File Transfers for larger videos. Items stay on your phone until sent."</string>
+    <string name="product_9fbb10fcf1dc8ac58541446e" formatted="false">"Video exceeds 20 MB. Send it to your computer via File Transfers, then use the computer path in chat."</string>
+    <string name="product_6bb65bf763e7b965dcaa5012" formatted="false">"Could not read the selected media. Choose a photo or video again."</string>
+    <string name="product_a37453780a6131419e2f719e" formatted="false">"Could not read selected photos or videos"</string>
+    <string name="product_28bfd5a40e89eecfdc0248ed" formatted="false">"Some photos or videos could not be added. Try again."</string>
+    <string name="product_93b4108b0799ec68c1eab69f" formatted="false">"Open File Transfers"</string>
+    <string name="product_c62148f6c2c25856990bba44" formatted="false">"Swipe to switch"</string>
+    <string name="product_67f9aa8d4cbe80513c6afc8c" formatted="false">"Could not load video"</string>
+    <string name="product_8016d3e81ae96140e7f94421" formatted="false">"Choose photos or videos from library"</string>
+    <string name="product_600695a310cd2713ffc8c4b1" formatted="false">"Phone → Computer · Supports resumable large video uploads. Copy the computer path once uploaded; duplicate names keep separate copies."</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"Your connections, drafts, and conversations are preserved. Retry reading. Empty data will not be saved before recovery."</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"Start a new conversation"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"Choose a project or continue a conversation from the sidebar."</string>

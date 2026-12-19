@@ -32,7 +32,7 @@ internal class NativeAttachmentPanelAction(val original: NativePhotoRequest,val 
 
 /** Explicit local preparation with the same sections/order as iOS; system permissions remain native. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun NativeAttachmentPanel(session: MobileSession,original: NativePhotoRequest,close: ()->Unit,action: (NativeAttachmentPanelAction)->Unit) {
+@Composable internal fun NativeAttachmentPanel(session: MobileSession,original: NativePhotoRequest,close: ()->Unit,action: (NativeAttachmentPanelAction)->Unit,openFileTransfers: (()->Unit)?=null) {
     val context=LocalContext.current;val colors=MaterialTheme.colorScheme
     val library=session.recentPhotos?.source ?: remember(context) { NativeRecentPhotos(context) }
     var revision by remember { mutableIntStateOf(0) }
@@ -57,6 +57,13 @@ internal class NativeAttachmentPanelAction(val original: NativePhotoRequest,val 
     val lifecycle=LocalLifecycleOwner.current
     var active by remember(lifecycle) { mutableStateOf(lifecycle.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { localPermissionPending=false;authorization?.complete();session.recentPhotos?.refresh();revision++ }
+    val videoPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { localPermissionPending=false;session.recentPhotos?.refresh();revision++ }
+    fun requestVideoPermission() {
+        if(!active||!session.acceptsAttachmentAction(original)||permissionPending)return
+        localPermissionPending=true
+        try { videoPermission.launch(library.videoPermissions()) }
+        catch(_: Exception) { localPermissionPending=false }
+    }
     suspend fun requestPermission(automatic: Boolean) {
         if(!active||!session.acceptsAttachmentAction(original)||permissionPending)return
         if(authorization!=null&&!authorization.claim(original.id,automatic))return
@@ -116,12 +123,12 @@ internal class NativeAttachmentPanelAction(val original: NativePhotoRequest,val 
                         Text(productText(NativeRecentPhotoLibrary.PREFERENCES_FAILURE),fontSize=13.sp,color=colors.onSurfaceVariant)
                         TextButton(onClick={ session.recentPhotos?.retryPreferences() },modifier=Modifier.testTag("recent-preferences-retry")) { Text(productText("重试")) }
                     }
-                    Text(productText("最近图片"),fontSize=13.sp,color=colors.onSurfaceVariant,modifier=Modifier.padding(bottom=8.dp))
+                    Text(productText("最近照片与视频"),fontSize=13.sp,color=colors.onSurfaceVariant,modifier=Modifier.padding(bottom=8.dp))
                     when {
                         access==NativePhotoAccess.NONE -> {
-                            Text(productText("允许读取照片后可显示最近图片，也可以继续使用系统选图器。"),fontSize=13.sp,color=colors.onSurfaceVariant)
+                            Text(productText("允许读取相册后可显示最近照片与视频，也可以继续使用系统相册选择器。"),fontSize=13.sp,color=colors.onSurfaceVariant)
                             Column(Modifier.fillMaxWidth()) {
-                                if(authorization==null||authorization.failed)TextButton(onClick={ tasks.launch { requestPermission(automatic=false) } },enabled=enabled,modifier=Modifier.testTag("recent-photo-permission")) { Text(productText(if(authorization?.failed==true)"重试" else "允许读取照片")) }
+                                if(authorization==null||authorization.failed)TextButton(onClick={ tasks.launch { requestPermission(automatic=false) } },enabled=enabled,modifier=Modifier.testTag("recent-photo-permission")) { Text(productText(if(authorization?.failed==true)"重试" else "允许读取相册")) }
                                 TextButton(onClick={ context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+context.packageName))) },enabled=!permissionPending,modifier=Modifier.testTag("recent-photo-settings")) { Text(productText("打开系统设置")) }
                             }
                         }
@@ -130,23 +137,24 @@ internal class NativeAttachmentPanelAction(val original: NativePhotoRequest,val 
                             Text(productText("无法读取所选照片"),fontSize=13.sp,color=colors.onSurfaceVariant)
                             TextButton(onClick={ revision++ },modifier=Modifier.testTag("recent-photos-retry")) { Text(productText("重试")) }
                         }
-                        rows.isEmpty() -> Text(productText("暂无可访问的图片"),fontSize=13.sp,color=colors.onSurfaceVariant,modifier=Modifier.testTag("recent-photos-empty"))
+                        rows.isEmpty() -> Text(productText("暂无可访问的照片或视频"),fontSize=13.sp,color=colors.onSurfaceVariant,modifier=Modifier.testTag("recent-photos-empty"))
                         else -> LazyRow(Modifier.height(104.dp).testTag("recent-attachments-strip"),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
                             items(rows,key={ it.uri.toString() }) { photo ->
                                 RecentPhotoThumbnail(library,photo,revision,enabled,staging.selected.indexOfFirst {it.id==photo.id}.takeIf {it>=0}?.plus(1),added(photo),preview={if(enabled) {previewPhotos=rows.toList();preview=photo}},select={if(enabled)toggle(photo)})
                             }
                         }
                     }
+                    if(library.videoAccessMissing())TextButton(onClick={ if(enabled)requestVideoPermission() },enabled=enabled,modifier=Modifier.testTag("recent-video-permission")) { Text(productText("允许访问视频")) }
                     if(access==NativePhotoAccess.LIMITED)TextButton(onClick={ if(enabled)tasks.launch { requestPermission(automatic=false) } },enabled=enabled,modifier=Modifier.testTag("recent-photo-manage")) { Text(productText("管理可访问的照片")) }
-                    Text(productText("添加后保存在手机，发送消息时再上传。"),fontSize=12.sp,color=colors.onSurfaceVariant,modifier=Modifier.padding(top=8.dp))
+                    Text(productText("聊天附件单文件上限 20 MB，大视频请使用「文件互传」；添加后保存在手机，发送消息时再上传。"),fontSize=12.sp,color=colors.onSurfaceVariant,modifier=Modifier.padding(top=8.dp))
                 }
                 item {
                     Surface(shape=RoundedCornerShape(12.dp),color=colors.background) {
                         Column {
                             if(session.externalInbox?.available==true)AttachmentPanelRow("tray", "来自其他应用的附件","open-external-attachments",enabled) { choose(NativeAttachmentAction.RECEIVED) }
                             AttachmentPanelRow("camera","拍照","take-photo",enabled&&session.cameraCapture!=null) { choose(NativeAttachmentAction.CAMERA) }
-                            AttachmentPanelRow("photo","选择图片","choose-photos",enabled&&(access!=NativePhotoAccess.NONE||session.photoPicker!=null&&session.photoPicker?.recovery?.canBegin!=false)) { if(access!=NativePhotoAccess.NONE)browsing=true else choose(NativeAttachmentAction.PHOTOS) }
-                            if(access!=NativePhotoAccess.NONE)AttachmentPanelRow("photo","使用系统选图器","choose-system-photos",enabled&&session.photoPicker!=null&&session.photoPicker?.recovery?.canBegin!=false) {choose(NativeAttachmentAction.PHOTOS)}
+                            AttachmentPanelRow("photo","选择照片或视频","choose-photos",enabled&&(access!=NativePhotoAccess.NONE||session.photoPicker!=null&&session.photoPicker?.recovery?.canBegin!=false)) { if(access!=NativePhotoAccess.NONE)browsing=true else choose(NativeAttachmentAction.PHOTOS) }
+                            if(access!=NativePhotoAccess.NONE)AttachmentPanelRow("photo","使用系统媒体选择器","choose-system-photos",enabled&&session.photoPicker!=null&&session.photoPicker?.recovery?.canBegin!=false) {choose(NativeAttachmentAction.PHOTOS)}
                             AttachmentPanelRow("doc","选择文件","choose-files",enabled&&session.documentPicker!=null&&session.documentPicker?.recovery?.canBegin!=false) { choose(NativeAttachmentAction.FILES) }
                             AttachmentPanelRow("clipboard","粘贴图片或文件","paste-files",enabled) { choose(NativeAttachmentAction.PASTE) }
                         }
@@ -160,30 +168,47 @@ internal class NativeAttachmentPanelAction(val original: NativePhotoRequest,val 
                     }
                 }
             }
-            PhotoSelectionFooter(staging,enabled,::addSelection)
+            val jumpToTransfers: (()->Unit)?=openFileTransfers?.let { open -> { preview=null;browsing=false;close();open() } }
+            PhotoSelectionFooter(staging,enabled,::addSelection,openFileTransfers=jumpToTransfers)
         }
     }
+    val jumpToTransfers: (()->Unit)?=openFileTransfers?.let { open -> { preview=null;browsing=false;close();open() } }
     if(browsing)NativePhotoCatalogView(library,staging,enabled,::current,::added,::toggle,::addSelection,back={browsing=false},cancel=close,
-        manage={tasks.launch {requestPermission(automatic=false)}},preview={photo,photos->if(enabled) {previewPhotos=photos.toList();preview=photo}})
+        manage={tasks.launch {requestPermission(automatic=false)}},preview={photo,photos->if(enabled) {previewPhotos=photos.toList();preview=photo}},openFileTransfers=jumpToTransfers)
     preview?.let {opened ->
         val photos=previewPhotos.ifEmpty {listOf(opened)}
-        val name=productText("最近图片")
-        val items=remember(photos,library,name) {photos.map {photo->NativeAttachmentImage(photo.id,photo.name ?: name,load={library.preview(photo)},thumbnail={library.thumbnail(photo)})}}
+        val photoName=productText("最近图片");val videoName=productText("最近视频")
+        val items=remember(photos,library,photoName,videoName) {photos.map {photo->NativeAttachmentImage(photo.id,photo.name ?: if(photo.isVideo)videoName else photoName,load={library.preview(photo)},thumbnail={library.thumbnail(photo)},isVideo=photo.isVideo,videoUri=if(photo.isVideo) ({photo.uri}) else null)}}
         NativeAttachmentImageViewer(items,opened.id,{current()&&preview===opened},close={if(preview===opened)preview=null}) {item,valid->
             val photo=photos.first {it.id==item.id};val order=staging.selected.indexOfFirst {it.id==photo.id}.takeIf {it>=0}?.plus(1)
             Column(Modifier.fillMaxWidth()) {
-                TextButton(onClick={if(valid()&&enabled)toggle(photo)},enabled=enabled&&!added(photo),modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("photo-preview-select")) {
-                    Text(productText(if(added(photo))"已添加" else if(order!=null)"已选择" else "选择此图")+(order?.let {" ($it)"} ?: ""),color=androidx.compose.ui.graphics.Color.White)
+                if(photo.isOversizedForChat) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Text(productText(NativePhotoIntake.VIDEO_TOO_LARGE),Modifier.weight(1f),fontSize=12.sp,color=androidx.compose.ui.graphics.Color(0xFFFFB74D))
+                        if(jumpToTransfers!=null)TextButton(onClick={if(valid())jumpToTransfers()},modifier=Modifier.heightIn(min=48.dp).testTag("photo-preview-open-file-transfers")) { Text(productText("去文件互传"),color=androidx.compose.ui.graphics.Color.White) }
+                    }
                 }
-                PhotoSelectionFooter(staging,enabled,::addSelection,tag="photo-preview-add")
+                TextButton(onClick={if(valid()&&enabled)toggle(photo)},enabled=enabled&&!added(photo)&&!photo.isOversizedForChat,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("photo-preview-select")) {
+                    Text(productText(if(added(photo))"已添加" else if(order!=null)"已选择" else if(photo.isVideo)"选择此视频" else "选择此图")+(order?.let {" ($it)"} ?: ""),color=androidx.compose.ui.graphics.Color.White)
+                }
+                PhotoSelectionFooter(staging,enabled,::addSelection,tag="photo-preview-add",openFileTransfers=jumpToTransfers)
             }
         }
     }
 }
 
-@Composable internal fun PhotoSelectionFooter(staging: NativePhotoStaging,enabled: Boolean,add: ()->Unit,tag: String="photo-selection-add") {
+@Composable internal fun PhotoSelectionFooter(staging: NativePhotoStaging,enabled: Boolean,add: ()->Unit,tag: String="photo-selection-add",openFileTransfers: (()->Unit)?=null) {
     Column(Modifier.fillMaxWidth().padding(horizontal=16.dp)) {
-        staging.failure?.let {Text(productText(it),color=MaterialTheme.colorScheme.error,modifier=Modifier.testTag("photo-selection-error").semantics {liveRegion=LiveRegionMode.Polite})}
+        staging.failure?.let {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                Text(productText(it),Modifier.weight(1f).testTag("photo-selection-error").semantics {liveRegion=LiveRegionMode.Polite},color=MaterialTheme.colorScheme.error,fontSize=12.sp)
+                if(staging.oversizedPrompt&&openFileTransfers!=null) {
+                    TextButton(onClick=openFileTransfers,modifier=Modifier.heightIn(min=48.dp).testTag("attachment-open-file-transfers")) {
+                        Text(productText("去文件互传"))
+                    }
+                }
+            }
+        }
         Button(onClick=add,enabled=enabled&&staging.selected.isNotEmpty()&&!staging.saving,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag(tag)) {
             Text(if(staging.saving)productText("正在准备文件…") else productText("添加")+" (${staging.selected.size})")
         }
@@ -199,7 +224,7 @@ internal class NativeAttachmentPanelAction(val original: NativePhotoRequest,val 
 }
 
 @Composable internal fun RecentPhotoThumbnail(library: NativeRecentPhotoSource,photo: NativeRecentPhoto,revision: Int,enabled: Boolean,order: Int?,added: Boolean,preview: ()->Unit,select: ()->Unit,modifier: Modifier=Modifier.size(104.dp),tagPrefix: String="recent-photo") {
-    val previewLabel=productText("预览图片");val selectionLabel=productText(if(added)"已添加" else if(order!=null)"已选择" else "选择此图")
+    val previewLabel=productText(if(photo.isVideo)"预览视频" else "预览图片");val selectionLabel=productText(if(added)"已添加" else if(order!=null)"已选择" else if(photo.isVideo)"选择此视频" else "选择此图")
     Box(modifier.clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))) {
         NativeRecentPhotoImage(library,photo,revision,Modifier.fillMaxSize().testTag(tagPrefix+"-"+photo.uri.lastPathSegment).semantics {contentDescription=photo.name ?: previewLabel;role=Role.Button}.clickable(enabled=enabled,onClick=preview))
         Box(Modifier.align(Alignment.TopEnd).size(48.dp).testTag(tagPrefix+"-select-"+photo.uri.lastPathSegment)

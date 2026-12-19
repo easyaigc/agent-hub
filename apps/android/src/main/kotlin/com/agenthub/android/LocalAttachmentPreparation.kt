@@ -12,7 +12,7 @@ data class AttachmentImportDestination(val key: String,val generation: String,
     val presentation: DraftDestination,val requestId: String=UUID.randomUUID().toString(),val maximum: Int=10) {init {require(maximum==5||maximum==10)}}
 internal class NativeAttachmentQuotaFailure(val key: String): IllegalStateException(key)
 
-data class LocalAttachmentInput(val name: String,val mediaType: String,val bytes: ByteArray,val fixedId: String?=null,val photoSourceId: String?=null)
+data class LocalAttachmentInput(val name: String,val mediaType: String,val bytes: ByteArray,val fixedId: String?=null,val photoSourceId: String?=null,val sourceFile: java.io.File?=null,val deleteSourceFile: Boolean=false)
 
 /** This component can prepare local bytes only. It has no Host command or upload interface. */
 internal class LocalAttachmentPreparation(
@@ -46,11 +46,17 @@ internal class LocalAttachmentPreparation(
                         var prepared: PreparedLocalDraftFile?=null
                         try {
                             val input=withContext(Dispatchers.IO) { loader() }
-                            ensureActive();if(!current(destination))return@withPermit
-                            val result=store.prepare(input.name,input.mediaType,input.bytes,input.fixedId);prepared=result;val file=result.file.copy(photoSourceId=input.photoSourceId)
-                            NativePhotoOrigins.encode(listOf(file))
-                            ensureActive()
-                            if(current(destination))commit(destination,file)
+                            try {
+                                ensureActive();if(!current(destination))return@withPermit
+                                val result=if(input.sourceFile!=null)store.prepareFile(input.name,input.mediaType,input.sourceFile,input.fixedId)
+                                    else store.prepare(input.name,input.mediaType,input.bytes,input.fixedId)
+                                prepared=result;val file=result.file.copy(photoSourceId=input.photoSourceId)
+                                NativePhotoOrigins.encode(listOf(file))
+                                ensureActive()
+                                if(current(destination))commit(destination,file)
+                            } finally {
+                                if(input.deleteSourceFile)input.sourceFile?.delete()
+                            }
                         } finally {
                             val file=prepared
                             try { if(file!=null&&file.disposable&&!referenced(file.file))withContext(NonCancellable+Dispatchers.IO) { store.discardPrepared(file.file) } }

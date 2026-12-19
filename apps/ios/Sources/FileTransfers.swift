@@ -1,6 +1,34 @@
 import SwiftUI
 import QuickLook
+import PhotosUI
+import CoreTransferable
 import UniformTypeIdentifiers
+
+private struct PickedTransferMediaFile: Transferable, Sendable {
+  let url: URL
+
+  static var transferRepresentation: some TransferRepresentation {
+    FileRepresentation(importedContentType: .movie) { received in
+      try Self.stage(received.file, fallbackExtension: "mp4")
+    }
+    FileRepresentation(importedContentType: .image) { received in
+      try Self.stage(received.file, fallbackExtension: "jpg")
+    }
+  }
+
+  private static func stage(_ source: URL, fallbackExtension: String) throws -> PickedTransferMediaFile {
+    let rawName = source.lastPathComponent
+    let name = (rawName as NSString).pathExtension.isEmpty
+      ? (rawName.isEmpty ? "media.\(fallbackExtension)" : rawName + ".\(fallbackExtension)")
+      : rawName
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("TransferMedia-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let destination = directory.appendingPathComponent(name)
+    try FileManager.default.copyItem(at: source, to: destination)
+    return PickedTransferMediaFile(url: destination)
+  }
+}
 
 struct ComputerFileManifest: Codable, Equatable, Sendable, Identifiable {
   let hostId: String
@@ -276,6 +304,8 @@ struct FileTransfersView: View {
   @StateObject private var model: FileTransferModel
   @Environment(\.dismiss) private var dismiss
   @State private var selecting = false
+  @State private var selectingMedia = false
+  @State private var selectedMedia: [PhotosPickerItem] = []
   init(client: Client) { _model = StateObject(wrappedValue: FileTransferModel(client: client)) }
   var body: some View {
     NavigationStack {
@@ -288,7 +318,9 @@ struct FileTransfersView: View {
           }
           Button { selecting = true } label: { Label(L10n.tr("选择文件上传"), systemImage: "arrow.up.doc") }
             .disabled(model.catalog == nil || model.busy || model.receivingId != nil).accessibilityIdentifier("choose-transfer-files")
-        } footer: { Text(L10n.tr("手机 → 电脑 · 同名文件会保留独立副本。")) }
+          Button { selectingMedia = true } label: { Label(L10n.tr("从相册选择照片或视频"), systemImage: "photo.on.rectangle") }
+            .disabled(model.catalog == nil || model.busy || model.receivingId != nil).accessibilityIdentifier("choose-transfer-media")
+        } footer: { Text(L10n.tr("手机 → 电脑 · 支持大视频分块续传，完成后可复制电脑路径在对话中使用；同名文件会保留独立副本。")) }
         Section { UploadJobsView(client: model.client, independent: true) }
         if let activity = model.activity { Section { ProgressView(activity).accessibilityIdentifier("file-transfer-progress") } }
         else if model.busy { Section { ProgressView(L10n.tr("正在查询传输记录…")) } }
@@ -352,6 +384,32 @@ struct FileTransfersView: View {
         switch result {
         case .success(let urls): Task { await model.importFiles(urls) }
         case .failure(let error): model.error = error.localizedDescription
+        }
+      }
+      .photosPicker(isPresented: $selectingMedia, selection: $selectedMedia, maxSelectionCount: 10, matching: .any(of: [.images, .videos]))
+      .onChange(of: selectedMedia) { _, items in
+        guard !items.isEmpty else { return }
+        selectedMedia = []
+        Task {
+          var staged: [URL] = []
+          var loadError: Error?
+          for item in items {
+            do {
+              if let file = try await item.loadTransferable(type: PickedTransferMediaFile.self) {
+                staged.append(file.url)
+              }
+            } catch {
+              if loadError == nil { loadError = error }
+            }
+          }
+          if !staged.isEmpty {
+            await model.importFiles(staged)
+            for url in staged {
+              try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            }
+          } else if let loadError {
+            model.error = loadError.localizedDescription
+          }
         }
       }
   }

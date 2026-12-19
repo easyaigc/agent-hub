@@ -1,18 +1,65 @@
 import SwiftUI
 @preconcurrency import Photos
+import AVFoundation
+import AVKit
 import ImageIO
 
 struct AttachmentPreviewItem: Identifiable {
   enum Source { case photo(PHAsset), file(URL) }
   let id: String
   let name: String
+  let isVideo: Bool
+  let duration: TimeInterval
   let source: Source
   init(photo: RecentAttachmentPhoto) {
     id = photo.id
-    name = PHAssetResource.assetResources(for: photo.asset).first?.originalFilename ?? L10n.tr("图片")
+    isVideo = photo.isVideo
+    duration = photo.duration
+    name = PHAssetResource.assetResources(for: photo.asset).first?.originalFilename
+      ?? L10n.tr(photo.isVideo ? "视频" : "图片")
     source = .photo(photo.asset)
   }
-  init(file: LocalAttachment, url: URL) { id = file.id; name = file.name; source = .file(url) }
+  init(file: LocalAttachment, url: URL) {
+    id = file.id
+    name = file.name
+    isVideo = file.isVideo
+    duration = 0
+    source = .file(url)
+  }
+}
+
+enum LocalVideoPreviewSupport {
+  static func playableURL(for source: URL, name: String) -> (url: URL, cleanup: () -> Void) {
+    let ext = (name as NSString).pathExtension.lowercased()
+    guard !ext.isEmpty, source.pathExtension.lowercased() != ext else { return (source, {}) }
+    let target = FileManager.default.temporaryDirectory
+      .appendingPathComponent("video-preview-\(UUID().uuidString).\(ext)")
+    do {
+      try FileManager.default.linkItem(at: source, to: target)
+      return (target, { try? FileManager.default.removeItem(at: target) })
+    } catch {
+      do {
+        try FileManager.default.copyItem(at: source, to: target)
+        return (target, { try? FileManager.default.removeItem(at: target) })
+      } catch {
+        return (source, {})
+      }
+    }
+  }
+
+  static func thumbnail(for source: URL, name: String, maxPixels: CGFloat = 160) async -> UIImage? {
+    await Task.detached(priority: .utility) {
+      let (url, cleanup) = playableURL(for: source, name: name)
+      defer { cleanup() }
+      let asset = AVURLAsset(url: url)
+      let generator = AVAssetImageGenerator(asset: asset)
+      generator.appliesPreferredTrackTransform = true
+      generator.maximumSize = CGSize(width: maxPixels, height: maxPixels)
+      guard let cgImage = (try? generator.copyCGImage(at: CMTime(seconds: 0.1, preferredTimescale: 600), actualTime: nil))
+        ?? (try? generator.copyCGImage(at: .zero, actualTime: nil)) else { return nil }
+      return UIImage(cgImage: cgImage)
+    }.value
+  }
 }
 
 /// PhotoKit requests are cancellable and never import an attachment or contact a Host.
@@ -70,13 +117,42 @@ private final class AttachmentPhotoImageRequest: @unchecked Sendable {
 
 struct AttachmentPhotoThumbnail: View {
   let photo: RecentAttachmentPhoto
+  var oversizedOverride: Bool? = nil
   @State private var loaded: UIImage?
+  private var oversized: Bool { oversizedOverride ?? photo.isOversizedForChat }
   var body: some View {
     GeometryReader { geometry in
-      Group {
-        if let image = photo.thumbnail ?? loaded { Image(uiImage: image).resizable().scaledToFill() }
-        else { ZStack { Palette.sidebar; Image(systemName: "photo").foregroundStyle(Palette.secondary) } }
-      }.frame(width: geometry.size.width, height: geometry.size.height).clipped().contentShape(Rectangle())
+      ZStack {
+        Group {
+          if let image = photo.thumbnail ?? loaded { Image(uiImage: image).resizable().scaledToFill() }
+          else { ZStack { Palette.sidebar; Image(systemName: photo.isVideo ? "video" : "photo").foregroundStyle(Palette.secondary) } }
+        }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
+        if photo.isVideo {
+          HStack(spacing: 3) {
+            Image(systemName: "play.fill").font(.system(size: 8, weight: .bold))
+            if geometry.size.width >= 64 {
+              Text(AttachmentMediaFormat.durationText(photo.duration))
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+          }
+          .foregroundStyle(.white)
+          .padding(.horizontal, geometry.size.width >= 64 ? 5 : 4).padding(.vertical, 2)
+          .background(.black.opacity(0.68), in: Capsule())
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(4)
+          .allowsHitTesting(false)
+        }
+        if oversized {
+          Text(">20MB")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 4).padding(.vertical, 2)
+            .background(Color.orange.opacity(0.88), in: RoundedRectangle(cornerRadius: 4))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(4)
+            .allowsHitTesting(false)
+        }
+      }.contentShape(Rectangle())
     }.clipShape(RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle()).accessibilityHidden(true)
       .task(id: photo.id) {
         guard photo.thumbnail == nil else { return }
@@ -111,12 +187,13 @@ struct AttachmentPhotoTile: View {
   let photo: RecentAttachmentPhoto
   let order: Int?
   let alreadyAdded: Bool
+  var oversized: Bool = false
   let preview: () -> Void
   let select: () -> Void
   var body: some View {
     ZStack(alignment: .topTrailing) {
-      Button(action: preview) { AttachmentPhotoThumbnail(photo: photo).contentShape(Rectangle()) }
-        .buttonStyle(.plain).accessibilityLabel(L10n.tr("预览图片"))
+      Button(action: preview) { AttachmentPhotoThumbnail(photo: photo, oversizedOverride: oversized || photo.isOversizedForChat).contentShape(Rectangle()) }
+        .buttonStyle(.plain).accessibilityLabel(L10n.tr(photo.isVideo ? "预览视频" : "预览图片"))
         .accessibilityIdentifier("recent-photo-" + photo.id)
       Button(action: select) {
         ZStack {
@@ -126,7 +203,7 @@ struct AttachmentPhotoTile: View {
           else if let order { Text(String(order)).font(.caption.bold()).foregroundStyle(AttachmentSelectionAppearance.foreground) }
         }.frame(width: 26, height: 26).frame(width: 44, height: 44).contentShape(Rectangle())
       }.buttonStyle(.plain).disabled(alreadyAdded).zIndex(1)
-        .accessibilityLabel(L10n.tr(alreadyAdded ? "已添加" : order == nil ? "选择图片" : "取消选择图片"))
+        .accessibilityLabel(L10n.tr(alreadyAdded ? "已添加" : order == nil ? (photo.isVideo ? "选择视频" : "选择图片") : (photo.isVideo ? "取消选择视频" : "取消选择图片")))
         .accessibilityValue(order.map(String.init) ?? "0")
         .accessibilityIdentifier("select-photo-" + photo.id)
       if alreadyAdded {
@@ -142,10 +219,15 @@ struct AttachmentPhotoTile: View {
 @MainActor final class AttachmentPhotoSelection: ObservableObject {
   @Published var photos: [RecentAttachmentPhoto] = []
   @Published var error: String?
-  func toggle(_ photo: RecentAttachmentPhoto, maximum: Int) {
+  @Published var oversizedPrompt = false
+  func toggle(_ photo: RecentAttachmentPhoto, maximum: Int, oversizedOverride: Bool = false) {
     error = nil
+    oversizedPrompt = false
     if photos.contains(where: { $0.id == photo.id }) { photos.removeAll { $0.id == photo.id } }
-    else if photos.count < maximum { photos.append(photo) }
+    else if photo.isOversizedForChat || oversizedOverride {
+      error = L10n.tr("视频超过 20 MB，请改用「文件互传」发送到电脑，再复制电脑路径在对话中使用。")
+      oversizedPrompt = true
+    } else if photos.count < maximum { photos.append(photo) }
     else { error = L10n.tr("最多添加 5 个附件，请先移除部分附件。") }
   }
 }
@@ -159,10 +241,22 @@ struct AttachmentPhotoPreviewRequest: Identifiable {
 struct AttachmentPhotoSelectionFooter: View {
   @ObservedObject var selection: AttachmentPhotoSelection
   let adding: Bool
+  var openFileTransfers: (() -> Void)? = nil
   let add: () -> Void
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      if let error = selection.error { Text(error).font(.caption).foregroundStyle(.red) }
+      if let error = selection.error {
+        HStack(alignment: .center, spacing: 8) {
+          Text(error).font(.caption).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
+          if selection.oversizedPrompt, let openFileTransfers {
+            Button(L10n.tr("去文件互传"), action: openFileTransfers)
+              .font(.caption.weight(.semibold))
+              .buttonStyle(.borderedProminent)
+              .controlSize(.small)
+              .accessibilityIdentifier("attachment-open-file-transfers")
+          }
+        }
+      }
       HStack {
         Text(L10n.tr("仅添加到草稿，发送时再上传。")).font(.caption).foregroundStyle(.secondary)
         Spacer(minLength: 8)
@@ -182,30 +276,52 @@ struct AttachmentPhotoSelectionPreview: View {
   let alreadyAdded: Set<String>
   let maximum: Int
   let adding: Bool
+  var oversizedIds: Set<String> = []
+  var openFileTransfers: (() -> Void)? = nil
   let add: () -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var current: String
   init(request: AttachmentPhotoPreviewRequest, selection: AttachmentPhotoSelection,
-    alreadyAdded: Set<String>, maximum: Int, adding: Bool, add: @escaping () -> Void) {
+    alreadyAdded: Set<String>, maximum: Int, adding: Bool, oversizedIds: Set<String> = [],
+    openFileTransfers: (() -> Void)? = nil, add: @escaping () -> Void) {
     self.request = request; self.selection = selection; self.alreadyAdded = alreadyAdded
-    self.maximum = maximum; self.adding = adding; self.add = add
+    self.maximum = maximum; self.adding = adding; self.oversizedIds = oversizedIds
+    self.openFileTransfers = openFileTransfers; self.add = add
     _current = State(initialValue: request.initialId)
   }
+  private var currentPhoto: RecentAttachmentPhoto? { request.photos.first { $0.id == current } }
+  private var currentOversized: Bool { (currentPhoto?.isOversizedForChat == true) || oversizedIds.contains(current) }
   var body: some View {
     AttachmentImageViewer(items: request.photos.map(AttachmentPreviewItem.init(photo:)),
       selection: $current, close: { dismiss() }, closeTitle: L10n.tr("返回")) {
-      VStack(alignment: .leading) {
-        if let error = selection.error { Text(error).font(.caption).foregroundStyle(.red) }
+      VStack(alignment: .leading, spacing: 8) {
+        if currentOversized {
+          HStack(spacing: 8) {
+            Text(L10n.tr("视频超过 20 MB，请改用「文件互传」发送到电脑，再复制电脑路径在对话中使用。"))
+              .font(.caption).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
+            if let openFileTransfers {
+              Button(L10n.tr("去文件互传")) { dismiss(); openFileTransfers() }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .accessibilityIdentifier("attachment-preview-open-file-transfers")
+            }
+          }
+        } else if let error = selection.error {
+          Text(error).font(.caption).foregroundStyle(.red)
+        }
         HStack {
           let added = alreadyAdded.contains(current)
           let selected = selection.photos.contains { $0.id == current }
           Button {
-            if let photo = request.photos.first(where: { $0.id == current }) { selection.toggle(photo, maximum: maximum) }
+            if let photo = currentPhoto {
+              selection.toggle(photo, maximum: maximum, oversizedOverride: oversizedIds.contains(photo.id))
+            }
           } label: {
-            Label(L10n.tr(added ? "已添加" : selected ? "已选择" : "选择此图"),
+            Label(L10n.tr(added ? "已添加" : selected ? "已选择" : (currentPhoto?.isVideo == true ? "选择此视频" : "选择此图")),
               systemImage: added || selected ? "checkmark.circle.fill" : "circle").frame(minHeight: 44).foregroundStyle(.white)
               .transaction { $0.animation = nil }
-          }.disabled(added || adding).accessibilityIdentifier("attachment-preview-select")
+          }.disabled(added || adding || currentOversized).accessibilityIdentifier("attachment-preview-select")
             .accessibilityValue(selected || added ? "1" : "0")
           Spacer()
           Button(L10n.tr("添加") + "（\(selection.photos.count)）", action: add)
@@ -220,25 +336,52 @@ struct AttachmentPhotoSelectionPreview: View {
 @MainActor final class AttachmentPhotoCatalog: ObservableObject {
   @Published private(set) var photos: [RecentAttachmentPhoto] = []
   @Published private(set) var hasMore = false
+  @Published private(set) var oversizedIds: Set<String> = []
+  @Published var filter: AttachmentMediaFilter = .all
   private var assets: PHFetchResult<PHAsset>?
+  private var sizeTask: Task<Void, Never>?
   func load() {
+    sizeTask?.cancel()
     let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    guard access == .authorized || access == .limited else { assets = nil; photos = []; hasMore = false; return }
+    guard access == .authorized || access == .limited else { assets = nil; photos = []; oversizedIds = []; hasMore = false; return }
     let options = PHFetchOptions()
+    options.predicate = filter.predicate
     if #available(iOS 26, *) { options.sortDescriptors = [NSSortDescriptor(key: "addedDate", ascending: false)] }
     else { options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)] }
-    assets = PHAsset.fetchAssets(with: .image, options: options)
-    photos = []; loadMore()
+    assets = PHAsset.fetchAssets(with: options)
+    photos = []; oversizedIds = []; loadMore()
   }
   func loadMore() {
     guard let assets else { return }
     let end = min(photos.count + 60, assets.count)
     guard photos.count < end else { hasMore = false; return }
-    photos += (photos.count..<end).map { index in
+    let batch = (photos.count..<end).map { index -> RecentAttachmentPhoto in
       let asset = assets.object(at: index)
-      return RecentAttachmentPhoto(id: asset.localIdentifier, asset: asset, addedAt: nil, thumbnail: nil)
+      return RecentAttachmentPhoto(id: asset.localIdentifier, asset: asset, addedAt: nil, thumbnail: nil,
+        isVideo: asset.mediaType == .video, duration: asset.duration, sizeBytes: nil)
     }
+    photos += batch
     hasMore = end < assets.count
+    let videos = batch.filter(\.isVideo)
+    if !videos.isEmpty {
+      let currentFilter = filter
+      let worker = Task.detached(priority: .utility) { () -> [String] in
+        var oversized: [String] = []
+        for item in videos {
+          if Task.isCancelled { break }
+          if let size = RecentAttachmentPhotos.localVideoSizeBytes(for: item.asset),
+            size > Int64(LocalAttachmentPreparation.maximumBytes) {
+            oversized.append(item.id)
+          }
+        }
+        return oversized
+      }
+      sizeTask = Task { [weak self] in
+        let found = await worker.value
+        guard let self, !Task.isCancelled, self.filter == currentFilter, !found.isEmpty else { return }
+        self.oversizedIds.formUnion(found)
+      }
+    }
   }
 }
 
@@ -267,15 +410,19 @@ struct AttachmentImageViewer<Actions: View>: View {
           AttachmentPreviewPage(item: item, active: item.id == selection, zoom: $zoom).tag(item.id)
         }
       }.tabViewStyle(.page(indexDisplayMode: .never)).accessibilityIdentifier("attachment-preview-pages")
-      HStack(spacing: 12) {
-        Button { zoom = max(1, zoom - 0.5) } label: { Image(systemName: "minus").frame(width: 44, height: 44) }
-          .accessibilityLabel(L10n.tr("缩小图片")).accessibilityIdentifier("attachment-preview-zoom-out")
-        Text("\(Int(zoom * 100))%").font(.caption.monospacedDigit()).frame(minWidth: 44)
-          .accessibilityIdentifier("attachment-preview-zoom-value")
-        Button { zoom = min(6, zoom + 0.5) } label: { Image(systemName: "plus").frame(width: 44, height: 44) }
-          .accessibilityLabel(L10n.tr("放大图片")).accessibilityIdentifier("attachment-preview-zoom-in")
+      if current?.isVideo != true {
+        HStack(spacing: 12) {
+          Button { zoom = max(1, zoom - 0.5) } label: { Image(systemName: "minus").frame(width: 44, height: 44) }
+            .accessibilityLabel(L10n.tr("缩小图片")).accessibilityIdentifier("attachment-preview-zoom-out")
+          Text("\(Int(zoom * 100))%").font(.caption.monospacedDigit()).frame(minWidth: 44)
+            .accessibilityIdentifier("attachment-preview-zoom-value")
+          Button { zoom = min(6, zoom + 0.5) } label: { Image(systemName: "plus").frame(width: 44, height: 44) }
+            .accessibilityLabel(L10n.tr("放大图片")).accessibilityIdentifier("attachment-preview-zoom-in")
+        }
+        Text(L10n.tr("左右滑动切换 · 双击或双指缩放")).font(.caption).foregroundStyle(.white.opacity(0.7))
+      } else if items.count > 1 {
+        Text(L10n.tr("左右滑动切换")).font(.caption).foregroundStyle(.white.opacity(0.7)).padding(.top, 4)
       }
-      Text(L10n.tr("左右滑动切换 · 双击或双指缩放")).font(.caption).foregroundStyle(.white.opacity(0.7))
       ScrollViewReader { proxy in
         ScrollView(.horizontal) {
           LazyHStack(spacing: 8) {
@@ -312,27 +459,212 @@ private struct AttachmentPreviewPage: View {
   @State private var failed = false
   @State private var attempt = 0
   var body: some View {
+    if item.isVideo {
+      AttachmentLocalVideoPage(item: item, active: active)
+    } else {
+      Group {
+        if let image, active { AttachmentZoomImage(image: image, id: item.id, zoom: $zoom) }
+        else if failed {
+          VStack(spacing: 12) {
+            Text(L10n.tr("图片加载失败"))
+            Button(L10n.tr("重试")) { attempt += 1 }.frame(minHeight: 44)
+          }
+        } else { ProgressView().tint(.white) }
+      }.task(id: "\(item.id)-\(active)-\(attempt)") {
+        guard active else { image = nil; return }
+        failed = false
+        do {
+          let loaded: UIImage
+          switch item.source {
+          case .photo(let asset): loaded = try await AttachmentPhotoImageRequest.image(asset: asset, pixels: 4096, network: true)
+          case .file(let url):
+            loaded = try await Task.detached(priority: .userInitiated) { try attachmentPreviewImage(url, pixels: 4096) }.value
+          }
+          try Task.checkCancellation(); image = loaded
+        } catch { if !Task.isCancelled { failed = true } }
+      }
+    }
+  }
+}
+
+private struct LocalVideoPlayerSurface: UIViewRepresentable {
+  let player: AVPlayer
+  private final class Surface: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+  }
+  func makeUIView(context: Context) -> UIView {
+    let view = Surface()
+    view.backgroundColor = .black
+    let layer = view.layer as! AVPlayerLayer
+    layer.videoGravity = .resizeAspect
+    layer.player = player
+    return view
+  }
+  func updateUIView(_ view: UIView, context: Context) {
+    (view.layer as? AVPlayerLayer)?.player = player
+  }
+  static func dismantleUIView(_ view: UIView, coordinator: ()) {
+    (view.layer as? AVPlayerLayer)?.player = nil
+  }
+}
+
+private struct AttachmentLocalVideoPage: View {
+  let item: AttachmentPreviewItem
+  let active: Bool
+  @State private var player: AVPlayer?
+  @State private var cleanup: (() -> Void)?
+  @State private var failed = false
+  @State private var attempt = 0
+  @State private var playing = false
+  @State private var currentSeconds: Double = 0
+  @State private var durationSeconds: Double = 0
+  @State private var timeObserver: Any?
+
+  var body: some View {
     Group {
-      if let image, active { AttachmentZoomImage(image: image, id: item.id, zoom: $zoom) }
-      else if failed {
+      if let player, active {
+        VStack(spacing: 8) {
+          LocalVideoPlayerSurface(player: player)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityIdentifier("attachment-video-preview")
+          HStack(spacing: 12) {
+            Button {
+              if playing {
+                player.pause()
+                playing = false
+              } else {
+                if durationSeconds > 0, currentSeconds >= durationSeconds - 0.15 {
+                  player.seek(to: .zero)
+                  currentSeconds = 0
+                }
+                player.play()
+                playing = true
+              }
+            } label: {
+              Image(systemName: playing ? "pause.fill" : "play.fill")
+                .font(.body.weight(.semibold))
+                .frame(width: 44, height: 44)
+            }.accessibilityLabel(L10n.tr(playing ? "暂停" : "播放"))
+              .accessibilityIdentifier("attachment-video-play-pause")
+            Slider(
+              value: Binding(
+                get: { durationSeconds > 0 ? min(max(currentSeconds / durationSeconds, 0), 1) : 0 },
+                set: { fraction in
+                  guard durationSeconds > 0 else { return }
+                  let target = fraction * durationSeconds
+                  currentSeconds = target
+                  player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+                }
+              ),
+              in: 0...1
+            ).disabled(durationSeconds <= 0)
+            Text("\(AttachmentMediaFormat.durationText(currentSeconds)) / \(AttachmentMediaFormat.durationText(durationSeconds))")
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(.white.opacity(0.85))
+          }.padding(.horizontal, 16)
+        }
+      } else if failed {
         VStack(spacing: 12) {
-          Text(L10n.tr("图片加载失败"))
+          Text(L10n.tr("视频加载失败"))
           Button(L10n.tr("重试")) { attempt += 1 }.frame(minHeight: 44)
         }
-      } else { ProgressView().tint(.white) }
+      } else {
+        ProgressView().tint(.white)
+      }
     }.task(id: "\(item.id)-\(active)-\(attempt)") {
-      guard active else { image = nil; return }
+      tearDown()
+      guard active else { return }
       failed = false
       do {
-        let loaded: UIImage
+        let avPlayer: AVPlayer
         switch item.source {
-        case .photo(let asset): loaded = try await AttachmentPhotoImageRequest.image(asset: asset, pixels: 4096, network: true)
+        case .photo(let asset):
+          let playerItem = try await Self.requestPlayerItem(asset: asset)
+          try Task.checkCancellation()
+          let loadedDuration = try? await playerItem.asset.load(.duration)
+          let seconds = loadedDuration.map(CMTimeGetSeconds) ?? item.duration
+          durationSeconds = seconds.isFinite && seconds > 0 ? seconds : item.duration
+          avPlayer = AVPlayer(playerItem: playerItem)
         case .file(let url):
-          loaded = try await Task.detached(priority: .userInitiated) { try attachmentPreviewImage(url, pixels: 4096) }.value
+          let (playable, remove) = LocalVideoPreviewSupport.playableURL(for: url, name: item.name)
+          cleanup = remove
+          let asset = AVURLAsset(url: playable)
+          let (_, loadedDuration) = try await asset.load(.isPlayable, .duration)
+          try Task.checkCancellation()
+          let seconds = CMTimeGetSeconds(loadedDuration)
+          durationSeconds = seconds.isFinite && seconds > 0 ? seconds : 0
+          avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
         }
-        try Task.checkCancellation(); image = loaded
-      } catch { if !Task.isCancelled { failed = true } }
+        player = avPlayer
+        timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { time in
+          let sec = CMTimeGetSeconds(time)
+          if sec.isFinite && sec >= 0 { currentSeconds = sec }
+          playing = avPlayer.timeControlStatus == .playing
+        }
+        avPlayer.play()
+        playing = true
+      } catch {
+        if !Task.isCancelled { failed = true }
+      }
+    }.onDisappear { tearDown() }
+  }
+
+  private func tearDown() {
+    if let observer = timeObserver, let avPlayer = player {
+      avPlayer.removeTimeObserver(observer)
     }
+    timeObserver = nil
+    player?.pause()
+    player?.replaceCurrentItem(with: nil)
+    player = nil
+    playing = false
+    currentSeconds = 0
+    durationSeconds = 0
+    cleanup?()
+    cleanup = nil
+  }
+
+  private static func requestPlayerItem(asset: PHAsset) async throws -> AVPlayerItem {
+    final class RequestBox: @unchecked Sendable {
+      let lock = NSLock()
+      var id: PHImageRequestID?
+      var cancelled = false
+      var finished = false
+      var continuation: CheckedContinuation<AVPlayerItem, Error>?
+      func complete(_ result: Result<AVPlayerItem, Error>) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let pending = continuation; continuation = nil
+        lock.unlock()
+        pending?.resume(with: result)
+      }
+      func cancel() {
+        lock.lock(); cancelled = true; let req = id; lock.unlock()
+        if let req { PHImageManager.default().cancelImageRequest(req) }
+        complete(.failure(CancellationError()))
+      }
+    }
+    let box = RequestBox()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        box.lock.lock()
+        guard !box.cancelled else { box.lock.unlock(); continuation.resume(throwing: CancellationError()); return }
+        box.continuation = continuation
+        box.lock.unlock()
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .automatic
+        let req = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { playerItem, info in
+          if (info?[PHImageCancelledKey] as? Bool) == true { box.complete(.failure(CancellationError())) }
+          else if let error = info?[PHImageErrorKey] as? Error { box.complete(.failure(error)) }
+          else if let playerItem { box.complete(.success(playerItem)) }
+          else { box.complete(.failure(AttachmentError.unsupportedMedia)) }
+        }
+        box.lock.lock(); box.id = req; let stop = box.cancelled; box.lock.unlock()
+        if stop { PHImageManager.default().cancelImageRequest(req) }
+      }
+    } onCancel: { box.cancel() }
   }
 }
 
@@ -340,13 +672,21 @@ private struct AttachmentPreviewMiniature: View {
   let item: AttachmentPreviewItem
   @State private var image: UIImage?
   var body: some View {
-    Group {
+    ZStack {
       if let image { Image(uiImage: image).resizable().scaledToFill() }
       else { Color.gray.opacity(0.3) }
+      if item.isVideo {
+        Image(systemName: "play.fill")
+          .font(.system(size: 11, weight: .bold))
+          .foregroundStyle(.white)
+          .shadow(radius: 2)
+      }
     }.task(id: item.id) {
       switch item.source {
       case .photo(let asset): image = try? await AttachmentPhotoImageRequest.image(asset: asset, pixels: 120, network: false)
-      case .file(let url): image = try? await Task.detached(priority: .utility) { try attachmentPreviewImage(url, pixels: 120) }.value
+      case .file(let url):
+        if item.isVideo { image = await LocalVideoPreviewSupport.thumbnail(for: url, name: item.name, maxPixels: 120) }
+        else { image = try? await Task.detached(priority: .utility) { try attachmentPreviewImage(url, pixels: 120) }.value }
       }
     }
   }
@@ -441,7 +781,7 @@ struct DraftAttachmentImagePreview: View {
     self.store = store; self.drafts = drafts; self.request = request
     _selection = State(initialValue: request.initialId)
   }
-  private var files: [LocalAttachment] { drafts.values[request.destination.key]?.attachments.filter(\.isImage) ?? [] }
+  private var files: [LocalAttachment] { drafts.values[request.destination.key]?.attachments.filter { $0.isImage || $0.isVideo } ?? [] }
   var body: some View {
     AttachmentImageViewer(items: files.map { AttachmentPreviewItem(file: $0, url: store.attachmentURL($0)) },
       selection: $selection, close: { dismiss() }) {
@@ -458,5 +798,28 @@ struct DraftAttachmentImagePreview: View {
           .accessibilityIdentifier("attachment-preview-finish")
       }
     }.onChange(of: store.targetKey) { _, _ in dismiss() }
+  }
+}
+
+struct DraftVideoThumbnail: View {
+  let url: URL
+  let name: String
+  @State private var image: UIImage?
+  var body: some View {
+    ZStack {
+      if let image {
+        Image(uiImage: image).resizable().scaledToFill()
+      } else {
+        Palette.background
+      }
+      Image(systemName: "play.fill")
+        .font(.system(size: 11, weight: .bold))
+        .foregroundStyle(.white)
+        .padding(4)
+        .background(.black.opacity(0.6), in: Circle())
+    }.clipped().clipShape(RoundedRectangle(cornerRadius: 6))
+      .task(id: url.path) {
+        image = await LocalVideoPreviewSupport.thumbnail(for: url, name: name, maxPixels: 96)
+      }
   }
 }

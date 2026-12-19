@@ -2,6 +2,11 @@ package com.agenthub.android
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
+import android.net.Uri
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -24,10 +29,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.exifinterface.media.ExifInterface
@@ -36,7 +44,15 @@ import java.io.ByteArrayInputStream
 import kotlin.math.sqrt
 
 /** Local read-only sources. No command, transport, or upload is exposed to the viewer. */
-internal class NativeAttachmentImage(val id: String,val name: String,val load: suspend ()->Bitmap?,val thumbnail: suspend ()->Bitmap?={null})
+internal class NativeAttachmentImage(
+    val id: String,
+    val name: String,
+    val load: suspend ()->Bitmap?,
+    val thumbnail: suspend ()->Bitmap?={null},
+    val isVideo: Boolean=false,
+    val videoUri: (suspend ()->Uri?)?=null,
+    val onVideoReleased: (()->Unit)?=null,
+)
 internal object NativeAttachmentImageDecoder {
     suspend fun decode(bytes: ByteArray): Bitmap?=withContext(Dispatchers.Default) {
         require(bytes.size<=20*1024*1024)
@@ -78,13 +94,18 @@ internal object NativeAttachmentImageDecoder {
                     key(item.id) { NativeAttachmentImagePage(item,pager.settledPage==index&&pager.currentPage==index,
                         { alive()&&items.getOrNull(pager.currentPage)?.id==item.id }) }
                 }
-                Text(t.tr("左右滑动切换 · 双击或双指缩放"),Modifier.padding(horizontal=16.dp),color=Color.LightGray)
+                if(!active.isVideo) {
+                    Text(t.tr("左右滑动切换 · 双击或双指缩放"),Modifier.padding(horizontal=16.dp),color=Color.LightGray)
+                } else if(items.size>1) {
+                    Text(t.tr("左右滑动切换"),Modifier.padding(horizontal=16.dp),color=Color.LightGray)
+                }
                 LazyRow(state=minis,modifier=Modifier.fillMaxWidth().height(64.dp),horizontalArrangement=Arrangement.spacedBy(8.dp),contentPadding=PaddingValues(horizontal=16.dp)) {
                     itemsIndexed(items,key={_,item->item.id}) { index,item ->
                         val miniature by produceState<Bitmap?>(null,item) { try { value=item.thumbnail() }catch(cancel: CancellationException) {throw cancel}catch(_: Exception) {} }
                         Box(Modifier.size(48.dp).border(if(item.id==active.id)2.dp else 0.dp,Color.White).testTag("attachment-image-page-${item.id}")
                             .semantics {contentDescription=item.name;role=Role.Button}.clickable {if(alive())scope.launch { if(alive())pager.scrollToPage(index) }},contentAlignment=Alignment.Center) {
                             miniature?.let {Image(it.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=ContentScale.Crop)} ?: Text("${index+1}",color=Color.White)
+                            if(item.isVideo)Text("▶",color=Color.White,fontSize=12.sp)
                         }
                     }
                 }
@@ -95,6 +116,10 @@ internal object NativeAttachmentImageDecoder {
 }
 
 @Composable private fun NativeAttachmentImagePage(item: NativeAttachmentImage,active: Boolean,current: ()->Boolean) {
+    if(item.isVideo) {
+        NativeAttachmentVideoPage(item,active,current)
+        return
+    }
     val latestCurrent by rememberUpdatedState(current)
     val t=currentProductText()
     var revision by remember { mutableIntStateOf(0) }
@@ -138,5 +163,140 @@ internal object NativeAttachmentImageDecoder {
             Text(productText("图片加载失败"),Modifier.testTag("attachment-image-error"),color=Color.White)
             TextButton(onClick={if(latestCurrent())revision++},modifier=Modifier.heightIn(min=48.dp).testTag("attachment-image-retry")) { Text(productText("重试"),color=Color.White) }
         } else if(active)CircularProgressIndicator(Modifier.testTag("attachment-image-loading"),color=Color.White)
+    }
+}
+
+@Composable private fun NativeAttachmentVideoPage(item: NativeAttachmentImage,active: Boolean,current: ()->Boolean) {
+    val context=LocalContext.current
+    val latestCurrent by rememberUpdatedState(current)
+    val t=currentProductText()
+    var revision by remember { mutableIntStateOf(0) }
+    var resolvedUri by remember { mutableStateOf<Uri?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var playing by remember { mutableStateOf(false) }
+    var prepared by remember { mutableStateOf(false) }
+    var durationMs by remember { mutableIntStateOf(0) }
+    var positionMs by remember { mutableIntStateOf(0) }
+    var videoWidth by remember { mutableIntStateOf(16) }
+    var videoHeight by remember { mutableIntStateOf(9) }
+    var player by remember { mutableStateOf<MediaPlayer?>(null) }
+    var surface by remember { mutableStateOf<Surface?>(null) }
+
+    fun releasePlayer() {
+        val currentPlayer=player;player=null
+        prepared=false;playing=false;positionMs=0;durationMs=0
+        runCatching { currentPlayer?.stop() }
+        runCatching { currentPlayer?.release() }
+        val currentSurface=surface;surface=null
+        runCatching { currentSurface?.release() }
+    }
+
+    LaunchedEffect(active,revision,item.id) {
+        releasePlayer()
+        resolvedUri=null;failed=false
+        if(!active) { item.onVideoReleased?.invoke();return@LaunchedEffect }
+        try {
+            val uri=item.videoUri?.invoke()
+            ensureActive()
+            if(latestCurrent()) { resolvedUri=uri;failed=uri==null }
+        } catch(cancel: CancellationException) { throw cancel }
+          catch(_: Exception) { if(latestCurrent())failed=true }
+    }
+    DisposableEffect(item.id) {
+        onDispose { releasePlayer();item.onVideoReleased?.invoke() }
+    }
+    LaunchedEffect(playing,prepared,player) {
+        while(playing&&prepared) {
+            val mp=player ?: break
+            positionMs=runCatching { mp.currentPosition }.getOrDefault(positionMs)
+            delay(250)
+        }
+    }
+
+    Box(Modifier.fillMaxSize().testTag("attachment-video-preview"),contentAlignment=Alignment.Center) {
+        val uri=resolvedUri
+        if(uri!=null&&active) {
+            Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally) {
+                val aspect=(videoWidth.toFloat()/videoHeight.coerceAtLeast(1).toFloat()).coerceIn(0.35f,3f)
+                Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center) {
+                    AndroidView(
+                        modifier=Modifier.fillMaxWidth().aspectRatio(aspect,matchHeightConstraintsFirst=false).testTag("attachment-video-surface"),
+                        factory={ ctx ->
+                            TextureView(ctx).apply {
+                                surfaceTextureListener=object: TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture,width: Int,height: Int) {
+                                        val s=Surface(st);surface=s
+                                        val mp=MediaPlayer()
+                                        player=mp
+                                        try {
+                                            mp.setDataSource(ctx,uri)
+                                            mp.setSurface(s)
+                                            mp.setOnPreparedListener { ready ->
+                                                if(player!==ready)return@setOnPreparedListener
+                                                prepared=true
+                                                durationMs=ready.duration.coerceAtLeast(0)
+                                                if(ready.videoWidth>0&&ready.videoHeight>0) {
+                                                    videoWidth=ready.videoWidth;videoHeight=ready.videoHeight
+                                                }
+                                                ready.start();playing=true
+                                            }
+                                            mp.setOnCompletionListener { done ->
+                                                if(player===done) { playing=false;positionMs=durationMs }
+                                            }
+                                            mp.setOnErrorListener { err,_,_ ->
+                                                if(player===err) { failed=true;playing=false;prepared=false }
+                                                true
+                                            }
+                                            mp.prepareAsync()
+                                        } catch(_: Exception) {
+                                            releasePlayer();failed=true
+                                        }
+                                    }
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture,width: Int,height: Int) {}
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { releasePlayer();return true }
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                }
+                            }
+                        },
+                    )
+                    if(!prepared&&!failed)CircularProgressIndicator(color=Color.White)
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick={
+                            val mp=player ?: return@TextButton
+                            if(!prepared)return@TextButton
+                            if(playing) { runCatching { mp.pause() };playing=false }
+                            else {
+                                if(durationMs>0&&positionMs>=durationMs-100)runCatching { mp.seekTo(0) }
+                                runCatching { mp.start() };playing=true
+                            }
+                        },
+                        enabled=prepared,
+                        modifier=Modifier.heightIn(min=48.dp).testTag("attachment-video-play-pause"),
+                    ) { Text(if(playing)t.tr("暂停") else t.tr("播放"),color=Color.White) }
+                    Slider(
+                        value=if(durationMs>0)(positionMs.toFloat()/durationMs.toFloat()).coerceIn(0f,1f) else 0f,
+                        onValueChange={ ratio ->
+                            val mp=player ?: return@Slider
+                            if(prepared&&durationMs>0) {
+                                val target=(ratio*durationMs).toInt().coerceIn(0,durationMs)
+                                positionMs=target;runCatching { mp.seekTo(target) }
+                            }
+                        },
+                        enabled=prepared&&durationMs>0,
+                        modifier=Modifier.weight(1f),
+                    )
+                    Text("${NativeMediaFormat.durationText(positionMs.toLong())} / ${NativeMediaFormat.durationText(durationMs.toLong())}",color=Color.White,fontSize=12.sp)
+                }
+            }
+        } else if(failed) {
+            Column(horizontalAlignment=Alignment.CenterHorizontally) {
+                Text(t.tr("视频加载失败"),Modifier.testTag("attachment-video-error"),color=Color.White)
+                TextButton(onClick={if(latestCurrent())revision++},modifier=Modifier.heightIn(min=48.dp).testTag("attachment-video-retry")) { Text(t.tr("重试"),color=Color.White) }
+            }
+        } else if(active) {
+            CircularProgressIndicator(Modifier.testTag("attachment-video-loading"),color=Color.White)
+        }
     }
 }

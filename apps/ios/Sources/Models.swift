@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import UniformTypeIdentifiers
 import MobileCore
 
 /// Local read observation, outside the strict versioned Connection wire DTO.
@@ -545,6 +546,14 @@ struct LocalAttachment: Identifiable, Codable, Equatable, Sendable {
   let fileName: String
   let isImage: Bool
   var photoAssetId: String? = nil
+
+  var isVideo: Bool {
+    guard !isImage else { return false }
+    let ext = (name as NSString).pathExtension.lowercased()
+    if ["mp4", "mov", "m4v", "webm", "mkv", "3gp"].contains(ext) { return true }
+    guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
+    return type.conforms(to: .movie) || type.conforms(to: .video)
+  }
 }
 
 struct ClientType: Codable, Equatable {

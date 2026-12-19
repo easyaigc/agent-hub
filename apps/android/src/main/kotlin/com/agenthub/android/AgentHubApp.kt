@@ -164,7 +164,7 @@ import com.agenthub.core.*
                             if(!session.selectedClient.isDemo) { ExecutionPanels(session,executionMaxHeight,autoPresentQuestions=effectiveSheet==null && !sidebar && session.error==null,inlineToolApprovals=inlineToolApprovals,noticeVisibility=noticeBinding); GenerationControls(session,compactLayout=inlineToolApprovals) { openSheet("generation") } }
                             QueuedCommands(session,interactive=!sidebar && effectiveSheet==null && session.error==null)
                             StorageIdentityNotice(session)
-                            CompositionLocalProvider(LocalExternalAttachmentSurface provides inboxSurface) { Composer(session,interactive=!sidebar && effectiveSheet==null && session.error==null,onAttachmentPreview={ if(it)session.coverPanelNotices();attachmentPreview=it }) { composerFocused=it } }
+                            CompositionLocalProvider(LocalExternalAttachmentSurface provides inboxSurface) { Composer(session,interactive=!sidebar && effectiveSheet==null && session.error==null,onAttachmentPreview={ if(it)session.coverPanelNotices();attachmentPreview=it },openFileTransfers=if(!session.selectedClient.isDemo&&session.canOpenComputerFiles) ({ session.openComputerFiles(computerFilesContext);openSheet("file-transfers") }) else null) { composerFocused=it } }
                         }
                     }
                 }
@@ -354,7 +354,7 @@ import com.agenthub.core.*
         Button(onClick=add,shape=RoundedCornerShape(24.dp),modifier=Modifier.padding(top=16.dp).testTag("onboarding-add")) { Text(productText("添加客户端")) }
     }
 }
-@Composable private fun Composer(session: MobileSession,interactive: Boolean,onAttachmentPreview: (Boolean)->Unit,onFocus: (Boolean) -> Unit) {
+@Composable private fun Composer(session: MobileSession,interactive: Boolean,onAttachmentPreview: (Boolean)->Unit,openFileTransfers: (()->Unit)?=null,onFocus: (Boolean) -> Unit) {
     val colors=MaterialTheme.colorScheme; val decision=session.decision;val inboxSurface=LocalExternalAttachmentSurface.current
     val actionContext=session.composerActionContext()
     val voice=session.voice
@@ -458,7 +458,7 @@ import com.agenthub.core.*
         if(attachmentPanel===original&&session.acceptsAttachmentAction(original)&&attachmentFlowIdle()) {
             attachmentAction=next;attachmentPanel=null
         }
-    }) }
+    },openFileTransfers=openFileTransfers) }
     if(voice?.active==true) { VoiceInputStrip(voice,session.text);return }
     actions?.let { original -> DropdownMenu(true,{ actions=null }) {
         if(session.canStop) DropdownMenuItem(text={ Text(productText("停止任务")) },onClick={ actions=null; session.stopTask(original) },modifier=Modifier.testTag("action-stop"))

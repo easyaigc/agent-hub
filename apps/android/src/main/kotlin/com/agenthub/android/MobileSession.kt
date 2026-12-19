@@ -3118,6 +3118,34 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val image=NativeAttachmentImageDecoder.decode(bytes)
         return if(localReady&&isCurrent(destination)&&attachments.any { it.manifest==file.manifest })image else null
     }
+    internal suspend fun draftAttachmentVideoFile(context: android.content.Context,file: LocalDraftFile,destination: DraftDestination): java.io.File? {
+        if(!file.manifest.mediaType.startsWith("video/")||!localReady||!isCurrent(destination)||attachments.none { it.manifest==file.manifest })return null
+        val bytes=execution?.files?.bytes(file.manifest) ?: return null
+        if(!localReady||!isCurrent(destination)||attachments.none { it.manifest==file.manifest })return null
+        return withContext(Dispatchers.IO) {
+            val ext=file.manifest.name.substringAfterLast('.',"").takeIf { it.matches(Regex("[A-Za-z0-9]{1,10}")) } ?: "mp4"
+            val dir=java.io.File(context.cacheDir,"draft-video-preview").apply { mkdirs() }
+            val temp=java.io.File.createTempFile("preview-",".$ext",dir)
+            try {
+                temp.writeBytes(bytes)
+                temp
+            } catch(error: Throwable) {
+                temp.delete();throw error
+            }
+        }
+    }
+    internal suspend fun draftAttachmentVideoThumbnail(context: android.content.Context,file: LocalDraftFile,destination: DraftDestination): android.graphics.Bitmap? {
+        val temp=draftAttachmentVideoFile(context,file,destination) ?: return null
+        return withContext(Dispatchers.IO) {
+            val retriever=android.media.MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(temp.absolutePath)
+                retriever.getFrameAtTime(100_000L,android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.frameAtTime
+            } catch(_: Exception) { null }
+              finally { runCatching { retriever.release() };temp.delete() }
+        }
+    }
     internal class SubagentHistoryOwner(val client: MobileClient,val parentThreadId: String,val messageId: String,
         val key: String,val selection: Long,val navigation: Long,val connection: Long,val anchor: MobileMessage?=null)
     internal val supportsSubagentHistory get()=localReady && foreground && selectedClient.online && !selectedClient.isDemo &&

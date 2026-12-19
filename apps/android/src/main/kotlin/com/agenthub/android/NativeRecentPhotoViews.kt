@@ -42,7 +42,18 @@ import kotlinx.coroutines.*
         catch(failure: Exception) { /* No original bytes are read for a placeholder. */ }
     }
     Box(modifier.clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.onSurface.copy(alpha=.06f)),contentAlignment=Alignment.Center) {
-        image?.let { Image(it.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=scale) } ?: ProductIcon("photo",color=MaterialTheme.colorScheme.onSurfaceVariant)
+        image?.let { Image(it.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=scale) } ?: ProductIcon(if(photo.isVideo)"video" else "photo",color=MaterialTheme.colorScheme.onSurfaceVariant)
+        if(photo.isVideo) {
+            Row(Modifier.align(Alignment.BottomEnd).padding(4.dp).background(androidx.compose.ui.graphics.Color.Black.copy(alpha=.68f),RoundedCornerShape(999.dp)).padding(horizontal=5.dp,vertical=2.dp),
+                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(2.dp)) {
+                Text("▶",color=androidx.compose.ui.graphics.Color.White,fontSize=9.sp,maxLines=1,softWrap=false)
+                Text(NativeMediaFormat.durationText(photo.durationMs),color=androidx.compose.ui.graphics.Color.White,fontSize=10.sp,maxLines=1,softWrap=false)
+            }
+        }
+        if(photo.isOversizedForChat) {
+            Text(">20MB",color=androidx.compose.ui.graphics.Color.White,fontSize=9.sp,fontWeight=FontWeight.SemiBold,
+                modifier=Modifier.align(Alignment.TopStart).padding(4.dp).background(androidx.compose.ui.graphics.Color(0xFFE67E22),RoundedCornerShape(4.dp)).padding(horizontal=4.dp,vertical=1.dp))
+        }
     }
 }
 
@@ -87,23 +98,23 @@ private class NativeRecentPhotoAction(val hint: NativeRecentPhotoHint,val origin
     }
     val enabled=!session.importing&&!session.localRecoveryRequired&&queued==null
     Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).floatingProduct(16f).padding(8.dp).testTag("recent-attachment-hint"),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-        val label=productText("预览最近图片")
+        val label=productText(if(hint.photo.isVideo)"预览最近视频" else "预览最近图片")
         Box(Modifier.testTag("recent-attachment-preview-open").semantics { contentDescription=label;role=Role.Button }.clickable(enabled=enabled) {
             capture()?.let { focus.clearFocus(force=true);keyboard?.hide();preview=it }
         }) { NativeRecentPhotoImage(library.source,hint.photo,library.revision,Modifier.size(48.dp,52.dp)) }
         Column(Modifier.weight(1f)) {
-            Text(productText("要添加这张图片吗？"),fontSize=15.sp)
-            Text(productText("最近新增的图片"),fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(productText(if(hint.photo.isVideo)"要添加这段视频吗？" else "要添加这张图片吗？"),fontSize=15.sp)
+            Text(if(hint.photo.isVideo)productText("最近新增的视频")+" · "+NativeMediaFormat.durationText(hint.photo.durationMs) else productText("最近新增的图片"),fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Button(onClick={ add(capture()) },enabled=enabled,modifier=Modifier.heightIn(min=48.dp).testTag("recent-attachment-add")) { Text(productText("添加"),fontSize=17.sp) }
-        IconAction("close",productText("忽略这张图片"),"recent-attachment-dismiss",enabled) { library.dismiss(hint,surface) }
+        IconAction("close",productText(if(hint.photo.isVideo)"忽略这段视频" else "忽略这张图片"),"recent-attachment-dismiss",enabled) { library.dismiss(hint,surface) }
     }
     preview?.let { original -> RecentPhotoPreview(library,original.hint.photo,enabled&&valid(original),current={valid(original)&&preview===original},close={ if(preview===original)preview=null },add={ add(original) }) }
 }
 
 @Composable private fun RecentPhotoPreview(library: NativeRecentPhotoLibrary,photo: NativeRecentPhoto,enabled: Boolean,current: ()->Boolean,close: ()->Unit,add: ()->Unit) {
-    val name=photo.name ?: productText("最近图片")
-    val items=remember(library,photo,name) { listOf(NativeAttachmentImage(photo.id,name,load={library.source.preview(photo)},thumbnail={library.source.thumbnail(photo)})) }
+    val name=photo.name ?: productText(if(photo.isVideo)"最近视频" else "最近图片")
+    val items=remember(library,photo,name) { listOf(NativeAttachmentImage(photo.id,name,load={library.source.preview(photo)},thumbnail={library.source.thumbnail(photo)},isVideo=photo.isVideo,videoUri=if(photo.isVideo) ({photo.uri}) else null)) }
     val currentEnabled by rememberUpdatedState(enabled)
     NativeAttachmentImageViewer(items,photo.id,current,close) { _,valid ->
         Column(Modifier.fillMaxWidth().testTag("recent-attachment-preview")) {

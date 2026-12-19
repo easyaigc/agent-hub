@@ -24,7 +24,7 @@ internal enum class NativeSelectionKind(val registryName: String,val maximum: In
         return object: ActivityResultContract<Unit,List<Uri>>() {
             override fun createIntent(context: Context,input: Unit): Intent=when(this@NativeSelectionKind) {
                 DOCUMENT -> documents.createIntent(context,arrayOf("*/*"))
-                PHOTO -> photos.createIntent(context,PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                PHOTO -> photos.createIntent(context,PickVisualMediaRequest.Builder().setMediaType(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                     .setMaxItems(NativePhotoIntake.MAXIMUM_PHOTOS).setOrderedSelection(true).build())
                 CAMERA -> camera.createIntent(context,checkNotNull(output))
             }

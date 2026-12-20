@@ -6,6 +6,8 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  existsSync,
+  symlinkSync,
   realpathSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,12 +16,12 @@ import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { sharedDesktopEnvironment } from './desktop-shared-environment.mjs';
 
-function fixture(t) {
+function fixture(t, login = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'shared-desktop-env-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const program = join(root, 'program'),
-    state = join(root, 'state'),
-    agents = join(root, 'agents');
+    state = join(root, login ? '.config/agent-hub/shared-desktop' : 'state'),
+    agents = join(root, login ? 'Library/LaunchAgents' : 'agents');
   const dist = join(program, 'packages/codex-adapter/dist');
   mkdirSync(dist, { recursive: true });
   writeFileSync(
@@ -41,7 +43,7 @@ function fixture(t) {
     if (action === 'print' && !registered) throw Error('not registered');
     return '';
   };
-  const api = sharedDesktopEnvironment({ state, agents, run });
+  const api = sharedDesktopEnvironment({ home: root, state, agents, run, loginShell: '/bin/zsh' });
   const options = { program, executable: process.execPath, url: 'ws://127.0.0.1:57443' };
   return { root, program, state, agents, environment, calls, api, options };
 }
@@ -170,3 +172,112 @@ test('non-loopback and ambiguous endpoints cannot be persisted', (t) => {
     false,
   );
 });
+const macOnly = { skip: process.platform !== 'darwin' };
+test(
+  'early desktop login resolves the shared CLI without the LaunchAgent or changing other shells',
+  macOnly,
+  (t) => {
+    const f = fixture(t, true);
+    const profile = join(f.root, '.zlogin');
+    const installed = f.api.install(f.options);
+    assert.equal(installed.loginRecovery, 'installed');
+    assert.equal(statSync(profile).mode & 0o777, 0o600);
+    const wrapper = f.environment.get('CODEX_CLI_PATH');
+    // Replace only the launchd reads inside this isolated test profile. Do not
+    // inherit the caller's shell overrides or use the real user's launchctl.
+    const fake = join(f.root, 'launchctl');
+    writeFileSync(
+      fake,
+      `#!/bin/sh
+case "$1:$2" in
+  print-disabled:*) echo "$DISABLED" ;;
+  getenv:CODEX_CLI_PATH) echo "$CONFIGURED" ;;
+  getenv:CODEX_APP_SERVER_FORCE_CLI) exit 1 ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    const source = readFileSync(profile, 'utf8');
+    writeFileSync(profile, source.replaceAll('/bin/launchctl', '"$HOME/launchctl"'));
+    const login = (extra = {}, marker = '_SHELL_ENV_DELIMITER_') =>
+      execFileSync('/bin/zsh', ['-ilc', `printf '%s' "${marker}|\${CODEX_CLI_PATH-}"`], {
+        env: { HOME: f.root, ZDOTDIR: f.root, PATH: '/usr/bin:/bin', CODEX_SHELL: '1', ...extra },
+        encoding: 'utf8',
+        timeout: 5000,
+      })
+        .split('|')
+        .at(-1);
+    assert.equal(login(), wrapper);
+    assert.equal(login({}, 'terminal'), '');
+    assert.equal(login({ CODEX_SHELL: '' }), '');
+    assert.equal(login({ CODEX_CLI_PATH: '/custom' }), '/custom');
+    assert.equal(login({ CODEX_APP_SERVER_FORCE_CLI: '1' }), '');
+    assert.equal(login({ CODEX_ELECTRON_USER_DATA_PATH: '/isolated' }), '');
+    assert.equal(login({ CONFIGURED: '/custom' }), '');
+    assert.equal(
+      login({ DISABLED: '"com.codexmanage.shared-desktop-environment" => disabled' }),
+      '',
+    );
+    writeFileSync(wrapper, 'changed launcher');
+    assert.equal(login(), '');
+    writeFileSync(profile, source);
+    assert.equal(f.api.ensureLoginRecovery(), 'preserved');
+  },
+);
+
+test(
+  'install, reconfigure and disable retain the original login profile bytes and permissions',
+  macOnly,
+  (t) => {
+    for (const initial of [
+      null,
+      '',
+      '# user text without trailing newline',
+      'export LANG=en_US.UTF-8\n',
+    ]) {
+      const f = fixture(t, true);
+      const profile = join(f.root, '.zlogin');
+      if (initial !== null) writeFileSync(profile, initial, { mode: 0o640 });
+      assert.equal(f.api.install(f.options).loginRecovery, 'installed');
+      const first = readFileSync(profile, 'utf8');
+      assert.ok(first.startsWith(initial ?? ''));
+      const mode = statSync(profile).mode & 0o777;
+      assert.equal(f.api.install(f.options).loginRecovery, 'installed');
+      assert.equal(readFileSync(profile, 'utf8'), first);
+      assert.equal(f.api.disable().loginRecovery, 'absent');
+      if (initial === null) assert.equal(existsSync(profile), false);
+      else {
+        assert.equal(readFileSync(profile, 'utf8'), initial);
+        assert.equal(statSync(profile).mode & 0o777, mode);
+      }
+    }
+  },
+);
+
+test(
+  'custom, redirected, and edited login files are preserved without blocking normal shared setup',
+  macOnly,
+  (t) => {
+    for (const kind of ['link', 'custom', 'edited', 'later']) {
+      const f = fixture(t, true);
+      const path = join(f.root, '.zlogin');
+      const original = join(f.root, 'original');
+      writeFileSync(original, '# untouched');
+      if (kind === 'link') symlinkSync(original, path);
+      if (kind === 'custom') writeFileSync(path, 'export CODEX_CLI_PATH=/other\n');
+      f.api.install(f.options);
+      if (kind === 'edited')
+        writeFileSync(
+          path,
+          readFileSync(path, 'utf8').replace('emulate -L zsh', 'emulate -L zsh # user'),
+        );
+      if (kind === 'later') writeFileSync(path, '# later\n', { flag: 'a' });
+      const before = readFileSync(path, 'utf8');
+      assert.equal(f.api.ensureLoginRecovery(), 'preserved');
+      assert.equal(f.api.disable().loginRecovery, 'preserved');
+      assert.equal(readFileSync(path, 'utf8'), before);
+      assert.equal(readFileSync(original, 'utf8'), '# untouched');
+    }
+  },
+);

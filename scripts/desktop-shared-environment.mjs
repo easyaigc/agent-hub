@@ -1,14 +1,20 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -36,15 +42,131 @@ function privatePath(path, directory = false) {
     throw Error('Shared environment state must be private');
 }
 
+// loginwindow may restore the original desktop before launchd has run our
+// environment job. Codex imports a login shell snapshot before starting its CLI.
+// Keep this literal self-contained: the LaunchAgent also runs a copy of this file.
+const loginMarker = '# >>> agent-hub:codex-login-v1 >>>';
+const loginBlock = `${loginMarker}
+if [[ -o login && -o interactive && \${CODEX_SHELL-} == 1 &&
+      -n \${ZSH_EXECUTION_STRING-} && -z \${CODEX_CLI_PATH-} &&
+      -z \${CODEX_APP_SERVER_FORCE_CLI-} && -z \${CODEX_ELECTRON_USER_DATA_PATH-} &&
+      -z \${CODEX_APP_RUNTIME_CLI_PATH-} ]]; then
+  () {
+    emulate -L zsh
+    [[ $ZSH_EXECUTION_STRING == *'_SHELL_ENV_DELIMITER_'* ||
+       $(/bin/ps -p "$PPID" -o comm=) == /Applications/ChatGPT.app/Contents/MacOS/ChatGPT ]] || return 0
+    local agent=com.codexmanage.shared-desktop-environment
+    local dir="$HOME/.config/agent-hub/shared-desktop"
+    local cli="$dir/codex-shared.mjs" manifest="$dir/environment.json"
+    local plist="$HOME/Library/LaunchAgents/$agent.plist" flags configured digest
+    [[ -d $dir && -O $dir && ! -L $dir &&
+       -f $cli && -O $cli && -x $cli && ! -L $cli &&
+       -f $manifest && -O $manifest && ! -L $manifest &&
+       -f $plist && -O $plist && ! -L $plist ]] || return 0
+    flags=$(/bin/launchctl print-disabled "gui/$UID") || return 0
+    [[ $flags != *'"com.codexmanage.shared-desktop-environment" => disabled'* ]] || return 0
+    [[ -z $(/bin/launchctl getenv CODEX_APP_SERVER_FORCE_CLI) ]] || return 0
+    configured=$(/bin/launchctl getenv CODEX_CLI_PATH)
+    [[ -z $configured || $configured == "$cli" ]] || return 0
+    [[ $(/usr/bin/plutil -extract schemaVersion raw "$manifest") == 2 &&
+       $(/usr/bin/plutil -extract environment.CODEX_CLI_PATH raw "$manifest") == "$cli" ]] || return 0
+    digest=$(/usr/bin/openssl dgst -sha256 -r < "$cli") || return 0
+    [[ \${digest%% *} == "$(/usr/bin/plutil -extract wrapperSha256 raw "$manifest")" ]] || return 0
+    export CODEX_CLI_PATH="$cli"
+  } 2>/dev/null
+fi
+# <<< agent-hub:codex-login-v1 <<<
+`;
+
+// A missing or user-managed profile must never prevent the ordinary LaunchAgent
+// from working. Append through the verified descriptor to retain mode and ACLs.
+function loginProfile(home, action) {
+  if (!home) return 'unsupported';
+  const path = join(home, '.zlogin');
+  let fd;
+  try {
+    const parent = lstatSync(home);
+    if (
+      !parent.isDirectory() ||
+      parent.uid !== process.getuid() ||
+      parent.mode & 0o022 ||
+      realpathSync(home) !== home
+    )
+      return 'preserved';
+    const before = lstatSync(path, { throwIfNoEntry: false });
+    if (!before) {
+      if (action !== 'install') return 'absent';
+      writeFileSync(path, loginBlock, { flag: 'wx', mode: 0o600 });
+      return 'installed';
+    }
+    if (
+      !before.isFile() ||
+      before.uid !== process.getuid() ||
+      before.nlink !== 1 ||
+      before.mode & 0o022 ||
+      before.size > 1024 * 1024
+    )
+      return 'preserved';
+    const access = action === 'status' ? constants.O_RDONLY : constants.O_RDWR | constants.O_APPEND;
+    fd = openSync(path, access | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const unchanged = (st) =>
+      st.dev === before.dev &&
+      st.ino === before.ino &&
+      st.ctimeMs === before.ctimeMs &&
+      st.size === before.size;
+    if (!unchanged(fstatSync(fd))) return 'preserved';
+    const bytes = readFileSync(fd);
+    const text = bytes.toString('utf8');
+    if (!Buffer.from(text).equals(bytes) || text.includes('\0')) return 'preserved';
+    const own = text === loginBlock || text.endsWith('\n' + loginBlock);
+    if (own && action !== 'disable') return 'installed';
+    if (!own && (text.includes('agent-hub:codex-login') || text.includes('CODEX_CLI_PATH')))
+      return 'preserved';
+    if (action === 'status' || (!own && action === 'disable')) return 'absent';
+    if (action === 'install') {
+      // Do not append to an incomplete command, heredoc or a malformed profile.
+      if (text.trimEnd().endsWith('\\') || text.includes('<<')) return 'preserved';
+      execFileSync('/bin/zsh', ['-dfn'], {
+        input: text + '\n' + loginBlock,
+        stdio: 'pipe',
+        timeout: 1500,
+      });
+    }
+    if (!unchanged(lstatSync(path)) || !unchanged(fstatSync(fd))) return 'preserved';
+    if (action === 'install') {
+      writeFileSync(fd, '\n' + loginBlock);
+      return 'installed';
+    }
+    // Only remove an intact managed suffix. Leave any later edits untouched.
+    if (text === loginBlock) unlinkSync(path);
+    else ftruncateSync(fd, bytes.length - Buffer.byteLength(loginBlock) - 1);
+    return 'absent';
+  } catch {
+    return 'preserved';
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 /** Configure future launches of the original app. Never starts or quits a desktop. */
 export function sharedDesktopEnvironment({
-  state = join(homedir(), '.config/agent-hub/shared-desktop'),
-  agents = join(homedir(), 'Library/LaunchAgents'),
+  home = homedir(),
+  loginShell = userInfo().shell,
+  state = join(home, '.config/agent-hub/shared-desktop'),
+  agents = join(home, 'Library/LaunchAgents'),
   node = process.execPath,
   run = (args) =>
     execFileSync('/bin/launchctl', args, { encoding: 'utf8', stdio: 'pipe', timeout: 5000 }),
 } = {}) {
   state = resolve(state);
+  const loginHome =
+    process.platform === 'darwin' &&
+    state === join(home, '.config/agent-hub/shared-desktop') &&
+    agents === join(home, 'Library/LaunchAgents') &&
+    (!process.env.ZDOTDIR || process.env.ZDOTDIR === home) &&
+    loginShell === '/bin/zsh'
+      ? home
+      : undefined;
   const manifestPath = join(state, 'environment.json');
   const runtime = join(state, 'shared-environment.mjs');
   const wrapper = join(state, 'codex-shared.mjs');
@@ -102,6 +224,22 @@ export function sharedDesktopEnvironment({
       desktopProcessesStarted: 0,
     };
   };
+  const ensureLoginRecovery = () => {
+    if (!loginHome || !existsSync(manifestPath)) return 'unsupported';
+    try {
+      const value = manifest();
+      privatePath(plist);
+      if (
+        value.schemaVersion !== 2 ||
+        hash(readFileSync(plist)) !== value.plistSha256 ||
+        run(['print-disabled', domain]).includes('"' + label + '" => disabled')
+      )
+        return 'preserved';
+      return loginProfile(loginHome, 'install');
+    } catch {
+      return 'preserved';
+    }
+  };
   const status = () => {
     if (!existsSync(manifestPath)) return { installed: false, desktopProcessesStarted: 0 };
     const value = manifest();
@@ -114,6 +252,7 @@ export function sharedDesktopEnvironment({
     }
     return {
       installed: true,
+      loginRecovery: loginProfile(loginHome, 'status'),
       registered,
       futureLaunchEnvironmentReady:
         value.schemaVersion === 2 && keys.every((key) => getenv(key) === value.environment[key]),
@@ -262,6 +401,7 @@ export function sharedDesktopEnvironment({
     apply();
     run(['enable', service]);
     run(['bootstrap', domain, plist]);
+    ensureLoginRecovery();
     return status();
   };
   const disable = () => {
@@ -281,11 +421,12 @@ export function sharedDesktopEnvironment({
       }
     return {
       disabled: true,
+      loginRecovery: loginProfile(loginHome, 'disable'),
       desktopProcessesStarted: 0,
       restartRequiredToChangeCurrentDesktop: true,
     };
   };
-  return { install, status, apply, disable };
+  return { install, status, apply, disable, ensureLoginRecovery };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

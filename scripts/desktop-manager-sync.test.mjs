@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { sharedDesktopEnvironment } from './desktop-shared-environment.mjs';
 import { macSync, synchronizeAntigravity } from './desktop-manager-sync.mjs';
 import {
   buildMacOsHostPlist,
@@ -229,3 +239,44 @@ for (const scenario of [
     },
   );
 }
+
+test(
+  'macOS manager repairs an older independent shared login even when Host adoption is blocked',
+  { skip: process.platform !== 'darwin' || process.env.SHELL !== '/bin/zsh' },
+  async (t) => {
+    const f = fixture(t);
+    const home = realpathSync(f.home);
+    const launchctl = {
+      run([action, key, value]) {
+        if (action === 'setenv') vars.set(key, value);
+        if (action === 'getenv') return vars.get(key) ?? '';
+        if (action === 'print' && !vars.size) throw new Error('Not registered');
+        return '';
+      },
+    };
+    const vars = new Map();
+    f.put(join(f.program, 'packages/codex-adapter/dist/desktop-shared-launcher.js'), '');
+    const shared = sharedDesktopEnvironment({ home, run: launchctl.run });
+    const profile = join(home, '.zlogin');
+    shared.install({
+      program: f.program,
+      executable: process.execPath,
+      url: 'ws://127.0.0.1:57443',
+    });
+    unlinkSync(profile);
+    const label = DEFAULT_MACOS_HOST_LABEL + '.plist';
+    f.put(join(home, 'Library/LaunchAgents', label), 'conflicting');
+    f.put(join(f.stateDir, 'host-agent.plist'), 'original');
+    await assert.rejects(
+      macSync(
+        { stateDir: f.stateDir, action: 'sync' },
+        f.program,
+        { hostId: f.hostId },
+        { home, launchctl },
+      ),
+      /HOST_REGISTRATION_CONFLICT/,
+    );
+    assert.equal(shared.status().loginRecovery, 'installed');
+    assert.equal(readFileSync(join(f.stateDir, 'host-agent.plist'), 'utf8'), 'original');
+  },
+);

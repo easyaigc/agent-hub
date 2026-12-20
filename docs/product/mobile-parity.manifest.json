@@ -27582,6 +27582,18 @@
         "scripts/mobile/antigravity-shared-chat-android-acceptance.mjs": "e13e53d1cb5892bc23442bb1b6a7d0f49a30c31d93e7e1bba1b18e0b039a08f8",
         "scripts/unified-peer-cli.test.mjs": "7ec11fd25dc48f8ca780979096fe76b84a750a9b32819107004b0e39c1fd29db"
       }
+    },
+    {
+      "id": "macos-codex-login-recovery-20261220",
+      "baseCommit": "5c0c2bcd8fe3c130d5616f859a0a9c52d01eba29",
+      "features": ["F05"],
+      "summary": "macOS 恢复原桌面时，在登录任务设置共享 CLI 之前也能读取已启用的启动器。保留自定义路径、独立环境和原有授权，停用时仅移除未改动的托管配置。",
+      "files": {
+        "scripts/desktop-manager-sync.mjs": "c1480dbb483d40a3acb3349ca531de01ae3a65bb8bbb259258a425830a6380ca",
+        "scripts/desktop-manager-sync.test.mjs": "1af8b3124c12f9bfdefa1f8869de672a407b0e133852fd0e076bd87c0d5c0038",
+        "scripts/desktop-shared-environment.mjs": "44a019bfbe010b45beca1b74c8b698f4bc450d8f28637c5c0d707351a4603335",
+        "scripts/desktop-shared-environment.test.mjs": "534c76cbb2f1f876ec6b3dbc581d44446be88d4b42ccff01ca7f56a5731b4810"
+      }
     }
   ]
 }

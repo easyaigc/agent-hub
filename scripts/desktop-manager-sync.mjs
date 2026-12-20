@@ -226,6 +226,12 @@ export async function macSync(
   } = {},
 ) {
   const { stateDir, action } = options;
+  // The shared environment owns its own registration. Even a Host with
+  // divergent legacy plists can safely repair this independent login path.
+  if (action === 'sync' || action === 'install') {
+    const { sharedDesktopEnvironment } = await import('./desktop-shared-environment.mjs');
+    sharedDesktopEnvironment({ home, run: launchctl?.run?.bind(launchctl) }).ensureLoginRecovery();
+  }
   const serviceLabel = DEFAULT_MACOS_HOST_LABEL;
   const privateFile = join(stateDir, 'host-agent.plist');
   const loginAgentsDir = join(home, 'Library/LaunchAgents');

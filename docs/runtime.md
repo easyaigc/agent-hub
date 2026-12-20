@@ -119,6 +119,16 @@ CODEX_DESKTOP_CONTROLLER_CONFIG=/path/to/private/controller.json pnpm service:de
 
 ## 原桌面单实例共享服务（macOS，默认完整接入）
 
+### macOS 登录时自动恢复 Codex
+
+系统可能在用户登录任务运行前恢复 ChatGPT。已配置共享通道的电脑使用默认 zsh 登录环境时，共享环境安装器和管理器同步流程会在 `~/.zlogin` 末尾添加一段带标记的配置。原桌面读取登录环境时，如果尚未指定 CLI，配置会核对共享服务的启用状态、私有清单和启动器摘要，然后向这次读取提供 `CODEX_CLI_PATH`。普通终端、已指定的 CLI、独立桌面环境和远程连接沿用原设置。已有登录任务继续生效。该路径依赖桌面版启动前读取登录环境，不自动退出、重开应用或启动第二个执行器。
+
+`status` 中的 `loginRecovery` 记录配置状态。为 `installed` 时已写入完整的托管段。遇到自定义 CLI、编辑过的标记、不安全的文件或符号链接时保留原文件并返回 `preserved`。非默认目录或其他登录 shell 沿用原登录任务。停用共享环境时仅移除未改动的末尾托管段，保留用户内容。回退到不含该功能的版本前可移除 `agent-hub:codex-login-v1` 标记之间的完整段落，保留原有启动器及授权。
+
+验收时先确认原桌面与共享监听进程的归属，再核对鉴权后的 `/healthz` 中 bridge、reader、ready 及 `/v1/workspace` 的目标和目录。普通重开成功与重启后系统自动恢复分别记录。
+
+### 安装与原桌面核验
+
 `scripts/desktop-shared-environment.mjs` 提供 `install/status/apply/disable`。macOS 首次接入、增加电脑、完整修复及升级由 [cross-host-agent-coordination Skill](../skills/cross-host-agent-coordination/SKILL.md) 默认配置此路径，不要求用户再次选择；明确缩小范围或 CLI 配置冲突时保留原选择并报告限制，只同步文档不改变现有配置。版本 2 安装器只设置当前用户的 `CODEX_CLI_PATH`，并注册恢复该本机路径的登录任务；不启用全局 `CODEX_APP_SERVER_FORCE_CLI`，以保留原 durable／云端与远程连接。迁移时仅移除私有清单及摘要证明属于旧版配置器的全局强制开关，后续用户设置保持；它不启动、退出或复制 ChatGPT。用户从原 Dock、Spotlight 或原应用正常重开后，原 Electron 通过本机窄启动适配器启动唯一官方执行服务，保留真实原生工具环境，Host 以第二条连接管理相同会话。正式使用保持一个原应用实例、一个 Dock 图标。
 
 ```bash

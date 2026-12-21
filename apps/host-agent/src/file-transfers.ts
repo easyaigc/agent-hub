@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { constants, createReadStream } from 'node:fs';
 import { open, readFile, readdir, rm, realpath, lstat, link } from 'node:fs/promises';
 import { join, resolve, extname, basename } from 'node:path';
 import {
@@ -32,14 +33,22 @@ export class FileTransfers {
     try {
       makePrivateDirectorySync(path);
       if (!(await lstat(path)).isDirectory() || (await realpath(path)) !== resolve(path))
-        throw new RuntimeError(409, '文件接收目录已变化或包含符号链接，请在电脑上检查');
+        throw new RuntimeError(
+          409,
+          '文件接收目录已变化或包含符号链接，请在电脑上检查',
+          'TRANSFER_DESTINATION_UNSAFE',
+        );
       protectWindowsStateDirectory(path);
     } catch (error) {
       // Windows can reject a reparse point before the portable lstat check.
       // Keep that refusal and the same transfer-level conflict contract.
       if ((error as { code?: string }).code === 'UNSAFE_WINDOWS_PRIVATE_STATE')
         throw Object.assign(
-          new RuntimeError(409, '文件接收目录已变化或包含符号链接，请在电脑上检查'),
+          new RuntimeError(
+            409,
+            '文件接收目录已变化或包含符号链接，请在电脑上检查',
+            'TRANSFER_DESTINATION_UNSAFE',
+          ),
           { cause: error },
         );
       throw error;
@@ -47,7 +56,7 @@ export class FileTransfers {
   }
   private recordPath(id: string) {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))
-      throw new RuntimeError(400, '无效传输 ID');
+      throw new RuntimeError(400, '无效传输 ID', 'INVALID_TRANSFER_ID');
     return join(this.records, id + '.json');
   }
   private destination(manifest: FileTransferManifest) {
@@ -91,9 +100,10 @@ export class FileTransfers {
     try {
       value = parseFileTransferManifest(input);
     } catch (error) {
-      throw new RuntimeError(400, (error as Error).message);
+      throw new RuntimeError(400, (error as Error).message, 'INVALID_FILE_MANIFEST');
     }
-    if (value.hostId !== this.hostId) throw new RuntimeError(403, '电脑身份不一致');
+    if (value.hostId !== this.hostId)
+      throw new RuntimeError(403, '电脑身份不一致', 'HOST_IDENTITY_MISMATCH');
     return value;
   }
   private async read(id: string): Promise<FileTransferReceipt> {
@@ -112,9 +122,13 @@ export class FileTransfers {
       return receipt;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-        throw new RuntimeError(404, '传输记录不存在');
+        throw new RuntimeError(404, '传输记录不存在', 'TRANSFER_NOT_FOUND');
       if (error instanceof RuntimeError) throw error;
-      throw new RuntimeError(409, '传输记录无法读取，请在电脑上检查');
+      throw new RuntimeError(
+        409,
+        '传输记录无法读取，请在电脑上检查',
+        'TRANSFER_RECEIPT_UNREADABLE',
+      );
     }
   }
   async catalog(): Promise<FileTransferCatalog> {
@@ -142,7 +156,11 @@ export class FileTransfers {
             ([key, value]) => previous[key as keyof FileTransferManifest] !== value,
           )
         )
-          throw new RuntimeError(409, '同一传输 ID 的文件内容不能改变');
+          throw new RuntimeError(
+            409,
+            '同一传输 ID 的文件内容不能改变',
+            'TRANSFER_MANIFEST_CONFLICT',
+          );
         return await this.reconcile(previous);
       } catch (error) {
         if (!(error instanceof RuntimeError) || error.status !== 404) throw error;
@@ -189,7 +207,11 @@ export class FileTransfers {
       )
         throw new RuntimeError(409, '电脑上的接收文件已改变');
       const hash = createHash('sha256');
-      for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+      for await (const chunk of file.createReadStream({
+        autoClose: false,
+        highWaterMark: 1024 * 1024,
+      }))
+        hash.update(chunk);
       const after = await file.stat({ bigint: true });
       const path = await lstat(receipt.destinationPath, { bigint: true });
       if (
@@ -222,13 +244,128 @@ export class FileTransfers {
     return this.active.has(id) ? receipt : this.reconcile(receipt);
   }
   private async exclusive<T>(id: string, action: () => Promise<T>): Promise<T> {
-    if (this.active.has(id)) throw new RuntimeError(409, '此文件正在上传，请查询原传输结果');
-    if (this.active.size >= 2) throw new RuntimeError(429, '同时最多上传两个文件，请稍后重试');
+    if (this.active.has(id))
+      throw new RuntimeError(409, '此文件正在上传，请查询原传输结果', 'UPLOAD_BUSY');
+    if (this.active.size >= 2)
+      throw new RuntimeError(429, '同时最多上传两个文件，请稍后重试', 'UPLOAD_CONCURRENCY_LIMIT');
     this.active.add(id);
     try {
       return await action();
     } finally {
       this.active.delete(id);
+    }
+  }
+  /** Publishes an already whole-file-SHA256-verified private file via same-volume hard link with stream fallback. */
+  async publishVerifiedFile(id: string, sourcePath: string): Promise<FileTransferReceipt> {
+    this.recordPath(id);
+    return this.exclusive(id, async () => {
+      const receipt = await this.reconcile(await this.read(id));
+      if (receipt.phase === 'completed') return receipt;
+      await this.directory(this.records);
+      await this.directory(this.destinationDirectory);
+      const stagingDirectory = join(this.destinationDirectory, '.incoming');
+      await this.directory(stagingDirectory);
+      const staging = join(stagingDirectory, id + '.partial');
+      await rm(staging, { force: true });
+
+      assertPrivateFile(sourcePath);
+      const srcStat = await lstat(sourcePath, { bigint: true });
+      if (
+        !srcStat.isFile() ||
+        srcStat.isSymbolicLink() ||
+        srcStat.size !== BigInt(receipt.sizeBytes)
+      )
+        throw new RuntimeError(409, '上传暂存文件已变化', 'UPLOAD_STAGING_CHANGED');
+
+      let linkedSameVolume = false;
+      try {
+        await link(sourcePath, staging);
+        linkedSameVolume = true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EACCES') throw error;
+      }
+
+      if (linkedSameVolume) {
+        try {
+          const stagedHandle = await open(staging, constants.O_RDONLY | constants.O_NOFOLLOW);
+          try {
+            const stagedStat = await stagedHandle.stat({ bigint: true });
+            if (
+              stagedStat.ino !== srcStat.ino ||
+              stagedStat.dev !== srcStat.dev ||
+              stagedStat.size !== BigInt(receipt.sizeBytes)
+            )
+              throw new RuntimeError(409, '上传暂存文件已变化', 'UPLOAD_STAGING_CHANGED');
+            await stagedHandle.sync();
+          } finally {
+            await stagedHandle.close();
+          }
+          protectWindowsStateFile(staging);
+          await this.directory(this.destinationDirectory);
+          await this.directory(stagingDirectory);
+          try {
+            await link(staging, receipt.destinationPath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+            if (!(await this.verify(receipt)))
+              throw new RuntimeError(409, '接收位置已被占用', 'TRANSFER_DESTINATION_OCCUPIED');
+          }
+          await this.syncDirectory(this.destinationDirectory);
+          receipt.phase = 'completed';
+          await this.save(receipt);
+          return receipt;
+        } finally {
+          await rm(staging, { force: true });
+        }
+      }
+
+      return await this.streamStageAndPublish(
+        receipt,
+        stagingDirectory,
+        staging,
+        createReadStream(sourcePath, { highWaterMark: 1024 * 1024 }),
+      );
+    });
+  }
+  private async streamStageAndPublish(
+    receipt: FileTransferReceipt,
+    stagingDirectory: string,
+    staging: string,
+    source: AsyncIterable<Buffer>,
+  ): Promise<FileTransferReceipt> {
+    const file = await openPrivateFile(staging, 'wx', 0o600);
+    try {
+      protectWindowsStateFile(staging);
+      let size = 0;
+      const hash = createHash('sha256');
+      for await (const chunk of source) {
+        size += chunk.length;
+        if (size > receipt.sizeBytes)
+          throw new RuntimeError(413, '上传大小超过文件清单', 'TRANSFER_PAYLOAD_TOO_LARGE');
+        hash.update(chunk);
+        await file.writeFile(chunk);
+      }
+      if (size !== receipt.sizeBytes || hash.digest('hex') !== receipt.sha256)
+        throw new RuntimeError(400, '上传文件大小或完整性校验失败', 'TRANSFER_HASH_MISMATCH');
+      await file.sync();
+      await file.close();
+      await this.directory(this.destinationDirectory);
+      await this.directory(stagingDirectory);
+      try {
+        await link(staging, receipt.destinationPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if (!(await this.verify(receipt)))
+          throw new RuntimeError(409, '接收位置已被占用', 'TRANSFER_DESTINATION_OCCUPIED');
+      }
+      await this.syncDirectory(this.destinationDirectory);
+      receipt.phase = 'completed';
+      await this.save(receipt);
+      return receipt;
+    } finally {
+      await file.close();
+      await rm(staging, { force: true });
     }
   }
   async upload(id: string, source: AsyncIterable<Buffer>): Promise<FileTransferReceipt> {
@@ -243,37 +380,7 @@ export class FileTransfers {
       await this.directory(stagingDirectory);
       const staging = join(stagingDirectory, id + '.partial');
       await rm(staging, { force: true });
-      const file = await openPrivateFile(staging, 'wx', 0o600);
-      try {
-        protectWindowsStateFile(staging);
-        let size = 0;
-        const hash = createHash('sha256');
-        for await (const chunk of source) {
-          size += chunk.length;
-          if (size > receipt.sizeBytes) throw new RuntimeError(413, '上传大小超过文件清单');
-          hash.update(chunk);
-          await file.writeFile(chunk);
-        }
-        if (size !== receipt.sizeBytes || hash.digest('hex') !== receipt.sha256)
-          throw new RuntimeError(400, '上传文件大小或完整性校验失败');
-        await file.sync();
-        await file.close();
-        await this.directory(this.destinationDirectory);
-        await this.directory(stagingDirectory);
-        try {
-          await link(staging, receipt.destinationPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-          if (!(await this.verify(receipt))) throw new RuntimeError(409, '接收位置已被占用');
-        }
-        await this.syncDirectory(this.destinationDirectory);
-        receipt.phase = 'completed';
-        await this.save(receipt);
-        return receipt;
-      } finally {
-        await file.close();
-        await rm(staging, { force: true });
-      }
+      return await this.streamStageAndPublish(receipt, stagingDirectory, staging, source);
     });
   }
 }

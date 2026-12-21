@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, open, readFile, readdir, rm, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  DIRECT_UPLOAD_CHUNK_BYTES,
   parseUploadManifest,
   UPLOAD_CHUNK_BYTES,
   type UploadManifest,
@@ -45,7 +46,7 @@ export class ResumableUploads {
   }
   private paths(id: string) {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))
-      throw new RuntimeError(400, '无效上传 ID');
+      throw new RuntimeError(400, '无效上传 ID', 'INVALID_UPLOAD_ID');
     return { record: join(this.root, id + '.json'), bytes: join(this.root, id + '.partial') };
   }
   private async directory() {
@@ -55,7 +56,7 @@ export class ResumableUploads {
       makePrivateDirectorySync(path);
       const value = await lstat(path);
       if (!value.isDirectory() || value.isSymbolicLink())
-        throw new RuntimeError(409, '上传暂存目录无效');
+        throw new RuntimeError(409, '上传暂存目录无效', 'UPLOAD_STAGING_INVALID');
       protectWindowsStateDirectory(path);
     }
   }
@@ -110,20 +111,21 @@ export class ResumableUploads {
       return value;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-        throw new RuntimeError(404, '上传记录不存在');
+        throw new RuntimeError(404, '上传记录不存在', 'UPLOAD_NOT_FOUND');
       if (
         error instanceof RuntimeError ||
         (error as NodeJS.ErrnoException).code === 'UNSAFE_WINDOWS_PRIVATE_STATE'
       )
         throw error;
-      throw new RuntimeError(409, '上传记录无法读取，请保留原文件');
+      throw new RuntimeError(409, '上传记录无法读取，请保留原文件', 'UPLOAD_RECEIPT_UNREADABLE');
     }
   }
   private async exclusive<T>(id: string, action: () => Promise<T>) {
     this.paths(id);
     if (this.active.has(id))
       throw new RuntimeError(409, '原上传正在处理中，请先查询进度', 'UPLOAD_BUSY');
-    if (this.active.size >= 2) throw new RuntimeError(429, '同时最多上传两个文件');
+    if (this.active.size >= 2)
+      throw new RuntimeError(429, '同时最多上传两个文件，请稍后重试', 'UPLOAD_CONCURRENCY_LIMIT');
     this.active.add(id);
     try {
       return await action();
@@ -162,9 +164,10 @@ export class ResumableUploads {
     try {
       manifest = parseUploadManifest(input);
     } catch (error) {
-      throw new RuntimeError(400, (error as Error).message);
+      throw new RuntimeError(400, (error as Error).message, 'INVALID_UPLOAD_MANIFEST');
     }
-    if (manifest.hostId !== this.hostId) throw new RuntimeError(403, '电脑身份不一致');
+    if (manifest.hostId !== this.hostId)
+      throw new RuntimeError(403, '电脑身份不一致', 'HOST_IDENTITY_MISMATCH');
     await this.prune();
     return this.exclusive(manifest.id, async () => {
       await this.directory();
@@ -177,7 +180,11 @@ export class ResumableUploads {
               previous.manifest[key as keyof UploadManifest],
           )
         )
-          throw new RuntimeError(409, '同一上传 ID 的文件和目标不能改变');
+          throw new RuntimeError(
+            409,
+            '同一上传 ID 的文件和目标不能改变',
+            'UPLOAD_MANIFEST_CONFLICT',
+          );
         return previous;
       } catch (error) {
         if (!(error instanceof RuntimeError) || error.status !== 404) throw error;
@@ -195,15 +202,24 @@ export class ResumableUploads {
             reserved += BigInt(previous.manifest.sizeBytes);
         }
       }
-      if (pending >= 64) throw new RuntimeError(429, '待完成上传过多，请先继续或取消已有上传');
+      if (pending >= 64)
+        throw new RuntimeError(
+          429,
+          '待完成上传过多，请先继续或取消已有上传',
+          'UPLOAD_PENDING_LIMIT',
+        );
       const space = await statfs(this.root, { bigint: true });
       const required =
         BigInt(manifest.sizeBytes) * (manifest.purpose === 'file-transfer' ? 2n : 1n);
       if (required + reserved + 32n * 1024n * 1024n > space.bavail * space.bsize)
-        throw new RuntimeError(507, '电脑可用空间不足，请释放空间后继续上传');
+        throw new RuntimeError(
+          507,
+          '电脑可用空间不足，请释放空间后继续上传',
+          'INSUFFICIENT_DISK_SPACE',
+        );
       try {
         await lstat(this.paths(manifest.id).bytes);
-        throw new RuntimeError(409, '存在未登记上传文件，请保留原记录');
+        throw new RuntimeError(409, '存在未登记上传文件，请保留原记录', 'UPLOAD_ORPHAN_STAGING');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
@@ -234,23 +250,38 @@ export class ResumableUploads {
   async status(id: string) {
     return this.read(id);
   }
-  async chunk(id: string, offset: number, sha256: string, bytes: Buffer) {
+  async chunk(
+    id: string,
+    offset: number,
+    sha256: string,
+    bytes: Buffer,
+    maxAllowedChunkBytes = UPLOAD_CHUNK_BYTES,
+  ) {
+    const chunkCap = Math.max(
+      UPLOAD_CHUNK_BYTES,
+      Math.min(DIRECT_UPLOAD_CHUNK_BYTES, maxAllowedChunkBytes),
+    );
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
       !/^[a-f0-9]{64}$/.test(sha256) ||
       !bytes.length ||
-      bytes.length > UPLOAD_CHUNK_BYTES
+      bytes.length > chunkCap
     )
-      throw new RuntimeError(400, '上传分块无效');
+      throw new RuntimeError(400, '上传分块无效', 'INVALID_UPLOAD_CHUNK');
     if (createHash('sha256').update(bytes).digest('hex') !== sha256)
-      throw new RuntimeError(400, '上传分块完整性校验失败');
+      throw new RuntimeError(400, '上传分块完整性校验失败', 'UPLOAD_CHUNK_HASH_MISMATCH');
     return this.exclusive(id, async () => {
       const receipt = await this.read(id);
-      if (receipt.phase !== 'uploading') throw new RuntimeError(409, '上传已结束，请查询原回执');
+      if (receipt.phase !== 'uploading')
+        throw new RuntimeError(409, '上传已结束，请查询原回执', 'UPLOAD_ALREADY_FINISHED');
       await this.destination.validate(receipt.manifest);
       if (offset > receipt.committedBytes || offset + bytes.length > receipt.manifest.sizeBytes)
-        throw new RuntimeError(409, '上传位置不一致，请查询电脑已保存的位置');
+        throw new RuntimeError(
+          409,
+          '上传位置不一致，请查询电脑已保存的位置',
+          'UPLOAD_OFFSET_MISMATCH',
+        );
       const path = this.paths(id).bytes;
       try {
         assertPrivateFile(path);
@@ -269,22 +300,25 @@ export class ResumableUploads {
       try {
         const stat = await file.stat();
         if (!stat.isFile() || stat.size < receipt.committedBytes)
-          throw new RuntimeError(409, '上传暂存文件已变化');
+          throw new RuntimeError(409, '上传暂存文件已变化', 'UPLOAD_STAGING_CHANGED');
         if (offset < receipt.committedBytes) {
           if (offset + bytes.length > receipt.committedBytes)
-            throw new RuntimeError(409, '上传分块与已保存位置重叠');
+            throw new RuntimeError(409, '上传分块与已保存位置重叠', 'UPLOAD_CHUNK_OVERLAP');
           const existing = Buffer.alloc(bytes.length);
           const result = await file.read(existing, 0, existing.length, offset);
           if (result.bytesRead !== bytes.length || !existing.equals(bytes))
-            throw new RuntimeError(409, '同一上传位置的内容不能改变');
+            throw new RuntimeError(409, '同一上传位置的内容不能改变', 'UPLOAD_CHUNK_CONFLICT');
           return receipt;
         }
         // A crash may leave an unacknowledged tail. Only the durable ledger is authoritative.
-        await file.truncate(receipt.committedBytes);
+        if (stat.size !== receipt.committedBytes) {
+          await file.truncate(receipt.committedBytes);
+        }
         let written = 0;
         while (written < bytes.length) {
           const next = await file.write(bytes, written, bytes.length - written, offset + written);
-          if (!next.bytesWritten) throw new RuntimeError(502, '无法保存上传分块');
+          if (!next.bytesWritten)
+            throw new RuntimeError(502, '无法保存上传分块', 'UPLOAD_WRITE_FAILED');
           written += next.bytesWritten;
         }
         await file.sync();
@@ -301,9 +335,10 @@ export class ResumableUploads {
     return this.exclusive(id, async () => {
       const receipt = await this.read(id);
       if (receipt.phase === 'completed') return receipt;
-      if (receipt.phase === 'cancelled') throw new RuntimeError(409, '上传已取消');
+      if (receipt.phase === 'cancelled')
+        throw new RuntimeError(409, '上传已取消', 'UPLOAD_CANCELLED');
       if (receipt.committedBytes !== receipt.manifest.sizeBytes)
-        throw new RuntimeError(409, '文件尚未上传完整');
+        throw new RuntimeError(409, '文件尚未上传完整', 'UPLOAD_INCOMPLETE');
       await this.destination.validate(receipt.manifest);
       receipt.phase = 'verifying';
       await this.save(receipt);
@@ -312,15 +347,23 @@ export class ResumableUploads {
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
         if ((await file.stat()).size !== receipt.committedBytes)
-          throw new RuntimeError(409, '上传暂存文件长度已变化');
+          throw new RuntimeError(409, '上传暂存文件长度已变化', 'UPLOAD_STAGING_CHANGED');
         const hash = createHash('sha256');
-        for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+        for await (const chunk of file.createReadStream({
+          autoClose: false,
+          highWaterMark: 1024 * 1024,
+        }))
+          hash.update(chunk);
         if (hash.digest('hex') !== receipt.manifest.sha256) {
           if (!receipt.publicationStarted) {
             receipt.phase = 'uploading';
             await this.save(receipt);
           }
-          throw new RuntimeError(400, '文件完整性校验失败，请取消后重新选择');
+          throw new RuntimeError(
+            400,
+            '文件完整性校验失败，请取消后重新选择',
+            'UPLOAD_HASH_MISMATCH',
+          );
         }
       } finally {
         await file.close();
@@ -341,7 +384,11 @@ export class ResumableUploads {
       const receipt = await this.read(id);
       if (receipt.phase === 'completed' || receipt.phase === 'cancelled') return receipt;
       if (receipt.phase === 'verifying' && receipt.publicationStarted)
-        throw new RuntimeError(409, '正在确认接收结果，请先查询原上传');
+        throw new RuntimeError(
+          409,
+          '正在确认接收结果，请先查询原上传',
+          'UPLOAD_PUBLICATION_IN_PROGRESS',
+        );
       receipt.phase = 'cancelled';
       receipt.updatedAt = new Date().toISOString();
       await this.save(receipt);

@@ -22,6 +22,8 @@ export interface UploadReceipt {
   publicationStarted?: boolean;
 }
 export const UPLOAD_CHUNK_BYTES = 256 * 1024;
+export const DIRECT_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
+export const DIRECT_UPLOAD_CHUNK_HEADER = 'x-agent-hub-direct-max-chunk-bytes';
 export const UPLOAD_CAPABILITY = 'files:resumable-upload-v1';
 export function parseUploadManifest(input: unknown): UploadManifest {
   if (!input || typeof input !== 'object' || Array.isArray(input))

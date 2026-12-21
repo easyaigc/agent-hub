@@ -71,9 +71,13 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ResumableUploads } from './resumable-uploads.js';
 import { receivingDeadline } from './upload-timeouts.js';
-import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { UPLOAD_CAPABILITY, UPLOAD_CHUNK_BYTES } from '@codex-manage/protocol';
+import {
+  DIRECT_UPLOAD_CHUNK_BYTES,
+  DIRECT_UPLOAD_CHUNK_HEADER,
+  UPLOAD_CAPABILITY,
+  UPLOAD_CHUNK_BYTES,
+} from '@codex-manage/protocol';
 import { VoiceTranscriptions } from './voice-transcriptions.js';
 import { DesktopDomSuggestions } from './desktop-dom-suggestions.js';
 import { sendReadJSON } from './read-json.js';
@@ -106,7 +110,7 @@ async function body(request: IncomingMessage, limit: number): Promise<Buffer> {
   let length = 0;
   for await (const part of request) {
     length += (part as Buffer).length;
-    if (length > limit) throw new RuntimeError(413, '请求过大');
+    if (length > limit) throw new RuntimeError(413, '请求过大', 'PAYLOAD_TOO_LARGE');
     parts.push(part as Buffer);
   }
   return Buffer.concat(parts);
@@ -300,7 +304,7 @@ export async function startRuntimeServer() {
             ...file
           } = manifest;
           await fileTransfers.prepare(file);
-          return { ...(await fileTransfers.upload(manifest.id, createReadStream(path))) };
+          return { ...(await fileTransfers.publishVerifiedFile(manifest.id, path)) };
         }
         return { ...(await session.completeResumableUpload(manifest, path)) };
       },
@@ -497,7 +501,7 @@ export async function startRuntimeServer() {
                 ...file
               } = manifest;
               await agyTransfers.prepare(file);
-              return { ...(await agyTransfers.upload(manifest.id, createReadStream(path))) };
+              return { ...(await agyTransfers.publishVerifiedFile(manifest.id, path)) };
             }
             if (manifest.purpose === 'attachment') {
               return {
@@ -1185,6 +1189,9 @@ export async function startRuntimeServer() {
         const id = url.searchParams.get('id') ?? '';
         let result;
         if (request.method === 'GET' && url.pathname === '/v1/uploads/capabilities') {
+          if (dispatchContext.transport !== 'relay') {
+            response.setHeader(DIRECT_UPLOAD_CHUNK_HEADER, String(DIRECT_UPLOAD_CHUNK_BYTES));
+          }
           result = {
             version: 1,
             target: activeTarget,
@@ -1195,7 +1202,7 @@ export async function startRuntimeServer() {
           try {
             input = JSON.parse((await body(request, 8192)).toString('utf8'));
           } catch {
-            throw new RuntimeError(400, '无效上传清单');
+            throw new RuntimeError(400, '无效上传清单', 'INVALID_UPLOAD_MANIFEST');
           }
           result = await activeUploads.prepare(input);
         } else if (request.method === 'GET' && url.pathname === '/v1/uploads') {
@@ -1205,18 +1212,21 @@ export async function startRuntimeServer() {
             request.headers['content-type'] !== 'application/octet-stream' ||
             !/^(0|[1-9]\d*)$/.test(url.searchParams.get('offset') ?? '')
           )
-            throw new RuntimeError(400, '无效上传分块');
+            throw new RuntimeError(400, '无效上传分块', 'INVALID_UPLOAD_CHUNK');
+          const chunkLimit =
+            dispatchContext.transport === 'relay' ? UPLOAD_CHUNK_BYTES : DIRECT_UPLOAD_CHUNK_BYTES;
           result = await activeUploads.chunk(
             id,
             Number(url.searchParams.get('offset')),
             text(request.headers['x-content-sha256']),
-            await body(request, UPLOAD_CHUNK_BYTES),
+            await body(request, chunkLimit),
+            chunkLimit,
           );
         } else if (request.method === 'POST' && url.pathname === '/v1/uploads/complete') {
           result = await activeUploads.complete(id);
         } else if (request.method === 'POST' && url.pathname === '/v1/uploads/cancel') {
           result = await activeUploads.cancel(id);
-        } else throw new RuntimeError(405, '上传操作不支持');
+        } else throw new RuntimeError(405, '上传操作不支持', 'METHOD_NOT_ALLOWED');
         verifyCommandTarget();
         json(response, 200, result);
         return;
@@ -2457,7 +2467,10 @@ export async function startRuntimeServer() {
         },
         error,
       );
-      if (!response.headersSent && !response.destroyed)
+      if (!response.headersSent && !response.destroyed) {
+        if (status === 429) {
+          response.setHeader('Retry-After', '1');
+        }
         json(response, status, {
           error:
             error instanceof RuntimeError ||
@@ -2470,6 +2483,7 @@ export async function startRuntimeServer() {
           requestId,
           diagnosticId: requestId,
         });
+      }
     }
   };
   const server = tls
@@ -2478,6 +2492,7 @@ export async function startRuntimeServer() {
   server.requestTimeout = 120_000;
   devPreviews.attach(server);
   server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 8_000;
   const claimWithGrant = (suppliedBearerToken: Buffer, input: unknown) => {
     const target = session.readingTarget();
     let claimingPubSha: string | undefined;

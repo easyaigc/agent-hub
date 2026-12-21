@@ -214,6 +214,7 @@ export async function startDirectDiscovery(options: {
   });
   server.requestTimeout = 120000;
   server.headersTimeout = 10000;
+  server.keepAliveTimeout = 8000;
   options.upgrade?.(server, (request) => isLocalLanAddress(request.socket.remoteAddress ?? ''));
   let closed = false,
     refreshing = false;

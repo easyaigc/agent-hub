@@ -1934,7 +1934,9 @@ final class CodexManageUITests: XCTestCase {
     let entry = app.buttons["f77-media-entry"]
     XCTAssertTrue(entry.waitForExistence(timeout: 45)); entry.tap()
     XCTAssertTrue(app.staticTexts["media-player-first-frame"].waitForExistence(timeout: 120))
-    let slider = app.sliders["media-player-seek"]
+    let player = app.otherElements["media-player"].firstMatch
+    XCTAssertTrue(player.waitForExistence(timeout: 20)); player.tap()
+    let slider = app.sliders["media-player-seek"].exists ? app.sliders["media-player-seek"] : app.sliders.firstMatch
     XCTAssertTrue(slider.waitForExistence(timeout: 20)); slider.adjust(toNormalizedSliderPosition: 0.65)
     try await Task.sleep(for: .seconds(5))
     XCTAssertFalse(app.staticTexts["media-player-error"].exists); shot("f77-seek")

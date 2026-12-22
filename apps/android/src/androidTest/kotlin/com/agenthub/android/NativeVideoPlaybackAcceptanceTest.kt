@@ -1,12 +1,28 @@
 package com.agenthub.android
 
+import android.view.View
+import android.widget.TextView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.PlayerView
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
+import androidx.test.espresso.action.CoordinatesProvider
+import androidx.test.espresso.action.GeneralClickAction
+import androidx.test.espresso.action.Press
+import androidx.test.espresso.action.Tap
+import androidx.test.espresso.action.ViewActions.click
+import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom
+import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.platform.app.InstrumentationRegistry
+import org.hamcrest.Matcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -113,6 +129,78 @@ class NativeVideoPlaybackAcceptanceTest {
             ?.joinToString("") { it.text }.orEmpty()
     }
 
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun showPlayerControls(): PlayerView? {
+        var found: PlayerView? = null
+        onView(isAssignableFrom(PlayerView::class.java))
+            .inRoot(isDialog())
+            .perform(object : ViewAction {
+                override fun getConstraints(): Matcher<View> = isAssignableFrom(PlayerView::class.java)
+                override fun getDescription(): String = "show PlayerView controls"
+                override fun perform(uiController: UiController, view: View) {
+                    val pv = view as PlayerView
+                    pv.showController()
+                    found = pv
+                }
+            })
+        return found
+    }
+
+    private fun readPlayerViewDurationMs(): Long {
+        val pv = showPlayerControls() ?: return 0L
+        var duration = 0L
+        ui.runOnIdle {
+            duration = pv.player?.duration?.coerceAtLeast(0L) ?: 0L
+        }
+        return duration
+    }
+
+    private fun readPlayerViewBufferedPositionMs(): Long {
+        val pv = showPlayerControls() ?: return 0L
+        var buffered = 0L
+        ui.runOnIdle {
+            buffered = pv.player?.bufferedPosition?.coerceAtLeast(0L) ?: 0L
+        }
+        return buffered
+    }
+
+    private fun readPlayerViewPlaying(): Boolean {
+        val pv = showPlayerControls() ?: return false
+        var playing = false
+        ui.runOnIdle {
+            playing = pv.player?.isPlaying == true
+        }
+        return playing
+    }
+
+    private fun readPlayerViewVolume(): Float {
+        val pv = showPlayerControls() ?: return -1f
+        var vol = -1f
+        ui.runOnIdle {
+            vol = pv.player?.volume ?: -1f
+        }
+        return vol
+    }
+
+    private fun clickProgressAt(fractionX: Float) {
+        showPlayerControls()
+        onView(withId(androidx.media3.ui.R.id.exo_progress))
+            .inRoot(isDialog())
+            .perform(
+                GeneralClickAction(
+                    Tap.SINGLE,
+                    CoordinatesProvider { view ->
+                        val loc = IntArray(2)
+                        view.getLocationOnScreen(loc)
+                        floatArrayOf(loc[0] + view.width * fractionX, loc[1] + view.height * 0.5f)
+                    },
+                    Press.FINGER,
+                    0,
+                    0,
+                ),
+            )
+    }
+
     @Test
     fun streamingRangePlaybackSeekFullscreenCancelAndLegacyFallback() {
         if (!requireAdmitted()) return
@@ -143,10 +231,24 @@ class NativeVideoPlaybackAcceptanceTest {
         tapMarkdownLink("markdown-video-msg-0")
         waitForTag("video-player-inline")
 
-        // Wait until MediaPlayer prepares and starts playing (button switches to "暂停" and duration > 00:00)
-        ui.waitUntil(25_000L) {
-            val posText = nodeText("video-position")
-            posText.contains("/") && !posText.endsWith("00:00")
+        // Wait until ExoPlayer prepares, starts playing, and reports duration + buffered range > 0
+        try {
+            ui.waitUntil(25_000L) {
+                readPlayerViewDurationMs() > 0L && readPlayerViewPlaying() && readPlayerViewBufferedPositionMs() > 0L
+            }
+        } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
+            val pv = showPlayerControls()
+            val errNodes = ui.onAllNodesWithTag("video-error", useUnmergedTree = true).fetchSemanticsNodes()
+            val statusNodes = ui.onAllNodesWithTag("video-status", useUnmergedTree = true).fetchSemanticsNodes()
+            val state = runCatching {
+                var s = ""
+                ui.runOnIdle {
+                    val p = pv?.player
+                    s = "player=${p != null} state=${p?.playbackState} playWhenReady=${p?.playWhenReady} isPlaying=${p?.isPlaying} dur=${p?.duration} buf=${p?.bufferedPosition} pos=${p?.currentPosition} err=${p?.playerError}"
+                }
+                s
+            }.getOrElse { it.toString() }
+            throw AssertionError("Player failed to start: $state errNodes=$errNodes statusNodes=$statusNodes", failure)
         }
         // Let playback advance at least 1s
         runBlocking { delay(1_200L) }
@@ -162,17 +264,21 @@ class NativeVideoPlaybackAcceptanceTest {
         )
         assertEquals(0, stateBeforeSeek.getInt("fullDownloads"))
 
-        // Pause playback
-        ui.onNodeWithTag("video-play-pause").performClick()
-        ui.waitUntil(5_000L) {
-            ui.onAllNodesWithText("播放", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
-        }
+        // Verify mute/unmute toggle controls ExoPlayer volume cleanly
+        assertEquals(1.0f, readPlayerViewVolume(), 0.01f)
+        ui.onNodeWithTag("video-mute").performClick()
+        ui.waitUntil(5_000L) { readPlayerViewVolume() <= 0.01f }
+        ui.onNodeWithTag("video-mute").performClick()
+        ui.waitUntil(5_000L) { readPlayerViewVolume() >= 0.99f }
 
-        // Seek to ~75% of the video -> triggers high-offset Range request on Host
+        // Pause playback via native PlayerView control
+        showPlayerControls()
+        onView(withId(androidx.media3.ui.R.id.exo_play_pause)).inRoot(isDialog()).perform(click())
+        ui.waitUntil(5_000L) { !readPlayerViewPlaying() }
+
+        // Seek to ~75% via native PlayerView timeline -> triggers high-offset Range request on Host
         val rangeCountBeforeSeek = fetchJson("$adminUrl/state").getInt("rangeRequests")
-        ui.onNodeWithTag("video-seek-slider").performTouchInput {
-            click(percentOffset(0.75f, 0.5f))
-        }
+        clickProgressAt(0.75f)
         runBlocking {
             withTimeout(15_000L) {
                 while (true) {
@@ -187,12 +293,15 @@ class NativeVideoPlaybackAcceptanceTest {
             }
         }
 
-        // Resume play briefly, toggle Fullscreen ON and OFF keeping the same readId (no new prepare)
+        // Resume play briefly, toggle Fullscreen ON and OFF via native PlayerView button keeping the same readId
         val preparesBeforeFs = fetchJson("$adminUrl/state").getInt("distinctReadIds")
-        ui.onNodeWithTag("video-play-pause").performClick()
-        ui.onNodeWithTag("video-fullscreen").performClick()
+        showPlayerControls()
+        onView(withId(androidx.media3.ui.R.id.exo_play_pause)).inRoot(isDialog()).perform(click())
+        showPlayerControls()
+        onView(withId(androidx.media3.ui.R.id.exo_fullscreen)).inRoot(isDialog()).perform(click())
         waitForTag("video-player-fullscreen")
-        ui.onNodeWithTag("video-fullscreen").performClick()
+        showPlayerControls()
+        onView(withId(androidx.media3.ui.R.id.exo_fullscreen)).inRoot(isDialog()).perform(click())
         waitForTag("video-player-inline")
         val preparesAfterFs = fetchJson("$adminUrl/state").getInt("distinctReadIds")
         assertEquals("Fullscreen toggle must preserve active playback session without re-preparing", preparesBeforeFs, preparesAfterFs)
@@ -230,8 +339,7 @@ class NativeVideoPlaybackAcceptanceTest {
         tapMarkdownLink("markdown-legacy-video-msg-0")
         waitForTag("video-player-inline")
         ui.waitUntil(25_000L) {
-            val posText = nodeText("video-position")
-            posText.contains("/") && !posText.endsWith("00:00")
+            readPlayerViewDurationMs() > 0L && readPlayerViewPlaying()
         }
         val legacyState = fetchJson("$adminUrl/state")
         assertTrue("Legacy Host must serve via complete download fallback", legacyState.getInt("legacyFullDownloads") >= 1)

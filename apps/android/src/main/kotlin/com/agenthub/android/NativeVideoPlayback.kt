@@ -1,15 +1,15 @@
 package com.agenthub.android
 
-import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.MediaDataSource
-import android.media.MediaPlayer
-import android.os.Build
+import android.content.Context
+import android.net.Uri
 import android.util.Base64
-import android.view.Surface
-import android.view.TextureView
+import android.view.LayoutInflater
+import android.view.View
+import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -26,6 +26,23 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.PlayerView
 import com.agenthub.core.TargetScope
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
@@ -107,6 +124,7 @@ internal class MediaByteReader(
     )
 
     val totalSize: Long get() = descriptor.file.sizeBytes
+    val isClosed: Boolean get() = closed.get()
     val currentDescriptor: MediaReadDescriptor get() = synchronized(lock) { descriptor }
     val remoteBytesFetched: Long get() = remoteBytesTotal.get()
 
@@ -355,16 +373,56 @@ internal class MediaByteReader(
     }
 }
 
-private class StreamingMediaDataSource(
+@OptIn(UnstableApi::class)
+private class MediaByteReaderDataSource(
     private val reader: MediaByteReader,
-) : MediaDataSource() {
-    override fun getSize(): Long = reader.totalSize
+) : BaseDataSource(/* isNetwork = */ true) {
+    private var uri: Uri? = null
+    private var position = 0L
+    private var bytesRemaining = 0L
+    private var opened = false
 
-    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
-        reader.readAtBlocking(position, buffer, offset, size)
+    override fun open(dataSpec: DataSpec): Long {
+        uri = dataSpec.uri
+        val total = reader.totalSize
+        val start = dataSpec.position
+        if (start < 0L || start > total) {
+            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        }
+        position = start
+        bytesRemaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+            total - start
+        } else {
+            min(dataSpec.length, total - start)
+        }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining <= 0L) return C.RESULT_END_OF_INPUT
+        val toRead = min(length.toLong(), bytesRemaining).toInt()
+        val count = reader.readAtBlocking(position, buffer, offset, toRead)
+        if (count < 0) {
+            if (reader.isClosed) return C.RESULT_END_OF_INPUT
+            throw IOException("Media read failed at offset=$position")
+        }
+        position += count
+        bytesRemaining -= count
+        bytesTransferred(count)
+        return count
+    }
+
+    override fun getUri(): Uri? = uri
 
     override fun close() {
-        reader.close()
+        uri = null
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
     }
 }
 
@@ -728,6 +786,7 @@ private fun formatDurationMs(ms: Int): String {
 }
 
 internal class NativeVideoController(
+    private val appContext: Context,
     private val session: MobileSession?,
     private val source: VideoPlaybackSource?,
     private val localFileResource: MobileSession.PreparedMessageResource?,
@@ -740,17 +799,24 @@ internal class NativeVideoController(
         private set
     var buffering by mutableStateOf(false)
         private set
+    var showBuffering by mutableStateOf(false)
+        private set
     var playing by mutableStateOf(false)
+        private set
+    var muted by mutableStateOf(false)
         private set
     var durationMs by mutableIntStateOf(0)
         private set
     var positionMs by mutableIntStateOf(0)
+        private set
+    var bufferedPositionMs by mutableIntStateOf(0)
         private set
     var videoWidth by mutableIntStateOf(16)
         private set
     var videoHeight by mutableIntStateOf(9)
         private set
     var fullscreen by mutableStateOf(false)
+    var controlsVisible by mutableStateOf(true)
     var streamingMode by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
@@ -760,11 +826,12 @@ internal class NativeVideoController(
     var preparedLocalResource by mutableStateOf(localFileResource)
         private set
 
-    private var player: MediaPlayer? = null
+    private var player: ExoPlayer? = null
     private var reader: MediaByteReader? = null
-    private var activeSurface: Surface? = null
+    private var activePlayerView: PlayerView? = null
     private var pollJob: Job? = null
     private var loadJob: Job? = null
+    private var bufferingDebounceJob: Job? = null
     private var closed = false
     private var mediaPrepared = false
 
@@ -782,38 +849,64 @@ internal class NativeVideoController(
         releasePlayerAndReader()
         error = null
         preparing = true
+        buffering = false
+        showBuffering = false
         loadJob?.cancel()
         loadJob = scope.launch {
             loadInternal()
         }
     }
 
-    fun attachSurface(surface: Surface?) {
-        activeSurface = surface
-        runCatching { player?.setSurface(surface) }
+    @OptIn(UnstableApi::class)
+    fun attachPlayerView(playerView: PlayerView?) {
+        if (activePlayerView === playerView) return
+        activePlayerView?.player = null
+        activePlayerView = playerView
+        if (playerView != null) {
+            playerView.useController = true
+            playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+            playerView.controllerAutoShow = true
+            playerView.controllerShowTimeoutMs = 3000
+            playerView.setFullscreenButtonState(fullscreen)
+            playerView.setFullscreenButtonClickListener { isFs ->
+                fullscreen = isFs
+            }
+            playerView.setControllerVisibilityListener(
+                PlayerView.ControllerVisibilityListener { visibility ->
+                    controlsVisible = visibility == View.VISIBLE
+                },
+            )
+            playerView.player = player
+        }
+    }
+
+    fun toggleMute() {
+        muted = !muted
+        player?.volume = if (muted) 0f else 1f
     }
 
     fun togglePlayPause() {
         val p = player ?: return
         if (!mediaPrepared || closed) return
-        runCatching {
-            if (p.isPlaying) {
-                p.pause()
-                playing = false
-            } else {
-                p.start()
-                playing = true
+        if (p.isPlaying) {
+            p.pause()
+            playing = false
+            updateBufferingState(false)
+        } else {
+            if (p.playbackState == Player.STATE_ENDED) {
+                p.seekTo(0L)
             }
+            p.play()
+            playing = true
         }
     }
 
     fun pause() {
         val p = player ?: return
         if (!mediaPrepared || closed) return
-        runCatching {
-            if (p.isPlaying) p.pause()
-            playing = false
-        }
+        p.pause()
+        playing = false
+        updateBufferingState(false)
     }
 
     fun seekTo(targetMs: Int) {
@@ -821,12 +914,23 @@ internal class NativeVideoController(
         if (!mediaPrepared || closed) return
         val clamped = targetMs.coerceIn(0, durationMs.coerceAtLeast(0))
         positionMs = clamped
-        buffering = true
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                p.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
-            } else {
-                p.seekTo(clamped)
+        updateBufferingState(p.playWhenReady)
+        p.seekTo(clamped.toLong())
+    }
+
+    private fun updateBufferingState(isBuffering: Boolean) {
+        buffering = isBuffering
+        if (!isBuffering || preparing || closed) {
+            bufferingDebounceJob?.cancel()
+            bufferingDebounceJob = null
+            showBuffering = false
+            return
+        }
+        if (showBuffering || bufferingDebounceJob?.isActive == true) return
+        bufferingDebounceJob = scope.launch {
+            delay(600L)
+            if (isActive && !closed && !preparing && buffering && (player?.playWhenReady == true)) {
+                showBuffering = true
             }
         }
     }
@@ -855,13 +959,16 @@ internal class NativeVideoController(
         }
     }
 
+    @OptIn(UnstableApi::class)
     private suspend fun loadInternal() {
         try {
             if (!isCurrent() || closed) return
             val existingLocal = localFileResource
             if (existingLocal != null) {
                 streamingMode = false
-                prepareMediaPlayer { mp -> mp.setDataSource(existingLocal.local.absolutePath) }
+                prepareExoPlayer { exo ->
+                    exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(existingLocal.local)))
+                }
                 return
             }
             val src = source ?: throw CodexCommandError("读取电脑资源失败，请重试。", appOwnedCopy = true)
@@ -893,22 +1000,28 @@ internal class NativeVideoController(
                     isEasyWork = agentId == "easywork",
                 )
                 reader = byteReader
-                val dataSource = StreamingMediaDataSource(byteReader)
-                prepareMediaPlayer { mp -> mp.setDataSource(dataSource) }
+                val dataSourceFactory = DataSource.Factory { MediaByteReaderDataSource(byteReader) }
+                val mediaSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(Uri.parse("agent-hub-media://${descriptor.readId}/asset.mp4")))
+                prepareExoPlayer { exo ->
+                    exo.setMediaSource(mediaSource)
+                }
             } else {
                 // Host lacks attachments:range-read:v1 -> fall back seamlessly to complete download.
                 streamingMode = false
                 val downloaded = activeSession.downloadVideoForShare(src.owner, src.client, src.file, File(cacheRoot, "resources"))
                 if (closed || !isCurrent()) return
                 preparedLocalResource = downloaded
-                prepareMediaPlayer { mp -> mp.setDataSource(downloaded.local.absolutePath) }
+                prepareExoPlayer { exo ->
+                    exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(downloaded.local)))
+                }
             }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (e: Exception) {
             if (!closed) {
                 preparing = false
-                buffering = false
+                updateBufferingState(false)
                 error = e.message ?: "读取电脑资源失败，请重试。"
             }
         } finally {
@@ -916,68 +1029,105 @@ internal class NativeVideoController(
         }
     }
 
-    private suspend fun prepareMediaPlayer(configureSource: (MediaPlayer) -> Unit) {
-        val ready = CompletableDeferred<Unit>()
-        val mp = MediaPlayer().apply {
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .build(),
+    @OptIn(UnstableApi::class)
+    private fun prepareExoPlayer(configureSource: (ExoPlayer) -> Unit) {
+        if (closed) return
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 2_500,
+                /* maxBufferMs = */ 5_000,
+                /* bufferForPlaybackMs = */ 500,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_000,
             )
-            setOnPreparedListener { prepared ->
-                if (closed) {
-                    ready.cancel()
-                    return@setOnPreparedListener
-                }
-                mediaPrepared = true
-                preparing = false
-                buffering = false
-                durationMs = prepared.duration.coerceAtLeast(0)
-                if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
-                    this@NativeVideoController.videoWidth = prepared.videoWidth
-                    this@NativeVideoController.videoHeight = prepared.videoHeight
-                }
-                activeSurface?.let { runCatching { prepared.setSurface(it) } }
-                runCatching {
-                    prepared.start()
-                    playing = true
-                }
-                startPositionPolling()
-                ready.complete(Unit)
+            .build()
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        val codecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+            val infos = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+            val nonGoldfish = infos.filterNot { it.name.startsWith("c2.goldfish.", ignoreCase = true) }
+            if (nonGoldfish.isNotEmpty()) {
+                nonGoldfish + infos.filter { it.name.startsWith("c2.goldfish.", ignoreCase = true) }
+            } else {
+                infos
             }
-            setOnSeekCompleteListener {
-                buffering = false
-                runCatching { positionMs = it.currentPosition.coerceAtLeast(0) }
-            }
-            setOnInfoListener { _, what, _ ->
-                when (what) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> buffering = true
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END, MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> buffering = false
+        }
+        val renderersFactory = DefaultRenderersFactory(appContext)
+            .setEnableDecoderFallback(true)
+            .setMediaCodecSelector(codecSelector)
+        val exo = ExoPlayer.Builder(appContext, renderersFactory)
+            .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .build()
+        exo.volume = if (muted) 0f else 1f
+        exo.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (closed) return
+                when (playbackState) {
+                    Player.STATE_READY -> {
+                        mediaPrepared = true
+                        preparing = false
+                        updateBufferingState(false)
+                        val dur = exo.duration
+                        if (dur != C.TIME_UNSET && dur > 0L) {
+                            durationMs = dur.toInt()
+                        }
+                        positionMs = exo.currentPosition.coerceAtLeast(0L).toInt()
+                        bufferedPositionMs = exo.bufferedPosition.coerceAtLeast(0L).toInt()
+                    }
+                    Player.STATE_BUFFERING -> {
+                        if (!preparing) {
+                            updateBufferingState(exo.playWhenReady)
+                        }
+                    }
+                    Player.STATE_ENDED -> {
+                        playing = false
+                        updateBufferingState(false)
+                        positionMs = durationMs
+                    }
+                    Player.STATE_IDLE -> Unit
                 }
-                false
             }
-            setOnCompletionListener {
-                playing = false
-                positionMs = durationMs
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (closed) return
+                playing = isPlaying
+                if (isPlaying) {
+                    updateBufferingState(false)
+                } else if (!exo.playWhenReady) {
+                    updateBufferingState(false)
+                }
             }
-            setOnErrorListener { _, _, _ ->
+
+            override fun onVolumeChanged(volume: Float) {
+                if (!closed) {
+                    muted = volume <= 0.001f
+                }
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
+                }
+            }
+
+            override fun onPlayerError(playerError: PlaybackException) {
                 if (!closed) {
                     preparing = false
-                    buffering = false
+                    updateBufferingState(false)
                     playing = false
                     error = "读取电脑资源失败，请重试。"
                 }
-                if (!ready.isCompleted) ready.completeExceptionally(IOException("MediaPlayer error"))
-                true
             }
-        }
-        player = mp
-        withContext(Dispatchers.IO) {
-            configureSource(mp)
-            mp.prepareAsync()
-        }
-        ready.await()
+        })
+        player = exo
+        activePlayerView?.player = exo
+        configureSource(exo)
+        exo.playWhenReady = true
+        exo.prepare()
+        startPositionPolling()
     }
 
     private fun startPositionPolling() {
@@ -986,10 +1136,13 @@ internal class NativeVideoController(
             while (isActive && !closed) {
                 val p = player
                 if (p != null && mediaPrepared) {
-                    runCatching {
-                        positionMs = p.currentPosition.coerceAtLeast(0)
-                        playing = p.isPlaying
+                    positionMs = p.currentPosition.coerceAtLeast(0L).toInt()
+                    bufferedPositionMs = p.bufferedPosition.coerceAtLeast(0L).toInt()
+                    val dur = p.duration
+                    if (dur != C.TIME_UNSET && dur > 0L) {
+                        durationMs = dur.toInt()
                     }
+                    playing = p.isPlaying
                 }
                 delay(200L)
             }
@@ -999,19 +1152,20 @@ internal class NativeVideoController(
     private fun releasePlayerAndReader() {
         pollJob?.cancel()
         pollJob = null
+        bufferingDebounceJob?.cancel()
+        bufferingDebounceJob = null
         mediaPrepared = false
         playing = false
+        buffering = false
+        showBuffering = false
         val p = player
         player = null
+        activePlayerView?.player = null
         val r = reader
         reader = null
-        // Close reader first so any blocked MediaDataSource.readAt unblocks immediately.
+        // Close reader first so any blocked DataSource.read unblocks immediately.
         r?.close()
-        if (p != null) {
-            runCatching { p.stop() }
-            runCatching { p.setSurface(null) }
-            runCatching { p.release() }
-        }
+        p?.release()
     }
 
     fun close() {
@@ -1020,7 +1174,7 @@ internal class NativeVideoController(
         loadJob?.cancel()
         loadJob = null
         releasePlayerAndReader()
-        activeSurface = null
+        activePlayerView = null
         scope.cancel()
     }
 }
@@ -1038,7 +1192,7 @@ internal fun NativeVideoPlayerDialog(
     val shareScope = rememberCoroutineScope()
     val shareTitle = productText("保存或分享文件")
     val controller = remember(source, localFile) {
-        NativeVideoController(session, source, localFile, context.cacheDir, current)
+        NativeVideoController(context.applicationContext, session, source, localFile, context.cacheDir, current)
     }
 
     LaunchedEffect(controller) {
@@ -1085,47 +1239,21 @@ internal fun NativeVideoPlayerDialog(
                     .then(if (controller.fullscreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)),
             ) {
                 if (!controller.fullscreen) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        TextButton(
-                            onClick = {
-                                controller.close()
-                                onDismiss()
-                            },
-                            modifier = Modifier.testTag("video-close"),
-                        ) {
-                            Text(productText("关闭"), color = Color.White)
-                        }
-                        Text(
-                            controller.title,
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 8.dp)
-                                .testTag("video-title"),
-                        )
-                        TextButton(
-                            enabled = !controller.sharing,
-                            onClick = {
-                                shareScope.launch {
-                                    val complete = controller.prepareFullFileForShare() ?: return@launch
-                                    runCatching {
-                                        NativeResourceIntents.launch(context, complete, true, shareTitle)
-                                    }
+                    NativeVideoTopBar(
+                        controller = controller,
+                        onClose = {
+                            controller.close()
+                            onDismiss()
+                        },
+                        onShare = {
+                            shareScope.launch {
+                                val complete = controller.prepareFullFileForShare() ?: return@launch
+                                runCatching {
+                                    NativeResourceIntents.launch(context, complete, true, shareTitle)
                                 }
-                            },
-                            modifier = Modifier.testTag("video-share"),
-                        ) {
-                            Text(productText("保存或分享文件"), color = Color.White, fontSize = 12.sp)
-                        }
-                    }
+                            }
+                        },
+                    )
                 }
 
                 Box(
@@ -1135,149 +1263,143 @@ internal fun NativeVideoPlayerDialog(
                         .background(Color.Black),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val aspect = (controller.videoWidth.toFloat() / controller.videoHeight.coerceAtLeast(1).toFloat())
-                        .coerceIn(0.25f, 4f)
                     AndroidView(
                         factory = { ctx ->
-                            TextureView(ctx).apply {
-                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                    private var surface: Surface? = null
-                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                        surface?.release()
-                                        surface = Surface(st)
-                                        controller.attachSurface(surface)
-                                    }
-
-                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
-
-                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                        controller.attachSurface(null)
-                                        surface?.release()
-                                        surface = null
-                                        return true
-                                    }
-
-                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                                }
+                            (LayoutInflater.from(ctx).inflate(R.layout.native_player_view, null, false) as PlayerView).apply {
+                                controller.attachPlayerView(this)
                             }
                         },
+                        update = { playerView ->
+                            controller.attachPlayerView(playerView)
+                        },
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(aspect)
+                            .fillMaxSize()
                             .testTag("video-surface"),
                     )
 
-                    if (controller.preparing || controller.buffering) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                    if (controller.fullscreen && controller.controlsVisible) {
+                        Box(
+                            Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .windowInsetsPadding(WindowInsets.safeDrawing)
+                                .background(Color.Black.copy(alpha = 0.55f)),
                         ) {
-                            CircularProgressIndicator(color = Color.White, modifier = Modifier.size(32.dp))
-                            Text(
-                                productText(if (controller.preparing) "正在准备视频…" else "正在缓冲…"),
-                                color = Color.White,
-                                modifier = Modifier.testTag("video-status"),
+                            NativeVideoTopBar(
+                                controller = controller,
+                                onClose = {
+                                    controller.close()
+                                    onDismiss()
+                                },
+                                onShare = {
+                                    shareScope.launch {
+                                        val complete = controller.prepareFullFileForShare() ?: return@launch
+                                        runCatching {
+                                            NativeResourceIntents.launch(context, complete, true, shareTitle)
+                                        }
+                                    }
+                                },
                             )
+                        }
+                    }
+
+                    if (controller.preparing || controller.showBuffering) {
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Text(
+                                    productText(if (controller.preparing) "正在准备视频…" else "正在缓冲…"),
+                                    color = Color.White,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.testTag("video-status"),
+                                )
+                            }
                         }
                     }
 
                     controller.error?.let { err ->
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.85f),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.padding(24.dp),
                         ) {
-                            Text(
-                                productText(err),
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.testTag("video-error"),
-                            )
-                            Button(
-                                onClick = { controller.retry() },
-                                modifier = Modifier.testTag("video-retry"),
-                            ) {
-                                Text(productText("重试"))
-                            }
-                        }
-                    }
-                }
-
-                // Transport controls bar
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.85f))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    val maxPos = controller.durationMs.coerceAtLeast(1).toFloat()
-                    var draggingValue by remember { mutableStateOf<Float?>(null) }
-                    val sliderValue = (draggingValue ?: controller.positionMs.toFloat()).coerceIn(0f, maxPos)
-                    Slider(
-                        value = sliderValue,
-                        onValueChange = { draggingValue = it },
-                        onValueChangeFinished = {
-                            val target = draggingValue?.toInt()
-                            draggingValue = null
-                            if (target != null) controller.seekTo(target)
-                        },
-                        valueRange = 0f..maxPos,
-                        enabled = !controller.preparing && controller.durationMs > 0,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("video-seek-slider"),
-                    )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        TextButton(
-                            onClick = { controller.togglePlayPause() },
-                            enabled = !controller.preparing && controller.error == null,
-                            modifier = Modifier
-                                .heightIn(min = 44.dp)
-                                .testTag("video-play-pause"),
-                        ) {
-                            Text(
-                                productText(if (controller.playing) "暂停" else "播放"),
-                                color = Color.White,
-                            )
-                        }
-                        Text(
-                            "${formatDurationMs(controller.positionMs)} / ${formatDurationMs(controller.durationMs)}",
-                            color = Color.White.copy(alpha = 0.85f),
-                            fontSize = 12.sp,
-                            modifier = Modifier.testTag("video-position"),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (controller.fullscreen) {
-                                TextButton(
-                                    onClick = {
-                                        controller.close()
-                                        onDismiss()
-                                    },
-                                    modifier = Modifier
-                                        .heightIn(min = 44.dp)
-                                        .testTag("video-close"),
-                                ) {
-                                    Text(productText("关闭"), color = Color.White)
-                                }
-                            }
-                            TextButton(
-                                onClick = { controller.fullscreen = !controller.fullscreen },
-                                modifier = Modifier
-                                    .heightIn(min = 44.dp)
-                                    .testTag("video-fullscreen"),
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.padding(16.dp),
                             ) {
                                 Text(
-                                    productText(if (controller.fullscreen) "退出全屏" else "全屏"),
-                                    color = Color.White,
+                                    productText(err),
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.testTag("video-error"),
                                 )
+                                Button(
+                                    onClick = { controller.retry() },
+                                    modifier = Modifier.testTag("video-retry"),
+                                ) {
+                                    Text(productText("重试"))
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun NativeVideoTopBar(
+    controller: NativeVideoController,
+    onClose: () -> Unit,
+    onShare: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(
+            onClick = onClose,
+            modifier = Modifier.testTag("video-close"),
+        ) {
+            Text(productText("关闭"), color = Color.White)
+        }
+        Text(
+            controller.title,
+            color = Color.White,
+            fontSize = 15.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 6.dp)
+                .testTag("video-title"),
+        )
+        TextButton(
+            onClick = { controller.toggleMute() },
+            modifier = Modifier.testTag("video-mute"),
+        ) {
+            Text(
+                productText(if (controller.muted) "取消静音" else "静音播放"),
+                color = Color.White,
+                fontSize = 12.sp,
+            )
+        }
+        TextButton(
+            enabled = !controller.sharing,
+            onClick = onShare,
+            modifier = Modifier.testTag("video-share"),
+        ) {
+            Text(productText("保存或分享文件"), color = Color.White, fontSize = 12.sp)
         }
     }
 }

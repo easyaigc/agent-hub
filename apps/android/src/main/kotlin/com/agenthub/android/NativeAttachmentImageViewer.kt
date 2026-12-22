@@ -2,11 +2,9 @@ package com.agenthub.android
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.SurfaceTexture
-import android.media.MediaPlayer
 import android.net.Uri
-import android.view.Surface
-import android.view.TextureView
+import android.view.LayoutInflater
+import androidx.annotation.OptIn
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -39,6 +37,16 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.exifinterface.media.ExifInterface
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import java.io.ByteArrayInputStream
 import kotlin.math.sqrt
@@ -166,6 +174,7 @@ internal object NativeAttachmentImageDecoder {
     }
 }
 
+@OptIn(UnstableApi::class)
 @Composable private fun NativeAttachmentVideoPage(item: NativeAttachmentImage,active: Boolean,current: ()->Boolean) {
     val context=LocalContext.current
     val latestCurrent by rememberUpdatedState(current)
@@ -173,22 +182,16 @@ internal object NativeAttachmentImageDecoder {
     var revision by remember { mutableIntStateOf(0) }
     var resolvedUri by remember { mutableStateOf<Uri?>(null) }
     var failed by remember { mutableStateOf(false) }
-    var playing by remember { mutableStateOf(false) }
     var prepared by remember { mutableStateOf(false) }
-    var durationMs by remember { mutableIntStateOf(0) }
-    var positionMs by remember { mutableIntStateOf(0) }
-    var videoWidth by remember { mutableIntStateOf(16) }
-    var videoHeight by remember { mutableIntStateOf(9) }
-    var player by remember { mutableStateOf<MediaPlayer?>(null) }
-    var surface by remember { mutableStateOf<Surface?>(null) }
+    var muted by remember { mutableStateOf(false) }
+    var player by remember { mutableStateOf<ExoPlayer?>(null) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     fun releasePlayer() {
         val currentPlayer=player;player=null
-        prepared=false;playing=false;positionMs=0;durationMs=0
-        runCatching { currentPlayer?.stop() }
-        runCatching { currentPlayer?.release() }
-        val currentSurface=surface;surface=null
-        runCatching { currentSurface?.release() }
+        prepared=false
+        playerViewRef?.player=null
+        currentPlayer?.release()
     }
 
     LaunchedEffect(active,revision,item.id) {
@@ -198,98 +201,80 @@ internal object NativeAttachmentImageDecoder {
         try {
             val uri=item.videoUri?.invoke()
             ensureActive()
-            if(latestCurrent()) { resolvedUri=uri;failed=uri==null }
+            if(latestCurrent()) {
+                resolvedUri=uri
+                failed=uri==null
+                if(uri!=null) {
+                    val audioAttributes=AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                        .build()
+                    val codecSelector=MediaCodecSelector { mimeType,requiresSecure,requiresTunneling ->
+                        val infos=MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType,requiresSecure,requiresTunneling)
+                        val nonGoldfish=infos.filterNot { it.name.startsWith("c2.goldfish.",ignoreCase=true) }
+                        if(nonGoldfish.isNotEmpty()) nonGoldfish+infos.filter { it.name.startsWith("c2.goldfish.",ignoreCase=true) } else infos
+                    }
+                    val exo=ExoPlayer.Builder(context.applicationContext, DefaultRenderersFactory(context.applicationContext).setEnableDecoderFallback(true).setMediaCodecSelector(codecSelector))
+                        .setAudioAttributes(audioAttributes,true)
+                        .build()
+                    exo.volume=if(muted) 0f else 1f
+                    exo.addListener(object: Player.Listener {
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            if(player!==exo)return
+                            if(playbackState==Player.STATE_READY)prepared=true
+                        }
+                        override fun onVolumeChanged(volume: Float) {
+                            if(player===exo)muted=volume<=0.001f
+                        }
+                        override fun onPlayerError(error: PlaybackException) {
+                            if(player===exo) { failed=true;prepared=false }
+                        }
+                    })
+                    player=exo
+                    playerViewRef?.player=exo
+                    exo.setMediaItem(MediaItem.fromUri(uri))
+                    exo.playWhenReady=true
+                    exo.prepare()
+                }
+            }
         } catch(cancel: CancellationException) { throw cancel }
           catch(_: Exception) { if(latestCurrent())failed=true }
     }
     DisposableEffect(item.id) {
         onDispose { releasePlayer();item.onVideoReleased?.invoke() }
     }
-    LaunchedEffect(playing,prepared,player) {
-        while(playing&&prepared) {
-            val mp=player ?: break
-            positionMs=runCatching { mp.currentPosition }.getOrDefault(positionMs)
-            delay(250)
-        }
-    }
 
     Box(Modifier.fillMaxSize().testTag("attachment-video-preview"),contentAlignment=Alignment.Center) {
         val uri=resolvedUri
         if(uri!=null&&active) {
-            Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally) {
-                val aspect=(videoWidth.toFloat()/videoHeight.coerceAtLeast(1).toFloat()).coerceIn(0.35f,3f)
-                Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center) {
-                    AndroidView(
-                        modifier=Modifier.fillMaxWidth().aspectRatio(aspect,matchHeightConstraintsFirst=false).testTag("attachment-video-surface"),
-                        factory={ ctx ->
-                            TextureView(ctx).apply {
-                                surfaceTextureListener=object: TextureView.SurfaceTextureListener {
-                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture,width: Int,height: Int) {
-                                        val s=Surface(st);surface=s
-                                        val mp=MediaPlayer()
-                                        player=mp
-                                        try {
-                                            mp.setDataSource(ctx,uri)
-                                            mp.setSurface(s)
-                                            mp.setOnPreparedListener { ready ->
-                                                if(player!==ready)return@setOnPreparedListener
-                                                prepared=true
-                                                durationMs=ready.duration.coerceAtLeast(0)
-                                                if(ready.videoWidth>0&&ready.videoHeight>0) {
-                                                    videoWidth=ready.videoWidth;videoHeight=ready.videoHeight
-                                                }
-                                                ready.start();playing=true
-                                            }
-                                            mp.setOnCompletionListener { done ->
-                                                if(player===done) { playing=false;positionMs=durationMs }
-                                            }
-                                            mp.setOnErrorListener { err,_,_ ->
-                                                if(player===err) { failed=true;playing=false;prepared=false }
-                                                true
-                                            }
-                                            mp.prepareAsync()
-                                        } catch(_: Exception) {
-                                            releasePlayer();failed=true
-                                        }
-                                    }
-                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture,width: Int,height: Int) {}
-                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { releasePlayer();return true }
-                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                                }
-                            }
-                        },
-                    )
-                    if(!prepared&&!failed)CircularProgressIndicator(color=Color.White)
-                }
-                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    TextButton(
-                        onClick={
-                            val mp=player ?: return@TextButton
-                            if(!prepared)return@TextButton
-                            if(playing) { runCatching { mp.pause() };playing=false }
-                            else {
-                                if(durationMs>0&&positionMs>=durationMs-100)runCatching { mp.seekTo(0) }
-                                runCatching { mp.start() };playing=true
-                            }
-                        },
-                        enabled=prepared,
-                        modifier=Modifier.heightIn(min=48.dp).testTag("attachment-video-play-pause"),
-                    ) { Text(if(playing)t.tr("暂停") else t.tr("播放"),color=Color.White) }
-                    Slider(
-                        value=if(durationMs>0)(positionMs.toFloat()/durationMs.toFloat()).coerceIn(0f,1f) else 0f,
-                        onValueChange={ ratio ->
-                            val mp=player ?: return@Slider
-                            if(prepared&&durationMs>0) {
-                                val target=(ratio*durationMs).toInt().coerceIn(0,durationMs)
-                                positionMs=target;runCatching { mp.seekTo(target) }
-                            }
-                        },
-                        enabled=prepared&&durationMs>0,
-                        modifier=Modifier.weight(1f),
-                    )
-                    Text("${NativeMediaFormat.durationText(positionMs.toLong())} / ${NativeMediaFormat.durationText(durationMs.toLong())}",color=Color.White,fontSize=12.sp)
-                }
+            val activePlayer=player
+            AndroidView(
+                modifier=Modifier.fillMaxSize().testTag("attachment-video-surface"),
+                factory={ ctx ->
+                    (LayoutInflater.from(ctx).inflate(R.layout.native_player_view,null,false) as PlayerView).apply {
+                        useController=true
+                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                        controllerAutoShow=true
+                        controllerShowTimeoutMs=3000
+                        setPlayer(activePlayer)
+                        playerViewRef=this
+                    }
+                },
+                update={ view ->
+                    playerViewRef=view
+                    if(view.player!==activePlayer)view.player=activePlayer
+                },
+            )
+            TextButton(
+                onClick={
+                    muted=!muted
+                    player?.volume=if(muted) 0f else 1f
+                },
+                modifier=Modifier.align(Alignment.TopEnd).padding(8.dp).testTag("attachment-video-mute"),
+            ) {
+                Text(t.tr(if(muted) "取消静音" else "静音播放"),color=Color.White,fontSize=12.sp)
             }
+            if(!prepared&&!failed)CircularProgressIndicator(color=Color.White)
         } else if(failed) {
             Column(horizontalAlignment=Alignment.CenterHorizontally) {
                 Text(t.tr("视频加载失败"),Modifier.testTag("attachment-video-error"),color=Color.White)

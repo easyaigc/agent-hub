@@ -304,6 +304,7 @@ ED0511000000000000000011 = {isa = PBXBuildFile; fileRef = ED05110000000000000000
 ED0511000000000000000012 = {isa = PBXBuildFile; fileRef = ED0511000000000000000001; };
 ED0511000000000000000013 = {isa = PBXBuildFile; fileRef = ED0511000000000000000001; };
 		27849501B78D54316F8AB60B = {"isa" = "PBXBuildFile"; "fileRef" = "1716C9361BC3B773A17DDAB6"; };
+		27849501B78D54316F8AB60C = {"isa" = "PBXBuildFile"; "fileRef" = "1716C9361BC3B773A17DDAB7"; };
 		B5299A2ADD401DBA5A6D1E68 = {"isa" = "PBXBuildFile"; "fileRef" = "AB2400000000000000000101"; };
 		774C9C698931A91EEECBC769 = {"isa" = "PBXBuildFile"; "fileRef" = "AB2400000000000000000102"; };
 		32AC64BFE066439939C3E496 = {"isa" = "PBXBuildFile"; "fileRef" = "AA9900000000000000000011"; };
@@ -547,6 +548,7 @@ F11000000000000000000011 = {path = PrivacyInfo.xcprivacy; isa = PBXFileReference
 ED0511000000000000000002 = {isa = PBXFileReference; name = "en"; path = "en.lproj/IOSNative.strings"; lastKnownFileType = text.plist.strings; sourceTree = "<group>"; };
 ED0511000000000000000003 = {isa = PBXFileReference; name = "zh-Hans"; path = "zh-Hans.lproj/IOSNative.strings"; lastKnownFileType = text.plist.strings; sourceTree = "<group>"; };
 		1716C9361BC3B773A17DDAB6 = {"path" = "EasyWorkUsageStoreNativeTests.swift"; "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
+		1716C9361BC3B773A17DDAB7 = {"path" = "MediaPlaybackNativeTests.swift"; "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		EE8DC2038DFB3A1CB776AB8E = {"path" = "R2Acceptance/R2AdmissionPolicy.swift"; "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "SOURCE_ROOT"; };
 		B4A602B1F924A2515A1DC176 = {"path" = "R2Acceptance/R2Admission.swift"; "isa" = "PBXFileReference"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "SOURCE_ROOT"; };
 		6DC3430C6CA2E94D8EC3615C = {"path" = "R2Acceptance/Info.plist"; "isa" = "PBXFileReference"; "lastKnownFileType" = "text.plist.xml"; "sourceTree" = "SOURCE_ROOT"; };
@@ -813,8 +815,8 @@ D1D69674FCB66949104D7993 = {"isa" = "XCConfigurationList"; "buildConfigurations"
 F01A4C6416DC0BF194E6EB3A = {fileRef = EFBA37385592770047721239; isa = PBXBuildFile; };
 EFBA37385592770047721239 = {path = ProjectGit.swift; isa = PBXFileReference; lastKnownFileType = sourcecode.swift; sourceTree = "<group>"; };
 AB2500000000000000000001 = {fileRef = AB2500000000000000000101; isa = PBXBuildFile; };
-C4273881C242961880BAF96B = {buildActionMask = 2147483647; isa = PBXSourcesBuildPhase; files = (C427A0EA0EDBA1F6AD7F37B2, F31A00000000000000000001, 27849501B78D54316F8AB60B, ); runOnlyForDeploymentPostprocessing = 0; };
-C4273276EB89A06B812F460B = {path = NativeTests; isa = PBXGroup; children = (C42778C257FF3B843892C289, F31A00000000000000000002, 1716C9361BC3B773A17DDAB6, ); sourceTree = "<group>"; };
+C4273881C242961880BAF96B = {buildActionMask = 2147483647; isa = PBXSourcesBuildPhase; files = (C427A0EA0EDBA1F6AD7F37B2, F31A00000000000000000001, 27849501B78D54316F8AB60B, 27849501B78D54316F8AB60C, ); runOnlyForDeploymentPostprocessing = 0; };
+C4273276EB89A06B812F460B = {path = NativeTests; isa = PBXGroup; children = (C42778C257FF3B843892C289, F31A00000000000000000002, 1716C9361BC3B773A17DDAB6, 1716C9361BC3B773A17DDAB7, ); sourceTree = "<group>"; };
 AB2500000000000000000101 = {path = EasyWorkChatManagementUITests.swift; isa = PBXFileReference; lastKnownFileType = sourcecode.swift; sourceTree = "<group>"; };
 C42778C257FF3B843892C289 = {path = EasyWorkHostedNativeTests.swift; isa = PBXFileReference; lastKnownFileType = sourcecode.swift; sourceTree = "<group>"; };
 AB2600000000000000000001 = {fileRef = AB2600000000000000000101; isa = PBXBuildFile; };

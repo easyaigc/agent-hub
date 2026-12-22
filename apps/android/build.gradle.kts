@@ -112,6 +112,8 @@ dependencies {
     implementation("androidx.camera:camera-camera2:1.6.0")
     implementation("androidx.camera:camera-lifecycle:1.6.0")
     implementation("androidx.camera:camera-view:1.6.0")
+    implementation("androidx.media3:media3-exoplayer:1.9.0")
+    implementation("androidx.media3:media3-ui:1.9.0")
     implementation("com.google.zxing:core:3.5.4")
     // File-only offline ASR. Explicit Android AARs avoid desktop JNA and old 4KB 64-bit natives.
     implementation("com.alphacephei:vosk-android:0.3.75@aar") { isTransitive = false }

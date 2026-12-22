@@ -487,24 +487,22 @@ private struct AttachmentPreviewPage: View {
   }
 }
 
-private struct LocalVideoPlayerSurface: UIViewRepresentable {
-  let player: AVPlayer
-  private final class Surface: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
+private enum LocalVideoAudioSession {
+  private static let queue = DispatchQueue(label: "agent-hub.local-video-audio")
+  static func activate() async {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      queue.async {
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, mode: .moviePlayback, options: [])
+        try? audio.setActive(true)
+        continuation.resume()
+      }
+    }
   }
-  func makeUIView(context: Context) -> UIView {
-    let view = Surface()
-    view.backgroundColor = .black
-    let layer = view.layer as! AVPlayerLayer
-    layer.videoGravity = .resizeAspect
-    layer.player = player
-    return view
-  }
-  func updateUIView(_ view: UIView, context: Context) {
-    (view.layer as? AVPlayerLayer)?.player = player
-  }
-  static func dismantleUIView(_ view: UIView, coordinator: ()) {
-    (view.layer as? AVPlayerLayer)?.player = nil
+  static func deactivate() {
+    queue.async {
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
   }
 }
 
@@ -515,54 +513,14 @@ private struct AttachmentLocalVideoPage: View {
   @State private var cleanup: (() -> Void)?
   @State private var failed = false
   @State private var attempt = 0
-  @State private var playing = false
-  @State private var currentSeconds: Double = 0
-  @State private var durationSeconds: Double = 0
-  @State private var timeObserver: Any?
+  @State private var activatedAudioSession = false
 
   var body: some View {
     Group {
       if let player, active {
-        VStack(spacing: 8) {
-          LocalVideoPlayerSurface(player: player)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityIdentifier("attachment-video-preview")
-          HStack(spacing: 12) {
-            Button {
-              if playing {
-                player.pause()
-                playing = false
-              } else {
-                if durationSeconds > 0, currentSeconds >= durationSeconds - 0.15 {
-                  player.seek(to: .zero)
-                  currentSeconds = 0
-                }
-                player.play()
-                playing = true
-              }
-            } label: {
-              Image(systemName: playing ? "pause.fill" : "play.fill")
-                .font(.body.weight(.semibold))
-                .frame(width: 44, height: 44)
-            }.accessibilityLabel(L10n.tr(playing ? "暂停" : "播放"))
-              .accessibilityIdentifier("attachment-video-play-pause")
-            Slider(
-              value: Binding(
-                get: { durationSeconds > 0 ? min(max(currentSeconds / durationSeconds, 0), 1) : 0 },
-                set: { fraction in
-                  guard durationSeconds > 0 else { return }
-                  let target = fraction * durationSeconds
-                  currentSeconds = target
-                  player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
-                }
-              ),
-              in: 0...1
-            ).disabled(durationSeconds <= 0)
-            Text("\(AttachmentMediaFormat.durationText(currentSeconds)) / \(AttachmentMediaFormat.durationText(durationSeconds))")
-              .font(.caption.monospacedDigit())
-              .foregroundStyle(.white.opacity(0.85))
-          }.padding(.horizontal, 16)
-        }
+        VideoPlayer(player: player)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .accessibilityIdentifier("attachment-video-preview")
       } else if failed {
         VStack(spacing: 12) {
           Text(L10n.tr("视频加载失败"))
@@ -581,28 +539,20 @@ private struct AttachmentLocalVideoPage: View {
         case .photo(let asset):
           let playerItem = try await Self.requestPlayerItem(asset: asset)
           try Task.checkCancellation()
-          let loadedDuration = try? await playerItem.asset.load(.duration)
-          let seconds = loadedDuration.map(CMTimeGetSeconds) ?? item.duration
-          durationSeconds = seconds.isFinite && seconds > 0 ? seconds : item.duration
           avPlayer = AVPlayer(playerItem: playerItem)
         case .file(let url):
           let (playable, remove) = LocalVideoPreviewSupport.playableURL(for: url, name: item.name)
           cleanup = remove
           let asset = AVURLAsset(url: playable)
-          let (_, loadedDuration) = try await asset.load(.isPlayable, .duration)
+          _ = try await asset.load(.isPlayable, .duration)
           try Task.checkCancellation()
-          let seconds = CMTimeGetSeconds(loadedDuration)
-          durationSeconds = seconds.isFinite && seconds > 0 ? seconds : 0
           avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
         }
+        await LocalVideoAudioSession.activate()
+        try Task.checkCancellation()
+        activatedAudioSession = true
         player = avPlayer
-        timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { time in
-          let sec = CMTimeGetSeconds(time)
-          if sec.isFinite && sec >= 0 { currentSeconds = sec }
-          playing = avPlayer.timeControlStatus == .playing
-        }
         avPlayer.play()
-        playing = true
       } catch {
         if !Task.isCancelled { failed = true }
       }
@@ -610,16 +560,13 @@ private struct AttachmentLocalVideoPage: View {
   }
 
   private func tearDown() {
-    if let observer = timeObserver, let avPlayer = player {
-      avPlayer.removeTimeObserver(observer)
-    }
-    timeObserver = nil
     player?.pause()
     player?.replaceCurrentItem(with: nil)
     player = nil
-    playing = false
-    currentSeconds = 0
-    durationSeconds = 0
+    if activatedAudioSession {
+      activatedAudioSession = false
+      LocalVideoAudioSession.deactivate()
+    }
     cleanup?()
     cleanup = nil
   }

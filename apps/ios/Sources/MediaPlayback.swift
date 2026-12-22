@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 import CryptoKit
@@ -411,6 +412,80 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
   }
 }
 
+private final class ObservedMediaPlayer: AVPlayer {
+  var onExternalPlaybackIntent: ((Bool) -> Void)?
+  var onExternalSeekStart: ((CMTime) -> Void)?
+  var onExternalSeekEnd: (() -> Void)?
+  private var internalDepth = 0
+
+  func performInternal(_ body: () -> Void) {
+    internalDepth += 1
+    defer { internalDepth -= 1 }
+    body()
+  }
+
+  override func play() {
+    super.play()
+    if internalDepth == 0 { onExternalPlaybackIntent?(true) }
+  }
+
+  override func pause() {
+    super.pause()
+    if internalDepth == 0 { onExternalPlaybackIntent?(false) }
+  }
+
+  override func playImmediately(atRate rate: Float) {
+    super.playImmediately(atRate: rate)
+    if internalDepth == 0 { onExternalPlaybackIntent?(rate > 0) }
+  }
+
+  override var rate: Float {
+    get { super.rate }
+    set {
+      super.rate = newValue
+      if internalDepth == 0 { onExternalPlaybackIntent?(newValue > 0) }
+    }
+  }
+
+  override func seek(to time: CMTime) {
+    guard internalDepth == 0 else { super.seek(to: time); return }
+    onExternalSeekStart?(time)
+    super.seek(to: time)
+    onExternalSeekEnd?()
+  }
+
+  override func seek(to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime) {
+    guard internalDepth == 0 else {
+      super.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter)
+      return
+    }
+    onExternalSeekStart?(time)
+    super.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter)
+    onExternalSeekEnd?()
+  }
+
+  override func seek(to time: CMTime, completionHandler: @escaping (Bool) -> Void) {
+    guard internalDepth == 0 else { super.seek(to: time, completionHandler: completionHandler); return }
+    onExternalSeekStart?(time)
+    super.seek(to: time) { [weak self] finished in
+      completionHandler(finished)
+      self?.onExternalSeekEnd?()
+    }
+  }
+
+  override func seek(to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime, completionHandler: @escaping (Bool) -> Void) {
+    guard internalDepth == 0 else {
+      super.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter, completionHandler: completionHandler)
+      return
+    }
+    onExternalSeekStart?(time)
+    super.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] finished in
+      completionHandler(finished)
+      self?.onExternalSeekEnd?()
+    }
+  }
+}
+
 @MainActor final class MediaPlaybackSession: ObservableObject, Identifiable {
   let id = UUID()
   let name: String
@@ -422,6 +497,8 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
   @Published private(set) var mode = ""
   @Published private(set) var firstFrame = false
   @Published private(set) var wantsPlayback = true
+  @Published private(set) var isMuted = false
+  @Published private(set) var showBuffering = false
   @Published private(set) var receivedBytes = 0
   @Published private(set) var preparingProgress: Double?
   @Published private(set) var downloading = false
@@ -436,14 +513,21 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
   private var loader: MediaResourceLoader?
   private var statusObservation: NSKeyValueObservation?
   private var playerObservation: NSKeyValueObservation?
+  private var muteObservation: NSKeyValueObservation?
   private var bufferObservation: NSKeyValueObservation?
   private var endObservation: NSObjectProtocol?
+  private var timeJumpedObservation: NSObjectProtocol?
   private var clockObserver: Any?
   private var readId: String?
   private var startupWatch: Task<Void, Never>?
   private var progressWatch: Task<Void, Never>?
   private var seekOperation: Task<Void, Never>?
   private var pendingSeek: (id: UUID, seconds: Double, started: Double)?
+  private var nativeSeekDepth = 0
+  private var nativeSeekTarget: Double?
+  private var activatedAudioSession = false
+  private var bufferingSince: Double?
+  private var bufferingShownAt: Double?
   private var ended = false
   private var lastProgress = ProcessInfo.processInfo.systemUptime
   private var previousPosition = 0.0
@@ -454,6 +538,103 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
   init(url: URL) { client = nil; file = nil; external = url; name = url.lastPathComponent }
   var canDownload: Bool { client != nil && file != nil }
   var externalLink: URL? { external?.isFileURL == false ? external : nil }
+  private var isAnySeekPending: Bool { pendingSeek != nil || nativeSeekDepth > 0 }
+  private static let audioQueue = DispatchQueue(label: "agent-hub.media-audio-session")
+  private func configureAudioSession() {
+    activatedAudioSession = true
+    Self.audioQueue.async {
+      let audio = AVAudioSession.sharedInstance()
+      try? audio.setCategory(.playback, mode: .moviePlayback, options: [])
+      try? audio.setActive(true)
+    }
+  }
+  private func configureAudioSessionAsync() async {
+    activatedAudioSession = true
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      Self.audioQueue.async {
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, mode: .moviePlayback, options: [])
+        try? audio.setActive(true)
+        continuation.resume()
+      }
+    }
+  }
+  private func releaseAudioSession() {
+    guard activatedAudioSession else { return }
+    activatedAudioSession = false
+    Self.audioQueue.async {
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+  }
+  private func refreshBufferingIndicator(now: Double = ProcessInfo.processInfo.systemUptime) {
+    guard failure == nil, !stopped else { showBuffering = false; bufferingSince = nil; bufferingShownAt = nil; return }
+    if phase == "preparing" || (!wantsPlayback && !isAnySeekPending) {
+      showBuffering = false; bufferingSince = nil; bufferingShownAt = nil; return
+    }
+    let activelyBuffering = (phase == "buffering") && (wantsPlayback || isAnySeekPending)
+    if !activelyBuffering {
+      if showBuffering, let shown = bufferingShownAt, now - shown < 0.35 { return }
+      bufferingSince = nil; bufferingShownAt = nil; showBuffering = false; return
+    }
+    let delay = !firstFrame ? 0.5 : (isAnySeekPending ? 0.35 : 0.9)
+    if bufferingSince == nil { bufferingSince = now }
+    if let since = bufferingSince, now - since >= delay {
+      if !showBuffering { bufferingShownAt = now }
+      showBuffering = true
+    }
+  }
+  private func performOnMain(_ body: @MainActor @escaping () -> Void) {
+    if Thread.isMainThread { MainActor.assumeIsolated(body) }
+    else { Task { @MainActor in body() } }
+  }
+  private func handleExternalPlaybackIntent(_ shouldPlay: Bool) {
+    guard !stopped, failure == nil else { return }
+    if shouldPlay {
+      ended = false
+      if !wantsPlayback {
+        wantsPlayback = true
+        let current = player?.currentTime().seconds ?? 0
+        previousPosition = current.isFinite ? current : 0
+        lastProgress = ProcessInfo.processInfo.systemUptime
+        phase = "buffering"
+        if !isMuted { configureAudioSession() }
+        armStartupWatch()
+      }
+      updateBuffer()
+      refreshBufferingIndicator()
+    } else if wantsPlayback || pendingSeek == nil {
+      wantsPlayback = false
+      lastProgress = ProcessInfo.processInfo.systemUptime
+      if !isAnySeekPending { phase = "paused" }
+      refreshBufferingIndicator()
+    }
+  }
+  private func handleExternalSeekStart(_ time: CMTime) {
+    guard !stopped, failure == nil else { return }
+    let seconds = time.seconds
+    let clamped = seconds.isFinite ? max(0, duration > 0 ? min(duration, seconds) : seconds) : position
+    ended = false
+    nativeSeekDepth += 1
+    nativeSeekTarget = clamped
+    lastProgress = ProcessInfo.processInfo.systemUptime
+    phase = "buffering"
+    updateBuffer()
+    refreshBufferingIndicator()
+  }
+  private func handleExternalSeekEnd() {
+    guard !stopped, failure == nil else { return }
+    nativeSeekDepth = max(0, nativeSeekDepth - 1)
+    if nativeSeekDepth == 0 { nativeSeekTarget = nil }
+    let current = player?.currentTime().seconds ?? 0
+    if !isAnySeekPending, current.isFinite { position = max(0, current) }
+    previousPosition = position
+    lastProgress = ProcessInfo.processInfo.systemUptime
+    if !isAnySeekPending {
+      phase = wantsPlayback ? "buffering" : "paused"
+    }
+    updateBuffer()
+    refreshBufferingIndicator()
+  }
   func start() {
     guard operation == nil, !stopped else { return }
     operation = Task { [weak self] in
@@ -491,9 +672,21 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         try Task.checkCancellation()
         guard !stopped else { return }
         item.preferredForwardBufferDuration = 3
-        let next = AVPlayer(playerItem: item)
+        let next = ObservedMediaPlayer(playerItem: item)
         next.automaticallyWaitsToMinimizeStalling = mode != "streaming"
-        player = next; phase = "buffering"
+        next.isMuted = isMuted
+        next.onExternalPlaybackIntent = { [weak self] shouldPlay in
+          self?.performOnMain { self?.handleExternalPlaybackIntent(shouldPlay) }
+        }
+        next.onExternalSeekStart = { [weak self] time in
+          self?.performOnMain { self?.handleExternalSeekStart(time) }
+        }
+        next.onExternalSeekEnd = { [weak self] in
+          self?.performOnMain { self?.handleExternalSeekEnd() }
+        }
+        if !isMuted { await configureAudioSessionAsync() }
+        guard !stopped, !Task.isCancelled else { return }
+        player = next; phase = "buffering"; refreshBufferingIndicator()
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
           Task { @MainActor in
             guard let self, !self.stopped, self.failure == nil else { return }
@@ -507,9 +700,17 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         }
         playerObservation = next.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observed, _ in
           Task { @MainActor in guard let self, !self.stopped, self.failure == nil else { return }
-            if !self.wantsPlayback && self.pendingSeek == nil { self.phase = "paused" }
-            else if observed.timeControlStatus != .playing || self.phase != "playing" || self.pendingSeek != nil { self.phase = "buffering" }
+            if !self.wantsPlayback && !self.isAnySeekPending { self.phase = "paused" }
+            else if observed.timeControlStatus != .playing || self.phase != "playing" || self.isAnySeekPending { self.phase = "buffering" }
             self.updateBuffer()
+            self.refreshBufferingIndicator()
+          }
+        }
+        muteObservation = next.observe(\.isMuted, options: [.initial, .new]) { [weak self] observed, _ in
+          Task { @MainActor in
+            guard let self, !self.stopped else { return }
+            if self.isMuted != observed.isMuted { self.isMuted = observed.isMuted }
+            if !observed.isMuted && self.wantsPlayback { self.configureAudioSession() }
           }
         }
         bufferObservation = item.observe(\.loadedTimeRanges, options: [.initial, .new]) { [weak self] _, _ in
@@ -517,15 +718,23 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         }
         endObservation = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
           Task { @MainActor in
-            guard let self, !self.stopped, self.failure == nil, self.pendingSeek == nil else { return }
-            self.ended = true; self.wantsPlayback = false; self.phase = "paused"; self.record("ended")
+            guard let self, !self.stopped, self.failure == nil, !self.isAnySeekPending else { return }
+            self.ended = true; self.wantsPlayback = false; self.phase = "paused"; self.refreshBufferingIndicator(); self.record("ended")
+          }
+        }
+        timeJumpedObservation = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: item, queue: .main) { [weak self] _ in
+          Task { @MainActor in
+            guard let self, !self.stopped, self.failure == nil else { return }
+            let current = self.player?.currentTime().seconds ?? 0
+            if !self.isAnySeekPending, current.isFinite { self.position = max(0, current) }
+            self.updateBuffer()
           }
         }
         clockObserver = next.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] _ in
           Task { @MainActor in
             guard let self, !self.stopped else { return }
             let current = self.player?.currentTime().seconds ?? 0
-            if self.pendingSeek == nil { self.position = current.isFinite ? max(0, current) : 0 }
+            if !self.isAnySeekPending { self.position = current.isFinite ? max(0, current) : 0 }
             let total = self.player?.currentItem?.duration.seconds ?? 0
             self.duration = total.isFinite ? max(0, total) : 0
             self.updateBuffer()
@@ -533,7 +742,7 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
           }
         }
         lastProgress = ProcessInfo.processInfo.systemUptime
-        next.play(); armStartupWatch(); monitorProgress(); record("started")
+        next.performInternal { next.play() }; armStartupWatch(); monitorProgress(); record("started")
       } catch {
         if !Task.isCancelled, !stopped { fail(error) }
       }
@@ -541,7 +750,7 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
   }
   func displayedFrame() {
     guard !stopped, failure == nil, !firstFrame else { return }
-    firstFrame = true; startupWatch?.cancel(); startupWatch = nil; record("first-frame")
+    firstFrame = true; startupWatch?.cancel(); startupWatch = nil; refreshBufferingIndicator(); record("first-frame")
   }
   private func armStartupWatch() {
     guard !firstFrame else { return }; startupWatch?.cancel()
@@ -559,28 +768,30 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
         guard let self, !self.stopped, self.failure == nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let position = self.player?.currentTime().seconds ?? 0
-        if self.pendingSeek == nil, position.isFinite { self.position = max(0, position) }
+        if !self.isAnySeekPending, position.isFinite { self.position = max(0, position) }
         self.updateBuffer()
         if let seek = self.pendingSeek, now - seek.started > 30 { self.fail(URLError(.timedOut)); return }
-        if !self.wantsPlayback || self.pendingSeek != nil {
+        if !self.wantsPlayback || self.isAnySeekPending {
           self.previousPosition = position.isFinite ? position : 0
-          if self.pendingSeek == nil { self.lastProgress = now; self.phase = "paused" }
-        } else if position.isFinite, position - self.previousPosition > 0.05 {
+          if !self.isAnySeekPending { self.lastProgress = now; self.phase = "paused" }
+        } else if position.isFinite, position - self.previousPosition > 0.02 {
           self.lastProgress = now; self.previousPosition = position
           self.phase = "playing"
         } else {
           // A custom resource loader can report a nonzero rate before its
           // clock advances. Show buffering until playback actually progresses.
-          if now - self.lastProgress > 0.75 || self.phase != "playing" { self.phase = "buffering" }
+          if now - self.lastProgress > 0.9 || self.phase != "playing" { self.phase = "buffering" }
           if self.firstFrame, now - self.lastProgress > 30 { self.fail(URLError(.timedOut)); return }
         }
+        self.refreshBufferingIndicator(now: now)
         self.record("progress-probe", probe: true)
       }
     }
   }
   private func updateBuffer() {
     guard !stopped, failure == nil, let player, let item = player.currentItem else { return }
-    let head = pendingSeek?.seconds ?? position
+    let current = player.currentTime().seconds
+    let head = pendingSeek?.seconds ?? nativeSeekTarget ?? (current.isFinite ? max(0, current) : position)
     var ahead = 0.0
     var coversEnd = false
     for value in item.loadedTimeRanges {
@@ -592,20 +803,33 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
       }
     }
     bufferUpdateSequence += 1
-    let awaitingProgress = pendingSeek != nil || (wantsPlayback && ProcessInfo.processInfo.systemUptime - lastProgress > 0.75)
+    let awaitingProgress = isAnySeekPending || (wantsPlayback && ProcessInfo.processInfo.systemUptime - lastProgress > 0.75)
     loader?.update(bufferedAhead: ahead, head: head, awaitingProgress: awaitingProgress, sequence: bufferUpdateSequence)
-    if mode == "streaming", wantsPlayback, pendingSeek == nil, item.status == .readyToPlay,
-      ahead > 0, (ahead > 0.15 || coversEnd), player.rate == 0 { player.play() }
+    if mode == "streaming", wantsPlayback, !isAnySeekPending, item.status == .readyToPlay,
+      ahead > 0, (ahead > 0.15 || coversEnd), player.rate == 0 {
+      (player as? ObservedMediaPlayer)?.performInternal { player.play() } ?? player.play()
+    }
+  }
+  func toggleMute() {
+    let nextMuted = !isMuted
+    isMuted = nextMuted
+    if !nextMuted { configureAudioSession() }
+    player?.isMuted = nextMuted
   }
   func toggle() {
     guard failure == nil, let player else { return }; wantsPlayback.toggle(); lastProgress = ProcessInfo.processInfo.systemUptime
     if wantsPlayback {
+      if !isMuted { configureAudioSession() }
       let current = player.currentTime().seconds
       previousPosition = current.isFinite ? current : 0
       phase = "buffering"
-      if ended { ended = false; seek(0) } else { player.play() }
+      if ended { ended = false; seek(0) } else { (player as? ObservedMediaPlayer)?.performInternal { player.play() } ?? player.play() }
       armStartupWatch()
-    } else { player.pause(); phase = pendingSeek == nil ? "paused" : "buffering" }
+    } else {
+      (player as? ObservedMediaPlayer)?.performInternal { player.pause() } ?? player.pause()
+      phase = isAnySeekPending ? "buffering" : "paused"
+    }
+    refreshBufferingIndicator()
   }
   func download() {
     guard !stopped, !downloading, export == nil, let client, let original = file else { return }
@@ -633,7 +857,7 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
     let target = max(0, min(duration, seconds)), identifier = UUID()
     ended = false; pendingSeek = (identifier, target, ProcessInfo.processInfo.systemUptime)
     seekOperation?.cancel()
-    lastProgress = ProcessInfo.processInfo.systemUptime; phase = "buffering"; updateBuffer()
+    lastProgress = ProcessInfo.processInfo.systemUptime; phase = "buffering"; updateBuffer(); refreshBufferingIndicator()
     // Accessibility and slider updates can arrive faster than AVPlayer completes a
     // seek. Commit the final target so intermediate seeks cannot stall its clock.
     seekOperation = Task { [weak self] in
@@ -641,21 +865,27 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
       guard let self, !self.stopped, self.failure == nil, self.pendingSeek?.id == identifier else { return }
       self.seekOperation = nil
       self.record("seek-committed")
-      player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-        Task { @MainActor in
-          guard let self, !self.stopped, self.failure == nil, self.pendingSeek?.id == identifier else { return }
-          guard finished else { self.fail(HostServiceError.invalidResponse); return }
-          self.pendingSeek = nil
-          let time = player.currentTime().seconds
-          self.position = time.isFinite ? max(0, time) : 0
-          self.previousPosition = self.position; self.lastProgress = ProcessInfo.processInfo.systemUptime
-          self.phase = self.wantsPlayback ? "buffering" : "paused"
-          self.updateBuffer()
-          self.record("seek-completed")
-          if !self.wantsPlayback { self.phase = "paused" }
-          if self.wantsPlayback { player.play() }
+      let commit: () -> Void = {
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+          Task { @MainActor in
+            guard let self, !self.stopped, self.failure == nil, self.pendingSeek?.id == identifier else { return }
+            guard finished else { self.fail(HostServiceError.invalidResponse); return }
+            self.pendingSeek = nil
+            let time = player.currentTime().seconds
+            self.position = time.isFinite ? max(0, time) : 0
+            self.previousPosition = self.position; self.lastProgress = ProcessInfo.processInfo.systemUptime
+            self.phase = self.wantsPlayback ? "buffering" : "paused"
+            self.updateBuffer()
+            self.refreshBufferingIndicator()
+            self.record("seek-completed")
+            if !self.wantsPlayback { self.phase = "paused"; self.refreshBufferingIndicator() }
+            if self.wantsPlayback {
+              (player as? ObservedMediaPlayer)?.performInternal { player.play() } ?? player.play()
+            }
+          }
         }
       }
+      if let observed = player as? ObservedMediaPlayer { observed.performInternal(commit) } else { commit() }
     }
     record("seek")
   }
@@ -667,8 +897,10 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
     startupWatch?.cancel(); startupWatch = nil
     progressWatch?.cancel(); progressWatch = nil
     seekOperation?.cancel(); seekOperation = nil
-    pendingSeek = nil; player?.currentItem?.cancelPendingSeeks()
-    failure = error.localizedDescription; phase = "failed"; player?.pause(); loader?.stop(); cancelRead(); record("failed")
+    pendingSeek = nil; nativeSeekDepth = 0; nativeSeekTarget = nil; player?.currentItem?.cancelPendingSeeks()
+    failure = error.localizedDescription; phase = "failed"; showBuffering = false
+    if let observed = player as? ObservedMediaPlayer { observed.performInternal { observed.pause() } } else { player?.pause() }
+    loader?.stop(); cancelRead(); releaseAudioSession(); record("failed")
   }
   private func cancelRead() {
     guard let client, let file, let identifier = readId else { return }; readId = nil
@@ -682,10 +914,19 @@ private final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate
     progressWatch?.cancel(); progressWatch = nil
     seekOperation?.cancel(); seekOperation = nil
     if let player, let clockObserver { player.removeTimeObserver(clockObserver) }
-    clockObserver = nil; statusObservation = nil; playerObservation = nil; bufferObservation = nil; pendingSeek = nil
+    clockObserver = nil; statusObservation = nil; playerObservation = nil; muteObservation = nil; bufferObservation = nil
+    pendingSeek = nil; nativeSeekDepth = 0; nativeSeekTarget = nil; showBuffering = false
     if let endObservation { NotificationCenter.default.removeObserver(endObservation) }; endObservation = nil
-    player?.pause(); player?.replaceCurrentItem(with: nil); player = nil; phase = "closed"
+    if let timeJumpedObservation { NotificationCenter.default.removeObserver(timeJumpedObservation) }; timeJumpedObservation = nil
+    if let observed = player as? ObservedMediaPlayer {
+      observed.onExternalPlaybackIntent = nil; observed.onExternalSeekStart = nil; observed.onExternalSeekEnd = nil
+      observed.performInternal { observed.pause() }
+    } else {
+      player?.pause()
+    }
+    player?.replaceCurrentItem(with: nil); player = nil; phase = "closed"
     cancelRead()
+    releaseAudioSession()
     record("closed")
   }
   private func record(_ event: String, probe: Bool = false) {
@@ -734,11 +975,13 @@ private final class MediaPlaybackLifetime {
 @MainActor final class MediaPlaybackCoordinator: ObservableObject {
   @Published private(set) var session: MediaPlaybackSession?
   @Published private(set) var anchor: UUID?
+  @Published private(set) var isModalFullScreen = false
   private var context = ""
   var readingCover: (@MainActor (UUID, String, Bool) -> Void)?
   weak var window: UIWindow?
   private var fullScreen: UIViewController?
   private var visibleAnchors = Set<UUID>()
+  private var nativeFullScreenCount = 0
   private let lifetime = MediaPlaybackLifetime()
   private func updateLifetime() {
     let active = session, controller = fullScreen
@@ -747,7 +990,17 @@ private final class MediaPlaybackLifetime {
   func appeared(_ anchor: UUID) { visibleAnchors.insert(anchor) }
   func disappeared(_ anchor: UUID) {
     visibleAnchors.remove(anchor)
-    if self.anchor == anchor && fullScreen == nil { stop() }
+    if self.anchor == anchor && fullScreen == nil && nativeFullScreenCount == 0 { stop() }
+  }
+  func nativeFullScreenChanged(_ active: Bool) {
+    if active {
+      nativeFullScreenCount += 1
+    } else {
+      nativeFullScreenCount = max(0, nativeFullScreenCount - 1)
+      if nativeFullScreenCount == 0 && fullScreen == nil, let anchor, !visibleAnchors.contains(anchor) {
+        stop()
+      }
+    }
   }
   func activate(_ value: String) { if context != value { stop(); context = value } }
   func open(client: Client, file: RemoteAttachment, anchor: UUID? = nil) {
@@ -768,24 +1021,33 @@ private final class MediaPlaybackLifetime {
   }
   func stop() {
     if let session { readingCover?(session.id, context, false) }
-    session?.stop(); session = nil; anchor = nil
+    session?.stop(); session = nil; anchor = nil; isModalFullScreen = false; nativeFullScreenCount = 0
     if let controller = fullScreen { fullScreen = nil; controller.dismiss(animated: false) }
     lifetime.cleanup = nil
   }
   func enterFullScreen() {
     guard fullScreen == nil, let session, var presenter = window?.rootViewController else { return }
     while let next = presenter.presentedViewController, !next.isBeingDismissed { presenter = next }
+    isModalFullScreen = true
     let controller = UIHostingController(rootView: panel(session))
     controller.modalPresentationStyle = .fullScreen; fullScreen = controller
     updateLifetime()
     presenter.present(controller, animated: true)
   }
   private func panel(_ session: MediaPlaybackSession) -> MediaPlaybackPanel {
-    MediaPlaybackPanel(session: session, fullScreen: true, expand: {}, collapse: { [weak self] in self?.leaveFullScreen() },
-      close: { [weak self] in self?.stop() }, retry: { [weak self] in self?.retry() })
+    MediaPlaybackPanel(
+      session: session,
+      fullScreen: true,
+      canCollapse: anchor != nil,
+      expand: {},
+      collapse: { [weak self] in self?.leaveFullScreen() },
+      close: { [weak self] in self?.stop() },
+      retry: { [weak self] in self?.retry() },
+      nativeFullScreenChanged: { [weak self] active in self?.nativeFullScreenChanged(active) }
+    )
   }
   private func leaveFullScreen() {
-    guard let controller = fullScreen else { return }; fullScreen = nil
+    guard let controller = fullScreen else { return }; fullScreen = nil; isModalFullScreen = false
     updateLifetime()
     controller.dismiss(animated: true) { [weak self] in
       DispatchQueue.main.async {
@@ -820,106 +1082,234 @@ struct MediaInlineCard<Fallback: View>: View {
   var body: some View {
     Group {
       if coordinator.anchor == anchor, let session = coordinator.session {
-        MediaPlaybackPanel(session: session, expand: { coordinator.enterFullScreen() },
-          close: { coordinator.stop() }, retry: { coordinator.retry() })
+        MediaPlaybackPanel(
+          session: session,
+          canCollapse: false,
+          detachPlayer: coordinator.isModalFullScreen,
+          expand: { coordinator.enterFullScreen() },
+          close: { coordinator.stop() },
+          retry: { coordinator.retry() },
+          nativeFullScreenChanged: { coordinator.nativeFullScreenChanged($0) }
+        )
       } else { fallback }
     }.onAppear { coordinator.appeared(anchor) }.onDisappear { coordinator.disappeared(anchor) }
   }
 }
 
-private struct MediaPlaybackSurface: UIViewRepresentable {
+private struct MediaPlayerControllerView: UIViewControllerRepresentable {
   @ObservedObject var session: MediaPlaybackSession
-  private final class Surface: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var observation: NSKeyValueObservation?
-  }
-  func makeUIView(context: Context) -> UIView {
-    let view = Surface(); view.backgroundColor = .black
-    view.isAccessibilityElement = true; view.accessibilityIdentifier = "media-player"; view.accessibilityLabel = session.name
-    let layer = view.layer as! AVPlayerLayer; layer.videoGravity = .resizeAspect
-    view.observation = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak session] layer, _ in
-      if layer.isReadyForDisplay { Task { @MainActor in session?.displayedFrame() } }
+  var detached: Bool
+  var nativeFullScreenChanged: (Bool) -> Void
+
+  final class HostController: UIViewController {
+    let playerController = AVPlayerViewController()
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      view.backgroundColor = .black
+      addChild(playerController)
+      playerController.view.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(playerController.view)
+      NSLayoutConstraint.activate([
+        playerController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+        playerController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        playerController.view.topAnchor.constraint(equalTo: view.topAnchor),
+        playerController.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+      ])
+      playerController.didMove(toParent: self)
     }
-    return view
   }
-  func updateUIView(_ view: UIView, context: Context) { (view.layer as? AVPlayerLayer)?.player = session.player }
-  static func dismantleUIView(_ view: UIView, coordinator: ()) { (view.layer as? AVPlayerLayer)?.player = nil; (view as? Surface)?.observation = nil }
+
+  final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+    var readyObservation: NSKeyValueObservation?
+    var nativeFullScreenChanged: (Bool) -> Void
+    init(nativeFullScreenChanged: @escaping (Bool) -> Void) {
+      self.nativeFullScreenChanged = nativeFullScreenChanged
+    }
+    func playerViewController(
+      _ playerViewController: AVPlayerViewController,
+      willBeginFullScreenPresentationWithAnimationCoordinator coordinator: any UIViewControllerTransitionCoordinator
+    ) {
+      nativeFullScreenChanged(true)
+    }
+    func playerViewController(
+      _ playerViewController: AVPlayerViewController,
+      willEndFullScreenPresentationWithAnimationCoordinator coordinator: any UIViewControllerTransitionCoordinator
+    ) {
+      coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+        DispatchQueue.main.async { self?.nativeFullScreenChanged(false) }
+      }
+    }
+  }
+
+  func makeCoordinator() -> Coordinator {
+    Coordinator(nativeFullScreenChanged: nativeFullScreenChanged)
+  }
+
+  func makeUIViewController(context: Context) -> HostController {
+    let host = HostController()
+    let controller = host.playerController
+    controller.showsPlaybackControls = true
+    controller.videoGravity = .resizeAspect
+    controller.allowsPictureInPicturePlayback = false
+    controller.updatesNowPlayingInfoCenter = false
+    controller.entersFullScreenWhenPlaybackBegins = false
+    controller.exitsFullScreenWhenPlaybackEnds = false
+    controller.delegate = context.coordinator
+    controller.view.backgroundColor = .black
+    controller.view.accessibilityIdentifier = "media-player"
+    controller.view.accessibilityLabel = session.name
+    context.coordinator.readyObservation = controller.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak session] observed, _ in
+      if observed.isReadyForDisplay { Task { @MainActor in session?.displayedFrame() } }
+    }
+    controller.player = detached ? nil : session.player
+    return host
+  }
+
+  func updateUIViewController(_ host: HostController, context: Context) {
+    context.coordinator.nativeFullScreenChanged = nativeFullScreenChanged
+    let desired = detached ? nil : session.player
+    if host.playerController.player !== desired { host.playerController.player = desired }
+  }
+
+  static func dismantleUIViewController(_ host: HostController, coordinator: Coordinator) {
+    coordinator.readyObservation = nil
+    host.playerController.delegate = nil
+    host.playerController.player = nil
+  }
 }
 
 struct MediaPlaybackPanel: View {
   @ObservedObject var session: MediaPlaybackSession
   var fullScreen = false
+  var canCollapse = true
+  var detachPlayer = false
   let expand: () -> Void
   var collapse: () -> Void = {}
   let close: () -> Void
   var retry: () -> Void = {}
-  @State private var seeking = false
-  @State private var fraction = 0.0
-  private var surface: some View {
+  var nativeFullScreenChanged: (Bool) -> Void = { _ in }
+
+  private var playerContainer: some View {
     ZStack {
-      MediaPlaybackSurface(session: session).id(session.id)
-      if session.player == nil && session.failure == nil { ProgressView(value: session.preparingProgress).tint(.white) }
-    }
-  }
-  var body: some View {
-    VStack(spacing: 8) {
-      HStack {
-        Text(session.name).lineLimit(1); Spacer()
-        Button(action: close) { Image(systemName: "xmark").frame(width: 44, height: 44) }
-          .accessibilityLabel(L10n.tr("关闭")).accessibilityIdentifier("media-player-close")
-      }
-      if fullScreen { surface.frame(maxWidth: .infinity, maxHeight: .infinity) }
-      else { surface.aspectRatio(16 / 9, contentMode: .fit).frame(maxHeight: 260) }
-      if session.failure == nil, session.phase == "preparing" || session.phase == "buffering" {
-        Text(L10n.tr(session.phase == "preparing" ? "正在准备视频…" : "正在缓冲…")).font(.caption)
+      MediaPlayerControllerView(
+        session: session,
+        detached: detachPlayer,
+        nativeFullScreenChanged: nativeFullScreenChanged
+      ).id(session.id)
+      if session.failure == nil {
+        if session.player == nil {
+          VStack(spacing: 8) {
+            ProgressView(value: session.preparingProgress).tint(.white)
+            Text(L10n.tr("正在准备视频…")).font(.caption).foregroundStyle(.white.opacity(0.9))
+          }
+          .padding(14)
+          .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+          .allowsHitTesting(false)
+        } else if session.showBuffering {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small).tint(.white)
+            Text(L10n.tr("正在缓冲…")).font(.caption).foregroundStyle(.white)
+          }
+          .padding(.horizontal, 12).padding(.vertical, 8)
+          .background(.black.opacity(0.65), in: Capsule())
+          .allowsHitTesting(false)
+        }
       }
       if let failure = session.failure {
-        Text(failure).font(.caption).foregroundStyle(.red).accessibilityIdentifier("media-player-error")
-        Button(L10n.tr("重试"), action: retry).accessibilityIdentifier("media-player-retry")
+        VStack(spacing: 10) {
+          Text(failure).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
+            .accessibilityIdentifier("media-player-error")
+          Button(L10n.tr("重试"), action: retry)
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("media-player-retry")
+        }
+        .padding(16)
+        .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
+        .padding(16)
       }
-      HStack {
+    }
+    .overlay(alignment: .top) {
+      if let failure = session.downloadFailure {
+        Text(failure).font(.caption).foregroundStyle(.red)
+          .padding(.horizontal, 10).padding(.vertical, 6)
+          .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
+          .padding(8)
+          .accessibilityIdentifier("media-player-download-error")
+      }
+    }
+  }
+
+  var body: some View {
+    VStack(spacing: fullScreen ? 0 : 4) {
+      HStack(spacing: 4) {
+        Text(session.name).font(.subheadline.weight(.medium)).lineLimit(1)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        Button { session.toggleMute() } label: {
+          Image(systemName: session.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            .frame(width: 40, height: 40)
+        }
+        .disabled(session.player == nil || session.failure != nil)
+        .accessibilityLabel(L10n.tr(session.isMuted ? "取消静音" : "静音播放"))
+        .accessibilityIdentifier("media-player-mute")
         if let export = session.export {
-          ShareLink(item: export, preview: SharePreview(session.name)) { Label(L10n.tr("保存或分享文件"), systemImage: "square.and.arrow.up") }
-            .accessibilityIdentifier("media-player-share")
+          ShareLink(item: export, preview: SharePreview(session.name)) {
+            Image(systemName: "square.and.arrow.up").frame(width: 40, height: 40)
+          }
+          .accessibilityLabel(L10n.tr("保存或分享文件"))
+          .accessibilityIdentifier("media-player-share")
         } else if session.canDownload {
           Button { session.download() } label: {
-            if session.downloading { ProgressView().tint(.white) }
-            else { Label(L10n.tr("下载"), systemImage: "arrow.down.circle") }
-          }.disabled(session.downloading).accessibilityIdentifier("media-player-download")
+            Group {
+              if session.downloading { ProgressView().tint(.white) }
+              else { Image(systemName: "arrow.down.circle") }
+            }.frame(width: 40, height: 40)
+          }
+          .disabled(session.downloading)
+          .accessibilityLabel(L10n.tr("下载"))
+          .accessibilityIdentifier("media-player-download")
         }
         if let url = session.externalLink {
-          ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+          ShareLink(item: url) { Image(systemName: "square.and.arrow.up").frame(width: 40, height: 40) }
             .accessibilityLabel(L10n.tr("保存或分享文件"))
-          Link(destination: url) { Image(systemName: "safari") }
+          Link(destination: url) { Image(systemName: "safari").frame(width: 40, height: 40) }
             .accessibilityLabel(L10n.tr("打开")).accessibilityIdentifier("media-player-browser")
         }
-        Spacer()
-      }.font(.caption)
-      if let failure = session.downloadFailure {
-        Text(failure).font(.caption).foregroundStyle(.red).accessibilityIdentifier("media-player-download-error")
+        if !fullScreen {
+          Button(action: expand) { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 40, height: 40) }
+            .accessibilityLabel(L10n.tr("全屏")).accessibilityIdentifier("media-player-fullscreen")
+        } else if canCollapse {
+          Button(action: collapse) { Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 40, height: 40) }
+            .accessibilityLabel(L10n.tr("退出全屏")).accessibilityIdentifier("media-player-exit-fullscreen")
+        }
+        Button(action: close) { Image(systemName: "xmark").frame(width: 40, height: 40) }
+          .accessibilityLabel(L10n.tr("关闭")).accessibilityIdentifier("media-player-close")
       }
-      HStack {
-        Button { session.toggle() } label: { Image(systemName: session.wantsPlayback ? "pause.fill" : "play.fill").frame(width: 44, height: 44) }
-          .disabled(session.player == nil || session.failure != nil).accessibilityLabel(L10n.tr(session.wantsPlayback ? "暂停" : "播放")).accessibilityIdentifier("media-player-play-pause")
-        Slider(value: $fraction, in: 0...1, onEditingChanged: { editing in
-          seeking = editing; if !editing { session.seek(fraction * session.duration) }
-        }).disabled(session.duration <= 0 || session.failure != nil).accessibilityIdentifier("media-player-seek")
-        Text(clock(session.position) + " / " + clock(session.duration)).font(.caption2).monospacedDigit().accessibilityIdentifier("media-player-time")
-        Button(action: fullScreen ? collapse : expand) { Image(systemName: fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
-          .accessibilityLabel(L10n.tr(fullScreen ? "退出全屏" : "全屏")).accessibilityIdentifier(fullScreen ? "media-player-exit-fullscreen" : "media-player-fullscreen")
+      .padding(.horizontal, fullScreen ? 12 : 4)
+      .padding(.vertical, fullScreen ? 6 : 2)
+      if fullScreen {
+        playerContainer.frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        playerContainer.aspectRatio(16 / 9, contentMode: .fit).frame(maxHeight: 260)
+          .clipShape(RoundedRectangle(cornerRadius: 8))
       }
       #if DEBUG
       if ProcessInfo.processInfo.arguments.contains("-media-streaming-acceptance") {
-        if session.firstFrame { Text("Frame").font(.caption2).accessibilityIdentifier("media-player-first-frame") }
-        Text(session.phase).font(.caption2).accessibilityIdentifier("media-player-state")
-        Text(session.mode).font(.caption2).accessibilityIdentifier("media-player-mode")
+        HStack(spacing: 8) {
+          if session.firstFrame { Text("Frame").font(.caption2).accessibilityIdentifier("media-player-first-frame") }
+          Text(session.phase).font(.caption2).accessibilityIdentifier("media-player-state")
+          Text(session.mode).font(.caption2).accessibilityIdentifier("media-player-mode")
+          Text(clock(session.position) + " / " + clock(session.duration)).font(.caption2).monospacedDigit().accessibilityIdentifier("media-player-time")
+        }
       }
       #endif
-    }.padding(12).foregroundStyle(.white).background(.black, in: RoundedRectangle(cornerRadius: 12))
-      .tint(.white)
-      .frame(maxWidth: .infinity, maxHeight: fullScreen ? .infinity : nil).background(fullScreen ? Color.black : .clear)
-      .onChange(of: session.position) { _, value in if !seeking { fraction = session.duration > 0 ? min(1, value / session.duration) : 0 } }
-      .onChange(of: session.id) { _, _ in fraction = 0; seeking = false }
+    }
+    .padding(fullScreen ? 0 : 8)
+    .foregroundStyle(.white)
+    .background(.black, in: RoundedRectangle(cornerRadius: fullScreen ? 0 : 12))
+    .tint(.white)
+    .frame(maxWidth: .infinity, maxHeight: fullScreen ? .infinity : nil)
+    .background(fullScreen ? Color.black : .clear)
+    .animation(.easeInOut(duration: 0.2), value: session.showBuffering)
   }
   private func clock(_ seconds: Double) -> String { let n = Int(max(0, seconds)); return "\(n / 60):" + String(format: "%02d", n % 60) }
 }

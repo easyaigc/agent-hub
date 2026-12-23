@@ -25,8 +25,8 @@ import {
   type PreparedThreadMetadata,
 } from './desktop-creation.js';
 import { DesktopRuntime } from './desktop-ipc.js';
-import { isDesktopSharedListenerTimeout } from './desktop-shared-control.js';
-import { DesktopThreadPreparer } from './desktop-thread-preparer.js';
+import { DesktopSharedControl, isDesktopSharedListenerTimeout } from './desktop-shared-control.js';
+import { DesktopThreadPreparer, MetadataPreparationError } from './desktop-thread-preparer.js';
 import {
   makePrivateDirectorySync,
   openPrivateFileSync,
@@ -64,6 +64,7 @@ interface PreparationRecord {
   threadId: string | null;
   pid: number | null;
   exitCode: number | null;
+  preparedVia?: 'shared-desktop' | 'isolated-preparer';
   error?: string;
   diagnostic?: CreationDiagnostic;
   inputBoundary?: {
@@ -463,36 +464,77 @@ export class DesktopPreparedBridge implements DesktopCreationBridge {
       protectWindowsStateDirectory(record.cwd);
     }
     const cwd = record.cwd;
+    const title = plan.text.trim().slice(0, 100) || '手机新聊天';
+    const sharedControl =
+      this.runtime.ipc instanceof DesktopSharedControl &&
+      this.runtime.ipc.ready &&
+      this.runtime.ipc.supportsSharedPreparation
+        ? this.runtime.ipc
+        : undefined;
     try {
-      await this.preparer.prepare(
-        { cwd, projectId: plan.projectId, title: plan.text.trim().slice(0, 100) || '手机新聊天' },
-        {
-          starting: (pid) => {
-            record.pid = pid;
-            record.phase = 'start-written';
-            persist();
+      if (sharedControl) {
+        record.preparedVia = 'shared-desktop';
+        await sharedControl.prepareEmptyThread(
+          { cwd, projectId: plan.projectId, title },
+          {
+            starting: (pid) => {
+              record.pid = pid;
+              record.phase = 'start-written';
+              persist();
+            },
+            identified: (threadId) => {
+              record.threadId = threadId;
+              record.phase = 'identified';
+              persist();
+            },
+            materialized: () => {
+              record.phase = 'materialized';
+              persist();
+            },
           },
-          identified: (threadId) => {
-            record.threadId = threadId;
-            record.phase = 'identified';
-            persist();
+        );
+        // The verified original desktop shared service already owns the prepared
+        // thread with no separate writer process to retire.
+        record.exitCode = 0;
+        record.phase = 'released';
+        persist();
+      } else {
+        record.preparedVia = 'isolated-preparer';
+        await this.preparer.prepare(
+          { cwd, projectId: plan.projectId, title },
+          {
+            starting: (pid) => {
+              record.pid = pid;
+              record.phase = 'start-written';
+              persist();
+            },
+            identified: (threadId) => {
+              record.threadId = threadId;
+              record.phase = 'identified';
+              persist();
+            },
+            materialized: () => {
+              record.phase = 'materialized';
+              persist();
+            },
+            exited: (code) => {
+              record.exitCode = code;
+              if (code === 0 && record.phase === 'materialized') record.phase = 'released';
+              persist();
+            },
           },
-          materialized: () => {
-            record.phase = 'materialized';
-            persist();
-          },
-          exited: (code) => {
-            record.exitCode = code;
-            if (code === 0 && record.phase === 'materialized') record.phase = 'released';
-            persist();
-          },
-        },
-      );
+        );
+      }
     } catch (error) {
       if (!this.closed) {
         record.diagnostic = {
           stage: 'metadata',
-          code: 'metadata-unconfirmed',
+          code:
+            error instanceof MetadataPreparationError
+              ? error.code
+              : error instanceof BeforeDesktopSubmit
+                ? 'metadata-not-started'
+                : 'metadata-unconfirmed',
           disposition: 'observe-only',
         };
         record.error = '元数据准备尚未确认，原操作已保留';

@@ -130,7 +130,7 @@ if (
             input.terminationReason === 'USER_CANCELED';
           const failed = input.terminationReason === 'ERROR';
           if (interrupted || failed) {
-            const activeClaimed = commands(binding).filter((cmd) => {
+            const activeClaimed = commands(binding, { activeOnly: true }).filter((cmd) => {
               const dir = operationPath(binding, cmd.operationId);
               if (!existsSync(join(dir, 'claim')) || existsSync(join(dir, 'completion.json'))) {
                 return false;
@@ -168,7 +168,9 @@ if (
           phase: isStop ? (input.fullyIdle ? 'idle' : 'unknown') : 'running',
           observedAt: now,
         });
-        const active = commands(binding).find((command) => !receipt(binding, command).completion);
+        const active = commands(binding, { activeOnly: true }).find(
+          (command) => !receipt(binding, command).completion,
+        );
         if (active && active.conversationId && input.transcriptPath) {
           const steps = readSteps(
             input.transcriptPath,

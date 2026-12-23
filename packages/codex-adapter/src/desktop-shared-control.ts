@@ -6,9 +6,11 @@ import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { diagnosticEvent } from './diagnostic-events.js';
 import { CodexRejection, CodexRuntime, object, list, string, type WireObject } from './runtime.js';
+import { BeforeDesktopSubmit } from './desktop-creation.js';
 import { DesktopCommandNotSubmitted } from './desktop-ipc.js';
 import type { DesktopLiveObservation } from './desktop-live-window.js';
 import type { WindowsDesktopIdentity } from './desktop-platform.js';
+import { MetadataPreparationError } from './desktop-thread-preparer.js';
 import {
   verifyWindowsDesktopSharedServiceIdentity,
   WINDOWS_SHARED_LISTENER_TIMEOUT,
@@ -220,6 +222,7 @@ export async function verifyDesktopSharedService(
 export class DesktopSharedControl {
   windowsIdentity?: WindowsDesktopIdentity;
   ready = false;
+  readonly supportsSharedPreparation: boolean;
   onSnapshot: (id: string, state: WireObject) => void = () => {};
   onUnavailable: (id: string) => void = () => {};
   onDiscovered: (id: string) => void = () => {};
@@ -257,8 +260,10 @@ export class DesktopSharedControl {
       client?: DesktopSharedControl['client'];
       sharedWebsocketTokenFile?: string;
       windowsSharedServiceConfig?: string;
+      supportsSharedPreparation?: boolean;
     } = {},
   ) {
+    this.supportsSharedPreparation = dependencies.supportsSharedPreparation ?? !dependencies.client;
     this.inspectService =
       dependencies.inspectService ??
       (() =>
@@ -595,6 +600,96 @@ export class DesktopSharedControl {
     const next = { ...prior, requests: this.threadRequests(id) };
     this.states.set(id, next);
     this.onSnapshot(id, next);
+  }
+  /** Prepare an empty zero-turn persisted thread directly on the verified shared
+   * original desktop app-server, avoiding a throwaway child process and its
+   * SkillsWatcher/FSEvents startup+teardown cycle. Never starts a model turn.
+   */
+  async prepareEmptyThread(
+    target: { cwd: string; projectId: string | null; title: string },
+    observer: {
+      starting(pid: number | null): void;
+      identified(threadId: string): void;
+      materialized(): void;
+    },
+  ): Promise<string> {
+    if (!this.ready || !this.supportsSharedPreparation)
+      throw new BeforeDesktopSubmit('原 Codex 桌面共享准备未就绪');
+    let cwd: string;
+    let generation: number;
+    try {
+      cwd = realpathSync(target.cwd);
+      await this.verify(true);
+      if (!this.ready) throw new Error('Shared desktop disconnected');
+      generation = this.generation;
+    } catch {
+      throw new BeforeDesktopSubmit('原 Codex 桌面共享准备未开始');
+    }
+    let startWritten = false;
+    let step: 'start' | 'name' | 'read' = 'start';
+    const isRpcTimeout = (error: unknown) =>
+      error instanceof Error && error.message === 'Codex request outcome uncertain';
+    try {
+      const response = await this.client.call(
+        'thread/start',
+        {
+          cwd,
+          ...(target.projectId ? { projectId: target.projectId } : {}),
+          ephemeral: false,
+          historyMode: 'legacy',
+        },
+        () => {
+          startWritten = true;
+          observer.starting(null);
+        },
+      );
+      const thread = object(response.thread);
+      const resultId = string(thread.id);
+      if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(resultId))
+        throw new MetadataPreparationError('官方创建结果没有准确会话 ID', 'metadata-invalid-id');
+      observer.identified(resultId);
+      step = 'name';
+      await this.client.call('thread/name/set', { threadId: resultId, name: target.title });
+      step = 'read';
+      const persisted = object(
+        (await this.client.call('thread/read', { threadId: resultId, includeTurns: true })).thread,
+      );
+      if (
+        persisted.id !== resultId ||
+        (persisted.projectId ?? null) !== target.projectId ||
+        typeof persisted.cwd !== 'string' ||
+        realpathSync(persisted.cwd) !== cwd ||
+        !Array.isArray(persisted.turns) ||
+        list(persisted.turns).length !== 0
+      )
+        throw new MetadataPreparationError(
+          '准备结果必须为空会话且与目标一致',
+          'metadata-read-mismatch',
+        );
+      await this.verify(true);
+      if (!this.ready || generation !== this.generation)
+        throw new MetadataPreparationError('原桌面共享连接已变化', 'metadata-unconfirmed');
+      this.loadedSnapshot = undefined;
+      this.checked.delete(resultId);
+      observer.materialized();
+      return resultId;
+    } catch (error) {
+      if (!startWritten) {
+        if (error instanceof BeforeDesktopSubmit) throw error;
+        throw new BeforeDesktopSubmit('原 Codex 桌面共享准备未开始');
+      }
+      if (error instanceof MetadataPreparationError) throw error;
+      if (isRpcTimeout(error)) {
+        const code =
+          step === 'start'
+            ? 'metadata-start-timeout'
+            : step === 'name'
+              ? 'metadata-name-timeout'
+              : 'metadata-read-timeout';
+        throw new MetadataPreparationError('空会话元数据准备结果待确认', code);
+      }
+      throw error;
+    }
   }
   async command(
     id: string,

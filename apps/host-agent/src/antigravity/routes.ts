@@ -88,6 +88,8 @@ export function antigravityDesktop(
       : hash(parent.runtimeId, 'machine-v2'),
   };
 
+  const notifiedOperations = new Set<string>();
+
   // Seed pre-existing completed operations so subscribing never replays historical completions.
   for (const command of commands(binding)) {
     const current = receipt(binding, command);
@@ -96,19 +98,26 @@ export function antigravityDesktop(
     if (!readObject(file)) {
       putObject(file, { baselineSkipped: true });
     }
+    notifiedOperations.add(command.operationId);
   }
 
   function publish() {
     if (!notifications.hasSubscribers) return;
     const convSnap = readConversationsSnapshot(binding);
     const convById = new Map(convSnap.conversations.map((c) => [c.id, c]));
-    for (const command of commands(binding)) {
+    for (const command of commands(binding, { excludeIds: notifiedOperations })) {
       const current = receipt(binding, command);
       if (!current.completion) continue;
       const completed = current.completion;
-      if (completed.outcome === 'cancelled') continue;
+      if (completed.outcome === 'cancelled') {
+        notifiedOperations.add(command.operationId);
+        continue;
+      }
       const file = join(operationPath(binding, command.operationId), 'notification.json');
-      if (readObject(file)) continue;
+      if (readObject(file)) {
+        notifiedOperations.add(command.operationId);
+        continue;
+      }
       const convId = current.conversationId ?? binding.conversationId ?? 'machine-v2';
       const conv = convById.get(convId);
       const threadTitle = conv?.title?.trim() || conv?.summary?.trim() || 'Antigravity';
@@ -138,6 +147,7 @@ export function antigravityDesktop(
         true,
       );
       putObject(file, { id });
+      notifiedOperations.add(command.operationId);
     }
   }
 

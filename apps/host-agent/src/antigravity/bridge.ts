@@ -558,11 +558,34 @@ export function isCommandCancelled(binding: Binding, operationId: string): boole
   return existsSync(join(operationPath(binding, operationId), 'cancelled.json'));
 }
 
-export function commands(binding: Binding): Command[] {
+export interface CommandsQueryOptions {
+  /** Skip operations that already have an immutable completion.json marker. */
+  activeOnly?: boolean;
+  /** Skip operations that already have completion.json or claim. */
+  unclaimedOnly?: boolean;
+  /** Skip operations already known to the caller as permanently settled. */
+  excludeIds?: ReadonlySet<string>;
+  /** Invoked when an entry is skipped due to having completion.json. */
+  onSettled?: (operationId: string) => void;
+}
+
+export function commands(binding: Binding, options?: CommandsQueryOptions): Command[] {
+  const activeOnly = options?.activeOnly === true;
+  const unclaimedOnly = options?.unclaimedOnly === true;
+  const excludeIds = options?.excludeIds;
+  const onSettled = options?.onSettled;
   return readdirSync(join(binding.directory, 'operations'), { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && uuid(entry.name))
+    .filter((entry) => entry.isDirectory() && uuid(entry.name) && !excludeIds?.has(entry.name))
     .flatMap((entry) => {
-      const data = readObject<Command>(join(operationPath(binding, entry.name), 'command.json'));
+      const dir = operationPath(binding, entry.name);
+      if (activeOnly || unclaimedOnly) {
+        if (existsSync(join(dir, 'completion.json'))) {
+          onSettled?.(entry.name);
+          return [];
+        }
+        if (unclaimedOnly && existsSync(join(dir, 'claim'))) return [];
+      }
+      const data = readObject<Command>(join(dir, 'command.json'));
       if (!data || data.operationId !== entry.name) return [];
       if (binding.mode === 'bound-v1' && data.conversationId !== binding.conversationId) return [];
       return [data];
@@ -601,7 +624,7 @@ export function claimNextHookInjection(
   conversationId: string,
 ): Command | undefined {
   if (!uuid(conversationId)) return undefined;
-  const candidates = commands(binding)
+  const candidates = commands(binding, { unclaimedOnly: true })
     .filter((cmd) => {
       if ((cmd.action ?? (cmd.conversationId ? 'send' : 'create')) !== 'send') return false;
       if (cmd.conversationId !== conversationId || cmd.effort) return false;
@@ -1653,7 +1676,7 @@ export function transcriptSignature(binding: Binding, conversationId: string): s
     .join('|');
   const snap = readConversationsSnapshot(binding);
   const conv = snap.conversations.find((item) => item.id === conversationId);
-  const activeOps = commands(binding)
+  const activeOps = commands(binding, { activeOnly: true })
     .filter((cmd) => {
       const rec = receipt(binding, cmd);
       return rec.conversationId === conversationId && !rec.completion;
@@ -2522,15 +2545,39 @@ export const threadCreationPath = (binding: Binding, id: string) => {
   return join(binding.directory, 'thread-creations', id);
 };
 
-export function threadCreations(binding: Binding): AntigravityThreadCreationRequest[] {
+export interface PendingRecordQueryOptions {
+  /** Skip records that already have result.json, migration-hold, or claim. */
+  pendingOnly?: boolean;
+  /** Skip records already known to the caller as permanently settled. */
+  excludeIds?: ReadonlySet<string>;
+  /** Invoked when a record is skipped due to having result.json or migration-hold. */
+  onSettled?: (operationId: string) => void;
+}
+
+export function threadCreations(
+  binding: Binding,
+  options?: PendingRecordQueryOptions,
+): AntigravityThreadCreationRequest[] {
   const root = join(binding.directory, 'thread-creations');
   if (!existsSync(root)) return [];
+  const pendingOnly = options?.pendingOnly === true;
+  const excludeIds = options?.excludeIds;
+  const onSettled = options?.onSettled;
   return readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && safeOpIdPattern.test(entry.name))
+    .filter(
+      (entry) =>
+        entry.isDirectory() && safeOpIdPattern.test(entry.name) && !excludeIds?.has(entry.name),
+    )
     .flatMap((entry) => {
-      const data = readObject<AntigravityThreadCreationRequest>(
-        join(root, entry.name, 'request.json'),
-      );
+      const dir = join(root, entry.name);
+      if (pendingOnly) {
+        if (existsSync(join(dir, 'result.json')) || existsSync(join(dir, 'migration-hold'))) {
+          onSettled?.(entry.name);
+          return [];
+        }
+        if (existsSync(join(dir, 'claim'))) return [];
+      }
+      const data = readObject<AntigravityThreadCreationRequest>(join(dir, 'request.json'));
       if (!data || data.clientOperationId !== entry.name) return [];
       return [data];
     })
@@ -2603,13 +2650,30 @@ export const chatActionPath = (binding: Binding, id: string) => {
   return join(binding.directory, 'chat-actions', id);
 };
 
-export function chatActionRecords(binding: Binding): AntigravityChatActionRecord[] {
+export function chatActionRecords(
+  binding: Binding,
+  options?: PendingRecordQueryOptions,
+): AntigravityChatActionRecord[] {
   const root = join(binding.directory, 'chat-actions');
   if (!existsSync(root)) return [];
+  const pendingOnly = options?.pendingOnly === true;
+  const excludeIds = options?.excludeIds;
+  const onSettled = options?.onSettled;
   return readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && safeOpIdPattern.test(entry.name))
+    .filter(
+      (entry) =>
+        entry.isDirectory() && safeOpIdPattern.test(entry.name) && !excludeIds?.has(entry.name),
+    )
     .flatMap((entry) => {
-      const data = readObject<AntigravityChatActionRecord>(join(root, entry.name, 'request.json'));
+      const dir = join(root, entry.name);
+      if (pendingOnly) {
+        if (existsSync(join(dir, 'result.json')) || existsSync(join(dir, 'migration-hold'))) {
+          onSettled?.(entry.name);
+          return [];
+        }
+        if (existsSync(join(dir, 'claim'))) return [];
+      }
+      const data = readObject<AntigravityChatActionRecord>(join(dir, 'request.json'));
       if (!data || data.clientOperationId !== entry.name) return [];
       return [data];
     })

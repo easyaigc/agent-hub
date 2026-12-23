@@ -1,6 +1,6 @@
 import { projectEffortModels, resolveVariant, type EffortModel } from './model-catalog.js';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -279,6 +279,8 @@ async function resolveProjectMetadata(
 }
 
 let syncingConversations = false;
+let lastConversationsPayload = '';
+let lastConversationsWrittenAt = 0;
 async function syncConversations() {
   if (!hasConversationService || syncingConversations) return;
   syncingConversations = true;
@@ -336,15 +338,52 @@ async function syncConversations() {
     }
 
     const projects = mergeProjectCatalogs(configCatalog.projects, convProjects);
-    putObject(join(binding.directory, 'conversations.json'), {
-      updatedAt: Date.now(),
+    const snapshotBody = {
       conversations,
       ...(projects.length > 0 ? { projects } : {}),
       projectCompleteness: configCatalog.completeness,
-    });
+    };
+    const serialized = JSON.stringify(snapshotBody);
+    const now = Date.now();
+    if (serialized !== lastConversationsPayload || now - lastConversationsWrittenAt >= 30_000) {
+      putObject(join(binding.directory, 'conversations.json'), {
+        updatedAt: now,
+        ...snapshotBody,
+      });
+      lastConversationsPayload = serialized;
+      lastConversationsWrittenAt = now;
+    }
   } finally {
     syncingConversations = false;
   }
+}
+
+const MAX_SETTLED_CACHE = 50_000;
+const settledOperations = new Set<string>();
+const settledThreadCreations = new Set<string>();
+const settledChatActions = new Set<string>();
+const lastReconcileCheck = new Map<
+  string,
+  { transcriptSig: string; foundBoundary: boolean; idleChecked: boolean; checkedAt: number }
+>();
+
+function rememberSettled(cache: Set<string>, id: string): void {
+  if (cache.size >= MAX_SETTLED_CACHE) cache.clear();
+  cache.add(id);
+}
+
+function transcriptSignature(dataRoot: string, convId: string): string {
+  const logsDir = join(dataRoot, 'brain', convId, '.system_generated', 'logs');
+  return ['transcript.jsonl', 'transcript_full.jsonl']
+    .map((name) => {
+      try {
+        const st = statSync(join(logsDir, name));
+        return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+      } catch {
+        return '0:0';
+      }
+    })
+    .join('|');
 }
 
 const inFlightConversations = new Set<string>();
@@ -477,7 +516,11 @@ async function dispatch() {
   if (scanningQueue) return;
   scanningQueue = true;
   try {
-    const pendingList = commands(binding)
+    const pendingList = commands(binding, {
+      unclaimedOnly: true,
+      excludeIds: settledOperations,
+      onSettled: (id) => rememberSettled(settledOperations, id),
+    })
       .filter((command) => {
         const rec = receipt(binding, command);
         return !rec.completion && (rec.state === 'accepted' || rec.state === 'queued');
@@ -508,12 +551,38 @@ async function reconcileActiveOperations() {
   if (!hasConversationService || reconciling) return;
   reconciling = true;
   try {
-    for (const command of commands(binding)) {
+    for (const command of commands(binding, {
+      activeOnly: true,
+      excludeIds: settledOperations,
+      onSettled: (id) => {
+        rememberSettled(settledOperations, id);
+        lastReconcileCheck.delete(id);
+      },
+    })) {
       const directory = operationPath(binding, command.operationId);
-      if (existsSync(join(directory, 'completion.json'))) continue;
+      if (existsSync(join(directory, 'completion.json'))) {
+        rememberSettled(settledOperations, command.operationId);
+        lastReconcileCheck.delete(command.operationId);
+        continue;
+      }
       if (!existsSync(join(directory, 'claim'))) continue;
       const convId = resolvedCommandConversationId(binding, command);
       if (!convId) continue;
+
+      const sig = transcriptSignature(binding.dataRoot, convId);
+      const prevCheck = lastReconcileCheck.get(command.operationId);
+      if (prevCheck && prevCheck.transcriptSig === sig && !prevCheck.foundBoundary) {
+        continue;
+      }
+      if (prevCheck && prevCheck.transcriptSig === sig && prevCheck.foundBoundary) {
+        if (prevCheck.idleChecked) continue;
+        // Boundary already observed and transcript has not grown; only re-read
+        // transcript once GetConversation confirms RUN_STATE_IDLE.
+        const conv = await callDesktopService<RawConversation>('GetConversation', {
+          conversationId: convId,
+        });
+        if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
+      }
 
       const steps = readTranscriptSteps(binding.dataRoot, convId);
       const marker = `[Agent Hub operation ${command.operationId}]`;
@@ -523,6 +592,12 @@ async function reconcileActiveOperations() {
           typeof step.content === 'string' &&
           step.content.includes(marker),
       );
+      lastReconcileCheck.set(command.operationId, {
+        transcriptSig: sig,
+        foundBoundary: boundary >= 0,
+        idleChecked: false,
+        checkedAt: Date.now(),
+      });
       if (boundary < 0) continue;
 
       const startedFile = join(directory, 'started.json');
@@ -533,6 +608,12 @@ async function reconcileActiveOperations() {
         conversationId: convId,
       });
       if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
+      lastReconcileCheck.set(command.operationId, {
+        transcriptSig: sig,
+        foundBoundary: true,
+        idleChecked: true,
+        checkedAt: Date.now(),
+      });
       const staleStop = readStopRequest(binding, convId);
       if (staleStop && (staleStop.consumed || Date.now() - staleStop.requestedAt > 5_000)) {
         clearStopRequest(binding, convId);
@@ -575,12 +656,16 @@ async function reconcileActiveOperations() {
             reply,
             finishedAt: new Date().toISOString(),
           });
+          rememberSettled(settledOperations, command.operationId);
+          lastReconcileCheck.delete(command.operationId);
         } else if (turnSteps.some((step) => step.type === 'ERROR_MESSAGE')) {
           putObject(join(directory, 'completion.json'), {
             outcome: 'interrupted',
             reply: '',
             finishedAt: new Date().toISOString(),
           });
+          rememberSettled(settledOperations, command.operationId);
+          lastReconcileCheck.delete(command.operationId);
         } else if (nextTurnOffset >= 0) {
           // A subsequent turn has already started while this turn produced no text reply
           // (e.g. tool-only or interrupted turn). Settle cleanly so the conversation never
@@ -591,6 +676,8 @@ async function reconcileActiveOperations() {
             reply: '',
             finishedAt: new Date().toISOString(),
           });
+          rememberSettled(settledOperations, command.operationId);
+          lastReconcileCheck.delete(command.operationId);
         }
       }
     }
@@ -604,7 +691,11 @@ async function dispatchThreadCreations() {
   if (!hasConversationService || processingThreadCreations) return;
   processingThreadCreations = true;
   try {
-    for (const req of threadCreations(binding)) {
+    for (const req of threadCreations(binding, {
+      pendingOnly: true,
+      excludeIds: settledThreadCreations,
+      onSettled: (id) => rememberSettled(settledThreadCreations, id),
+    })) {
       const dir = threadCreationPath(binding, req.clientOperationId);
       if (
         existsSync(join(dir, 'migration-hold')) ||
@@ -676,7 +767,11 @@ async function dispatchChatActions() {
   if (!hasConversationService || processingChatActions) return;
   processingChatActions = true;
   try {
-    for (const record of chatActionRecords(binding)) {
+    for (const record of chatActionRecords(binding, {
+      pendingOnly: true,
+      excludeIds: settledChatActions,
+      onSettled: (id) => rememberSettled(settledChatActions, id),
+    })) {
       const dir = chatActionPath(binding, record.clientOperationId);
       if (
         existsSync(join(dir, 'migration-hold')) ||
@@ -730,7 +825,7 @@ heartbeat();
 void refreshModels().catch(() => {});
 setInterval(() => void refreshModels().catch(() => {}), 60_000);
 void syncConversations();
-setInterval(heartbeat, 2000);
+setInterval(heartbeat, 4000);
 setInterval(() => void syncConversations().catch(() => {}), 2500);
 setInterval(() => void dispatch().catch(() => {}), 350);
 setInterval(() => void dispatchThreadCreations().catch(() => {}), 350);

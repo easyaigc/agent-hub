@@ -55,3 +55,11 @@ macOS 检查监听端口或进程归属达到原有两秒截止时间时，已�
 权限读取后再次核对原 owner、轮次和问题。快照仅由 Host 内部的问题操作生成并持久保存，纳入原消息指纹；外部回复请求不能注入它。结果未知和旧操作沿原 ID 查询，不重新生成权限或重发。运行中的问题仍使用原 Turn 的 steer，普通消息继续走既有默认权限路径。旧版已保存的预设权限回复继续兼容，新旧状态都保留原提交意图；不改变手机协议。
 
 该范围的边界回归包括精确权限保留、目录/来源和轮次隔离、不支持规则的明确拒绝、快照指纹以及旧 IPC 的问题回复；真实部署和原生验收按功能清单分别记录。
+
+## 通过原桌面共享服务准备空会话
+
+2026-12-23 源码已实现并通过本机单元测试与真实共享服务探针验证；运行中的托管 Host 仍需经统一构建与部署后生效。
+
+- **动机**：此前每次独立新建都会启动一次性 `codex app-server --stdio` 准备子进程执行 `thread/start`、`thread/name/set`、`thread/read` 后退出。当 macOS `fseventsd` 阻塞时，一次性准备进程的 `FSEventStreamStart` 与退出阶段的 `SkillsWatcher::drop_slow` 极易触及元数据 RPC / 退出超时，造成会话已落盘但准备状态停在 `materialized` / `metadata-unconfirmed`。
+- **共享准备路径**：当 `DesktopSharedControl` 已就绪且通过新鲜归属校验时，`DesktopPreparedBridge` 优先复用同一原桌面共享 App Server 直接执行 `thread/start`（`ephemeral: false, historyMode: 'legacy'`）、`thread/name/set`（如有标题）与 `thread/read`（`includeTurns: true`）校验零 Turn、准确 `projectId` 和工作目录，写出前后均核验同一代共享身份，不再拉起一次性准备子进程。准备回执记录 `preparedVia: 'shared-desktop'`；原桌面无需额外进程即可直接持有该空会话并自动同步到桌面侧栏目录。
+- **降级与安全边界**：当共享控制不可用、未就绪或使用旧 IPC / 非共享路径时，自动回退到既有 `DesktopThreadPreparer` 隔离准备进程（`preparedVia: 'isolated-preparer'`）。隔离准备器的 `empty`/`fork` 元数据 RPC 与退出等待上限由 `20s` / `12s` 提升至 `45s`，并输出细分诊断码（`metadata-start-timeout`、`metadata-name-timeout`、`metadata-read-timeout`、`metadata-exit-timeout`、`metadata-exit-nonzero`、`metadata-read-mismatch` 等），同时继续严格保持 `observe-only`、零 Turn 校验、准备进程未确认退出前禁止接管以及未知结果不重放约束。

@@ -70,6 +70,20 @@ const metadataExecutablePath = (value: MetadataExecutable): string => {
   return path;
 };
 
+export const METADATA_RPC_TIMEOUT_MS = 20_000;
+export const METADATA_PREPARE_RPC_TIMEOUT_MS = 45_000;
+export const METADATA_PREPARE_CLOSE_TIMEOUT_MS = 45_000;
+const METADATA_DEFAULT_CLOSE_TIMEOUT_MS = 12_000;
+
+export class MetadataPreparationError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
+    super(message);
+  }
+}
+
 export class MetadataConnection {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<
@@ -183,15 +197,30 @@ export class MetadataConnection {
       throw new Error('只允许对应的会话元数据操作');
     if (!this.ready) return Promise.reject(new Error('官方元数据连接已关闭'));
     const id = ++this.nextId;
+    const rpcTimeout =
+      method === 'initialize'
+        ? this.startupTimeout
+        : this.purpose === 'empty' || this.purpose === 'fork'
+          ? METADATA_PREPARE_RPC_TIMEOUT_MS
+          : METADATA_RPC_TIMEOUT_MS;
+    const timeoutCode =
+      method === 'initialize'
+        ? 'metadata-init-timeout'
+        : method === 'thread/start'
+          ? 'metadata-start-timeout'
+          : method === 'thread/fork'
+            ? 'metadata-fork-timeout'
+            : method === 'thread/name/set'
+              ? 'metadata-name-timeout'
+              : method === 'thread/read'
+                ? 'metadata-read-timeout'
+                : 'metadata-unconfirmed';
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => {
-          this.pending.delete(id);
-          reject(new Error('空会话元数据准备结果待确认'));
-          this.abort();
-        },
-        method === 'initialize' ? this.startupTimeout : 20_000,
-      );
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new MetadataPreparationError('空会话元数据准备结果待确认', timeoutCode));
+        this.abort();
+      }, rpcTimeout);
       this.pending.set(id, { resolve, reject, timer });
       try {
         beforeWrite?.();
@@ -221,6 +250,10 @@ export class MetadataConnection {
     return this.closing;
   }
   private async finishClose(): Promise<number | null> {
+    const closeTimeout =
+      this.purpose === 'empty' || this.purpose === 'fork'
+        ? METADATA_PREPARE_CLOSE_TIMEOUT_MS
+        : METADATA_DEFAULT_CLOSE_TIMEOUT_MS;
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
@@ -229,8 +262,13 @@ export class MetadataConnection {
           timer = setTimeout(() => {
             this.abort();
             // Forced retirement must never authorize original-desktop takeover.
-            reject(new Error('未能确认准备进程正常退出，禁止桌面接管'));
-          }, 12_000);
+            reject(
+              new MetadataPreparationError(
+                '未能确认准备进程正常退出，禁止桌面接管',
+                'metadata-exit-timeout',
+              ),
+            );
+          }, closeTimeout);
         }),
       ]);
     } finally {
@@ -306,7 +344,8 @@ export class DesktopThreadPreparer {
       });
       const thread = object(response.thread);
       resultId = string(thread.id);
-      if (!validThreadId(resultId)) throw new Error('官方创建结果没有准确会话 ID');
+      if (!validThreadId(resultId))
+        throw new MetadataPreparationError('官方创建结果没有准确会话 ID', 'metadata-invalid-id');
       observer.identified(resultId);
       await client.rpc('thread/name/set', { threadId: resultId, name: target.title });
       const persisted = object(
@@ -325,7 +364,10 @@ export class DesktopThreadPreparer {
         !Array.isArray(persisted.turns) ||
         list(persisted.turns).length !== 0
       )
-        throw new Error('准备结果必须为空会话且与目标一致');
+        throw new MetadataPreparationError(
+          '准备结果必须为空会话且与目标一致',
+          'metadata-read-mismatch',
+        );
       observer.materialized();
     } catch (error) {
       failure =
@@ -341,7 +383,12 @@ export class DesktopThreadPreparer {
     }
     observer.exited(code);
     if (!startWritten && failure instanceof BeforeDesktopSubmit) throw failure;
-    if (code !== 0) throw new Error('准备进程未正常退出，禁止桌面接管');
+    if (failure instanceof MetadataPreparationError) throw failure;
+    if (code !== 0)
+      throw new MetadataPreparationError(
+        '准备进程未正常退出，禁止桌面接管',
+        'metadata-exit-nonzero',
+      );
     if (failure) throw failure;
     return resultId!;
   }
@@ -374,7 +421,7 @@ export class DesktopThreadPreparer {
       const thread = object(response.thread);
       resultId = string(thread.id);
       if (!validThreadId(resultId) || resultId === target.sourceThreadId)
-        throw new Error('分支结果没有准确的新对话 ID');
+        throw new MetadataPreparationError('分支结果没有准确的新对话 ID', 'metadata-invalid-id');
       observer.identified(resultId);
       await client.rpc('thread/name/set', { threadId: resultId, name: target.title });
       const persisted = object(
@@ -387,7 +434,10 @@ export class DesktopThreadPreparer {
         realpathSync(persisted.cwd) !== cwd ||
         persisted.ephemeral === true
       )
-        throw new Error('分支元数据与源对话或目录不一致');
+        throw new MetadataPreparationError(
+          '分支元数据与源对话或目录不一致',
+          'metadata-read-mismatch',
+        );
       observer.materialized();
     } catch (error) {
       failure =
@@ -402,7 +452,12 @@ export class DesktopThreadPreparer {
       this.connections.delete(client);
     }
     observer.exited(code);
-    if (code !== 0) throw new Error('准备进程未正常退出，禁止桌面接管');
+    if (failure instanceof MetadataPreparationError) throw failure;
+    if (code !== 0)
+      throw new MetadataPreparationError(
+        '准备进程未正常退出，禁止桌面接管',
+        'metadata-exit-nonzero',
+      );
     if (failure) throw failure;
     return resultId!;
   }

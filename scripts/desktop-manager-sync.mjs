@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   applyMacOsHostLifecycle,
@@ -185,8 +185,56 @@ export function synchronizeAntigravity({
 
 function plist(path) {
   return JSON.parse(
-    execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path], { encoding: 'utf8' }),
+    execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }),
   );
+}
+
+function canonicalValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) out[key] = canonicalValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function isValidHostPlist(def, serviceLabel, stateDir) {
+  const env = def?.EnvironmentVariables;
+  return Boolean(
+    def &&
+    typeof def === 'object' &&
+    def.Label === serviceLabel &&
+    env?.HOST_AGENT_STATE_DIR === stateDir &&
+    Array.isArray(def.ProgramArguments) &&
+    def.ProgramArguments.length === 2 &&
+    typeof def.ProgramArguments[0] === 'string' &&
+    isAbsolute(def.ProgramArguments[0]) &&
+    typeof def.ProgramArguments[1] === 'string' &&
+    isAbsolute(def.ProgramArguments[1]) &&
+    basename(def.ProgramArguments[1]) === 'runtime-entry.js' &&
+    env.CODEX_RUNTIME_MODE === 'desktop-runtime' &&
+    (def.WorkingDirectory === undefined ||
+      (typeof def.WorkingDirectory === 'string' && isAbsolute(def.WorkingDirectory))),
+  );
+}
+
+function plistsDifferOnlyInProgram(a, b) {
+  const sameNodeOrBothNode =
+    a.ProgramArguments[0] === b.ProgramArguments[0] ||
+    (/^node$/i.test(basename(a.ProgramArguments[0])) &&
+      /^node$/i.test(basename(b.ProgramArguments[0])));
+  if (!sameNodeOrBothNode) return false;
+  const strip = (def) =>
+    JSON.stringify(
+      canonicalValue({ ...def, ProgramArguments: undefined, WorkingDirectory: undefined }),
+    );
+  return strip(a) === strip(b);
 }
 
 async function hostMatches(snap, program) {
@@ -240,25 +288,62 @@ export async function macSync(
   const files = [privateFile, login];
   const before = computeConfigDigest(files);
   const retained = join(stateDir, 'host-agent.plist.disabled-by-agent-hub');
-  const original =
+  for (const file of files) {
+    if (existsSync(file)) checkOwned(file);
+  }
+  let original =
     files.find((f) => existsSync(f)) ??
     (action === 'install' && existsSync(retained) ? retained : undefined);
-  if (original) checkOwned(original);
+  if (original === retained) checkOwned(original);
   if (existsSync(join(stateDir, 'runtime.json')) && !snap.hostId)
     throw new Error('HOST_ID_UNCONFIRMED');
-  if (files.every((f) => existsSync(f)) && digest(privateFile) !== digest(login))
-    throw new Error('HOST_REGISTRATION_CONFLICT');
-  const definition = original ? plist(original) : null;
+  let definition = null;
+  let divergentRegistration = false;
+  let previousPrivate = null;
+  let previousLogin = null;
+  if (files.every((f) => existsSync(f)) && digest(privateFile) !== digest(login)) {
+    let privateDef;
+    let loginDef;
+    try {
+      privateDef = plist(privateFile);
+      loginDef = plist(login);
+    } catch {
+      throw new Error('HOST_REGISTRATION_CONFLICT');
+    }
+    if (
+      !isValidHostPlist(privateDef, serviceLabel, stateDir) ||
+      !isValidHostPlist(loginDef, serviceLabel, stateDir) ||
+      !plistsDifferOnlyInProgram(privateDef, loginDef)
+    )
+      throw new Error('HOST_REGISTRATION_CONFLICT');
+    // Legacy CLI upgrades could update ~/Library/LaunchAgents without updating
+    // the private copy (or vice versa). Align safely to the active launchd
+    // registration when every non-program field is strictly identical.
+    divergentRegistration = true;
+    previousPrivate = readFileSync(privateFile, 'utf8');
+    previousLogin = readFileSync(login, 'utf8');
+    if (snap.programPath && loginDef.ProgramArguments[1] === snap.programPath) {
+      original = login;
+      definition = loginDef;
+    } else if (snap.programPath && privateDef.ProgramArguments[1] === snap.programPath) {
+      original = privateFile;
+      definition = privateDef;
+    } else if (existsSync(loginDef.ProgramArguments[1])) {
+      original = login;
+      definition = loginDef;
+    } else {
+      original = privateFile;
+      definition = privateDef;
+    }
+  } else if (original) {
+    try {
+      definition = plist(original);
+    } catch {
+      throw new Error('HOST_REGISTRATION_CONFLICT');
+    }
+  }
   const env = definition?.EnvironmentVariables;
-  if (
-    definition &&
-    (definition.Label !== serviceLabel ||
-      env?.HOST_AGENT_STATE_DIR !== stateDir ||
-      definition.ProgramArguments?.length !== 2 ||
-      basename(definition.ProgramArguments[1]) !== 'runtime-entry.js' ||
-      env.CODEX_RUNTIME_MODE !== 'desktop-runtime' ||
-      !snap.hostId)
-  )
+  if (definition && (!isValidHostPlist(definition, serviceLabel, stateDir) || !snap.hostId))
     throw new Error('HOST_REGISTRATION_CONFLICT');
   const node =
     definition && existsSync(definition.ProgramArguments[0])
@@ -322,7 +407,7 @@ export async function macSync(
         upgradeShared ? upgradeDesktopRuntime({ program, environment: env }) : sharedStatus,
       );
   };
-  if (!reloadProgram && action === 'sync') {
+  if (!reloadProgram && !divergentRegistration && action === 'sync') {
     migrateShared();
     synchronizeAntigravity(bridge);
     return;
@@ -371,6 +456,11 @@ export async function macSync(
         plistContent: previous,
         reloadProgram: true,
       });
+      if (divergentRegistration) {
+        if (previousPrivate !== null) writeAtomicPrivateFile(privateFile, previousPrivate);
+        if (previousLogin !== null && existsSync(login))
+          writeAtomicPrivateFile(login, previousLogin);
+      }
       if (
         upgradeShared &&
         desktopRuntimeBundleStatus({ entryPath: entry, environment: env })
@@ -386,12 +476,69 @@ export async function macSync(
   }
 }
 
-async function windowsSync(options, source, snap) {
-  const { verifyManagerRuntime } = await import('./windows-host-regular-runtime.mjs');
-  verifyManagerRuntime(source, options.windowsRuntimeSha256);
-  const { readRegularServiceRoute } = await import('./windows-host-regular-installed.mjs');
+export function extractSyncErrorCode(error) {
+  const isCode = (value) => typeof value === 'string' && /^[A-Z][A-Z0-9_]{2,80}$/.test(value);
+  if (isCode(error?.message)) return error.message;
+  if (isCode(error?.code)) return error.code;
+  const text = [error?.stderr, error?.stdout, error?.message]
+    .filter((value) => typeof value === 'string' && value.length > 0)
+    .join('\n');
+  const matched = text.match(
+    /\b((?:HOST|WINDOWS|UNSAFE_WINDOWS|BRIDGE|MANAGED|SHARED_TASK|LIFECYCLE)_[A-Z0-9_]{2,70})\b/,
+  );
+  if (matched) return matched[1];
+  return 'HOST_MANAGER_SYNC_FAILED';
+}
+
+function defaultRunProtectedUpgrade(programDir, args) {
+  const node = join(programDir, 'bin/node.exe');
+  const script = join(programDir, 'scripts/windows-host-regular-upgrade.mjs');
+  if (!existsSync(node) || !existsSync(script))
+    throw new Error('WINDOWS_PROTECTED_UPGRADER_MISSING');
+  const output = execFileSync(node, [script, ...args], {
+    cwd: programDir,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 240_000,
+    maxBuffer: 1024 * 1024,
+    env: {
+      ...process.env,
+      NODE_OPTIONS: '',
+      NODE_PATH: '',
+      CODEX_MANAGE_WINDOWS_NATIVE_STORAGE: 'profile-v1',
+    },
+  });
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) throw new Error('HOST_UPGRADE_NO_OUTPUT');
+  return JSON.parse(lines.at(-1));
+}
+
+export async function windowsSync(
+  options,
+  source,
+  snap,
+  {
+    verifyRuntime,
+    readRoute,
+    queryLauncherPath,
+    hashFile = digest,
+    runProtectedUpgrade = defaultRunProtectedUpgrade,
+    loadSharedDesktopEnvironment,
+    syncAntigravity = synchronizeAntigravity,
+    confirm = verifyStarted,
+    home = homedir(),
+  } = {},
+) {
+  const verify =
+    verifyRuntime ?? (await import('./windows-host-regular-runtime.mjs')).verifyManagerRuntime;
+  verify(source, options.windowsRuntimeSha256);
+  const readRouteFn =
+    readRoute ?? (await import('./windows-host-regular-installed.mjs')).readRegularServiceRoute;
   const readCurrent = () => {
-    const installation = readRegularServiceRoute(source);
+    const installation = readRouteFn(source);
     if (!installation) throw new Error('WINDOWS_PROTECTED_INSTALL_REQUIRED');
     const { route, pointer } = installation;
     const bytes = readFileSync(pointer);
@@ -414,45 +561,58 @@ async function windowsSync(options, source, snap) {
     throw new Error('HOST_REGISTRATION_CONFLICT');
   if (current.runtimeSha256 !== options.windowsRuntimeSha256) {
     if (!snap.running || !snap.intent.desiredListening) throw new Error('WINDOWS_HOST_STOPPED');
-    const { prepareRegularUpgrade, applyRegularUpgrade } =
-      await import('./windows-host-regular-upgrade.mjs');
-    const launcherPath = execFileSync(
-      join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        "$s=New-Object -ComObject Schedule.Service;$s.Connect();$a=$s.GetFolder('\\').GetTask('CodexManage Host Agent').Definition.Actions;if($a.Count -ne 1){exit 1};[Console]::OutputEncoding=[Text.Encoding]::UTF8;$a.Item(1).Path",
-      ],
-      { encoding: 'utf8', windowsHide: true },
-    ).trim();
+    const launcherPath = queryLauncherPath
+      ? queryLauncherPath()
+      : execFileSync(
+          join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            "$s=New-Object -ComObject Schedule.Service;$s.Connect();$a=$s.GetFolder('\\').GetTask('CodexManage Host Agent').Definition.Actions;if($a.Count -ne 1){exit 1};[Console]::OutputEncoding=[Text.Encoding]::UTF8;$a.Item(1).Path",
+          ],
+          { encoding: 'utf8', windowsHide: true },
+        ).trim();
     if (basename(launcherPath).toLowerCase() !== 'host-launcher.exe')
       throw new Error('WINDOWS_LAUNCHER_INVALID');
-    const plan = prepareRegularUpgrade({
+    // Execute prepare/apply from the verified protected current.program under
+    // ~/.config/agent-hub/windows-host-v1/programs/<oldSha> so private-bootstrap.ps1
+    // satisfies Assert-HostBootstrapSource under profile-v1 while publishing the
+    // verified staged source into the protected runtime directory.
+    const plan = await runProtectedUpgrade(current.program, [
+      'prepare',
       source,
-      runtimeSha256: options.windowsRuntimeSha256,
+      options.windowsRuntimeSha256,
       launcherPath,
-      launcherSha256: digest(launcherPath),
-    });
-    await applyRegularUpgrade(plan.directory);
+      hashFile(launcherPath),
+    ]);
+    if (!plan?.directory || plan.runtimeSha256 !== options.windowsRuntimeSha256)
+      throw new Error('HOST_UPGRADE_PLAN_INVALID');
+    await runProtectedUpgrade(current.program, ['apply', plan.directory]);
   }
   const active = readCurrent();
   if (active.runtimeSha256 !== options.windowsRuntimeSha256 || active.hostId !== current.hostId)
     throw new Error('HOST_PROGRAM_NOT_CONFIRMED');
-  const { windowsSharedDesktopEnvironment } =
-    await import('./windows-shared-desktop-environment.mjs');
-  const shared = await windowsSharedDesktopEnvironment();
+  // Load windows-shared-desktop-environment from active.program (inside
+  // ~/.config/agent-hub/) so assertPrivateFile satisfies profile-v1 bootstrap.
+  const shared = loadSharedDesktopEnvironment
+    ? await loadSharedDesktopEnvironment(active.program)
+    : await (
+        await import(
+          pathToFileURL(join(active.program, 'scripts/windows-shared-desktop-environment.mjs')).href
+        )
+      ).windowsSharedDesktopEnvironment();
   shared.retargetProgram(active.program);
   const binding =
     readJson(active.configuration).environment.HOST_ANTIGRAVITY_BINDING_FILE ??
-    join(homedir(), '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json');
-  synchronizeAntigravity({
+    join(home, '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json');
+  syncAntigravity({
     program: active.program,
     node: join(active.program, 'bin/node.exe'),
     binding,
     hostId: active.hostId,
   });
-  if (snap.running) await verifyStarted(options.stateDir, active.program, snap.hostId);
+  if (snap.running) await confirm(options.stateDir, active.program, snap.hostId);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -473,7 +633,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           });
     console.log(JSON.stringify({ ok: true, receipt, reopenCodex }));
   } catch (error) {
-    const code = /^[A-Z_]+$/.test(error.message) ? error.message : 'HOST_MANAGER_SYNC_FAILED';
+    const code = extractSyncErrorCode(error);
     console.log(JSON.stringify({ ok: false, code }));
     process.exitCode = 1;
   }

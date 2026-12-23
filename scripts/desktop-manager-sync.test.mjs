@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -15,7 +15,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { sharedDesktopEnvironment } from './desktop-shared-environment.mjs';
-import { macSync, synchronizeAntigravity } from './desktop-manager-sync.mjs';
+import {
+  extractSyncErrorCode,
+  macSync,
+  synchronizeAntigravity,
+  windowsSync,
+} from './desktop-manager-sync.mjs';
 import {
   buildMacOsHostPlist,
   DEFAULT_MACOS_HOST_LABEL,
@@ -280,3 +285,270 @@ test(
     assert.equal(readFileSync(join(f.stateDir, 'host-agent.plist'), 'utf8'), 'original');
   },
 );
+
+test(
+  'macOS manager reconciles dual plists that differ only in program path and working directory, while still rejecting env conflicts',
+  { skip: process.platform !== 'darwin' },
+  async (t) => {
+    const f = fixture(t);
+    const { home, stateDir, old, program, dist, hostId } = f;
+    const loginAgentsDir = join(home, 'Library/LaunchAgents');
+    const login = join(loginAgentsDir, DEFAULT_MACOS_HOST_LABEL + '.plist');
+    const privateFile = join(stateDir, 'host-agent.plist');
+    const legacy = join(home, 'legacy-1216/dist');
+    f.put(join(legacy, 'runtime-entry.js'), '');
+    const privatePlist = buildMacOsHostPlist({
+      serviceLabel: DEFAULT_MACOS_HOST_LABEL,
+      nodePath: f.node,
+      entryPath: join(old, 'runtime-entry.js'),
+      workingDirectory: old,
+      stateDir,
+      hostName: 'Mini Host',
+      httpPort: 18796,
+      antigravityBindingFile: f.binding,
+      homeDir: home,
+    });
+    const loginPlist = buildMacOsHostPlist({
+      serviceLabel: DEFAULT_MACOS_HOST_LABEL,
+      nodePath: f.node,
+      entryPath: join(legacy, 'runtime-entry.js'),
+      workingDirectory: legacy,
+      stateDir,
+      hostName: 'Mini Host',
+      httpPort: 18796,
+      antigravityBindingFile: f.binding,
+      homeDir: home,
+    });
+    const conflictPortPlist = buildMacOsHostPlist({
+      serviceLabel: DEFAULT_MACOS_HOST_LABEL,
+      nodePath: f.node,
+      entryPath: join(legacy, 'runtime-entry.js'),
+      workingDirectory: legacy,
+      stateDir,
+      hostName: 'Mini Host',
+      httpPort: 18799,
+      antigravityBindingFile: f.binding,
+      homeDir: home,
+    });
+    let loaded = true;
+    const launchctl = {
+      plutilJson: (path) =>
+        JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path])),
+      run: ([action]) => {
+        if (action === 'print') {
+          if (!loaded) throw new Error('not loaded');
+          return 'state = running\npid = 444\n';
+        }
+        if (action === 'bootout') loaded = false;
+        if (action === 'bootstrap') loaded = true;
+        return '';
+      },
+    };
+    const inspect = () =>
+      inspectHostInstallation({ homeDir: home, stateDir, loginAgentsDir, launchctl });
+
+    // Real config conflict (different httpPort) must still be refused.
+    f.put(privateFile, privatePlist);
+    f.put(login, conflictPortPlist);
+    await assert.rejects(
+      macSync({ stateDir, action: 'sync' }, program, inspect(), {
+        home,
+        launchctl,
+        confirm: async () => {},
+        matches: async () => false,
+      }),
+      /HOST_REGISTRATION_CONFLICT/,
+    );
+    assert.equal(readFileSync(privateFile, 'utf8'), privatePlist);
+    assert.equal(readFileSync(login, 'utf8'), conflictPortPlist);
+
+    // Program-path-only drift must roll back both original plists on failure.
+    f.put(login, loginPlist);
+    await assert.rejects(
+      macSync({ stateDir, action: 'sync' }, program, inspect(), {
+        home,
+        launchctl,
+        confirm: async () => {
+          throw new Error('failed-health');
+        },
+        matches: async () => false,
+      }),
+      /failed-health/,
+    );
+    assert.equal(readFileSync(privateFile, 'utf8'), privatePlist);
+    assert.equal(readFileSync(login, 'utf8'), loginPlist);
+
+    // Program-path-only drift reconciles cleanly and aligns both plists to the new program.
+    await macSync({ stateDir, action: 'sync' }, program, inspect(), {
+      home,
+      launchctl,
+      confirm: async (dir, p, id) => {
+        assert.deepEqual([dir, p, id], [stateDir, program, hostId]);
+      },
+      matches: async (snap) => snap.programPath === join(dist, 'runtime-entry.js'),
+    });
+    const next = inspect();
+    assert.equal(next.programPath, join(dist, 'runtime-entry.js'));
+    assert.equal(next.httpPort, 18796);
+    assert.equal(readFileSync(privateFile, 'utf8'), readFileSync(login, 'utf8'));
+    assert.equal(f.get(f.file).args[0], join(dist, 'antigravity/sidecar-entry.js'));
+  },
+);
+
+test('Windows manager sync delegates prepare/apply to protected current.program and loads shared env from active.program', async (t) => {
+  const f = fixture(t);
+  const oldSha = '1'.repeat(64);
+  const newSha = '2'.repeat(64);
+  const anchor = join(f.home, '.config/agent-hub/windows-host-v1');
+  const oldProgram = join(anchor, 'programs', oldSha);
+  const newProgram = join(anchor, 'programs', newSha);
+  const stagedSource = join(f.home, '.local/share/agent-hub/manager-runtimes', 'a'.repeat(64));
+  const pointer = join(anchor, 'current.json');
+  const configPath = join(anchor, 'instances', f.hostId, 'windows-host.json');
+  const launcherPath = join(
+    f.home,
+    '.config/agent-hub/windows-native-v1/native-helpers',
+    'b'.repeat(64),
+    'host-launcher.exe',
+  );
+  const launcherSha = 'c'.repeat(64);
+  const opDir = join(anchor, 'upgrades', randomUUID());
+
+  f.put(configPath, {
+    environment: { HOST_ANTIGRAVITY_BINDING_FILE: f.binding },
+  });
+  const writePointer = (sha, prog) => {
+    const content = JSON.stringify({
+      format: 'windows-host-regular-installation-v1',
+      hostId: f.hostId,
+      state: f.stateDir,
+      configuration: configPath,
+      runtimeSha256: sha,
+      program: prog,
+    });
+    f.put(pointer, content);
+    return createHash('sha256').update(content).digest('hex');
+  };
+  let pointerSha = writePointer(oldSha, oldProgram);
+  let activeRouteProgram = oldProgram;
+  let activeRouteSha = oldSha;
+
+  const calls = [];
+  let sharedLoadedFrom = null;
+  let retargetedTo = null;
+  let antigravityArgs = null;
+  let confirmedArgs = null;
+
+  await windowsSync(
+    { stateDir: f.stateDir, action: 'sync', windowsRuntimeSha256: newSha },
+    stagedSource,
+    { hostId: f.hostId, running: true, intent: { desiredListening: true } },
+    {
+      home: f.home,
+      verifyRuntime: (src, expected) => {
+        assert.equal(src, stagedSource);
+        assert.equal(expected, newSha);
+      },
+      readRoute: (src) => {
+        assert.equal(src, stagedSource);
+        return {
+          pointer,
+          route: {
+            hostId: f.hostId,
+            program: activeRouteProgram,
+            runtimeSha256: activeRouteSha,
+            pointerSha256: pointerSha,
+          },
+        };
+      },
+      queryLauncherPath: () => launcherPath,
+      hashFile: (p) => {
+        assert.equal(p, launcherPath);
+        return launcherSha;
+      },
+      runProtectedUpgrade: async (programDir, args) => {
+        calls.push({ programDir, args });
+        if (args[0] === 'prepare') {
+          return { directory: opDir, runtimeSha256: newSha };
+        }
+        if (args[0] === 'apply') {
+          activeRouteProgram = newProgram;
+          activeRouteSha = newSha;
+          pointerSha = writePointer(newSha, newProgram);
+          return { status: 'healthy', runtimeSha256: newSha };
+        }
+        throw new Error('UNEXPECTED_ACTION');
+      },
+      loadSharedDesktopEnvironment: async (prog) => {
+        sharedLoadedFrom = prog;
+        return {
+          retargetProgram: (target) => {
+            retargetedTo = target;
+          },
+        };
+      },
+      syncAntigravity: (args) => {
+        antigravityArgs = args;
+      },
+      confirm: async (stateDir, prog, hostId) => {
+        confirmedArgs = { stateDir, prog, hostId };
+      },
+    },
+  );
+
+  assert.deepEqual(calls, [
+    {
+      programDir: oldProgram,
+      args: ['prepare', stagedSource, newSha, launcherPath, launcherSha],
+    },
+    {
+      programDir: oldProgram,
+      args: ['apply', opDir],
+    },
+  ]);
+  assert.equal(sharedLoadedFrom, newProgram);
+  assert.equal(retargetedTo, newProgram);
+  assert.deepEqual(antigravityArgs, {
+    program: newProgram,
+    node: join(newProgram, 'bin/node.exe'),
+    binding: f.binding,
+    hostId: f.hostId,
+  });
+  assert.deepEqual(confirmedArgs, {
+    stateDir: f.stateDir,
+    prog: newProgram,
+    hostId: f.hostId,
+  });
+});
+
+test('extractSyncErrorCode preserves structured error codes and child stderr codes', () => {
+  assert.equal(
+    extractSyncErrorCode(new Error('HOST_REGISTRATION_CONFLICT')),
+    'HOST_REGISTRATION_CONFLICT',
+  );
+  assert.equal(
+    extractSyncErrorCode(
+      Object.assign(new Error('Windows helper failed'), {
+        code: 'WINDOWS_PRIVATE_STATE_UNAVAILABLE',
+      }),
+    ),
+    'WINDOWS_PRIVATE_STATE_UNAVAILABLE',
+  );
+  assert.equal(
+    extractSyncErrorCode(
+      Object.assign(new Error('Command failed'), {
+        stderr: 'Error: HOST_UPGRADE_LAUNCHER_CHANGE_UNSUPPORTED\n    at prepareRegularUpgrade',
+      }),
+    ),
+    'HOST_UPGRADE_LAUNCHER_CHANGE_UNSUPPORTED',
+  );
+  assert.equal(
+    extractSyncErrorCode(
+      Object.assign(new Error('Command failed'), {
+        stderr: 'UNSAFE_WINDOWS_PRIVATE_STATE\nWINDOWS_PRIVATE_STATE_BOOTSTRAP:private-bootstrap',
+      }),
+    ),
+    'UNSAFE_WINDOWS_PRIVATE_STATE',
+  );
+  assert.equal(extractSyncErrorCode(new Error('something unexpected')), 'HOST_MANAGER_SYNC_FAILED');
+});

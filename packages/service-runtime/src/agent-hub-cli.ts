@@ -6,6 +6,7 @@ import { UnifiedPeerRegistry } from './peer-registry.js';
 import { discoverRelayRoomPeers } from './relay-client.js';
 import {
   createEasyWorkThread,
+  fetchEasyWorkApprovals,
   fetchEasyWorkHistory,
   fetchEasyWorkModels,
   fetchEasyWorkQueue,
@@ -13,6 +14,7 @@ import {
   fetchEasyWorkWorkspace,
   pairEasyWorkLanHost,
   probeEasyWorkPeer,
+  respondEasyWorkApproval,
   sendEasyWorkMessage,
   setEasyWorkThreadArchived,
   stopEasyWorkTurn,
@@ -37,8 +39,10 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.4.1';
+export const AGENT_HUB_CLI_VERSION = '0.4.2';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
+
+const NON_SECRET_FIELD_NAMES = new Set(['permissionKey', 'argName']);
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
   if (typeof value === 'string') {
@@ -54,7 +58,11 @@ function redactValue(value: unknown, secrets: readonly string[]): unknown {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      if (/token|key|secret|password|private/i.test(k) && typeof v === 'string') {
+      if (
+        !NON_SECRET_FIELD_NAMES.has(k) &&
+        /token|key|secret|password|private/i.test(k) &&
+        typeof v === 'string'
+      ) {
         out[k] = '[REDACTED]';
       } else {
         out[k] = redactValue(v, secrets);
@@ -113,8 +121,11 @@ const USAGE = [
   '  agent-hub easywork workspace --peer <name|alias|hostId> [--limit <n>] [--cursor <str>]',
   '  agent-hub easywork models --peer <name|alias|hostId>',
   '  agent-hub easywork history --peer <name|alias|hostId> --thread-id <id> [--limit <n>] [--before <cursor>]',
-  '  agent-hub easywork create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] [--text <str> | --text-file <path>] [--model <id>] [--effort <level>]',
-  '  agent-hub easywork send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--model <id>] [--effort <level>]',
+  '  agent-hub easywork approvals --peer <name|alias|hostId> --thread-id <id>',
+  '  agent-hub easywork approve --peer <name|alias|hostId> --thread-id <id> --request-id <id> [--decision approve|allow_once|allow_for_session|deny] [--remember] [--operation-id <uuid>]',
+  '  agent-hub easywork deny --peer <name|alias|hostId> --thread-id <id> --request-id <id> [--operation-id <uuid>]',
+  '  agent-hub easywork create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] [--text <str> | --text-file <path>] [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] [--model <id>] [--effort <level>]',
+  '  agent-hub easywork send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] [--model <id>] [--effort <level>]',
   '  agent-hub easywork stop --peer <name|alias|hostId> --thread-id <id> --turn-id <id>',
   '  agent-hub easywork queue --peer <name|alias|hostId> --thread-id <id>',
   '  agent-hub easywork receipt --peer <name|alias|hostId> --operation-id <uuid> [--thread-id <id>]',
@@ -171,6 +182,9 @@ export async function runAgentHubCli(
         'allow-loopback': { type: 'boolean', default: false },
         'thread-id': { type: 'string' },
         'turn-id': { type: 'string' },
+        'request-id': { type: 'string' },
+        decision: { type: 'string' },
+        remember: { type: 'boolean', default: false },
         'conversation-id': { type: 'string' },
         'operation-id': { type: 'string' },
         'queued-message-id': { type: 'string' },
@@ -416,6 +430,40 @@ export async function runAgentHubCli(
         printBoundedJson(res, activeSecrets, stdout);
         return 0;
       }
+      if (sub === 'approvals') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        const res = await fetchEasyWorkApprovals(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'approve' || sub === 'deny') {
+        if (!values['thread-id']) {
+          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+        }
+        if (!values['request-id']) {
+          throw Object.assign(new Error('--request-id is required'), {
+            code: 'REQUEST_ID_REQUIRED',
+          });
+        }
+        if (sub === 'deny' && values.decision !== undefined) {
+          throw Object.assign(new Error('INVALID_ARGUMENT: deny does not accept --decision'), {
+            code: 'INVALID_ARGUMENT',
+          });
+        }
+        const res = await respondEasyWorkApproval(activeRegistry, peerSelector, {
+          threadId: values['thread-id'],
+          requestId: values['request-id'],
+          decision: sub === 'deny' ? 'deny' : (values.decision ?? 'approve'),
+          remember: values.remember === true,
+          ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
+        });
+        printBoundedJson(res, activeSecrets, stdout);
+        return 0;
+      }
       if (sub === 'create') {
         const hasText = values.text !== undefined || values['text-file'] !== undefined;
         const text = hasText ? readMessageInput(values.text, values['text-file']) : undefined;
@@ -503,7 +551,7 @@ export async function runAgentHubCli(
       }
       throw Object.assign(
         new Error(
-          'Expected easywork subcommand: pair | workspace | models | history | create | send | stop | queue | receipt | archive | unarchive',
+          'Expected easywork subcommand: pair | workspace | models | history | approvals | approve | deny | create | send | stop | queue | receipt | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',

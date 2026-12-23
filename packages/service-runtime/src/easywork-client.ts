@@ -29,11 +29,18 @@ import {
 } from './peer-registry.js';
 import { pinnedPeerHttpsRequest } from './peer-transport.js';
 
-export type EasyWorkPermissionMode = 'allow_all';
+export type EasyWorkPermissionMode = 'allow_all' | 'confirm_high_risk' | 'confirm_every_operation';
+
+export type EasyWorkApprovalDecision = 'approve' | 'allow_once' | 'allow_for_session' | 'deny';
 
 export type EasyWorkSendMode = 'auto' | 'next-turn' | 'queue' | 'steer';
 
 const HOST_EASYWORK_PERMISSION_MODE: EasyWorkPermissionMode = 'allow_all';
+const EASYWORK_PERMISSION_MODES: readonly EasyWorkPermissionMode[] = [
+  'allow_all',
+  'confirm_high_risk',
+  'confirm_every_operation',
+];
 const EASYWORK_SEND_MODES: readonly EasyWorkSendMode[] = ['auto', 'next-turn', 'queue', 'steer'];
 const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MAX_EASYWORK_MESSAGE_BYTES = 8 * 1024;
@@ -1455,6 +1462,133 @@ export async function fetchEasyWorkModels(registry: UnifiedPeerRegistry, peerSel
   );
 }
 
+function truncateCliText(value: string, maxLen: number): string {
+  return value.length > maxLen ? `${value.slice(0, maxLen)}…` : value;
+}
+
+export function encodeEasyWorkApprovalRequestId(input: {
+  threadId: string;
+  runId: string;
+  toolCallId: string;
+  operationId: string;
+  requestHash: string;
+}): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      threadId: input.threadId,
+      runId: input.runId,
+      toolCallId: input.toolCallId,
+      operationId: input.operationId,
+      requestHash: input.requestHash,
+    }),
+    'utf8',
+  ).toString('base64url');
+  return `approval.${payload}`;
+}
+
+function extractEasyWorkActiveTurn(
+  snapshot: Record<string, unknown> | null,
+): { id: string | null; status: string } | null {
+  const activeRun = snapshot && isObjectRecord(snapshot.activeRun) ? snapshot.activeRun : null;
+  if (!activeRun) return null;
+  const id =
+    typeof activeRun.runId === 'string' && activeRun.runId.trim()
+      ? activeRun.runId
+      : typeof activeRun.id === 'string' && activeRun.id.trim()
+        ? activeRun.id
+        : null;
+  const status = typeof activeRun.status === 'string' ? activeRun.status : 'unknown';
+  return { id, status };
+}
+
+function normalizeEasyWorkTargetSummary(raw: unknown): Record<string, unknown> | undefined {
+  if (!isObjectRecord(raw)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') {
+      out[k] = truncateCliText(v, 400);
+    } else if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizePendingPermissionConfirmation(raw: unknown): Record<string, unknown> | null {
+  if (!isObjectRecord(raw)) return null;
+  const threadId = typeof raw.threadId === 'string' ? raw.threadId : '';
+  const runId = typeof raw.runId === 'string' ? raw.runId : '';
+  const toolCallId = typeof raw.toolCallId === 'string' ? raw.toolCallId : '';
+  const operationId = typeof raw.operationId === 'string' ? raw.operationId : '';
+  const requestHash = typeof raw.requestHash === 'string' ? raw.requestHash : '';
+  const explicitRequestId =
+    typeof raw.serverRequestId === 'string' && raw.serverRequestId.startsWith('approval.')
+      ? raw.serverRequestId
+      : null;
+  const serverRequestId =
+    explicitRequestId ??
+    (threadId && runId && toolCallId && operationId && requestHash
+      ? encodeEasyWorkApprovalRequestId({
+          threadId,
+          runId,
+          toolCallId,
+          operationId,
+          requestHash,
+        })
+      : null);
+  if (!serverRequestId) return null;
+
+  const argsSummary = Array.isArray(raw.argsSummary)
+    ? raw.argsSummary.slice(0, 12).map((item) => {
+        if (!isObjectRecord(item)) return item;
+        const entry: Record<string, unknown> = {};
+        if (typeof item.label === 'string') entry.label = truncateCliText(item.label, 120);
+        if (typeof item.key === 'string') entry.argName = truncateCliText(item.key, 120);
+        if (typeof item.value === 'string') entry.value = truncateCliText(item.value, 300);
+        return entry;
+      })
+    : undefined;
+  const target = normalizeEasyWorkTargetSummary(raw.target);
+
+  return {
+    requestId: serverRequestId,
+    serverRequestId,
+    ...(threadId ? { threadId } : {}),
+    ...(runId ? { runId } : {}),
+    ...(toolCallId ? { toolCallId } : {}),
+    ...(operationId ? { operationId } : {}),
+    ...(requestHash ? { requestHash } : {}),
+    ...(typeof raw.permissionKey === 'string' ? { permissionKey: raw.permissionKey } : {}),
+    ...(typeof raw.title === 'string' ? { title: truncateCliText(raw.title, 240) } : {}),
+    ...(typeof raw.canonicalTarget === 'string'
+      ? { canonicalTarget: truncateCliText(raw.canonicalTarget, 400) }
+      : {}),
+    ...(typeof raw.mode === 'string' ? { mode: raw.mode } : {}),
+    ...(typeof raw.effectiveRisk === 'string' ? { effectiveRisk: raw.effectiveRisk } : {}),
+    ...(typeof raw.defaultRisk === 'string' ? { defaultRisk: raw.defaultRisk } : {}),
+    ...(typeof raw.riskSource === 'string' ? { riskSource: raw.riskSource } : {}),
+    ...(typeof raw.approvalScopePolicy === 'string'
+      ? { approvalScopePolicy: raw.approvalScopePolicy }
+      : {}),
+    ...(target ? { target } : {}),
+    ...(argsSummary && argsSummary.length > 0 ? { argsSummary } : {}),
+  };
+}
+
+function normalizePendingQuestionSummary(raw: unknown): Record<string, unknown> | null {
+  if (!isObjectRecord(raw)) return null;
+  const toolCallId = typeof raw.toolCallId === 'string' ? raw.toolCallId : '';
+  if (!toolCallId) return null;
+  return {
+    serverRequestId: toolCallId,
+    ...(typeof raw.threadId === 'string' ? { threadId: raw.threadId } : {}),
+    ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
+    ...(typeof raw.runId === 'string' ? { runId: raw.runId } : {}),
+    ...(typeof raw.async === 'boolean' ? { async: raw.async } : {}),
+    ...(Array.isArray(raw.questions) ? { questionCount: raw.questions.length } : {}),
+  };
+}
+
 export async function fetchEasyWorkHistory(
   registry: UnifiedPeerRegistry,
   peerSelector: string,
@@ -1494,21 +1628,18 @@ export async function fetchEasyWorkHistory(
           text: text.length > 1000 ? `${text.slice(0, 1000)}…` : text,
         };
       });
-      const activeRun = snapshot && isObjectRecord(snapshot.activeRun) ? snapshot.activeRun : null;
+      const activeTurn = extractEasyWorkActiveTurn(snapshot);
+      const pendingApproval = snapshot
+        ? normalizePendingPermissionConfirmation(snapshot.pendingPermissionConfirmation)
+        : null;
       return {
         operation: 'easywork:history',
         hostId: peer.target.hostId,
         name: peer.name,
         endpointUsed,
         threadId: options.threadId,
-        ...(activeRun
-          ? {
-              activeTurn: {
-                id: typeof activeRun.id === 'string' ? activeRun.id : null,
-                status: typeof activeRun.status === 'string' ? activeRun.status : 'unknown',
-              },
-            }
-          : {}),
+        ...(activeTurn ? { activeTurn } : {}),
+        ...(pendingApproval ? { pendingApprovalCount: 1, pendingApproval } : {}),
         messageCount: messages.length,
         messages,
         ...(typeof res.nextCursor === 'string' ? { nextCursor: res.nextCursor } : {}),
@@ -1517,12 +1648,231 @@ export async function fetchEasyWorkHistory(
   );
 }
 
+export async function fetchEasyWorkApprovals(
+  registry: UnifiedPeerRegistry,
+  peerSelector: string,
+  options: { threadId: string },
+) {
+  const threadId = options.threadId.trim();
+  if (!threadId) {
+    throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+  }
+  return await withEasyWorkPeerChannel(
+    registry,
+    peerSelector,
+    async ({ peer, channel, endpointUsed }) => {
+      const raw = (await channel.request('thread/read', { threadId })) as Record<string, unknown>;
+      const snapshot = isObjectRecord(raw.snapshot) ? raw.snapshot : raw;
+      const activeTurn = extractEasyWorkActiveTurn(snapshot);
+      const pendingApproval = normalizePendingPermissionConfirmation(
+        snapshot.pendingPermissionConfirmation,
+      );
+      const pendingQuestion = normalizePendingQuestionSummary(snapshot.pendingQuestion);
+      return {
+        operation: 'easywork:approvals',
+        hostId: peer.target.hostId,
+        name: peer.name,
+        endpointUsed,
+        threadId,
+        ...(activeTurn ? { activeTurn } : {}),
+        pendingApprovalCount: pendingApproval ? 1 : 0,
+        pendingApproval,
+        pendingApprovals: pendingApproval ? [pendingApproval] : [],
+        waitingForQuestion: Boolean(pendingQuestion),
+        ...(pendingQuestion ? { pendingQuestion } : {}),
+      };
+    },
+  );
+}
+
+function parseEasyWorkApprovalDecision(
+  decision?: string,
+  rememberFlag = false,
+): { decision: 'approve' | 'deny'; remember: boolean } {
+  const normalized = (decision ?? 'approve').trim().toLowerCase();
+  if (normalized === 'approve') {
+    return { decision: 'approve', remember: rememberFlag };
+  }
+  if (normalized === 'allow_once') {
+    if (rememberFlag) {
+      throw Object.assign(
+        new Error('INVALID_DECISION: allow_once cannot be combined with --remember'),
+        {
+          code: 'INVALID_DECISION',
+        },
+      );
+    }
+    return { decision: 'approve', remember: false };
+  }
+  if (normalized === 'allow_for_session') {
+    return { decision: 'approve', remember: true };
+  }
+  if (normalized === 'deny') {
+    if (rememberFlag) {
+      throw Object.assign(new Error('INVALID_DECISION: deny cannot be combined with --remember'), {
+        code: 'INVALID_DECISION',
+      });
+    }
+    return { decision: 'deny', remember: false };
+  }
+  throw Object.assign(
+    new Error('INVALID_DECISION: expected approve, allow_once, allow_for_session, or deny'),
+    { code: 'INVALID_DECISION' },
+  );
+}
+
+export async function respondEasyWorkApproval(
+  registry: UnifiedPeerRegistry,
+  peerSelector: string,
+  options: {
+    threadId: string;
+    requestId: string;
+    decision?: string;
+    remember?: boolean;
+    operationId?: string;
+  },
+) {
+  const operationId = (options.operationId ?? randomUUID()).toLowerCase();
+  if (!UUID_PATTERN.test(operationId)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const threadId = options.threadId.trim();
+  if (!threadId) {
+    throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
+  }
+  const requestId = options.requestId.trim();
+  if (!requestId) {
+    throw Object.assign(new Error('--request-id is required'), { code: 'REQUEST_ID_REQUIRED' });
+  }
+  if (!requestId.startsWith('approval.')) {
+    throw Object.assign(
+      new Error(
+        'INVALID_REQUEST_ID: expected EasyWork approval request id starting with "approval."',
+      ),
+      { code: 'INVALID_REQUEST_ID' },
+    );
+  }
+  const resolvedDecision = parseEasyWorkApprovalDecision(
+    options.decision,
+    options.remember === true,
+  );
+  const operation =
+    resolvedDecision.decision === 'deny'
+      ? ('easywork:deny' as const)
+      : ('easywork:approve' as const);
+  const resolvedPeer = registry.resolvePeer(peerSelector, { agentId: 'easywork' });
+
+  ensurePrivateDirectory(registry.configDir);
+  ensurePrivateDirectory(registry.operationsDir);
+  const ledgerPath = join(registry.operationsDir, `easywork-approval-${operationId}.json`);
+  let reusedExisting = false;
+  if (existsSync(ledgerPath)) {
+    assertSafePrivateRead(ledgerPath);
+    const saved = JSON.parse(readFileSync(ledgerPath, 'utf8')) as {
+      hostId: string;
+      threadId: string;
+      serverRequestId: string;
+      decision: string;
+      remember: boolean;
+    };
+    if (
+      saved.hostId !== resolvedPeer.target.hostId ||
+      saved.threadId !== threadId ||
+      saved.serverRequestId !== requestId ||
+      saved.decision !== resolvedDecision.decision ||
+      saved.remember !== resolvedDecision.remember
+    ) {
+      throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
+    }
+    reusedExisting = true;
+  }
+
+  return await withEasyWorkPeerChannel(
+    registry,
+    resolvedPeer.id,
+    async ({ peer, channel, endpointUsed }) => {
+      if (reusedExisting) {
+        const command = (await channel.request('command/status', {
+          commandId: operationId,
+        })) as Record<string, unknown>;
+        if (!isObjectRecord(command) || command.state === undefined || command.state === null) {
+          throw Object.assign(new Error('EASYWORK_APPROVAL_OUTCOME_UNKNOWN'), {
+            code: 'OPERATION_OUTCOME_UNKNOWN',
+          });
+        }
+        return {
+          operation,
+          operationId,
+          hostId: peer.target.hostId,
+          name: peer.name,
+          endpointUsed,
+          threadId,
+          requestId,
+          decision: resolvedDecision.decision,
+          remember: resolvedDecision.remember,
+          reusedExisting: true,
+          result: command,
+        };
+      }
+
+      writeAtomicPrivateFile(
+        ledgerPath,
+        JSON.stringify(
+          {
+            version: 1,
+            kind: 'easywork-approval',
+            operationId,
+            hostId: peer.target.hostId,
+            threadId,
+            serverRequestId: requestId,
+            decision: resolvedDecision.decision,
+            remember: resolvedDecision.remember,
+            createdAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
+
+      const result = await channel.request(
+        'approval/respond',
+        {
+          threadId,
+          serverRequestId: requestId,
+          decision: resolvedDecision.decision,
+          remember: resolvedDecision.remember,
+        },
+        { requestId: operationId },
+      );
+      return {
+        operation,
+        operationId,
+        hostId: peer.target.hostId,
+        name: peer.name,
+        endpointUsed,
+        threadId,
+        requestId,
+        decision: resolvedDecision.decision,
+        remember: resolvedDecision.remember,
+        reusedExisting: false,
+        result,
+      };
+    },
+  );
+}
+
 function normalizeHostEasyWorkPermissionMode(permissionMode?: string): EasyWorkPermissionMode {
-  // Host-mode EasyWork automation does not expose low-permission modes; even if
-  // a caller or model passes confirm_high_risk / confirm_every_operation / any
-  // other value, always coerce it directly to allow_all.
-  void permissionMode;
-  return HOST_EASYWORK_PERMISSION_MODE;
+  if (permissionMode === undefined || permissionMode.trim() === '') {
+    return HOST_EASYWORK_PERMISSION_MODE;
+  }
+  const normalized = permissionMode.trim() as EasyWorkPermissionMode;
+  if (!EASYWORK_PERMISSION_MODES.includes(normalized)) {
+    throw Object.assign(
+      new Error(`INVALID_PERMISSION_MODE: expected one of ${EASYWORK_PERMISSION_MODES.join(', ')}`),
+      { code: 'INVALID_PERMISSION_MODE' },
+    );
+  }
+  return normalized;
 }
 
 function validateEasyWorkSendMode(mode?: string): EasyWorkSendMode {
@@ -1670,13 +2020,19 @@ export async function sendEasyWorkMessage(
               threadId: options.threadId,
               limit: 1,
             })) as Record<string, unknown>;
-            const snapshot = isObjectRecord(hist.snapshot) ? hist.snapshot : null;
-            const activeRun =
-              snapshot && isObjectRecord(snapshot.activeRun) ? snapshot.activeRun : null;
-            const activeStatus =
-              activeRun && typeof activeRun.status === 'string'
-                ? activeRun.status.toLowerCase()
-                : '';
+            let snapshot = isObjectRecord(hist.snapshot) ? hist.snapshot : null;
+            if (!snapshot) {
+              try {
+                const readRes = (await channel.request('thread/read', {
+                  threadId: options.threadId,
+                })) as Record<string, unknown>;
+                snapshot = isObjectRecord(readRes.snapshot) ? readRes.snapshot : readRes;
+              } catch {
+                snapshot = null;
+              }
+            }
+            const activeTurn = extractEasyWorkActiveTurn(snapshot);
+            const activeStatus = activeTurn ? activeTurn.status.toLowerCase() : '';
             if (
               activeStatus &&
               activeStatus !== 'idle' &&

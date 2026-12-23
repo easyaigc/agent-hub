@@ -41,18 +41,34 @@ agent-hub easywork models --peer <peer>
 # 读取指定 EasyWork 会话状态与最近消息（limit 1..60，支持 --before 翻页）
 agent-hub easywork history --peer <peer> --thread-id <threadId> [--limit 20] [--before <cursor>]
 
-# 新建 EasyWork 会话（传 --text/--text-file 时同时启动首轮任务；Host 模式固定完全权限 allow_all）
+# 查询指定 EasyWork 会话当前运行轮与待确认权限卡片（返回 requestId / title / canonicalTarget / approvalScopePolicy）
+agent-hub easywork approvals --peer <peer> --thread-id <threadId>
+
+# 远程批准或拒绝指定 EasyWork 权限请求（走 EWDAP/1 approval/respond；--decision 支持 approve|allow_once|allow_for_session|deny；重复传同一 --operation-id 仅查原回执不重放）
+agent-hub easywork approve --peer <peer> --thread-id <threadId> \
+  --request-id <approval.xxx> \
+  [--decision approve|allow_once|allow_for_session|deny] \
+  [--remember] \
+  [--operation-id <uuid>]
+
+agent-hub easywork deny --peer <peer> --thread-id <threadId> \
+  --request-id <approval.xxx> \
+  [--operation-id <uuid>]
+
+# 新建 EasyWork 会话（传 --text/--text-file 时同时启动首轮任务；省略 --permission-mode 默认 allow_all）
 agent-hub easywork create --peer <peer> \
   [--project-id <projectId>] \
   [--operation-id <uuid>] \
+  [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] \
   [--text "..." | --text-file /path/to/msg.txt] \
   [--model <modelId>] [--effort <level>]
 
-# 向已有 EasyWork 会话发送消息（mode: next-turn|queue|auto|steer；Host 模式非 steer 固定完全权限 allow_all；steer 必须带 --expected-turn-id 且禁止改 effort）
+# 向已有 EasyWork 会话发送消息（mode: next-turn|queue|auto|steer；省略 --permission-mode 默认 allow_all；steer 必须带 --expected-turn-id 且禁止改权限或 effort）
 agent-hub easywork send --peer <peer> --thread-id <threadId> \
   (--text "..." | --text-file /path/to/msg.txt) \
   [--mode next-turn|queue|auto|steer] \
   [--expected-turn-id <turnId>] \
+  [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] \
   [--operation-id <uuid>] \
   [--model <modelId>] [--effort <level>]
 
@@ -70,7 +86,7 @@ agent-hub easywork archive --peer <peer> --thread-id <threadId> [--operation-id 
 agent-hub easywork unarchive --peer <peer> --thread-id <threadId> [--operation-id <uuid>]
 ```
 
-> 说明：Host 模式下不暴露低权限选项，`easywork create` 与 `easywork send`（非 `steer` 模式）一律强制使用完全权限 `allow_all`（即使误传旧权限参数也会直接改写为 `allow_all`），避免无人值守任务落入交互确认阻塞；`--mode steer` 必须携带匹配的 `--expected-turn-id` 且禁止传入权限参数或 `--effort`。
+> 说明：`easywork create` 与 `easywork send`（非 `steer` 模式）省略 `--permission-mode` 时默认使用完全权限 `allow_all`；需要受控审批时可显式传入 `--permission-mode confirm_high_risk` 或 `confirm_every_operation`，并通过 `easywork approvals` 与 `easywork approve` / `easywork deny` 远程处理每张权限确认卡。`--mode steer` 必须携带匹配的 `--expected-turn-id` 且禁止传入权限参数或 `--effort`。
 
 ## 3. Codex 协作命令
 

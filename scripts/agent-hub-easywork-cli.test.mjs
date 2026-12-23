@@ -168,6 +168,8 @@ async function startMockEasyWorkHost(dir, options = {}) {
   const rpcCalls = [];
   let wsUpgrades = 0;
   let activeRunBusy = false;
+  let pendingPermissionConfirmation = null;
+  let approvalRespondOverride = null;
 
   const server = createHttpsServer({ cert: certInfo.cert, key: certInfo.key }, (req, res) => {
     const url = new URL(req.url ?? '/', 'https://127.0.0.1');
@@ -277,10 +279,13 @@ async function startMockEasyWorkHost(dir, options = {}) {
                 'thread/list',
                 'model/list',
                 'thread/history',
+                'thread/read',
                 'thread/create',
                 'turn/start',
                 'turn/steer',
                 'turn/cancel',
+                'approval/respond',
+                'approvals',
                 'queue/list',
                 'command/status',
               ],
@@ -312,6 +317,7 @@ async function startMockEasyWorkHost(dir, options = {}) {
             result = {
               snapshot: {
                 activeRun: activeRunBusy ? { id: 'turn-running-1', status: 'running' } : null,
+                ...(pendingPermissionConfirmation ? { pendingPermissionConfirmation } : {}),
                 messages: [
                   {
                     id: 'msg-1',
@@ -322,6 +328,53 @@ async function startMockEasyWorkHost(dir, options = {}) {
                 ],
               },
             };
+          } else if (method === 'thread/read') {
+            result = {
+              thread: { id: params.threadId, title: 'Existing EasyWork Thread' },
+              activeRun: activeRunBusy ? { runId: 'turn-running-1', status: 'running' } : null,
+              ...(pendingPermissionConfirmation ? { pendingPermissionConfirmation } : {}),
+              messages: [],
+            };
+          } else if (method === 'approval/respond') {
+            assert.equal(typeof params.threadId, 'string');
+            assert.equal(typeof params.serverRequestId, 'string');
+            assert.ok(params.serverRequestId.startsWith('approval.'));
+            assert.ok(params.decision === 'approve' || params.decision === 'deny');
+            assert.equal(typeof params.remember, 'boolean');
+            if (typeof approvalRespondOverride === 'function') {
+              result = approvalRespondOverride(params, requestId);
+            } else {
+              const scope = params.remember ? 'session' : 'once';
+              const approved = params.decision === 'approve';
+              result = approved
+                ? {
+                    accepted: true,
+                    status: 'approved',
+                    decisionReceipt: {
+                      version: 1,
+                      threadId: params.threadId,
+                      runId: pendingPermissionConfirmation?.runId ?? 'turn-running-1',
+                      toolCallId: pendingPermissionConfirmation?.toolCallId ?? 'tc-1',
+                      operationId: pendingPermissionConfirmation?.operationId ?? 'op-1',
+                      requestHash: pendingPermissionConfirmation?.requestHash ?? 'hash-1',
+                      decision: 'approve',
+                      approvalScope: scope,
+                    },
+                  }
+                : {
+                    denied: true,
+                    status: 'denied',
+                    decisionReceipt: {
+                      version: 1,
+                      threadId: params.threadId,
+                      runId: pendingPermissionConfirmation?.runId ?? 'turn-running-1',
+                      toolCallId: pendingPermissionConfirmation?.toolCallId ?? 'tc-1',
+                      operationId: pendingPermissionConfirmation?.operationId ?? 'op-1',
+                      requestHash: pendingPermissionConfirmation?.requestHash ?? 'hash-1',
+                      decision: 'deny',
+                    },
+                  };
+            }
           } else if (method === 'thread/create') {
             result = {
               thread: { id: 'thread-new-1', projectId: params.projectId ?? null, title: 'New' },
@@ -387,6 +440,12 @@ async function startMockEasyWorkHost(dir, options = {}) {
     getWsUpgrades: () => wsUpgrades,
     setBusy: (busy) => {
       activeRunBusy = busy;
+    },
+    setPendingApproval: (pending) => {
+      pendingPermissionConfirmation = pending;
+    },
+    setApprovalRespondOverride: (fn) => {
+      approvalRespondOverride = fn;
     },
     close: async () => {
       for (const client of wss.clients) {
@@ -521,7 +580,23 @@ test('agent-hub easywork CLI full workflow: pair, probe, workspace, models, crea
     assert.equal(modelsRes.exitCode, 0);
     assert.equal(modelsRes.json.defaultModel, 'claude-sonnet-4-5');
 
-    // 5. create thread with text forces permissionMode: allow_all even if low permission is passed
+    // 5. create thread defaults to allow_all when omitted and preserves explicit --permission-mode
+    const defaultCreateRes = await runCliJson(
+      [
+        'easywork',
+        'create',
+        '--peer',
+        'local-ew',
+        '--project-id',
+        'proj-1',
+        '--text',
+        'Default allow_all summary',
+      ],
+      configDir,
+    );
+    assert.equal(defaultCreateRes.exitCode, 0);
+    assert.equal(defaultCreateRes.json.turn.acceptedPermissionMode, 'allow_all');
+
     const createOpId = randomUUID();
     const createRes = await runCliJson(
       [
@@ -542,9 +617,26 @@ test('agent-hub easywork CLI full workflow: pair, probe, workspace, models, crea
     );
     assert.equal(createRes.exitCode, 0);
     assert.equal(createRes.json.threadId, 'thread-new-1');
-    assert.equal(createRes.json.turn.acceptedPermissionMode, 'allow_all');
+    assert.equal(createRes.json.turn.acceptedPermissionMode, 'confirm_every_operation');
 
-    // 6. send --mode auto detects busy thread, switches to queue, and coerces low permission to allow_all
+    // Invalid permission mode is rejected before hitting the wire
+    const badModeRes = await runCliJson(
+      [
+        'easywork',
+        'create',
+        '--peer',
+        'local-ew',
+        '--permission-mode',
+        'read_only_invalid',
+        '--text',
+        'Should fail',
+      ],
+      configDir,
+    );
+    assert.equal(badModeRes.exitCode, 1);
+    assert.equal(badModeRes.json.error, 'INVALID_PERMISSION_MODE');
+
+    // 6. send --mode auto detects busy thread, switches to queue, and preserves explicit --permission-mode
     host.setBusy(true);
     const autoSendRes = await runCliJson(
       [
@@ -566,7 +658,209 @@ test('agent-hub easywork CLI full workflow: pair, probe, workspace, models, crea
     assert.equal(autoSendRes.exitCode, 0);
     assert.equal(autoSendRes.json.mode, 'queue');
     assert.equal(autoSendRes.json.result.acceptedMode, 'queue');
-    assert.equal(autoSendRes.json.result.acceptedPermissionMode, 'allow_all');
+    assert.equal(autoSendRes.json.result.acceptedPermissionMode, 'confirm_high_risk');
+
+    // 6b. remote approvals query, approve (once / session), deny, idempotency & conflict guard
+    const emptyApprovals = await runCliJson(
+      ['easywork', 'approvals', '--peer', 'local-ew', '--thread-id', 'thread-1'],
+      configDir,
+    );
+    assert.equal(emptyApprovals.exitCode, 0);
+    assert.equal(emptyApprovals.json.operation, 'easywork:approvals');
+    assert.equal(emptyApprovals.json.pendingApprovalCount, 0);
+    assert.equal(emptyApprovals.json.pendingApproval, null);
+    assert.equal(emptyApprovals.json.activeTurn.id, 'turn-running-1');
+
+    host.setPendingApproval({
+      threadId: 'thread-1',
+      runId: 'turn-running-1',
+      toolCallId: 'tool-call-1',
+      operationId: 'op-browser-1',
+      permissionKey: 'browser.page_action',
+      requestHash: 'a'.repeat(64),
+      canonicalTarget: 'https://creator.douyin.com/creator-micro/content/upload',
+      canonicalArgsHash: 'b'.repeat(64),
+      title: '允许 EasyWork 执行 浏览器网页操作 吗？',
+      target: {
+        kind: 'browser',
+        label: '上传视频',
+        summary: 'latest-channels-video.mp4',
+      },
+      argsSummary: [{ label: '操作目标', value: 'latest-channels-video.mp4' }],
+      mode: 'confirm_high_risk',
+      effectiveRisk: 'high',
+      defaultRisk: 'high',
+      riskSource: 'host_policy',
+      approvalScopePolicy: 'once_only',
+    });
+
+    const pendingApprovals = await runCliJson(
+      ['easywork', 'approvals', '--peer', 'local-ew', '--thread-id', 'thread-1'],
+      configDir,
+    );
+    assert.equal(pendingApprovals.exitCode, 0);
+    assert.equal(pendingApprovals.json.pendingApprovalCount, 1);
+    assert.equal(pendingApprovals.json.pendingApprovals.length, 1);
+    const reqId = pendingApprovals.json.pendingApproval.requestId;
+    assert.ok(reqId.startsWith('approval.'));
+    assert.equal(pendingApprovals.json.pendingApproval.permissionKey, 'browser.page_action');
+    assert.equal(pendingApprovals.json.pendingApproval.approvalScopePolicy, 'once_only');
+
+    const decodedReq = JSON.parse(
+      Buffer.from(reqId.slice('approval.'.length), 'base64url').toString('utf8'),
+    );
+    assert.deepEqual(decodedReq, {
+      threadId: 'thread-1',
+      runId: 'turn-running-1',
+      toolCallId: 'tool-call-1',
+      operationId: 'op-browser-1',
+      requestHash: 'a'.repeat(64),
+    });
+
+    const approveOpId = randomUUID();
+    const approveOnce = await runCliJson(
+      [
+        'easywork',
+        'approve',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--request-id',
+        reqId,
+        '--operation-id',
+        approveOpId,
+      ],
+      configDir,
+    );
+    assert.equal(approveOnce.exitCode, 0);
+    assert.equal(approveOnce.json.operation, 'easywork:approve');
+    assert.equal(approveOnce.json.decision, 'approve');
+    assert.equal(approveOnce.json.remember, false);
+    assert.equal(approveOnce.json.reusedExisting, false);
+    assert.equal(approveOnce.json.result.accepted, true);
+    assert.equal(approveOnce.json.result.decisionReceipt.approvalScope, 'once');
+
+    // Reusing the same operationId queries command/status without replaying approval/respond
+    const approvalCallsBeforeRepeat = host.rpcCalls.filter(
+      (c) => c.method === 'approval/respond',
+    ).length;
+    const approveRepeat = await runCliJson(
+      [
+        'easywork',
+        'approve',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--request-id',
+        reqId,
+        '--operation-id',
+        approveOpId,
+      ],
+      configDir,
+    );
+    assert.equal(approveRepeat.exitCode, 0);
+    assert.equal(approveRepeat.json.reusedExisting, true);
+    assert.equal(approveRepeat.json.result.state, 'completed');
+    assert.equal(
+      host.rpcCalls.filter((c) => c.method === 'approval/respond').length,
+      approvalCallsBeforeRepeat,
+    );
+
+    // Reusing the same operationId with a conflicting decision is rejected locally
+    const approveConflict = await runCliJson(
+      [
+        'easywork',
+        'deny',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--request-id',
+        reqId,
+        '--operation-id',
+        approveOpId,
+      ],
+      configDir,
+    );
+    assert.equal(approveConflict.exitCode, 1);
+    assert.equal(approveConflict.json.error, 'OPERATION_ID_CONFLICT');
+
+    // Session approval (--decision allow_for_session) sets remember=true
+    const approveSession = await runCliJson(
+      [
+        'easywork',
+        'approve',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--request-id',
+        reqId,
+        '--decision',
+        'allow_for_session',
+      ],
+      configDir,
+    );
+    assert.equal(approveSession.exitCode, 0);
+    assert.equal(approveSession.json.decision, 'approve');
+    assert.equal(approveSession.json.remember, true);
+    assert.equal(approveSession.json.result.decisionReceipt.approvalScope, 'session');
+
+    // Deny subcommand rejects --remember and sends decision=deny, remember=false
+    const denyBadRemember = await runCliJson(
+      [
+        'easywork',
+        'deny',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--request-id',
+        reqId,
+        '--remember',
+      ],
+      configDir,
+    );
+    assert.equal(denyBadRemember.exitCode, 1);
+    assert.equal(denyBadRemember.json.error, 'INVALID_DECISION');
+
+    const denyRes = await runCliJson(
+      ['easywork', 'deny', '--peer', 'local-ew', '--thread-id', 'thread-1', '--request-id', reqId],
+      configDir,
+    );
+    assert.equal(denyRes.exitCode, 0);
+    assert.equal(denyRes.json.operation, 'easywork:deny');
+    assert.equal(denyRes.json.decision, 'deny');
+    assert.equal(denyRes.json.remember, false);
+    assert.equal(denyRes.json.result.denied, true);
+    assert.equal(denyRes.json.result.status, 'denied');
+
+    // Stale approval receipt from host is returned cleanly without throwing
+    host.setApprovalRespondOverride(() => ({
+      accepted: false,
+      status: 'stale',
+      errorCode: 'approval_stale',
+    }));
+    const staleRes = await runCliJson(
+      [
+        'easywork',
+        'approve',
+        '--peer',
+        'local-ew',
+        '--thread-id',
+        'thread-1',
+        '--request-id',
+        reqId,
+      ],
+      configDir,
+    );
+    assert.equal(staleRes.exitCode, 0);
+    assert.equal(staleRes.json.result.status, 'stale');
+    assert.equal(staleRes.json.result.errorCode, 'approval_stale');
+    host.setApprovalRespondOverride(null);
+    host.setPendingApproval(null);
 
     // 7. steer rejects --permission-mode override and succeeds without override
     const badSteer = await runCliJson(

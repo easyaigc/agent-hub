@@ -848,7 +848,7 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
     assert.equal(createCalls, 0);
     assert.equal(submitCalls, 0);
 
-    // 0. --help hides permission-mode and low-permission modes from host callers.
+    // 0. --help hides Codex low-permission modes and keeps --permission-mode off Codex commands.
     const helpLines = [];
     const helpCode = await runAgentHubCli(['--help'], {
       configDir: unifiedDir,
@@ -856,14 +856,17 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
     });
     assert.equal(helpCode, 0);
     const helpText = helpLines.join('\n');
-    for (const forbidden of [
-      '--permission-mode',
-      'read-only',
-      'guardian-approvals',
-      'confirm_high_risk',
-      'confirm_every_operation',
-    ]) {
+    for (const forbidden of ['read-only', 'guardian-approvals']) {
       assert.equal(helpText.includes(forbidden), false, `USAGE must hide ${forbidden}`);
+    }
+    for (const line of helpText.split('\n')) {
+      if (line.includes('agent-hub codex ')) {
+        assert.equal(
+          line.includes('--permission-mode'),
+          false,
+          `Codex USAGE line must hide --permission-mode: ${line}`,
+        );
+      }
     }
 
     // 2. codex send in auto mode on running thread resolves to queue & defaults permissionMode=full-access while omitting effort!

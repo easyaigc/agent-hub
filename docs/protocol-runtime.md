@@ -23,6 +23,8 @@
 
 响应新增可选整数 `remainingSeconds`，表示当前十分钟绝对读取期限的剩余秒数，避免手机与Host时钟偏差；旧客户端忽略该字段，旧Host省略时新iOS按本次请求起点和v1十分钟契约保守预算。长播放接近到期时，iOS合并续期，等待旧读取退出，确认原DELETE清理后用新UUID重新授权/准备；ETag、摘要、长度、文件名和类型必须保持同版，否则明确失败，不拼接或降级。缓存命中也先检查期限，关闭保留并清理尚未确认取消的读ID。DELETE仍按完整目标和来源严格校验，已过期但尚未回收的自有条目也等待准备/活跃响应及快照回收后确认；未知ID保持410。
 
+2026-12-24 流畅预览模式扩展：Host 装配可执行转码工具（`ffmpeg`）时分别声明 `attachments:range-read:smooth:v1` 与 `antigravity:attachments:range-read:smooth:v1`（可用 `HOST_AGENT_ATTACHMENT_SMOOTH_PREVIEW=0` 关闭）。`GET /v1/attachments/resolve` 与 `GET /v1/attachments` 在 `read=range-v1` 下支持可选 `quality=original|smooth`（省略为 `original`，兼容旧端）；`quality=smooth` 基于已核验私有原件快照生成低码率 `+faststart` H.264/AAC MP4，并在 `AttachmentReadState` 返回 `quality` 及对应的 `etag`/长度/摘要，继续按原目标和原文件新鲜度校验；同一 `readId` 混用不同 `quality` 返回 409，非法值返回 400。完整下载与分享接口仍只读取并校验原文件。手机播放器默认使用原画质，支持手动切换“流畅 / 原画质”并保留进度；弱网起播、播放或拖动卡顿时自动切换流畅模式，并在用户手动切回原画质后尊重人工选择。
+
 2026-11-20 Codex 回执恢复：既有 `submitted` 表示消息已有接收确认，连接失去新鲜度不撤销该事实；尚未证明接收的在途写才进入 `uncertain`。内部 `acceptedTurnId` 不作为新增公共字段。通过现有只读 `thread/turns/list` 的 `itemsView: notLoaded` 对准确已接受轮次核对状态，不新增执行入口、权限或能力声明；legacy 历史也按实际方法能力读取摘要，不按格式名称拒绝；仅明确缺方法时保留原接收事实，不触发完整历史读取或未知操作重放。items 为 null／省略的摘要只核对已有接收证据的准确轮次。辅助和真实验收按移动一致性记录分别保存。
 
 本页已实现的具名业务契约是 EasyWork 对齐现有能力的基准之一。跨客户端映射及共同错误／回执／恢复边界遵守 [统一 Host 协议与客户端适配规范](design/unified-host-protocol.md)；本文不因该规范新增端点，也不表示 EasyWork 已经全部实现同等语义。

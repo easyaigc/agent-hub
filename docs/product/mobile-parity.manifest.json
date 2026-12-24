@@ -27594,6 +27594,37 @@
         "scripts/desktop-shared-environment.mjs": "44a019bfbe010b45beca1b74c8b698f4bc450d8f28637c5c0d707351a4603335",
         "scripts/desktop-shared-environment.test.mjs": "534c76cbb2f1f876ec6b3dbc581d44446be88d4b42ccff01ca7f56a5731b4810"
       }
+    },
+    {
+      "id": "mobile-video-smooth-preview-20261224",
+      "baseCommit": "dfb88ad108e576176244444d279fa59792f24cc6",
+      "features": ["F77"],
+      "summary": "手机端视频预览新增流畅模式、流畅/原画质切换及弱网卡顿自动切流畅预览，Host 支持 attachments:range-read:smooth:v1 与 antigravity:attachments:range-read:smooth:v1 低码率转码，完整下载分享保持原文件，小米 Android 13 真机 Wi-Fi 弱网验收通过。",
+      "files": {
+        "apps/android/src/androidTest/assets/localization-catalog.json": "db3286394e5290935f2f503f15534981b2ea3fd2ba5ea52aea9884ec0cd4a545",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/NativeVideoPlaybackAcceptanceTest.kt": "2e735b597eaffa9fa0a59ec9d4c7b08552e46e39e87550d6ce2f2d8557b1fe8d",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/NativeVideoPlaybackUnitTest.kt": "7a2d1ff34b2d361e91bbee75a236c709e993640c05eb02f5b7f67a3b150549e2",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeVideoPlayback.kt": "cf236f1e88a45d9ab26bb83a34ab8e5b5b06cf8de6cdf3da8f8152de7472059f",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "c4f2bdfda67c2f79dce1c8df4f115884c0b8eaac4b88299a4f51f2ea7a086180",
+        "apps/android/src/main/res/values/product_strings.xml": "51750509029fa90edb60a228ee46acc5a7039618c55d404b9e626d56a63e7933",
+        "apps/host-agent/src/antigravity/bridge.ts": "52a18782b7334069d0fff4904159b23c1b55b5497c3260df6dbfd1ad9d1cf6e5",
+        "apps/host-agent/src/antigravity/media-reads.ts": "dbe7013923e9a6258442abf9d197094ab9d821b592297a1f37f1774e6a02864a",
+        "apps/host-agent/src/antigravity/routes.ts": "6cd1581c7b7963fb34b7c495397b72142ce99d7a5fd55d12777e50389b5fc207",
+        "apps/host-agent/src/attachment-reads.ts": "4f28593480baf37f97fa05a6694a9f46c7e88708e65b60103c2536093e294cd5",
+        "apps/host-agent/src/runtime-server.ts": "56f00001f13e62e8f3eb31ff44e6d39f9512443feb5fafb70f29f600db261905",
+        "apps/host-agent/src/smooth-video.ts": "22a5e7aacd1309e2b52fa0ee4c7fb056b48dc3494d8d8a96c3aaa64dc30bb02c",
+        "apps/ios/NativeTests/MediaPlaybackNativeTests.swift": "8f394dab38e8e88fb97b1d8f52cbf3052b1d2ebc259c42fa9c951effcec0b594",
+        "apps/ios/Resources/en.lproj/Localizable.strings": "53ad8b434047de65b0bd83bb59142af31d04dc9c8e64d578a5ad827e335faa24",
+        "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "cedae30b7619b54c034e385e841b63cba5cd9bf8c49f66a1d7511099ef6156bd",
+        "apps/ios/Sources/AgentClient.swift": "3094f633eef1290c478478e3100718c3f6dbe10c04e0a7dd41fa9f41eafb397b",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "d68a3b6c0cd2754955a7678bdff737ec4d6304e86babc844e779d8ea32bd56c1",
+        "apps/ios/Sources/EasyWorkAgentClient.swift": "81ff2c345df6eacae710adfe9aed33a1b507387a93d484962ec9ddf7a1e254a0",
+        "apps/ios/Sources/EasyWorkMediaReads.swift": "6057425c3eba742a0223daca02906d6b3dde104c689b9429624c4a2009bf5740",
+        "apps/ios/Sources/MediaPlayback.swift": "88b0c916d8747623e9ca77a64080c7ab4668253c78ba1272b8cd1baef2e74ebb",
+        "packages/protocol/src/attachment-reads.ts": "8e57000c846eab9f63a77ec84f0b504ab522bf0d1a895ebc5aa1f5f02cf1972f",
+        "scripts/attachment-range-http.test.mjs": "3d859990dd473615fb75eddea59e091cb99991351877c883147dae7f2d2bab36",
+        "scripts/mobile/android-video-weak-network-acceptance.mjs": "b1dcdc0ee02d1d90fd8c97a8b2e90da75061322ebce7a6bcae88d4b90fca4332"
+      }
     }
   ]
 }

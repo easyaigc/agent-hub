@@ -2031,3 +2031,10 @@
 "视频加载失败" = "Could not load video";
 "从相册选择照片或视频" = "Choose photos or videos from library";
 "手机 → 电脑 · 支持大视频分块续传，完成后可复制电脑路径在对话中使用；同名文件会保留独立副本。" = "Phone → Computer · Supports resumable large video uploads. Copy the computer path once uploaded; duplicate names keep separate copies.";
+"流畅" = "Smooth";
+"原画质" = "Original";
+"画质切换" = "Video quality";
+"正在准备流畅预览…" = "Preparing smooth preview…";
+"网络较慢，已自动切换为流畅模式" = "Slow network detected; switched to smooth preview";
+"已切换为流畅模式" = "Switched to smooth preview";
+"已切换为原画质" = "Switched to original quality";

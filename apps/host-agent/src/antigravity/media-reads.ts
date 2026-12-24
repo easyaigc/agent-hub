@@ -1,22 +1,30 @@
 import { constants, type BigIntStats } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, open, realpath, rename, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { RuntimeError } from '@codex-manage/codex-adapter';
+import {
+  RuntimeError,
+  protectWindowsStateDirectory,
+  protectWindowsStateFile,
+} from '@codex-manage/codex-adapter';
 import {
   ATTACHMENT_READ_CHUNK_BYTES,
   AttachmentRangeError,
   attachmentReadRange,
+  type AttachmentReadQuality,
   type AttachmentReadState,
 } from '@codex-manage/protocol';
 import type { AntigravityAttachments, AntigravityPublicAttachment } from './attachments.js';
+import { resolveSmoothFfmpegPath, transcodeSmoothVideo } from '../smooth-video.js';
 
 type Entry = {
   id: string;
   scope: string;
   threadId: string;
   sourceId: string;
+  quality: AttachmentReadQuality;
   expires: number;
   controller: AbortController;
   work: Promise<void>;
@@ -25,6 +33,7 @@ type Entry = {
   reads: Set<Promise<void>>;
   file?: AntigravityPublicAttachment;
   filePath?: string;
+  ownedSmoothPath?: string | undefined;
   stamp?: string;
   assertCurrent?: () => Promise<void>;
   error?: unknown;
@@ -39,17 +48,21 @@ const stamp = (value: BigIntStats) =>
 export class AntigravityMediaReads {
   private entries = new Map<string, Entry>();
   private inFlight = new Set<Promise<void>>();
+  private smoothDirectory: Promise<string> | undefined;
   private preparing = 0;
   private closed = false;
   private closing: Promise<void> | undefined;
   private timer: ReturnType<typeof setInterval>;
 
-  constructor(private readonly attachments: AntigravityAttachments) {
+  constructor(
+    private readonly attachments: AntigravityAttachments,
+    private readonly stateDirectory?: string,
+  ) {
     this.timer = setInterval(() => {
       for (const entry of this.entries.values()) {
         if (entry.expires <= Date.now()) {
           entry.controller.abort(new RuntimeError(410, '视频读取已过期，请重新打开'));
-          this.retire(entry);
+          void this.retire(entry).catch(() => {});
         }
       }
     }, 30_000);
@@ -69,8 +82,43 @@ export class AntigravityMediaReads {
     return entry;
   }
 
-  private retire(entry: Entry): void {
+  private async smoothRoot(): Promise<string> {
+    if (!this.stateDirectory) {
+      throw new RuntimeError(501, '此电脑未配置流畅视频缓存目录');
+    }
+    if (!this.smoothDirectory) {
+      this.smoothDirectory = (async () => {
+        const parent = await realpath(this.stateDirectory!);
+        const base = join(parent, 'antigravity-smooth-reads');
+        try {
+          await mkdir(base, { mode: 0o700 });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        }
+        const info = await lstat(base);
+        if (
+          !info.isDirectory() ||
+          info.isSymbolicLink() ||
+          (await realpath(base)) !== resolve(base) ||
+          (process.platform !== 'win32' && (info.mode & 0o077) !== 0)
+        ) {
+          throw new RuntimeError(403, '视频缓存目录不满足私有目录要求');
+        }
+        protectWindowsStateDirectory(base);
+        const run = await mkdtemp(join(base, 'run-'));
+        protectWindowsStateDirectory(run);
+        return run;
+      })();
+    }
+    return this.smoothDirectory;
+  }
+
+  private async retire(entry: Entry): Promise<void> {
     if (!entry.done || entry.active > 0) return;
+    if (entry.ownedSmoothPath) {
+      await rm(entry.ownedSmoothPath, { force: true }).catch(() => {});
+      entry.ownedSmoothPath = undefined;
+    }
     if (entry.expires <= Date.now() || this.closed) {
       this.entries.delete(entry.id);
     }
@@ -81,12 +129,16 @@ export class AntigravityMediaReads {
     scope: string,
     threadId: string,
     sourceId: string,
+    quality: AttachmentReadQuality = 'original',
   ): Promise<AttachmentReadState> {
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) {
       throw new RuntimeError(400, '视频读取标识无效');
     }
     id = id.toLowerCase();
     if (!this.entries.has(id)) {
+      if (quality === 'smooth' && (!this.stateDirectory || !resolveSmoothFfmpegPath())) {
+        throw new RuntimeError(501, '此电脑未安装视频转码组件，暂不支持流畅预览');
+      }
       const live = [...this.entries.values()].filter(
         (value) => !value.error && !value.controller.signal.aborted,
       ).length;
@@ -98,6 +150,7 @@ export class AntigravityMediaReads {
         scope,
         threadId,
         sourceId,
+        quality,
         expires: Date.now() + lifetime,
         controller: new AbortController(),
         work: Promise.resolve(),
@@ -112,6 +165,9 @@ export class AntigravityMediaReads {
       });
     }
     const entry = this.entry(id, scope, threadId, sourceId);
+    if (entry.quality !== quality) {
+      throw new RuntimeError(409, '视频读取画质与当前标识不一致');
+    }
     if (!entry.done) {
       // Wait briefly so cached or fast metadata inspections resolve in a single round-trip.
       await Promise.race([
@@ -127,6 +183,7 @@ export class AntigravityMediaReads {
     return {
       version: 1,
       readId: id,
+      quality: entry.quality,
       expiresAt: new Date(entry.expires).toISOString(),
       remainingSeconds: Math.max(0, Math.floor((entry.expires - Date.now()) / 1000)),
       ...(entry.file
@@ -140,23 +197,57 @@ export class AntigravityMediaReads {
   }
 
   private async build(entry: Entry): Promise<void> {
+    let smoothTmpPath: string | undefined;
     try {
       entry.controller.signal.throwIfAborted();
       const opened = await this.attachments.openVerifiedAttachment(entry.threadId, entry.sourceId);
       try {
         entry.controller.signal.throwIfAborted();
-        entry.file = opened.record;
-        entry.filePath = opened.filePath;
-        entry.stamp = opened.stamp;
-        entry.assertCurrent = opened.assertCurrent;
+        if (entry.quality === 'smooth') {
+          const root = await this.smoothRoot();
+          const finalPath = join(root, entry.id + '.snapshot');
+          smoothTmpPath = join(root, entry.id + '.smooth.mp4');
+          const signal = AbortSignal.any([entry.controller.signal, AbortSignal.timeout(120_000)]);
+          const smoothResult = await transcodeSmoothVideo({
+            sourcePath: opened.filePath,
+            outputPath: smoothTmpPath,
+            signal,
+          });
+          entry.controller.signal.throwIfAborted();
+          await rename(smoothTmpPath, finalPath);
+          smoothTmpPath = undefined;
+          entry.ownedSmoothPath = finalPath;
+          if (process.platform !== 'win32') await chmod(finalPath, 0o400);
+          const smoothHandle = await open(finalPath, constants.O_RDONLY | O_NOFOLLOW_FLAG);
+          try {
+            entry.stamp = stamp(await smoothHandle.stat({ bigint: true }));
+          } finally {
+            await smoothHandle.close();
+          }
+          protectWindowsStateFile(finalPath);
+          entry.file = {
+            ...opened.record,
+            mediaType: 'video/mp4',
+            sizeBytes: smoothResult.sizeBytes,
+            sha256: smoothResult.sha256,
+          };
+          entry.filePath = finalPath;
+          entry.assertCurrent = opened.assertCurrent;
+        } else {
+          entry.file = opened.record;
+          entry.filePath = opened.filePath;
+          entry.stamp = opened.stamp;
+          entry.assertCurrent = opened.assertCurrent;
+        }
       } finally {
         await opened.handle.close();
       }
     } finally {
+      if (smoothTmpPath) await rm(smoothTmpPath, { force: true }).catch(() => {});
       entry.done = true;
       this.preparing--;
       if (entry.error || entry.controller.signal.aborted) {
-        this.retire(entry);
+        await this.retire(entry);
       }
     }
   }
@@ -176,6 +267,7 @@ export class AntigravityMediaReads {
         scope,
         threadId,
         sourceId,
+        quality: 'original',
         expires: Date.now() + lifetime,
         controller,
         work: Promise.resolve(),
@@ -191,7 +283,7 @@ export class AntigravityMediaReads {
     entry.controller.abort(new RuntimeError(410, '视频读取已取消'));
     await entry.work;
     await Promise.allSettled([...entry.reads]);
-    this.retire(entry);
+    await this.retire(entry);
   }
 
   serve(
@@ -304,7 +396,7 @@ export class AntigravityMediaReads {
       } finally {
         entry.active--;
         if (entry.controller.signal.aborted || this.closed) {
-          this.retire(entry);
+          await this.retire(entry);
         }
       }
     }
@@ -321,7 +413,13 @@ export class AntigravityMediaReads {
       await Promise.allSettled([...this.entries.values()].map((entry) => entry.work));
       await Promise.allSettled([...this.inFlight]);
       for (const entry of this.entries.values()) {
-        this.retire(entry);
+        await this.retire(entry);
+      }
+      if (this.smoothDirectory) {
+        const dir = await this.smoothDirectory;
+        if (!(await lstat(dir)).isSymbolicLink() && (await realpath(dir)) === dir) {
+          await rm(dir, { recursive: true }).catch(() => {});
+        }
       }
     })();
     return this.closing;

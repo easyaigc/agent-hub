@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, openSync, writeSync } from 'node:fs';
-import { mkdtemp, open, realpath, rm, stat } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, open, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -519,5 +520,180 @@ test(
         assert.deepEqual(Buffer.from(await fresh.arrayBuffer()), Buffer.from([1]));
       },
     );
+  },
+);
+
+test(
+  'smooth quality transcodes high-bitrate video to faststart MP4 while preserving original downloads',
+  { timeout: 60_000 },
+  async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-hub-smooth-http-')));
+    const previousConnect = RuntimeSession.prototype.connect;
+    const previousEnvironment = { ...process.env };
+    RuntimeSession.prototype.connect = async function () {};
+    let service;
+    t.after(async () => {
+      if (service) {
+        await service.attachmentReads.close();
+        service.close();
+      }
+      RuntimeSession.prototype.connect = previousConnect;
+      for (const key of Object.keys(process.env))
+        if (!(key in previousEnvironment)) delete process.env[key];
+      Object.assign(process.env, previousEnvironment);
+      await rm(root, { recursive: true });
+    });
+
+    const source = join(root, 'high-bitrate.mp4');
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc2=size=1280x720:rate=30:duration=4',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:duration=4',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-b:v',
+        '3500k',
+        '-minrate',
+        '3000k',
+        '-maxrate',
+        '4000k',
+        '-bufsize',
+        '4000k',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        source,
+      ],
+      { stdio: 'pipe' },
+    );
+    const sourceBytes = await readFile(source);
+    const originalSha = createHash('sha256').update(sourceBytes).digest('hex');
+
+    const token = randomUUID() + randomUUID();
+    Object.assign(process.env, {
+      CODEX_RUNTIME_MODE: 'managed-runtime',
+      HOST_AGENT_BIND: '127.0.0.1',
+      HOST_AGENT_PORT: '0',
+      HOST_AGENT_STATE_DIR: join(root, 'state'),
+      HOST_AGENT_ROOT: root,
+      HOST_AGENT_TOKEN: token,
+      HOST_AGENT_TRANSFER_DIR: join(root, 'downloads'),
+      HOST_AGENT_DISCOVERY: '0',
+      HOST_AGENT_DISCOVERY_BONJOUR: '0',
+      HOST_AGENT_ATTACHMENT_RANGE_READ: '1',
+    });
+    service = await startRuntimeServer();
+    const session = service.session;
+    session.state.threads.push({
+      id: 'thread',
+      title: 'Smooth test',
+      projectId: null,
+      messages: [],
+      plan: [],
+      turnId: null,
+      error: null,
+    });
+    session.state.attachments.push({
+      id: 'video-1',
+      hostId: session.hostId,
+      threadId: 'thread',
+      path: source,
+      name: 'high-bitrate.mp4',
+      mediaType: 'video/mp4',
+      sizeBytes: sourceBytes.length,
+      sha256: originalSha,
+    });
+
+    const endpoint = `http://127.0.0.1:${service.server.address().port}`;
+    const target = session.readingTarget();
+    const health = await fetch(endpoint + '/healthz', {
+      headers: { Authorization: 'Bearer ' + token },
+    }).then((r) => r.json());
+    assert(health.capabilities.includes('attachments:range-read:smooth:v1'));
+
+    const params = (readId, extra = {}) =>
+      new URLSearchParams({
+        hostId: session.hostId,
+        target: JSON.stringify(target),
+        threadId: 'thread',
+        id: 'video-1',
+        read: 'range-v1',
+        readId,
+        ...extra,
+      });
+
+    const badQuality = await fetch(
+      endpoint + '/v1/attachments/resolve?' + params(randomUUID(), { quality: 'ultra' }),
+      { headers: { Authorization: 'Bearer ' + token } },
+    );
+    assert.equal(badQuality.status, 400);
+
+    const smoothReadId = randomUUID();
+    let smoothReady;
+    for (let i = 0; i < 300; i++) {
+      const resp = await fetch(
+        endpoint + '/v1/attachments/resolve?' + params(smoothReadId, { quality: 'smooth' }),
+        { headers: { Authorization: 'Bearer ' + token } },
+      );
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      if (body.phase === 'ready') {
+        smoothReady = body;
+        break;
+      }
+      await delay(50);
+    }
+    assert(smoothReady, 'Smooth read did not become ready');
+    assert.equal(smoothReady.quality, 'smooth');
+    assert.equal(smoothReady.attachment.mediaType, 'video/mp4');
+    assert(
+      smoothReady.attachment.sizeBytes < sourceBytes.length,
+      `Expected smooth size (${smoothReady.attachment.sizeBytes}) < original (${sourceBytes.length})`,
+    );
+    assert.notEqual(smoothReady.attachment.sha256, originalSha);
+
+    const conflict = await fetch(
+      endpoint + '/v1/attachments/resolve?' + params(smoothReadId, { quality: 'original' }),
+      { headers: { Authorization: 'Bearer ' + token } },
+    );
+    assert.equal(conflict.status, 409);
+
+    const rangeResp = await fetch(
+      endpoint + '/v1/attachments?' + params(smoothReadId, { quality: 'smooth' }),
+      {
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'If-Match': smoothReady.etag,
+          Range: 'bytes=0-1023',
+        },
+      },
+    );
+    assert.equal(rangeResp.status, 206);
+    const rangeBuf = Buffer.from(await rangeResp.arrayBuffer());
+    assert.equal(rangeBuf.length, 1024);
+
+    // Original complete download still returns exact original SHA and bytes.
+    const fullResp = await fetch(
+      endpoint +
+        '/v1/attachments?' +
+        new URLSearchParams({ hostId: session.hostId, threadId: 'thread', id: 'video-1' }),
+      { headers: { Authorization: 'Bearer ' + token } },
+    );
+    assert.equal(fullResp.status, 200);
+    const fullBuf = Buffer.from(await fullResp.arrayBuffer());
+    assert.equal(createHash('sha256').update(fullBuf).digest('hex'), originalSha);
   },
 );

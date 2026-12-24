@@ -60,12 +60,15 @@ import {
 import { startHostLocalAdminServer, type HostLocalAdminServerHandle } from './local-admin-ipc.js';
 import { FileTransfers } from './file-transfers.js';
 import { AttachmentReads, attachmentReadScope } from './attachment-reads.js';
+import { resolveSmoothFfmpegPath } from './smooth-video.js';
 import {
   ATTACHMENT_READ_CAPABILITY,
   ATTACHMENT_READ_CHUNK_BYTES,
   ATTACHMENT_READ_MODE,
+  ATTACHMENT_SMOOTH_READ_CAPABILITY,
   AttachmentRangeError,
   attachmentReadRange,
+  parseAttachmentReadQuality,
 } from '@codex-manage/protocol';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -705,7 +708,12 @@ export async function startRuntimeServer() {
       ...(antigravity ? antigravity.capabilities : []),
       'files:upload',
       UPLOAD_CAPABILITY,
-      ...(rangeReadsEnabled ? [ATTACHMENT_READ_CAPABILITY] : []),
+      ...(rangeReadsEnabled
+        ? [
+            ATTACHMENT_READ_CAPABILITY,
+            ...(resolveSmoothFfmpegPath() !== null ? [ATTACHMENT_SMOOTH_READ_CAPABILITY] : []),
+          ]
+        : []),
       ...(process.platform === 'darwin' && transport === 'direct' ? DEV_PREVIEW_CAPABILITIES : []),
       'commands:target-bound:v1',
       ...(projectGitAvailable ? [PROJECT_GIT_CAPABILITY, PROJECT_GIT_FILES_CAPABILITY] : []),
@@ -815,6 +823,13 @@ export async function startRuntimeServer() {
           const agyThreadId =
             url.searchParams.get('threadId') ?? url.searchParams.get('conversationId') ?? '';
           const sourceId = url.searchParams.get('id') ?? '';
+          const quality = (() => {
+            try {
+              return parseAttachmentReadQuality(url.searchParams.get('quality'));
+            } catch {
+              throw new RuntimeError(400, '视频画质参数无效');
+            }
+          })();
           if (
             url.searchParams.get('read') !== ATTACHMENT_READ_MODE ||
             (url.searchParams.has('hostId') && url.searchParams.get('hostId') !== session.hostId) ||
@@ -831,6 +846,7 @@ export async function startRuntimeServer() {
                   'id',
                   'read',
                   'readId',
+                  'quality',
                 ].includes(key) || url.searchParams.getAll(key).length !== 1,
             ) ||
             !agyThreadId ||
@@ -859,6 +875,7 @@ export async function startRuntimeServer() {
               scope,
               agyThreadId,
               sourceId,
+              quality,
             );
             assertAntigravityTarget();
             json(response, 200, {
@@ -2047,12 +2064,19 @@ export async function startRuntimeServer() {
         ['/v1/attachments', '/v1/attachments/resolve'].includes(url.pathname)
       ) {
         if (!rangeReadsEnabled) throw new RuntimeError(501, '此电脑未启用视频分段读取');
+        const quality = (() => {
+          try {
+            return parseAttachmentReadQuality(url.searchParams.get('quality'));
+          } catch {
+            throw new RuntimeError(400, '视频画质参数无效');
+          }
+        })();
         if (
           url.searchParams.get('read') !== ATTACHMENT_READ_MODE ||
           !commandTarget ||
           [...url.searchParams.keys()].some(
             (key) =>
-              !['hostId', 'target', 'threadId', 'id', 'read', 'readId'].includes(key) ||
+              !['hostId', 'target', 'threadId', 'id', 'read', 'readId', 'quality'].includes(key) ||
               url.searchParams.getAll(key).length !== 1,
           ) ||
           !url.searchParams.get('threadId') ||
@@ -2066,7 +2090,13 @@ export async function startRuntimeServer() {
         const readId = url.searchParams.get('readId') ?? '';
         const sourceId = url.searchParams.get('id')!;
         if (url.pathname === '/v1/attachments/resolve' && request.method === 'GET') {
-          const preparation = await attachmentReads.prepare(readId, scope, threadId, sourceId);
+          const preparation = await attachmentReads.prepare(
+            readId,
+            scope,
+            threadId,
+            sourceId,
+            quality,
+          );
           verifyCommandTarget();
           json(response, 200, {
             hostId: session.hostId,

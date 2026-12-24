@@ -124,7 +124,7 @@ class NativeVideoPlaybackAcceptanceTest {
     }
 
     private fun nodeText(tag: String): String {
-        val nodes = ui.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes()
+        val nodes = ui.onAllNodesWithTag(tag, useUnmergedTree = false).fetchSemanticsNodes()
         return nodes.firstOrNull()?.config?.getOrNull(SemanticsProperties.Text)
             ?.joinToString("") { it.text }.orEmpty()
     }
@@ -345,5 +345,125 @@ class NativeVideoPlaybackAcceptanceTest {
         assertTrue("Legacy Host must serve via complete download fallback", legacyState.getInt("legacyFullDownloads") >= 1)
         ui.onNodeWithTag("video-close").performClick()
         waitForTagGone("video-player-inline")
+    }
+
+    @Test
+    fun weakNetworkAutoSmoothFallbackAndManualQualitySwitch() {
+        if (!requireAdmitted()) return
+        val a = args()
+        val endpoint = requireNotNull(a.getString("weakVideoEndpoint"))
+        val secret = requireNotNull(a.getString("weakVideoSecret"))
+        val fingerprintPrefix = a.getString("weakVideoFingerprintPrefix")
+        val adminUrl = requireNotNull(a.getString("weakVideoAdminUrl"))
+
+        ui.waitUntil(30_000) { !session.restoring }
+
+        runBlocking {
+            withContext(Dispatchers.Main) {
+                session.resetAcceptance()
+                session.changeLanguage("zh-Hans")
+                session.connect(
+                    name = "WeakNet Video Host",
+                    address = endpoint,
+                    secret = secret,
+                    expectedFingerprintPrefix = fingerprintPrefix,
+                )
+            }
+            waitUntil(25_000) { !session.loading && session.threads.isNotEmpty() }
+            withContext(Dispatchers.Main) {
+                session.selectThread(session.threads.first())
+            }
+            waitUntil(25_000) { !session.historyLoading && session.messages.isNotEmpty() }
+        }
+
+        // 1. Open high-bitrate video under weak network -> starts in Original, stalls, auto-switches to Smooth
+        tapMarkdownLink("markdown-weak-video-msg-0")
+        waitForTag("video-player-inline")
+
+        try {
+            ui.waitUntil(45_000L) {
+                nodeText("video-quality") == "流畅" && hasTag("video-quality-notice")
+            }
+            ui.waitUntil(45_000L) {
+                nodeText("video-quality") == "流畅" &&
+                    readPlayerViewDurationMs() > 0L &&
+                    readPlayerViewPlaying()
+            }
+        } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
+            val qualityText = runCatching { nodeText("video-quality") }.getOrElse { it.toString() }
+            val statusText = runCatching { nodeText("video-status") }.getOrElse { "" }
+            val errText = runCatching { nodeText("video-error") }.getOrElse { "" }
+            val pv = runCatching { showPlayerControls() }.getOrNull()
+            var diag = ""
+            ui.runOnIdle {
+                val p = pv?.player
+                diag = "quality=$qualityText status=$statusText errText=$errText state=${p?.playbackState} playWhenReady=${p?.playWhenReady} isPlaying=${p?.isPlaying} dur=${p?.duration} pos=${p?.currentPosition} err=${p?.playerError}"
+            }
+            throw AssertionError("Auto-smooth fallback timeout: $diag", failure)
+        }
+        runBlocking { delay(1_500L) }
+        assertTrue("Smooth preview should be actively playing", readPlayerViewPlaying())
+
+        val stateAfterAuto = fetchJson("$adminUrl/state")
+        assertTrue(
+            "Expected initial original quality attempt before auto-fallback",
+            stateAfterAuto.getInt("originalPrepares") >= 1,
+        )
+        assertTrue(
+            "Expected smooth quality prepare after stall auto-fallback",
+            stateAfterAuto.getInt("smoothPrepares") >= 1,
+        )
+        assertTrue(
+            "Expected smooth range reads",
+            stateAfterAuto.getInt("smoothRangeRequests") >= 1,
+        )
+
+        // 2. Manual switch: Smooth -> Original
+        ui.onNodeWithTag("video-quality").performClick()
+        waitForTag("video-quality-original")
+        ui.onNodeWithTag("video-quality-original").performClick()
+        ui.waitUntil(15_000L) { nodeText("video-quality") == "原画质" }
+
+        runBlocking {
+            withTimeout(15_000L) {
+                while (fetchJson("$adminUrl/state").getInt("originalPrepares") < 2) {
+                    delay(150L)
+                }
+            }
+        }
+
+        // 3. Manual switch back: Original -> Smooth
+        ui.onNodeWithTag("video-quality").performClick()
+        waitForTag("video-quality-smooth")
+        ui.onNodeWithTag("video-quality-smooth").performClick()
+        ui.waitUntil(25_000L) {
+            nodeText("video-quality") == "流畅" &&
+                readPlayerViewDurationMs() > 0L &&
+                readPlayerViewPlaying()
+        }
+
+        val stateAfterManual = fetchJson("$adminUrl/state")
+        assertTrue(stateAfterManual.getInt("smoothPrepares") >= 2)
+        assertTrue(stateAfterManual.getInt("cancelRequests") >= 2)
+        assertEquals(0, stateAfterManual.getInt("fullDownloads"))
+
+        // 4. Close player -> cancels active smooth readId and stops further range requests
+        ui.onNodeWithTag("video-close").performClick()
+        waitForTagGone("video-player-inline")
+        val cancelsBeforeClose = stateAfterManual.getInt("cancelRequests")
+        runBlocking {
+            withTimeout(10_000L) {
+                while (fetchJson("$adminUrl/state").getInt("cancelRequests") <= cancelsBeforeClose) {
+                    delay(100L)
+                }
+            }
+        }
+        val rangeCountAtClose = fetchJson("$adminUrl/state").getInt("totalRangeRequests")
+        runBlocking { delay(800L) }
+        assertEquals(
+            "Closing video player must stop all further range reads",
+            rangeCountAtClose,
+            fetchJson("$adminUrl/state").getInt("totalRangeRequests"),
+        )
     }
 }

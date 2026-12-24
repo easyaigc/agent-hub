@@ -1449,10 +1449,10 @@ struct EasyWorkAgentClient: AgentClient {
       return try object(await channel.request(method, params))
     }
   }
-  func prepareMediaRead(_ client: Client, file: RemoteAttachment, readId: String,
+  func prepareMediaRead(_ client: Client, file: RemoteAttachment, readId: String, quality: VideoPreviewQuality,
     progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> MediaReadDescriptor? {
     let channel = try await session(client)
-    return try await EasyWorkMediaReads.prepare(client, file: file, readId: readId, progress: progress, request: mediaRequest(channel))
+    return try await EasyWorkMediaReads.prepare(client, file: file, readId: readId, quality: quality, progress: progress, request: mediaRequest(channel))
   }
   func mediaBytes(_ client: Client, source: RemoteAttachment, read: MediaReadDescriptor,
     offset: Int64, count: Int) async throws -> Data {

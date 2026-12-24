@@ -2008,6 +2008,13 @@
     <string name="product_67f9aa8d4cbe80513c6afc8c" formatted="false">"视频加载失败"</string>
     <string name="product_8016d3e81ae96140e7f94421" formatted="false">"从相册选择照片或视频"</string>
     <string name="product_600695a310cd2713ffc8c4b1" formatted="false">"手机 → 电脑 · 支持大视频分块续传，完成后可复制电脑路径在对话中使用；同名文件会保留独立副本。"</string>
+    <string name="product_6e704afcd7adfd23a943222f" formatted="false">"流畅"</string>
+    <string name="product_7766341b0cc3e1b8e32da7b8" formatted="false">"原画质"</string>
+    <string name="product_3b0005b22cf23086a87a59c3" formatted="false">"画质切换"</string>
+    <string name="product_d18e37ee60ae29f751ac50a4" formatted="false">"正在准备流畅预览…"</string>
+    <string name="product_1c31b4e090bcc5b7979c5656" formatted="false">"网络较慢，已自动切换为流畅模式"</string>
+    <string name="product_333880a189d3335bf53d7a7a" formatted="false">"已切换为流畅模式"</string>
+    <string name="product_13469fe86cd9e93305ed5ea4" formatted="false">"已切换为原画质"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"原有连接、草稿和聊天已保留。请重试读取，恢复前不会保存空数据。"</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"开始一段新对话"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"从侧栏选择项目或继续对话。"</string>

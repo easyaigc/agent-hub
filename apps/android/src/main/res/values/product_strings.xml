@@ -2008,6 +2008,13 @@
     <string name="product_67f9aa8d4cbe80513c6afc8c" formatted="false">"Could not load video"</string>
     <string name="product_8016d3e81ae96140e7f94421" formatted="false">"Choose photos or videos from library"</string>
     <string name="product_600695a310cd2713ffc8c4b1" formatted="false">"Phone → Computer · Supports resumable large video uploads. Copy the computer path once uploaded; duplicate names keep separate copies."</string>
+    <string name="product_6e704afcd7adfd23a943222f" formatted="false">"Smooth"</string>
+    <string name="product_7766341b0cc3e1b8e32da7b8" formatted="false">"Original"</string>
+    <string name="product_3b0005b22cf23086a87a59c3" formatted="false">"Video quality"</string>
+    <string name="product_d18e37ee60ae29f751ac50a4" formatted="false">"Preparing smooth preview…"</string>
+    <string name="product_1c31b4e090bcc5b7979c5656" formatted="false">"Slow network detected; switched to smooth preview"</string>
+    <string name="product_333880a189d3335bf53d7a7a" formatted="false">"Switched to smooth preview"</string>
+    <string name="product_13469fe86cd9e93305ed5ea4" formatted="false">"Switched to original quality"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"Your connections, drafts, and conversations are preserved. Retry reading. Empty data will not be saved before recovery."</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"Start a new conversation"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"Choose a project or continue a conversation from the sidebar."</string>

@@ -76,11 +76,24 @@ internal object MediaPlaybackFormat {
     }
 }
 
+internal enum class VideoPreviewQuality(val wireValue: String, val labelKey: String) {
+    ORIGINAL("original", "原画质"),
+    SMOOTH("smooth", "流畅"),
+    ;
+
+    companion object {
+        fun fromWire(value: String?): VideoPreviewQuality? =
+            entries.firstOrNull { it.wireValue == value }
+    }
+}
+
 internal data class MediaReadDescriptor(
     val readId: String,
     val etag: String,
     val file: MobileFile,
     val renewAfterNanos: Long,
+    val quality: VideoPreviewQuality = VideoPreviewQuality.ORIGINAL,
+    val supportsSmooth: Boolean = false,
 )
 
 internal data class VideoPlaybackSource(
@@ -208,11 +221,14 @@ internal class MediaByteReader(
         val renewed = runBlocking(Dispatchers.IO) {
             val nextId = UUID.randomUUID().toString()
             val prepared = if (isEasyWork) {
-                EasyWorkMediaRangeTransport.prepare(session, client, source, nextId) { _, _ -> }
+                EasyWorkMediaRangeTransport.prepare(session, client, source, nextId, current.quality) { _, _ -> }
             } else {
-                CodexMediaRangeTransport.prepare(session, client, source, nextId) { _, _ -> }
+                CodexMediaRangeTransport.prepare(session, client, source, nextId, current.quality) { _, _ -> }
             } ?: throw CodexCommandError("读取电脑资源失败，请重试。", appOwnedCopy = true)
-            if (prepared.file.sha256 != current.file.sha256 || prepared.file.sizeBytes != current.file.sizeBytes) {
+            if (prepared.file.sha256 != current.file.sha256 ||
+                prepared.file.sizeBytes != current.file.sizeBytes ||
+                prepared.quality != current.quality
+            ) {
                 cancelReadAsync(prepared.readId)
                 throw CodexCommandError("文件已发生变化，请重新打开。", appOwnedCopy = true)
             }
@@ -231,7 +247,7 @@ internal class MediaByteReader(
         val http = httpClient ?: throw IOException("HTTP client unavailable")
         val (baseEndpoint, _) = resolveCodexMediaEndpoint(client)
         val token = session.credential(client.id)
-        val query = CodexMediaRangeTransport.mediaQuery(client, source, read.readId)
+        val query = CodexMediaRangeTransport.mediaQuery(client, source, read.readId, read.quality)
         val path = CodexMediaRangeTransport.attachmentsPath(client)
         val url = "$baseEndpoint$path?$query"
         val end = start + count - 1
@@ -433,7 +449,15 @@ internal object CodexMediaRangeTransport {
     private fun requiredCapability(client: MobileClient): String =
         if (client.scope?.agentId == "antigravity") "antigravity:attachments:range-read:v1" else "attachments:range-read:v1"
 
-    fun mediaQuery(client: MobileClient, file: MobileFile, readId: String): String {
+    private fun smoothCapability(client: MobileClient): String =
+        if (client.scope?.agentId == "antigravity") "antigravity:attachments:range-read:smooth:v1" else "attachments:range-read:smooth:v1"
+
+    fun mediaQuery(
+        client: MobileClient,
+        file: MobileFile,
+        readId: String,
+        quality: VideoPreviewQuality = VideoPreviewQuality.ORIGINAL,
+    ): String {
         val target = client.scope ?: throw CodexCommandError("文件不属于当前电脑和对话", appOwnedCopy = true)
         if (target.hostId != client.id || file.hostId != client.id || file.threadId.isEmpty() || file.id.isEmpty()) {
             throw CodexCommandError("文件不属于当前电脑和对话", appOwnedCopy = true)
@@ -452,6 +476,9 @@ internal object CodexMediaRangeTransport {
             "read" to "range-v1",
             "readId" to readId.lowercase(),
         )
+        if (quality == VideoPreviewQuality.SMOOTH) {
+            params["quality"] = VideoPreviewQuality.SMOOTH.wireValue
+        }
         return params.entries.joinToString("&") { (k, v) ->
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
@@ -462,6 +489,7 @@ internal object CodexMediaRangeTransport {
         client: MobileClient,
         file: MobileFile,
         readId: String,
+        quality: VideoPreviewQuality = VideoPreviewQuality.ORIGINAL,
         onProgress: (Long, Long) -> Unit,
     ): MediaReadDescriptor? = withContext(Dispatchers.IO) {
         val expectedTarget = client.scope ?: return@withContext null
@@ -471,8 +499,14 @@ internal object CodexMediaRangeTransport {
         try {
             val capabilities = probeCapabilities(http, baseEndpoint, token) ?: return@withContext null
             if (requiredCapability(client) !in capabilities) return@withContext null
+            val supportsSmooth = smoothCapability(client) in capabilities
+            val effectiveQuality = if (quality == VideoPreviewQuality.SMOOTH && supportsSmooth) {
+                VideoPreviewQuality.SMOOTH
+            } else {
+                VideoPreviewQuality.ORIGINAL
+            }
 
-            val query = mediaQuery(client, file, readId)
+            val query = mediaQuery(client, file, readId, effectiveQuality)
             val resolvePath = "${attachmentsPath(client)}/resolve"
             val startedNanos = System.nanoTime()
             val deadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(125)
@@ -514,9 +548,15 @@ internal object CodexMediaRangeTransport {
                             ?: throw CodexCommandError("读取电脑资源失败，请重试。", appOwnedCopy = true)
                         val etag = body.optional("etag")
                             ?: throw CodexCommandError("读取电脑资源失败，请重试。", appOwnedCopy = true)
+                        val resolvedQuality = VideoPreviewQuality.fromWire(body.optional("quality")) ?: effectiveQuality
                         val resolved = decodeMobileFile(attJson, client.id)
+                        val validMediaType = if (resolvedQuality == VideoPreviewQuality.SMOOTH) {
+                            resolved.mediaType == "video/mp4" || resolved.mediaType == file.mediaType
+                        } else {
+                            resolved.mediaType == file.mediaType
+                        }
                         if (resolved.hostId != file.hostId || resolved.threadId != file.threadId ||
-                            resolved.name != file.name || resolved.mediaType != file.mediaType ||
+                            resolved.name != file.name || !validMediaType ||
                             resolved.sizeBytes < 0 || !resolved.sha256.matches(Regex("[a-f0-9]{64}")) ||
                             etag != "\"${resolved.sha256}\""
                         ) {
@@ -538,6 +578,8 @@ internal object CodexMediaRangeTransport {
                             etag = etag,
                             file = resolved,
                             renewAfterNanos = System.nanoTime() + renewDelayNanos,
+                            quality = resolvedQuality,
+                            supportsSmooth = supportsSmooth,
                         )
                     }
 
@@ -603,18 +645,28 @@ internal object CodexMediaRangeTransport {
 }
 
 internal object EasyWorkMediaRangeTransport {
-    private fun params(file: MobileFile, readId: String): JSONObject =
+    private fun params(
+        file: MobileFile,
+        readId: String,
+        quality: VideoPreviewQuality = VideoPreviewQuality.ORIGINAL,
+    ): JSONObject =
         JSONObject()
             .put("read", "range-v1")
             .put("resourceId", file.id)
             .put("threadId", file.threadId)
             .put("readId", readId.lowercase())
+            .apply {
+                if (quality == VideoPreviewQuality.SMOOTH) {
+                    put("quality", VideoPreviewQuality.SMOOTH.wireValue)
+                }
+            }
 
     suspend fun prepare(
         session: MobileSession,
         client: MobileClient,
         file: MobileFile,
         readId: String,
+        quality: VideoPreviewQuality = VideoPreviewQuality.ORIGINAL,
         onProgress: (Long, Long) -> Unit,
     ): MediaReadDescriptor? {
         val expectedTarget = client.scope ?: return null
@@ -622,12 +674,18 @@ internal object EasyWorkMediaRangeTransport {
         val context = channel.request("runtime/context", JSONObject())
         val caps = context.optJSONArray("capabilities")?.strings().orEmpty()
         if ("attachments:range-read:v1" !in caps) return null
+        val supportsSmooth = "attachments:range-read:smooth:v1" in caps
+        val effectiveQuality = if (quality == VideoPreviewQuality.SMOOTH && supportsSmooth) {
+            VideoPreviewQuality.SMOOTH
+        } else {
+            VideoPreviewQuality.ORIGINAL
+        }
 
         val startedNanos = System.nanoTime()
         val deadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(125)
         while (System.nanoTime() < deadlineNanos) {
             currentCoroutineContext().ensureActive()
-            val body = channel.request("resource/read", params(file, readId))
+            val body = channel.request("resource/read", params(file, readId, effectiveQuality))
             verifyEnvelope(body, expectedTarget, file, readId)
             when (body.optString("phase")) {
                 "ready" -> {
@@ -635,9 +693,15 @@ internal object EasyWorkMediaRangeTransport {
                         ?: throw CodexCommandError("读取电脑资源失败，请重试。", appOwnedCopy = true)
                     val etag = body.optional("etag")
                         ?: throw CodexCommandError("读取电脑资源失败，请重试。", appOwnedCopy = true)
+                    val resolvedQuality = VideoPreviewQuality.fromWire(body.optional("quality")) ?: effectiveQuality
                     val resolved = decodeMobileFile(attJson, client.id)
+                    val validMediaType = if (resolvedQuality == VideoPreviewQuality.SMOOTH) {
+                        resolved.mediaType == "video/mp4" || resolved.mediaType == file.mediaType
+                    } else {
+                        resolved.mediaType == file.mediaType
+                    }
                     if (resolved.threadId != file.threadId || resolved.name != file.name ||
-                        resolved.mediaType != file.mediaType || resolved.sizeBytes < 0 ||
+                        !validMediaType || resolved.sizeBytes < 0 ||
                         !resolved.sha256.matches(Regex("[a-f0-9]{64}")) || etag != "\"${resolved.sha256}\""
                     ) {
                         throw CodexCommandError("读取电脑资源失败，请重试。", appOwnedCopy = true)
@@ -658,6 +722,8 @@ internal object EasyWorkMediaRangeTransport {
                         etag = etag,
                         file = resolved,
                         renewAfterNanos = System.nanoTime() + renewDelayNanos,
+                        quality = resolvedQuality,
+                        supportsSmooth = supportsSmooth,
                     )
                 }
 
@@ -685,7 +751,7 @@ internal object EasyWorkMediaRangeTransport {
         val end = start + count - 1
         val body = channel.request(
             "resource/download",
-            params(file, read.readId)
+            params(file, read.readId, read.quality)
                 .put("range", "bytes=$start-$end")
                 .put("ifMatch", read.etag),
         )
@@ -819,6 +885,12 @@ internal class NativeVideoController(
     var controlsVisible by mutableStateOf(true)
     var streamingMode by mutableStateOf(false)
         private set
+    var quality by mutableStateOf(VideoPreviewQuality.ORIGINAL)
+        private set
+    var supportsSmooth by mutableStateOf(false)
+        private set
+    var qualityNotice by mutableStateOf<String?>(null)
+        private set
     var error by mutableStateOf<String?>(null)
         private set
     var sharing by mutableStateOf(false)
@@ -826,22 +898,29 @@ internal class NativeVideoController(
     var preparedLocalResource by mutableStateOf(localFileResource)
         private set
 
+    val canSwitchQuality: Boolean get() = source != null && supportsSmooth
+
     private var player: ExoPlayer? = null
     private var reader: MediaByteReader? = null
     private var activePlayerView: PlayerView? = null
     private var pollJob: Job? = null
     private var loadJob: Job? = null
     private var bufferingDebounceJob: Job? = null
+    private var noticeJob: Job? = null
     private var closed = false
     private var mediaPrepared = false
+    private var manualOriginalOverride = false
+    private var pendingResumePositionMs: Long? = null
+    private var pendingResumePlayWhenReady = true
+    private var playbackWaitStartMs = 0L
+    private var currentStallStartMs = 0L
+    private val recentStallTimestamps = ArrayDeque<Long>()
 
     val title: String get() = source?.file?.name ?: localFileResource?.name.orEmpty()
 
     fun start() {
         if (closed || loadJob != null) return
-        loadJob = scope.launch {
-            loadInternal()
-        }
+        launchLoad(quality)
     }
 
     fun retry() {
@@ -851,10 +930,66 @@ internal class NativeVideoController(
         preparing = true
         buffering = false
         showBuffering = false
-        loadJob?.cancel()
-        loadJob = scope.launch {
-            loadInternal()
+        currentStallStartMs = 0L
+        recentStallTimestamps.clear()
+        playbackWaitStartMs = 0L
+        launchLoad(quality)
+    }
+
+    fun switchQuality(target: VideoPreviewQuality, automatic: Boolean = false) {
+        if (closed || !supportsSmooth) return
+        if (quality == target && error == null) return
+        if (!automatic) {
+            manualOriginalOverride = (target == VideoPreviewQuality.ORIGINAL)
         }
+        val currentPos = player?.currentPosition?.takeIf { it > 500L } ?: positionMs.toLong().takeIf { it > 500L }
+        pendingResumePositionMs = currentPos
+        pendingResumePlayWhenReady = player?.playWhenReady ?: true
+        releasePlayerAndReader()
+        error = null
+        preparing = true
+        buffering = false
+        showBuffering = false
+        quality = target
+        currentStallStartMs = 0L
+        recentStallTimestamps.clear()
+        playbackWaitStartMs = 0L
+        showQualityNotice(
+            if (automatic) {
+                "网络较慢，已自动切换为流畅模式"
+            } else if (target == VideoPreviewQuality.SMOOTH) {
+                "已切换为流畅模式"
+            } else {
+                "已切换为原画质"
+            },
+        )
+        launchLoad(target)
+    }
+
+    private fun showQualityNotice(key: String) {
+        noticeJob?.cancel()
+        qualityNotice = key
+        noticeJob = scope.launch {
+            delay(5_500L)
+            if (isActive && !closed) {
+                qualityNotice = null
+            }
+        }
+    }
+
+    private fun launchLoad(requestedQuality: VideoPreviewQuality) {
+        loadJob?.cancel()
+        var launched: Job? = null
+        launched = scope.launch {
+            try {
+                loadInternal(requestedQuality)
+            } finally {
+                if (loadJob === launched) {
+                    loadJob = null
+                }
+            }
+        }
+        loadJob = launched
     }
 
     @OptIn(UnstableApi::class)
@@ -959,13 +1094,21 @@ internal class NativeVideoController(
         }
     }
 
+    private fun shouldFallbackToSmooth(e: Exception): Boolean {
+        if (closed || !supportsSmooth || quality != VideoPreviewQuality.ORIGINAL || manualOriginalOverride) return false
+        if (e is CodexCommandError && e.status in 400..499) return false
+        return true
+    }
+
     @OptIn(UnstableApi::class)
-    private suspend fun loadInternal() {
+    private suspend fun loadInternal(requestedQuality: VideoPreviewQuality) {
         try {
             if (!isCurrent() || closed) return
             val existingLocal = localFileResource
             if (existingLocal != null) {
                 streamingMode = false
+                supportsSmooth = false
+                quality = VideoPreviewQuality.ORIGINAL
                 prepareExoPlayer { exo ->
                     exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(existingLocal.local)))
                 }
@@ -976,8 +1119,8 @@ internal class NativeVideoController(
             val agentId = src.client.scope?.agentId
             val readId = UUID.randomUUID().toString()
             val descriptor: MediaReadDescriptor? = when (agentId) {
-                "codex", "antigravity" -> CodexMediaRangeTransport.prepare(activeSession, src.client, src.file, readId) { _, _ -> }
-                "easywork" -> EasyWorkMediaRangeTransport.prepare(activeSession, src.client, src.file, readId) { _, _ -> }
+                "codex", "antigravity" -> CodexMediaRangeTransport.prepare(activeSession, src.client, src.file, readId, requestedQuality) { _, _ -> }
+                "easywork" -> EasyWorkMediaRangeTransport.prepare(activeSession, src.client, src.file, readId, requestedQuality) { _, _ -> }
                 else -> null
             }
             if (closed || !isCurrent()) {
@@ -991,6 +1134,8 @@ internal class NativeVideoController(
             }
             if (descriptor != null) {
                 streamingMode = true
+                supportsSmooth = descriptor.supportsSmooth
+                quality = descriptor.quality
                 val byteReader = MediaByteReader(
                     session = activeSession,
                     client = src.client,
@@ -1009,6 +1154,8 @@ internal class NativeVideoController(
             } else {
                 // Host lacks attachments:range-read:v1 -> fall back seamlessly to complete download.
                 streamingMode = false
+                supportsSmooth = false
+                quality = VideoPreviewQuality.ORIGINAL
                 val downloaded = activeSession.downloadVideoForShare(src.owner, src.client, src.file, File(cacheRoot, "resources"))
                 if (closed || !isCurrent()) return
                 preparedLocalResource = downloaded
@@ -1020,12 +1167,14 @@ internal class NativeVideoController(
             throw cancel
         } catch (e: Exception) {
             if (!closed) {
-                preparing = false
-                updateBufferingState(false)
-                error = e.message ?: "读取电脑资源失败，请重试。"
+                if (streamingMode && shouldFallbackToSmooth(e)) {
+                    switchQuality(VideoPreviewQuality.SMOOTH, automatic = true)
+                } else {
+                    preparing = false
+                    updateBufferingState(false)
+                    error = e.message ?: "读取电脑资源失败，请重试。"
+                }
             }
-        } finally {
-            loadJob = null
         }
     }
 
@@ -1115,17 +1264,28 @@ internal class NativeVideoController(
 
             override fun onPlayerError(playerError: PlaybackException) {
                 if (!closed) {
-                    preparing = false
-                    updateBufferingState(false)
-                    playing = false
-                    error = "读取电脑资源失败，请重试。"
+                    if (streamingMode && supportsSmooth && quality == VideoPreviewQuality.ORIGINAL && !manualOriginalOverride) {
+                        switchQuality(VideoPreviewQuality.SMOOTH, automatic = true)
+                    } else {
+                        preparing = false
+                        updateBufferingState(false)
+                        playing = false
+                        error = "读取电脑资源失败，请重试。"
+                    }
                 }
             }
         })
         player = exo
         activePlayerView?.player = exo
         configureSource(exo)
-        exo.playWhenReady = true
+        val resumeMs = pendingResumePositionMs
+        pendingResumePositionMs = null
+        if (resumeMs != null && resumeMs > 500L) {
+            exo.seekTo(resumeMs)
+        }
+        exo.playWhenReady = pendingResumePlayWhenReady
+        pendingResumePlayWhenReady = true
+        playbackWaitStartMs = System.currentTimeMillis()
         exo.prepare()
         startPositionPolling()
     }
@@ -1135,6 +1295,7 @@ internal class NativeVideoController(
         pollJob = scope.launch {
             while (isActive && !closed) {
                 val p = player
+                val now = System.currentTimeMillis()
                 if (p != null && mediaPrepared) {
                     positionMs = p.currentPosition.coerceAtLeast(0L).toInt()
                     bufferedPositionMs = p.bufferedPosition.coerceAtLeast(0L).toInt()
@@ -1143,6 +1304,36 @@ internal class NativeVideoController(
                         durationMs = dur.toInt()
                     }
                     playing = p.isPlaying
+                }
+                if (p != null && streamingMode && supportsSmooth && quality == VideoPreviewQuality.ORIGINAL && !manualOriginalOverride && error == null) {
+                    if (!p.playWhenReady) {
+                        currentStallStartMs = 0L
+                        playbackWaitStartMs = now
+                    } else if (!mediaPrepared) {
+                        if (playbackWaitStartMs > 0L && now - playbackWaitStartMs >= 4_000L) {
+                            switchQuality(VideoPreviewQuality.SMOOTH, automatic = true)
+                            break
+                        }
+                    } else if (p.playbackState == Player.STATE_BUFFERING || (!p.isPlaying && p.playbackState != Player.STATE_ENDED)) {
+                        if (currentStallStartMs == 0L) {
+                            currentStallStartMs = now
+                        } else if (now - currentStallStartMs >= 3_000L) {
+                            switchQuality(VideoPreviewQuality.SMOOTH, automatic = true)
+                            break
+                        }
+                    } else if (p.isPlaying) {
+                        if (currentStallStartMs > 0L && now - currentStallStartMs >= 1_000L) {
+                            recentStallTimestamps.addLast(now)
+                            while (recentStallTimestamps.isNotEmpty() && now - recentStallTimestamps.first() > 20_000L) {
+                                recentStallTimestamps.removeFirst()
+                            }
+                            if (recentStallTimestamps.size >= 2) {
+                                switchQuality(VideoPreviewQuality.SMOOTH, automatic = true)
+                                break
+                            }
+                        }
+                        currentStallStartMs = 0L
+                    }
                 }
                 delay(200L)
             }
@@ -1315,12 +1506,40 @@ internal fun NativeVideoPlayerDialog(
                             ) {
                                 CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                                 Text(
-                                    productText(if (controller.preparing) "正在准备视频…" else "正在缓冲…"),
+                                    productText(
+                                        if (controller.preparing) {
+                                            if (controller.quality == VideoPreviewQuality.SMOOTH) {
+                                                "正在准备流畅预览…"
+                                            } else {
+                                                "正在准备视频…"
+                                            }
+                                        } else {
+                                            "正在缓冲…"
+                                        },
+                                    ),
                                     color = Color.White,
                                     fontSize = 13.sp,
                                     modifier = Modifier.testTag("video-status"),
                                 )
                             }
+                        }
+                    }
+
+                    controller.qualityNotice?.let { noticeKey ->
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.78f),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 12.dp)
+                                .testTag("video-quality-notice"),
+                        ) {
+                            Text(
+                                productText(noticeKey),
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
                         }
                     }
 
@@ -1384,6 +1603,52 @@ private fun NativeVideoTopBar(
                 .padding(horizontal = 6.dp)
                 .testTag("video-title"),
         )
+        if (controller.canSwitchQuality) {
+            var qualityMenuExpanded by remember { mutableStateOf(false) }
+            Box {
+                TextButton(
+                    onClick = { qualityMenuExpanded = true },
+                    modifier = Modifier.testTag("video-quality"),
+                ) {
+                    Text(
+                        productText(controller.quality.labelKey),
+                        color = Color.White,
+                        fontSize = 12.sp,
+                    )
+                }
+                DropdownMenu(
+                    expanded = qualityMenuExpanded,
+                    onDismissRequest = { qualityMenuExpanded = false },
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                productText("流畅") +
+                                    if (controller.quality == VideoPreviewQuality.SMOOTH) " ✓" else "",
+                            )
+                        },
+                        onClick = {
+                            qualityMenuExpanded = false
+                            controller.switchQuality(VideoPreviewQuality.SMOOTH)
+                        },
+                        modifier = Modifier.testTag("video-quality-smooth"),
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                productText("原画质") +
+                                    if (controller.quality == VideoPreviewQuality.ORIGINAL) " ✓" else "",
+                            )
+                        },
+                        onClick = {
+                            qualityMenuExpanded = false
+                            controller.switchQuality(VideoPreviewQuality.ORIGINAL)
+                        },
+                        modifier = Modifier.testTag("video-quality-original"),
+                    )
+                }
+            }
+        }
         TextButton(
             onClick = { controller.toggleMute() },
             modifier = Modifier.testTag("video-mute"),

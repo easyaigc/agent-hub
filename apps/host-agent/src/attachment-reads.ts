@@ -1,5 +1,16 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, open, realpath, rm, statfs } from 'node:fs/promises';
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  realpath,
+  rename,
+  rm,
+  statfs,
+} from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
@@ -16,8 +27,10 @@ import {
   ATTACHMENT_READ_CHUNK_BYTES,
   AttachmentRangeError,
   attachmentReadRange,
+  type AttachmentReadQuality,
   type AttachmentReadState,
 } from '@codex-manage/protocol';
+import { resolveSmoothFfmpegPath, transcodeSmoothVideo } from './smooth-video.js';
 
 type Prepared = Awaited<ReturnType<RuntimeSession['prepareAttachmentRead']>>;
 type Entry = {
@@ -25,6 +38,7 @@ type Entry = {
   scope: string;
   threadId: string;
   sourceId: string;
+  quality: AttachmentReadQuality;
   expires: number;
   controller: AbortController;
   work: Promise<void>;
@@ -47,6 +61,8 @@ const maximumBytes = 2 * 1024 ** 3;
 /** Process-owned, verified snapshots. Mutable source bytes never enter a media response. */
 export class AttachmentReads {
   private entries = new Map<string, Entry>();
+  private smoothCache = new Map<string, { filePath: string; sizeBytes: number; sha256: string }>();
+  private smoothCacheBytes = 0;
   private directory: Promise<string> | undefined;
   private reserved = 0;
   private preparing = 0;
@@ -109,11 +125,14 @@ export class AttachmentReads {
     scope: string,
     threadId: string,
     sourceId: string,
+    quality: AttachmentReadQuality = 'original',
   ): Promise<AttachmentReadState> {
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id))
       throw new RuntimeError(400, '视频读取标识无效');
     id = id.toLowerCase();
     if (!this.entries.has(id)) {
+      if (quality === 'smooth' && !resolveSmoothFfmpegPath())
+        throw new RuntimeError(501, '此电脑未安装视频转码组件，暂不支持流畅预览');
       const live = [...this.entries.values()].filter(
         (value) => !value.error && !value.controller.signal.aborted,
       ).length;
@@ -124,6 +143,7 @@ export class AttachmentReads {
         scope,
         threadId,
         sourceId,
+        quality,
         expires: Date.now() + lifetime,
         controller: new AbortController(),
         work: Promise.resolve(),
@@ -141,10 +161,12 @@ export class AttachmentReads {
       });
     }
     const entry = this.entry(id, scope, threadId, sourceId);
+    if (entry.quality !== quality) throw new RuntimeError(409, '视频读取画质与当前标识不一致');
     if (entry.prepared) await entry.prepared.assertSource();
     return {
       version: 1,
       readId: id,
+      quality: entry.quality,
       expiresAt: new Date(entry.expires).toISOString(),
       remainingSeconds: Math.max(0, Math.floor((entry.expires - Date.now()) / 1000)),
       ...(entry.prepared
@@ -159,13 +181,20 @@ export class AttachmentReads {
   private async build(entry: Entry) {
     let failure: unknown;
     const signal = AbortSignal.any([entry.controller.signal, AbortSignal.timeout(120_000)]);
+    let sourceStagingPath: string | undefined;
+    let smoothTmpPath: string | undefined;
     try {
       const root = await this.root();
       signal.throwIfAborted();
       const path = join(root, entry.id + '.snapshot');
-      const output = await openPrivateFile(path, 'wx', 0o600);
-      // Only a successfully created file belongs to this entry's cleanup.
-      entry.path = path;
+      const stagingPath = entry.quality === 'smooth' ? join(root, entry.id + '.source') : path;
+      const output = await openPrivateFile(stagingPath, 'wx', 0o600);
+      if (entry.quality === 'smooth') {
+        sourceStagingPath = stagingPath;
+      } else {
+        // Only a successfully created file belongs to this entry's cleanup.
+        entry.path = path;
+      }
       let prepared: Prepared;
       try {
         prepared = await this.session.prepareAttachmentRead(
@@ -188,13 +217,78 @@ export class AttachmentReads {
           },
         );
         signal.throwIfAborted();
-        if (process.platform !== 'win32') await output.chmod(0o400);
-        entry.stamp = stamp(await output.stat({ bigint: true }));
-        protectWindowsStateFile(entry.path);
+        if (entry.quality === 'original') {
+          if (process.platform !== 'win32') await output.chmod(0o400);
+          entry.stamp = stamp(await output.stat({ bigint: true }));
+          protectWindowsStateFile(entry.path!);
+        }
       } finally {
         await output.close();
       }
       signal.throwIfAborted();
+      if (entry.quality === 'smooth') {
+        const cacheKey = prepared.file.sha256;
+        const cached = this.smoothCache.get(cacheKey);
+        let smoothResult: { sizeBytes: number; sha256: string };
+        smoothTmpPath = join(root, entry.id + '.smooth.mp4');
+        if (cached) {
+          await copyFile(cached.filePath, smoothTmpPath);
+          smoothResult = { sizeBytes: cached.sizeBytes, sha256: cached.sha256 };
+        } else {
+          smoothResult = await transcodeSmoothVideo({
+            sourcePath: stagingPath,
+            outputPath: smoothTmpPath,
+            signal,
+          });
+        }
+        signal.throwIfAborted();
+        // Release source staging file before publishing smooth snapshot.
+        await rm(stagingPath, { force: true });
+        sourceStagingPath = undefined;
+        await rename(smoothTmpPath, path);
+        smoothTmpPath = undefined;
+        entry.path = path;
+        this.reserved = Math.max(0, this.reserved - entry.reserved + smoothResult.sizeBytes);
+        entry.reserved = smoothResult.sizeBytes;
+        if (process.platform !== 'win32') await chmod(path, 0o400);
+        const handle = await open(path, 'r');
+        try {
+          entry.stamp = stamp(await handle.stat({ bigint: true }));
+        } finally {
+          await handle.close();
+        }
+        protectWindowsStateFile(path);
+        if (!cached && smoothResult.sizeBytes <= 64 * 1024 ** 2 && !this.closed) {
+          const cacheFilePath = join(root, 'smooth-cache-' + cacheKey + '.mp4');
+          try {
+            await copyFile(path, cacheFilePath);
+            this.smoothCache.set(cacheKey, {
+              filePath: cacheFilePath,
+              sizeBytes: smoothResult.sizeBytes,
+              sha256: smoothResult.sha256,
+            });
+            this.smoothCacheBytes += smoothResult.sizeBytes;
+            while (this.smoothCacheBytes > 128 * 1024 ** 2 && this.smoothCache.size > 1) {
+              const oldest = this.smoothCache.entries().next().value;
+              if (!oldest) break;
+              this.smoothCache.delete(oldest[0]);
+              this.smoothCacheBytes = Math.max(0, this.smoothCacheBytes - oldest[1].sizeBytes);
+              await rm(oldest[1].filePath, { force: true }).catch(() => {});
+            }
+          } catch {
+            await rm(cacheFilePath, { force: true }).catch(() => {});
+          }
+        }
+        prepared = {
+          file: {
+            ...prepared.file,
+            mediaType: 'video/mp4',
+            sizeBytes: smoothResult.sizeBytes,
+            sha256: smoothResult.sha256,
+          },
+          assertSource: prepared.assertSource,
+        };
+      }
       entry.prepared = prepared;
     } catch (error) {
       failure = entry.controller.signal.aborted
@@ -203,6 +297,8 @@ export class AttachmentReads {
           ? new RuntimeError(504, '视频准备超时，请重新打开')
           : error;
     } finally {
+      if (sourceStagingPath) await rm(sourceStagingPath, { force: true }).catch(() => {});
+      if (smoothTmpPath) await rm(smoothTmpPath, { force: true }).catch(() => {});
       entry.done = true;
       this.preparing--;
       // Pollers may observe the original error only after the owned snapshot
@@ -238,6 +334,7 @@ export class AttachmentReads {
         scope,
         threadId,
         sourceId,
+        quality: 'original',
         expires: Date.now() + lifetime,
         controller,
         work: Promise.resolve(),
@@ -371,6 +468,11 @@ export class AttachmentReads {
       await Promise.allSettled([...this.entries.values()].map((entry) => entry.work));
       await Promise.allSettled([...this.inFlight]);
       for (const entry of this.entries.values()) await this.retire(entry);
+      for (const cached of this.smoothCache.values()) {
+        await rm(cached.filePath, { force: true }).catch(() => {});
+      }
+      this.smoothCache.clear();
+      this.smoothCacheBytes = 0;
       if (this.directory) {
         const directory = await this.directory;
         if (!(await lstat(directory)).isSymbolicLink() && (await realpath(directory)) === directory)

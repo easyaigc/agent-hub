@@ -5,10 +5,23 @@ import UniformTypeIdentifiers
 import CryptoKit
 import Darwin
 
+enum VideoPreviewQuality: String, Sendable, CaseIterable, Equatable {
+  case original
+  case smooth
+  var label: String {
+    switch self {
+    case .original: return L10n.tr("原画质")
+    case .smooth: return L10n.tr("流畅")
+    }
+  }
+}
+
 struct MediaReadDescriptor: Sendable {
   let readId: String
   let etag: String
   let file: RemoteAttachment
+  let quality: VideoPreviewQuality
+  let supportsSmooth: Bool
   let renewAfter: ContinuousClock.Instant
 }
 
@@ -26,14 +39,16 @@ extension HostService {
   private static func mediaJSON<T: Decodable>(_ request: URLRequest) async throws -> T {
     try JSONDecoder().decode(T.self, from: try await bytes(request, maxBytes: 64 * 1024))
   }
-  private static func mediaQuery(_ client: Client, file: RemoteAttachment, readId: String) throws -> [String: String] {
+  private static func mediaQuery(_ client: Client, file: RemoteAttachment, readId: String, quality: VideoPreviewQuality = .original) throws -> [String: String] {
     guard let target = client.readingTarget ?? client.codexDirect?.target, target.hostId == client.id,
       file.hostId == client.id, !file.threadId.isEmpty, !file.id.isEmpty,
       UUID(uuidString: readId) != nil else { throw HostServiceError.wrongHost }
-    return ["target": String(decoding: try JSONEncoder().encode(target), as: UTF8.self),
+    var query = ["target": String(decoding: try JSONEncoder().encode(target), as: UTF8.self),
       "threadId": file.threadId, "id": file.id, "read": "range-v1", "readId": readId]
+    if quality == .smooth { query["quality"] = "smooth" }
+    return query
   }
-  static func prepareMediaRead(_ client: Client, file: RemoteAttachment, readId: String,
+  static func prepareMediaRead(_ client: Client, file: RemoteAttachment, readId: String, quality: VideoPreviewQuality = .original,
     progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> MediaReadDescriptor? {
     guard (client.readingTarget ?? client.codexDirect?.target) != nil else { return nil }
     struct Health: Decodable { let capabilities: [String] }
@@ -43,14 +58,17 @@ extension HostService {
     do { health = try await mediaJSON(probe) }
     catch HostServiceError.rejected(404, _) { return nil }
     guard health.capabilities.contains("attachments:range-read:v1") else { return nil }
+    let supportsSmooth = health.capabilities.contains("attachments:range-read:smooth:v1")
+    let effectiveQuality: VideoPreviewQuality = (quality == .smooth && supportsSmooth) ? .smooth : .original
     struct State: Decodable {
       let version: Int; let hostId: String; let readTarget: AgentRuntimeTarget
       let threadId: String; let sourceAttachmentId: String; let readId: String; let phase: String
+      let quality: String?
       let preparedBytes: Int64?; let totalBytes: Int64?; let attachment: RemoteAttachment?; let etag: String?
       let remainingSeconds: Int?
     }
     let requestedAt = ContinuousClock.now
-    let query = try mediaQuery(client, file: file, readId: readId)
+    let query = try mediaQuery(client, file: file, readId: readId, quality: effectiveQuality)
     let deadline = ContinuousClock.now.advanced(by: .seconds(125))
     while ContinuousClock.now < deadline {
       try Task.checkCancellation()
@@ -65,9 +83,11 @@ extension HostService {
         SharedMobileRules.machineReadingKey(value.readTarget, threadId: file.threadId)
           == SharedMobileRules.machineReadingKey(target, threadId: file.threadId) else { throw HostServiceError.wrongHost }
       if value.phase == "ready" {
+        let resolvedQuality = value.quality.flatMap(VideoPreviewQuality.init(rawValue:)) ?? effectiveQuality
+        let validMediaType = resolvedQuality == .smooth ? ["video/mp4", file.mediaType] : [file.mediaType]
         guard let current = value.attachment, let etag = value.etag,
           current.hostId == file.hostId, current.threadId == file.threadId,
-          current.name == file.name, current.mediaType == file.mediaType, current.sizeBytes >= 0,
+          current.name == file.name, validMediaType.contains(current.mediaType), current.sizeBytes >= 0,
           current.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
           etag == "\"" + current.sha256 + "\"" else { throw HostServiceError.invalidResponse }
         // range-v1 has a ten-minute absolute lease. Older Hosts omit the
@@ -78,6 +98,7 @@ extension HostService {
         guard remaining > 0, remaining <= 600 else { throw URLError(.timedOut) }
         let margin = min(60, max(1, remaining / 5))
         return MediaReadDescriptor(readId: readId, etag: etag, file: current,
+          quality: resolvedQuality, supportsSmooth: supportsSmooth,
           renewAfter: ContinuousClock.now.advanced(by: .seconds(max(0, remaining - margin))))
       }
       guard value.phase == "preparing", (value.preparedBytes ?? 0) >= 0, (value.totalBytes ?? 0) >= 0 else { throw HostServiceError.invalidResponse }
@@ -89,9 +110,9 @@ extension HostService {
   static func mediaBytes(_ client: Client, source: RemoteAttachment, read: MediaReadDescriptor,
     offset: Int64, count: Int) async throws -> Data {
     guard offset >= 0, count > 0, count <= 256 * 1024, offset <= Int64(read.file.sizeBytes) - Int64(count) else { throw HostServiceError.invalidResponse }
-    let query = try mediaQuery(client, file: source, readId: read.readId)
+    let query = try mediaQuery(client, file: source, readId: read.readId, quality: read.quality)
     var request = request(try url(client, "v1/attachments", query), token: CredentialVault.token(client.id))
-    request.timeoutInterval = 8
+    request.timeoutInterval = 15
     request.setValue(read.etag, forHTTPHeaderField: "If-Match")
     request.setValue("bytes=\(offset)-\(offset + Int64(count) - 1)", forHTTPHeaderField: "Range")
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -276,11 +297,11 @@ private actor MediaByteReader {
       guard oldCancelled else { throw URLError(.networkConnectionLost) }
       readIds.remove(old.readId)
       try Task.checkCancellation(); guard !closed else { throw CancellationError() }
-      guard let next = try await service.prepareMediaRead(client, file: source, readId: identifier, progress: { _, _ in }) else { throw HostServiceError.unavailable }
+      guard let next = try await service.prepareMediaRead(client, file: source, readId: identifier, quality: old.quality, progress: { _, _ in }) else { throw HostServiceError.unavailable }
       try Task.checkCancellation(); guard !closed else { throw CancellationError() }
       guard next.etag == old.etag, next.file.sha256 == old.file.sha256,
         next.file.sizeBytes == old.file.sizeBytes, next.file.name == old.file.name,
-        next.file.mediaType == old.file.mediaType else { throw HostServiceError.rejected(409, L10n.tr("文件完整性校验失败")) }
+        next.file.mediaType == old.file.mediaType, next.quality == old.quality else { throw HostServiceError.rejected(409, L10n.tr("文件完整性校验失败")) }
       descriptor = next
       return next
     } catch {
@@ -501,6 +522,9 @@ private final class ObservedMediaPlayer: AVPlayer {
   @Published private(set) var showBuffering = false
   @Published private(set) var receivedBytes = 0
   @Published private(set) var preparingProgress: Double?
+  @Published private(set) var quality: VideoPreviewQuality = .original
+  @Published private(set) var supportsSmooth = false
+  @Published private(set) var qualityNotice: String?
   @Published private(set) var downloading = false
   @Published private(set) var downloadFailure: String?
   @Published private(set) var export: VerifiedResourceExport?
@@ -522,6 +546,7 @@ private final class ObservedMediaPlayer: AVPlayer {
   private var startupWatch: Task<Void, Never>?
   private var progressWatch: Task<Void, Never>?
   private var seekOperation: Task<Void, Never>?
+  private var noticeTask: Task<Void, Never>?
   private var pendingSeek: (id: UUID, seconds: Double, started: Double)?
   private var nativeSeekDepth = 0
   private var nativeSeekTarget: Double?
@@ -532,11 +557,18 @@ private final class ObservedMediaPlayer: AVPlayer {
   private var lastProgress = ProcessInfo.processInfo.systemUptime
   private var previousPosition = 0.0
   private var bufferUpdateSequence = 0
+  private var manualOriginalOverride = false
+  private var resumePosition: Double?
+  private var resumeWantsPlayback: Bool?
+  private var startupWaitBeganAt: Double?
+  private var currentStallStartedAt: Double?
+  private var recentStallTimestamps: [Double] = []
   private var stopped = false
   private let started = ProcessInfo.processInfo.systemUptime
   init(client: Client, file: RemoteAttachment) { self.client = client; self.file = file; external = nil; name = file.name }
   init(url: URL) { client = nil; file = nil; external = url; name = url.lastPathComponent }
   var canDownload: Bool { client != nil && file != nil }
+  var canSwitchQuality: Bool { client != nil && file != nil && supportsSmooth }
   var externalLink: URL? { external?.isFileURL == false ? external : nil }
   private var isAnySeekPending: Bool { pendingSeek != nil || nativeSeekDepth > 0 }
   private static let audioQueue = DispatchQueue(label: "agent-hub.media-audio-session")
@@ -637,6 +669,43 @@ private final class ObservedMediaPlayer: AVPlayer {
   }
   func start() {
     guard operation == nil, !stopped else { return }
+    startLoad(quality: quality)
+  }
+
+  private func showQualityNotice(_ text: String) {
+    noticeTask?.cancel()
+    qualityNotice = text
+    noticeTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(5.5))
+      guard let self, !Task.isCancelled, !self.stopped else { return }
+      self.qualityNotice = nil
+    }
+  }
+
+  func switchQuality(_ target: VideoPreviewQuality, automatic: Bool = false) {
+    guard !stopped, canSwitchQuality, quality != target || failure != nil else { return }
+    if !automatic {
+      manualOriginalOverride = (target == .original)
+    }
+    let currentPos = pendingSeek?.seconds ?? nativeSeekTarget ?? position
+    resumePosition = currentPos > 0.5 ? currentPos : nil
+    resumeWantsPlayback = wantsPlayback
+    tearDownActivePlayback()
+    player = nil; failure = nil; firstFrame = false; phase = "preparing"
+    quality = target; preparingProgress = nil; showBuffering = false
+    currentStallStartedAt = nil; recentStallTimestamps.removeAll(); startupWaitBeganAt = nil
+    wantsPlayback = resumeWantsPlayback ?? true
+    showQualityNotice(
+      automatic
+        ? L10n.tr("网络较慢，已自动切换为流畅模式")
+        : L10n.tr(target == .smooth ? "已切换为流畅模式" : "已切换为原画质")
+    )
+    record(automatic ? "auto-quality-smooth" : "switch-quality-\(target.rawValue)")
+    startLoad(quality: target)
+  }
+
+  private func startLoad(quality requestedQuality: VideoPreviewQuality) {
+    guard operation == nil, !stopped else { return }
     operation = Task { [weak self] in
       guard let self else { return }
       do {
@@ -644,11 +713,13 @@ private final class ObservedMediaPlayer: AVPlayer {
         if let client, let file {
           let service = try AgentClients.resolve(client)
           let identifier = UUID().uuidString.lowercased(); readId = identifier
-          if let descriptor = try await service.prepareMediaRead(client, file: file, readId: identifier, progress: { [weak self] bytes, total in
+          if let descriptor = try await service.prepareMediaRead(client, file: file, readId: identifier, quality: requestedQuality, progress: { [weak self] bytes, total in
             Task { @MainActor in if self?.stopped == false { self?.preparingProgress = total > 0 ? Double(bytes) / Double(total) : nil } }
           }) {
             try Task.checkCancellation()
-            downloadVersion = descriptor.file
+            supportsSmooth = descriptor.supportsSmooth
+            quality = descriptor.quality
+            if descriptor.quality == .original { downloadVersion = descriptor.file }
             mode = "streaming"
             let reader = MediaByteReader(client: client, source: file, descriptor: descriptor, service: service) { [weak self] count in
               Task { @MainActor in guard let self, !self.stopped else { return }; self.receivedBytes += count; self.record("bytes") }
@@ -661,12 +732,12 @@ private final class ObservedMediaPlayer: AVPlayer {
             asset.resourceLoader.setDelegate(resource, queue: resource.queue)
             item = AVPlayerItem(asset: asset)
           } else {
-            readId = nil; mode = "downloaded"
+            readId = nil; mode = "downloaded"; supportsSmooth = false; quality = .original
             let local = try await service.download(client, file: file)
             try Task.checkCancellation(); export = VerifiedResourceExport(file: file, url: local); item = AVPlayerItem(url: local)
           }
         } else if let external {
-          mode = external.isFileURL ? "downloaded" : "external"
+          mode = external.isFileURL ? "downloaded" : "external"; supportsSmooth = false; quality = .original
           item = AVPlayerItem(url: external)
         } else { throw HostServiceError.invalidResponse }
         try Task.checkCancellation()
@@ -686,7 +757,10 @@ private final class ObservedMediaPlayer: AVPlayer {
         }
         if !isMuted { await configureAudioSessionAsync() }
         guard !stopped, !Task.isCancelled else { return }
-        player = next; phase = "buffering"; refreshBufferingIndicator()
+        let shouldAutoPlay = resumeWantsPlayback ?? wantsPlayback
+        wantsPlayback = shouldAutoPlay
+        player = next; phase = shouldAutoPlay ? "buffering" : "paused"; refreshBufferingIndicator()
+        startupWaitBeganAt = ProcessInfo.processInfo.systemUptime
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
           Task { @MainActor in
             guard let self, !self.stopped, self.failure == nil else { return }
@@ -694,6 +768,26 @@ private final class ObservedMediaPlayer: AVPlayer {
             if observed.status == .readyToPlay {
               let total = observed.duration.seconds
               if total.isFinite, total > 0 { self.duration = total }
+              if let resume = self.resumePosition {
+                self.resumePosition = nil
+                let clamped = total.isFinite && total > 0 ? max(0, min(total - 0.3, resume)) : max(0, resume)
+                if clamped > 0.5 {
+                  self.position = clamped
+                  self.previousPosition = clamped
+                  next.performInternal {
+                    next.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                      Task { @MainActor in
+                        guard let self, !self.stopped, self.failure == nil else { return }
+                        self.lastProgress = ProcessInfo.processInfo.systemUptime
+                        self.updateBuffer()
+                        if self.wantsPlayback {
+                          (self.player as? ObservedMediaPlayer)?.performInternal { self.player?.play() } ?? self.player?.play()
+                        }
+                      }
+                    }
+                  }
+                }
+              }
               self.updateBuffer()
             }
           }
@@ -742,7 +836,8 @@ private final class ObservedMediaPlayer: AVPlayer {
           }
         }
         lastProgress = ProcessInfo.processInfo.systemUptime
-        next.performInternal { next.play() }; armStartupWatch(); monitorProgress(); record("started")
+        if shouldAutoPlay { next.performInternal { next.play() }; armStartupWatch() }
+        monitorProgress(); record("started")
       } catch {
         if !Task.isCancelled, !stopped { fail(error) }
       }
@@ -773,14 +868,43 @@ private final class ObservedMediaPlayer: AVPlayer {
         if let seek = self.pendingSeek, now - seek.started > 30 { self.fail(URLError(.timedOut)); return }
         if !self.wantsPlayback || self.isAnySeekPending {
           self.previousPosition = position.isFinite ? position : 0
-          if !self.isAnySeekPending { self.lastProgress = now; self.phase = "paused" }
+          if !self.isAnySeekPending {
+            self.lastProgress = now; self.phase = "paused"
+            self.currentStallStartedAt = nil; self.startupWaitBeganAt = now
+          } else if self.mode == "streaming", self.quality == .original, self.supportsSmooth, !self.manualOriginalOverride, self.wantsPlayback {
+            if self.currentStallStartedAt == nil { self.currentStallStartedAt = now }
+            if let stalledSince = self.currentStallStartedAt, now - stalledSince >= 5.0 {
+              self.switchQuality(.smooth, automatic: true); return
+            }
+          }
         } else if position.isFinite, position - self.previousPosition > 0.02 {
           self.lastProgress = now; self.previousPosition = position
           self.phase = "playing"
+          if let stalledSince = self.currentStallStartedAt, now - stalledSince >= 1.0,
+            self.mode == "streaming", self.quality == .original, self.supportsSmooth, !self.manualOriginalOverride {
+            self.recentStallTimestamps.append(now)
+            self.recentStallTimestamps.removeAll { now - $0 > 20.0 }
+            if self.recentStallTimestamps.count >= 2 {
+              self.switchQuality(.smooth, automatic: true); return
+            }
+          }
+          self.currentStallStartedAt = nil
         } else {
           // A custom resource loader can report a nonzero rate before its
           // clock advances. Show buffering until playback actually progresses.
           if now - self.lastProgress > 0.9 || self.phase != "playing" { self.phase = "buffering" }
+          if self.mode == "streaming", self.quality == .original, self.supportsSmooth, !self.manualOriginalOverride {
+            if !self.firstFrame {
+              if let began = self.startupWaitBeganAt, now - began >= 4.0 {
+                self.switchQuality(.smooth, automatic: true); return
+              }
+            } else {
+              if self.currentStallStartedAt == nil { self.currentStallStartedAt = now }
+              if let stalledSince = self.currentStallStartedAt, now - stalledSince >= 3.0 {
+                self.switchQuality(.smooth, automatic: true); return
+              }
+            }
+          }
           if self.firstFrame, now - self.lastProgress > 30 { self.fail(URLError(.timedOut)); return }
         }
         self.refreshBufferingIndicator(now: now)
@@ -893,7 +1017,23 @@ private final class ObservedMediaPlayer: AVPlayer {
     if let client, let file { return MediaPlaybackSession(client: client, file: file) }
     return MediaPlaybackSession(url: external!)
   }
+  private func shouldFallbackToSmoothOnError(_ error: Error) -> Bool {
+    guard mode == "streaming", quality == .original, supportsSmooth, !manualOriginalOverride else { return false }
+    if error is URLError { return true }
+    if let hostError = error as? HostServiceError {
+      switch hostError {
+      case .rejected(let code, _) where [401, 403, 404, 409, 410, 412, 428].contains(code): return false
+      case .wrongHost: return false
+      default: return true
+      }
+    }
+    return false
+  }
   private func fail(_ error: Error) {
+    if shouldFallbackToSmoothOnError(error) {
+      switchQuality(.smooth, automatic: true)
+      return
+    }
     startupWatch?.cancel(); startupWatch = nil
     progressWatch?.cancel(); progressWatch = nil
     seekOperation?.cancel(); seekOperation = nil
@@ -906,10 +1046,8 @@ private final class ObservedMediaPlayer: AVPlayer {
     guard let client, let file, let identifier = readId else { return }; readId = nil
     Task { if let service = try? AgentClients.resolve(client) { await service.cancelMediaRead(client, file: file, readId: identifier) } }
   }
-  func stop() {
-    guard !stopped else { return }; stopped = true
+  private func tearDownActivePlayback() {
     operation?.cancel(); operation = nil; loader?.stop(); loader = nil
-    downloadOperation?.cancel(); downloadOperation = nil; downloading = false
     startupWatch?.cancel(); startupWatch = nil
     progressWatch?.cancel(); progressWatch = nil
     seekOperation?.cancel(); seekOperation = nil
@@ -924,8 +1062,15 @@ private final class ObservedMediaPlayer: AVPlayer {
     } else {
       player?.pause()
     }
-    player?.replaceCurrentItem(with: nil); player = nil; phase = "closed"
+    player?.replaceCurrentItem(with: nil); player = nil
     cancelRead()
+  }
+  func stop() {
+    guard !stopped else { return }; stopped = true
+    noticeTask?.cancel(); noticeTask = nil; qualityNotice = nil
+    downloadOperation?.cancel(); downloadOperation = nil; downloading = false
+    tearDownActivePlayback()
+    phase = "closed"
     releaseAudioSession()
     record("closed")
   }
@@ -1200,7 +1345,8 @@ struct MediaPlaybackPanel: View {
         if session.player == nil {
           VStack(spacing: 8) {
             ProgressView(value: session.preparingProgress).tint(.white)
-            Text(L10n.tr("正在准备视频…")).font(.caption).foregroundStyle(.white.opacity(0.9))
+            Text(L10n.tr(session.quality == .smooth ? "正在准备流畅预览…" : "正在准备视频…"))
+              .font(.caption).foregroundStyle(.white.opacity(0.9))
           }
           .padding(14)
           .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
@@ -1214,6 +1360,20 @@ struct MediaPlaybackPanel: View {
           .background(.black.opacity(0.65), in: Capsule())
           .allowsHitTesting(false)
         }
+      }
+      if let notice = session.qualityNotice {
+        VStack {
+          Text(notice)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.black.opacity(0.75), in: Capsule())
+            .padding(.top, 10)
+            .accessibilityIdentifier("media-player-quality-notice")
+          Spacer()
+        }
+        .allowsHitTesting(false)
       }
       if let failure = session.failure {
         VStack(spacing: 10) {
@@ -1244,6 +1404,38 @@ struct MediaPlaybackPanel: View {
       HStack(spacing: 4) {
         Text(session.name).font(.subheadline.weight(.medium)).lineLimit(1)
           .frame(maxWidth: .infinity, alignment: .leading)
+        if session.canSwitchQuality {
+          Menu {
+            Button {
+              session.switchQuality(.smooth)
+            } label: {
+              if session.quality == .smooth {
+                Label(L10n.tr("流畅"), systemImage: "checkmark")
+              } else {
+                Text(L10n.tr("流畅"))
+              }
+            }
+            Button {
+              session.switchQuality(.original)
+            } label: {
+              if session.quality == .original {
+                Label(L10n.tr("原画质"), systemImage: "checkmark")
+              } else {
+                Text(L10n.tr("原画质"))
+              }
+            }
+          } label: {
+            Text(session.quality.label)
+              .font(.caption.weight(.semibold))
+              .padding(.horizontal, 9)
+              .padding(.vertical, 5)
+              .background(.white.opacity(session.quality == .smooth ? 0.24 : 0.14), in: Capsule())
+              .frame(minHeight: 40)
+          }
+          .accessibilityLabel(L10n.tr("画质切换"))
+          .accessibilityValue(session.quality.label)
+          .accessibilityIdentifier("media-player-quality")
+        }
         Button { session.toggleMute() } label: {
           Image(systemName: session.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
             .frame(width: 40, height: 40)
@@ -1298,6 +1490,7 @@ struct MediaPlaybackPanel: View {
           if session.firstFrame { Text("Frame").font(.caption2).accessibilityIdentifier("media-player-first-frame") }
           Text(session.phase).font(.caption2).accessibilityIdentifier("media-player-state")
           Text(session.mode).font(.caption2).accessibilityIdentifier("media-player-mode")
+          Text(session.quality.rawValue).font(.caption2).accessibilityIdentifier("media-player-quality-state")
           Text(clock(session.position) + " / " + clock(session.duration)).font(.caption2).monospacedDigit().accessibilityIdentifier("media-player-time")
         }
       }

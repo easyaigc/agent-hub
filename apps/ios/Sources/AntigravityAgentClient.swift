@@ -1057,7 +1057,7 @@ struct AntigravityAgentClient: AgentClient {
   }
 
   func prepareMediaRead(
-    _ client: Client, file: RemoteAttachment, readId: String,
+    _ client: Client, file: RemoteAttachment, readId: String, quality: VideoPreviewQuality,
     progress: @escaping @Sendable (Int64, Int64) -> Void
   ) async throws -> MediaReadDescriptor? {
     let (_, snapshot, _) = try await resolvedTarget(client)
@@ -1071,19 +1071,23 @@ struct AntigravityAgentClient: AgentClient {
     do { health = try await HostService.load(probe) }
     catch HostServiceError.rejected(404, _) { return nil }
     guard health.capabilities.contains("antigravity:attachments:range-read:v1") else { return nil }
+    let supportsSmooth = health.capabilities.contains("antigravity:attachments:range-read:smooth:v1")
+    let effectiveQuality: VideoPreviewQuality = (quality == .smooth && supportsSmooth) ? .smooth : .original
     struct State: Decodable {
       let version: Int; let hostId: String; let readTarget: AgentRuntimeTarget
       let threadId: String; let sourceAttachmentId: String; let readId: String; let phase: String
+      let quality: String?
       let preparedBytes: Int64?; let totalBytes: Int64?; let attachment: RemoteAttachment?; let etag: String?
       let remainingSeconds: Int?
     }
-    let query: [String: String] = [
+    var query: [String: String] = [
       "target": try encodedTarget(snapshot.target),
       "threadId": file.threadId,
       "id": file.id,
       "read": "range-v1",
       "readId": readId.lowercased(),
     ]
+    if effectiveQuality == .smooth { query["quality"] = "smooth" }
     let requestedAt = ContinuousClock.now
     let deadline = ContinuousClock.now.advanced(by: .seconds(125))
     while ContinuousClock.now < deadline {
@@ -1099,9 +1103,11 @@ struct AntigravityAgentClient: AgentClient {
         value.sourceAttachmentId == file.id, value.readId.lowercased() == readId.lowercased(),
         value.readTarget == snapshot.target else { throw HostServiceError.wrongHost }
       if value.phase == "ready" {
+        let resolvedQuality = value.quality.flatMap(VideoPreviewQuality.init(rawValue:)) ?? effectiveQuality
+        let validMediaType = resolvedQuality == .smooth ? ["video/mp4", file.mediaType] : [file.mediaType]
         guard let current = value.attachment, let etag = value.etag,
           current.hostId == file.hostId, current.threadId == file.threadId,
-          current.name == file.name, current.mediaType == file.mediaType, current.sizeBytes >= 0,
+          current.name == file.name, validMediaType.contains(current.mediaType), current.sizeBytes >= 0,
           current.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
           etag == "\"" + current.sha256 + "\"" else { throw HostServiceError.invalidResponse }
         let elapsed = requestedAt.duration(to: ContinuousClock.now).components
@@ -1110,6 +1116,7 @@ struct AntigravityAgentClient: AgentClient {
         guard remainingLease > 0, remainingLease <= 600 else { throw URLError(.timedOut) }
         let margin = min(60, max(1, remainingLease / 5))
         return MediaReadDescriptor(readId: readId, etag: etag, file: current,
+          quality: resolvedQuality, supportsSmooth: supportsSmooth,
           renewAfter: ContinuousClock.now.advanced(by: .seconds(max(0, remainingLease - margin))))
       }
       guard value.phase == "preparing", (value.preparedBytes ?? 0) >= 0, (value.totalBytes ?? 0) >= 0 else {
@@ -1130,16 +1137,18 @@ struct AntigravityAgentClient: AgentClient {
     let (_, snapshot, _) = try await resolvedTarget(client)
     guard source.hostId == client.id, !source.threadId.isEmpty, !source.id.isEmpty,
       UUID(uuidString: read.readId) != nil else { throw HostServiceError.wrongHost }
+    var query: [String: String] = [
+      "target": try encodedTarget(snapshot.target),
+      "threadId": source.threadId,
+      "id": source.id,
+      "read": "range-v1",
+      "readId": read.readId.lowercased(),
+    ]
+    if read.quality == .smooth { query["quality"] = "smooth" }
     var request = HostService.request(
-      try HostService.url(client, "v1/antigravity/attachments", [
-        "target": try encodedTarget(snapshot.target),
-        "threadId": source.threadId,
-        "id": source.id,
-        "read": "range-v1",
-        "readId": read.readId.lowercased(),
-      ]),
+      try HostService.url(client, "v1/antigravity/attachments", query),
       token: CredentialVault.token(client.id))
-    request.timeoutInterval = 8
+    request.timeoutInterval = 15
     request.setValue(read.etag, forHTTPHeaderField: "If-Match")
     request.setValue("bytes=\(offset)-\(offset + Int64(count) - 1)", forHTTPHeaderField: "Range")
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")

@@ -13,6 +13,7 @@ import {
   acceptChatAction,
   acceptThreadCreation,
   ANTIGRAVITY_ATTACHMENT_READ_CAPABILITY,
+  ANTIGRAVITY_ATTACHMENT_SMOOTH_READ_CAPABILITY,
   ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
   ANTIGRAVITY_CAPABILITY,
   ANTIGRAVITY_HISTORY_CAPABILITY,
@@ -56,6 +57,7 @@ import {
 import { AntigravityAttachments, formatAttachmentReferenceBlock } from './attachments.js';
 import { AntigravityMediaReads } from './media-reads.js';
 import { AntigravityReadStateStore } from './read-state.js';
+import { resolveSmoothFfmpegPath } from '../smooth-video.js';
 
 export function deriveAntigravityTarget(filename: string, parent: RuntimeTarget): RuntimeTarget {
   const binding = localBinding(filename);
@@ -187,7 +189,12 @@ export function antigravityDesktop(
           ]
         : []),
       ...(process.env.HOST_AGENT_ATTACHMENT_RANGE_READ !== '0'
-        ? [ANTIGRAVITY_ATTACHMENT_READ_CAPABILITY]
+        ? [
+            ANTIGRAVITY_ATTACHMENT_READ_CAPABILITY,
+            ...(resolveSmoothFfmpegPath() !== null
+              ? [ANTIGRAVITY_ATTACHMENT_SMOOTH_READ_CAPABILITY]
+              : []),
+          ]
         : []),
       ANTIGRAVITY_HISTORY_CAPABILITY,
       'subagents:history',
@@ -199,7 +206,7 @@ export function antigravityDesktop(
   };
   const targetKey = machineRuntimeTargetKey(target);
   const attachments = new AntigravityAttachments(parent.hostId, targetKey, binding);
-  const mediaReads = new AntigravityMediaReads(attachments);
+  const mediaReads = new AntigravityMediaReads(attachments, binding.directory);
   const readStateStore = new AntigravityReadStateStore(binding, targetKey);
 
   const verifyOptionalTarget = (rawTarget: unknown) => {

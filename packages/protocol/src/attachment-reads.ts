@@ -2,13 +2,17 @@
 import type { AttachmentRef } from './index.js';
 
 export const ATTACHMENT_READ_CAPABILITY = 'attachments:range-read:v1' as const;
+export const ATTACHMENT_SMOOTH_READ_CAPABILITY = 'attachments:range-read:smooth:v1' as const;
 export const ATTACHMENT_READ_MODE = 'range-v1' as const;
+export const ATTACHMENT_READ_QUALITIES = ['original', 'smooth'] as const;
+export type AttachmentReadQuality = (typeof ATTACHMENT_READ_QUALITIES)[number];
 export const ATTACHMENT_READ_CHUNK_BYTES = 256 * 1024;
 
 export type AttachmentReadRange = { start: number; end: number };
 export type AttachmentReadState = {
   version: 1;
   readId: string;
+  quality?: AttachmentReadQuality;
   expiresAt: string;
   /** Relative lease budget; optional for existing range-v1 clients/Hosts. */
   remainingSeconds?: number;
@@ -20,6 +24,14 @@ export class AttachmentRangeError extends Error {
   constructor(readonly status: 400 | 416) {
     super(status === 416 ? '请求范围超出文件长度' : '仅支持一个有效字节范围');
   }
+}
+
+export function parseAttachmentReadQuality(
+  value: string | null | undefined,
+): AttachmentReadQuality {
+  if (value === undefined || value === null || value === '') return 'original';
+  if (value === 'original' || value === 'smooth') return value;
+  throw new AttachmentRangeError(400);
 }
 
 /** A strict single-range profile; never silently turn a bad range into a full download. */

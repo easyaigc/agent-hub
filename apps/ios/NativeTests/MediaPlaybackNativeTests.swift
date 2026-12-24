@@ -225,4 +225,19 @@ final class MediaPlaybackNativeTests: XCTestCase {
     c2.stop()
     XCTAssertNil(c2.session)
   }
+
+  @MainActor func testVideoPreviewQualityDefaultsAndDescriptors() {
+    XCTAssertEqual(VideoPreviewQuality.original.rawValue, "original")
+    XCTAssertEqual(VideoPreviewQuality.smooth.rawValue, "smooth")
+    XCTAssertEqual(VideoPreviewQuality.original.label, L10n.tr("原画质"))
+    XCTAssertEqual(VideoPreviewQuality.smooth.label, L10n.tr("流畅"))
+
+    let session = MediaPlaybackSession(url: URL(string: "https://example.com/demo.mp4")!)
+    XCTAssertEqual(session.quality, .original)
+    XCTAssertFalse(session.supportsSmooth)
+    XCTAssertFalse(session.canSwitchQuality)
+    XCTAssertNil(session.qualityNotice)
+    session.switchQuality(.smooth)
+    XCTAssertEqual(session.quality, .original)
+  }
 }

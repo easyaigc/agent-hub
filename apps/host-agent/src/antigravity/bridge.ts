@@ -42,6 +42,8 @@ export const ANTIGRAVITY_PROJECTS_CAPABILITY = 'antigravity:projects:v1';
 export const ANTIGRAVITY_STRICT_WRITE_CAPABILITY = 'antigravity:write:v3';
 export const ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY = 'attachments:reference:v1';
 export const ANTIGRAVITY_ATTACHMENT_READ_CAPABILITY = 'antigravity:attachments:range-read:v1';
+export const ANTIGRAVITY_ATTACHMENT_SMOOTH_READ_CAPABILITY =
+  'antigravity:attachments:range-read:smooth:v1';
 export const ANTIGRAVITY_QUEUE_CAPABILITY = 'antigravity:queue:v1';
 export const ANTIGRAVITY_STEER_CAPABILITY = 'antigravity:steer:v1';
 export const ANTIGRAVITY_STOP_CAPABILITY = 'antigravity:stop:v1';

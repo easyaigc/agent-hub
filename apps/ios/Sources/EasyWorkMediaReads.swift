@@ -14,6 +14,7 @@ enum EasyWorkMediaReads {
     let sourceAttachmentId: String
     let readId: String
     let phase: String?
+    let quality: String?
     let preparedBytes: Int64?
     let totalBytes: Int64?
     let remainingSeconds: Int?
@@ -30,8 +31,10 @@ enum EasyWorkMediaReads {
       UUID(uuidString: readId) != nil else { throw HostServiceError.wrongHost }
     return target
   }
-  private static func params(_ file: RemoteAttachment, _ readId: String) -> [String: Any] {
-    ["read": "range-v1", "resourceId": file.id, "threadId": file.threadId, "readId": readId.lowercased()]
+  private static func params(_ file: RemoteAttachment, _ readId: String, quality: VideoPreviewQuality = .original) -> [String: Any] {
+    var result: [String: Any] = ["read": "range-v1", "resourceId": file.id, "threadId": file.threadId, "readId": readId.lowercased()]
+    if quality == .smooth { result["quality"] = "smooth" }
+    return result
   }
   private static func call(_ method: String, _ params: [String: Any], operationId: String? = nil, request: Request) async throws -> [String: Any] {
     do { return try await request(method, params, operationId) }
@@ -64,24 +67,29 @@ enum EasyWorkMediaReads {
     guard confirmed == expected else { throw HostServiceError.wrongHost }
     return context
   }
-  private static func supports(_ expected: AgentRuntimeTarget, request: Request) async throws -> Bool {
-    (try await context(expected, request: request)["capabilities"] as? [String] ?? []).contains("attachments:range-read:v1")
+  private static func capabilities(_ expected: AgentRuntimeTarget, request: Request) async throws -> [String] {
+    try await context(expected, request: request)["capabilities"] as? [String] ?? []
   }
-  static func prepare(_ client: Client, file: RemoteAttachment, readId: String,
+  static func prepare(_ client: Client, file: RemoteAttachment, readId: String, quality: VideoPreviewQuality = .original,
     progress: @escaping @Sendable (Int64, Int64) -> Void, request: Request) async throws -> MediaReadDescriptor? {
     let expected = try target(client, file: file, readId: readId)
-    guard try await supports(expected, request: request) else { return nil }
+    let caps = try await capabilities(expected, request: request)
+    guard caps.contains("attachments:range-read:v1") else { return nil }
+    let supportsSmooth = caps.contains("attachments:range-read:smooth:v1")
+    let effectiveQuality: VideoPreviewQuality = (quality == .smooth && supportsSmooth) ? .smooth : .original
     let started = ContinuousClock.now, deadline = ContinuousClock.now.advanced(by: .seconds(125))
     while ContinuousClock.now < deadline {
       try Task.checkCancellation()
-      let raw = try await call("resource/read", params(file, readId), request: request)
+      let raw = try await call("resource/read", params(file, readId, quality: effectiveQuality), request: request)
       try Task.checkCancellation()
       guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
       let value = try envelope(raw, expected: expected, file: file, readId: readId)
       if value.phase == "ready" {
+        let resolvedQuality = value.quality.flatMap(VideoPreviewQuality.init(rawValue:)) ?? effectiveQuality
+        let validMediaType = resolvedQuality == .smooth ? ["video/mp4", file.mediaType] : [file.mediaType]
         guard let wire = value.attachment, let etag = value.etag,
           wire.id == file.id, wire.hostId == expected.hostId, wire.threadId == file.threadId,
-          wire.name == file.name, wire.mediaType == file.mediaType,
+          wire.name == file.name, validMediaType.contains(wire.mediaType),
           wire.sizeBytes >= 0, wire.sizeBytes <= 2 * 1024 * 1024 * 1024,
           wire.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
           etag == "\"" + wire.sha256 + "\"" else { throw HostServiceError.invalidResponse }
@@ -94,6 +102,7 @@ enum EasyWorkMediaReads {
         mapped.resourceId = file.resourceId; mapped.documentSource = file.documentSource
         mapped.documentMessageSource = file.documentMessageSource
         return MediaReadDescriptor(readId: readId, etag: etag, file: mapped,
+          quality: resolvedQuality, supportsSmooth: supportsSmooth,
           renewAfter: ContinuousClock.now.advanced(by: .seconds(max(0, remaining - min(60, max(1, remaining / 5))))))
       }
       guard value.phase == "preparing", (value.preparedBytes ?? 0) >= 0,
@@ -113,7 +122,7 @@ enum EasyWorkMediaReads {
     while result.count < count {
       try Task.checkCancellation()
       let length = min(192 * 1024, count - result.count), start = offset + Int64(result.count)
-      var input = params(source, read.readId)
+      var input = params(source, read.readId, quality: read.quality)
       input["range"] = "bytes=\(start)-\(start + Int64(length) - 1)"; input["ifMatch"] = read.etag
       let raw = try await call("resource/download", input, request: request)
       try Task.checkCancellation()
@@ -129,7 +138,7 @@ enum EasyWorkMediaReads {
   static func cancel(_ client: Client, file: RemoteAttachment, readId: String, request: Request) async -> Bool {
     do {
       let expected = try target(client, file: file, readId: readId)
-      guard try await supports(expected, request: request) else { return false }
+      guard try await capabilities(expected, request: request).contains("attachments:range-read:v1") else { return false }
       let raw = try await call("resource/read-cancel", params(file, readId), request: request)
       let value = try envelope(raw, expected: expected, file: file, readId: readId)
       return value.cancelled == true

@@ -756,3 +756,150 @@ test('Antigravity aligns invoke_subagent, swarm workers, async run_command, upda
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('slow or failed desktop list waits a full minute after completion and preserves a concurrent change', async (t) => {
+  const { DirectoryRefresh } =
+    await import('../apps/host-agent/dist/antigravity/conversation-sync.js');
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  let reads = 0;
+  let finish;
+  const refresh = new DirectoryRefresh(async () => {
+    reads += 1;
+    if (reads === 1)
+      await new Promise((resolve) => {
+        finish = resolve;
+      });
+    if (reads === 2) throw new Error('desktop unavailable');
+  });
+  const first = refresh.tick();
+  t.mock.timers.tick(70_000);
+  await refresh.tick();
+  assert.equal(reads, 1);
+  finish();
+  await first;
+  for (let i = 1; i < 24; i++) {
+    t.mock.timers.tick(2_500);
+    await refresh.tick();
+  }
+  assert.equal(reads, 1);
+  t.mock.timers.tick(2_500);
+  await assert.rejects(refresh.tick(), /desktop unavailable/);
+  t.mock.timers.tick(2_500);
+  await refresh.tick();
+  assert.equal(reads, 2);
+  const changed = refresh.tick(true);
+  await refresh.tick(true);
+  await refresh.tick(true);
+  await changed;
+  await refresh.tick();
+  await refresh.tick();
+  assert.equal(reads, 4);
+});
+
+test('queue and reconciliation coalesce busy reads, but never dispatch on shared, stale or wrong-thread idle', async (t) => {
+  const { ConversationProbes } =
+    await import('../apps/host-agent/dist/antigravity/conversation-sync.js');
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  let reads = 0;
+  let state = 'RUN_STATE_RUNNING';
+  const checks = new ConversationProbes(async (id) => {
+    reads++;
+    return { id: id === 'other' ? 'wrong' : id, state: { runState: state } };
+  });
+  await checks.get('same');
+  for (let i = 0; i < 7; i++) {
+    t.mock.timers.tick(350);
+    await checks.get('same');
+  }
+  assert.equal(reads, 1);
+  state = 'RUN_STATE_IDLE';
+  t.mock.timers.tick(50);
+  const idle = checks.get('same');
+  assert.equal(await checks.get('same'), undefined);
+  assert.equal((await idle).state.runState, 'RUN_STATE_IDLE');
+  state = 'RUN_STATE_RUNNING';
+  assert.equal((await checks.get('same')).state.runState, 'RUN_STATE_RUNNING');
+  state = 'RUN_STATE_IDLE';
+  assert.equal(await checks.get('other'), undefined);
+  assert.equal(reads, 4);
+});
+
+test('a failed later page keeps the last complete sidebar while a changed transcript receives targeted status', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sync-pages-'));
+  const dataRoot = join(root, 'data');
+  const bridgeDir = join(root, 'bridge');
+  const bindingFile = join(root, 'binding.json');
+  const id = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const logs = join(dataRoot, 'brain', id, '.system_generated', 'logs');
+  const file = join(bridgeDir, 'conversations.json');
+  let lists = 0,
+    gets = 0;
+  const server = createHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    if (req.url.endsWith('/ListConversations')) {
+      lists++;
+      if (body.pageToken) {
+        res.writeHead(503);
+        res.end('{}');
+        return;
+      }
+      res.end(JSON.stringify({ conversations: [], nextPageToken: 'page-two' }));
+      return;
+    }
+    if (req.url.endsWith('/GetConversation')) {
+      gets++;
+      res.end(
+        JSON.stringify({ id: body.conversationId, state: { runState: 'RUN_STATE_RUNNING' } }),
+      );
+      return;
+    }
+    res.end('{}');
+  });
+  let child;
+  t.after(async () => {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exit = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGTERM');
+      await exit;
+    }
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(logs, { recursive: true });
+  mkdirSync(bridgeDir, { mode: 0o700 });
+  writePrivateJson(bindingFile, { mode: 'machine-v2', directory: bridgeDir, dataRoot });
+  writePrivateJson(file, {
+    updatedAt: 1,
+    conversations: [{ id, title: 'Previous title', pinned: true, runState: 'RUN_STATE_IDLE' }],
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  child = spawn(
+    process.execPath,
+    [resolve('apps/host-agent/dist/antigravity/sidecar-entry.js'), bindingFile],
+    {
+      env: {
+        ...process.env,
+        ANTIGRAVITY_DISABLE_AUTO_HOOK: '1',
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:' + server.address().port,
+        ANTIGRAVITY_CSRF_TOKEN: 'fixture',
+      },
+      stdio: 'ignore',
+    },
+  );
+  await waitFor(() => lists === 2);
+  await new Promise((resolve) => setTimeout(resolve, 2900));
+  assert.equal(JSON.parse(readFileSync(file)).conversations[0].title, 'Previous title');
+  assert.equal(gets, 0);
+  writeJsonl(join(logs, 'transcript.jsonl'), [{ type: 'USER_INPUT', content: 'test' }]);
+  await waitFor(
+    () => JSON.parse(readFileSync(file)).conversations[0]?.runState === 'RUN_STATE_RUNNING',
+  );
+  const current = JSON.parse(readFileSync(file)).conversations[0];
+  assert.equal(current.pinned, true);
+  assert.equal(current.title, 'Previous title');
+  assert.equal(lists, 2);
+  assert.equal(gets, 1);
+});

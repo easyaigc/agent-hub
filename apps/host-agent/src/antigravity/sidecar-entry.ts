@@ -1,3 +1,4 @@
+import { ConversationProbes, DirectoryRefresh, statusIntervalMs } from './conversation-sync.js';
 import { projectEffortModels, resolveVariant, type EffortModel } from './model-catalog.js';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
@@ -27,6 +28,7 @@ import {
   threadCreations,
   uuid,
   type AntigravityConversationSummary,
+  type ConversationsSnapshot,
   type AntigravityProjectSummary,
 } from './bridge.js';
 import {
@@ -207,9 +209,10 @@ const projectCache = new Map<string, AntigravityProjectSummary>();
 const failedProjectLookups = new Map<string, number>();
 const PROJECT_FAILURE_TTL_MS = 60_000;
 
+const initialSnapshot = readConversationsSnapshot(binding);
 for (const existing of [
   ...(readObject<{ projects?: AntigravityProjectSummary[] }>(projectCacheFile)?.projects ?? []),
-  ...(readConversationsSnapshot(binding).projects ?? []),
+  ...(initialSnapshot.projects ?? []),
 ]) {
   if (existing.id && existing.name) projectCache.set(existing.id, existing);
 }
@@ -278,84 +281,193 @@ async function resolveProjectMetadata(
   }
 }
 
-let syncingConversations = false;
+let snapshot = initialSnapshot;
 let lastConversationsPayload = '';
 let lastConversationsWrittenAt = 0;
+const signatures = new Map<string, string>();
+const dirty = new Set<string>();
+const refresh = new DirectoryRefresh(syncConversations);
+const probes = new ConversationProbes<RawConversation>(async (conversationId) => {
+  const previous = snapshot.conversations.find((c) => c.id === conversationId);
+  const raw = await callDesktopService<RawConversation>('GetConversation', { conversationId });
+  if (raw?.id === conversationId && raw.state?.runState) {
+    const current = snapshot.conversations.find((c) => c.id === conversationId);
+    const entry = toSummary(raw);
+    if (current && current === previous && entry && entry.runState !== 'UNKNOWN') {
+      // The detail endpoint may omit annotations and project metadata. Do not
+      // replace the full directory entry with a sparse status response.
+      const next = mergeState(current, entry);
+      if (next !== current) {
+        const conversations = snapshot.conversations.map((c) => (c === current ? next : c));
+        try {
+          publishDirectory({ ...snapshot, conversations });
+        } catch {
+          // A projection write must never block a live idle check or a receipt.
+          dirty.add(conversationId);
+          return raw;
+        }
+      }
+      dirty.delete(conversationId);
+    }
+  }
+  return raw;
+});
+
+function mergeState(
+  current: AntigravityConversationSummary,
+  latest: AntigravityConversationSummary,
+) {
+  if (
+    current.updateTime &&
+    latest.updateTime &&
+    Date.parse(latest.updateTime) < Date.parse(current.updateTime)
+  )
+    return current;
+  if (
+    current.runState === latest.runState &&
+    (!latest.updateTime || latest.updateTime === current.updateTime) &&
+    (!latest.summary || latest.summary === current.summary)
+  )
+    return current;
+  return {
+    ...current,
+    runState: latest.runState,
+    ...(latest.updateTime ? { updateTime: latest.updateTime } : {}),
+    ...(latest.summary ? { summary: latest.summary } : {}),
+  };
+}
+
+function publishDirectory({
+  conversations,
+  projects,
+  projectCompleteness,
+}: Omit<ConversationsSnapshot, 'updatedAt'>) {
+  conversations.sort((a, b) => {
+    const ta = Date.parse(a.updateTime ?? a.createTime ?? '') || 0;
+    const tb = Date.parse(b.updateTime ?? b.createTime ?? '') || 0;
+    return tb - ta || a.id.localeCompare(b.id);
+  });
+  const body = {
+    conversations,
+    ...(projects?.length ? { projects } : {}),
+    ...(projectCompleteness ? { projectCompleteness } : {}),
+  };
+  const serialized = JSON.stringify(body);
+  const now = Date.now();
+  if (serialized !== lastConversationsPayload || now - lastConversationsWrittenAt >= 30_000) {
+    const next = { updatedAt: now, ...body };
+    putObject(join(binding.directory, 'conversations.json'), next);
+    snapshot = next;
+    lastConversationsPayload = serialized;
+    lastConversationsWrittenAt = now;
+  }
+}
+
 async function syncConversations() {
-  if (!hasConversationService || syncingConversations) return;
-  syncingConversations = true;
-  try {
-    const collected = new Map<string, AntigravityConversationSummary>();
-    let pageToken: string | undefined;
-    const seenTokens = new Set<string>();
-    for (let page = 0; page < 5; page += 1) {
-      const res = await callDesktopService<{
-        conversations?: RawConversation[];
-        nextPageToken?: string;
-      }>('ListConversations', {
+  const before = new Map(snapshot.conversations.map((c) => [c.id, c]));
+  const collected = new Map<string, AntigravityConversationSummary>();
+  let pageToken: string | undefined;
+  const seenTokens = new Set<string>();
+  for (;;) {
+    const res = await callDesktopService<{
+      conversations?: RawConversation[];
+      nextPageToken?: string;
+    }>(
+      'ListConversations',
+      {
         pageSize: 100,
         includeArchived: false,
         parentConversationId: '',
         ...(pageToken ? { pageToken } : {}),
-      });
-      if (!res || !Array.isArray(res.conversations)) {
-        if (page === 0) return;
-        break;
-      }
-      for (const raw of res.conversations) {
-        const summary = toSummary(raw);
-        if (summary) collected.set(summary.id, summary);
-      }
-      const next = typeof res.nextPageToken === 'string' ? res.nextPageToken.trim() : '';
-      if (!next || seenTokens.has(next)) break;
-      seenTokens.add(next);
-      pageToken = next;
+      },
+      60_000,
+    );
+    // A failed page is not the end of the directory. Keep the last complete snapshot.
+    if (!res || !Array.isArray(res.conversations)) return;
+    for (const raw of res.conversations) {
+      const summary = toSummary(raw);
+      if (!summary) return;
+      collected.set(summary.id, summary);
     }
+    if (res.nextPageToken !== undefined && typeof res.nextPageToken !== 'string') return;
+    const next = res.nextPageToken?.trim() ?? '';
+    if (!next) break;
+    if (seenTokens.has(next)) return;
+    seenTokens.add(next);
+    pageToken = next;
+  }
 
-    const conversations = [...collected.values()].sort((a, b) => {
-      const ta = Date.parse(a.updateTime ?? a.createTime ?? '') || 0;
-      const tb = Date.parse(b.updateTime ?? b.createTime ?? '') || 0;
-      return tb - ta || a.id.localeCompare(b.id);
-    });
+  const configCatalog = readProjectConfigCatalog(binding.projectConfigRoot);
+  const configIds = new Set(configCatalog.projects.map((p) => p.id));
+  const convProjects: AntigravityProjectSummary[] = [];
+  const attemptedProjects = new Set<string>();
 
-    const configCatalog = readProjectConfigCatalog(binding.projectConfigRoot);
-    const configIds = new Set(configCatalog.projects.map((p) => p.id));
-    const convProjects: AntigravityProjectSummary[] = [];
-    const attemptedProjects = new Set<string>();
+  for (const conv of collected.values()) {
+    if (
+      !conv.projectId ||
+      conv.projectId === 'outside-of-project' ||
+      configIds.has(conv.projectId) ||
+      attemptedProjects.has(conv.projectId)
+    ) {
+      continue;
+    }
+    attemptedProjects.add(conv.projectId);
+    const resolved = await resolveProjectMetadata(conv.projectId, conv.id);
+    if (resolved) convProjects.push(resolved);
+  }
 
-    for (const conv of conversations) {
+  const projects = mergeProjectCatalogs(configCatalog.projects, convProjects);
+  // A status read can finish while a slow page or project lookup is in flight.
+  for (const current of snapshot.conversations) {
+    const listed = collected.get(current.id);
+    if (listed && current !== before.get(current.id))
+      collected.set(current.id, mergeState(listed, current));
+  }
+  publishDirectory({
+    conversations: [...collected.values()],
+    projects,
+    projectCompleteness: configCatalog.completeness,
+  });
+  for (const id of signatures.keys()) {
+    if (!collected.has(id)) signatures.delete(id);
+  }
+  for (const id of dirty) {
+    if (!collected.has(id)) dirty.delete(id);
+  }
+  for (const id of collected.keys()) {
+    if (!signatures.has(id)) signatures.set(id, transcriptSignature(binding.dataRoot, id));
+  }
+}
+
+let updatingStates = false;
+async function updateStates() {
+  if (updatingStates) return;
+  updatingStates = true;
+  try {
+    probes.prune();
+    // Stat only the two known transcript paths. Never read conversation text
+    // here or fan out a directory-wide burst of requests after startup.
+    for (const { id, runState } of snapshot.conversations) {
+      if (!uuid(id)) continue;
+      const sig = transcriptSignature(binding.dataRoot, id);
+      const previous = signatures.get(id);
+      signatures.set(id, sig);
+      if (previous !== undefined && previous !== sig) dirty.add(id);
       if (
-        !conv.projectId ||
-        conv.projectId === 'outside-of-project' ||
-        configIds.has(conv.projectId) ||
-        attemptedProjects.has(conv.projectId)
+        dirty.has(id) ||
+        runState === 'RUN_STATE_RUNNING' ||
+        runState === 'RUN_STATE_CANCELLING'
       ) {
-        continue;
+        await probes.get(id);
       }
-      attemptedProjects.add(conv.projectId);
-      const resolved = await resolveProjectMetadata(conv.projectId, conv.id);
-      if (resolved) convProjects.push(resolved);
-    }
-
-    const projects = mergeProjectCatalogs(configCatalog.projects, convProjects);
-    const snapshotBody = {
-      conversations,
-      ...(projects.length > 0 ? { projects } : {}),
-      projectCompleteness: configCatalog.completeness,
-    };
-    const serialized = JSON.stringify(snapshotBody);
-    const now = Date.now();
-    if (serialized !== lastConversationsPayload || now - lastConversationsWrittenAt >= 30_000) {
-      putObject(join(binding.directory, 'conversations.json'), {
-        updatedAt: now,
-        ...snapshotBody,
-      });
-      lastConversationsPayload = serialized;
-      lastConversationsWrittenAt = now;
     }
   } finally {
-    syncingConversations = false;
+    updatingStates = false;
   }
+}
+
+function refreshDirectory(changed = false) {
+  if (hasConversationService) void refresh.tick(changed).catch(() => {});
 }
 
 const MAX_SETTLED_CACHE = 50_000;
@@ -377,8 +489,8 @@ function transcriptSignature(dataRoot: string, convId: string): string {
   return ['transcript.jsonl', 'transcript_full.jsonl']
     .map((name) => {
       try {
-        const st = statSync(join(logsDir, name));
-        return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+        const st = statSync(join(logsDir, name), { throwIfNoEntry: false });
+        return st ? `${st.size}:${Math.trunc(st.mtimeMs)}` : '0:0';
       } catch {
         return '0:0';
       }
@@ -398,18 +510,14 @@ async function dispatchOne(pending: ReturnType<typeof commands>[number]) {
   if (binding.mode === 'bound-v1') {
     let readyToSend = observation(binding)?.phase === 'idle';
     if (!readyToSend && hasConversationService && pending.conversationId) {
-      const conv = await callDesktopService<RawConversation>('GetConversation', {
-        conversationId: pending.conversationId,
-      });
+      const conv = await probes.get(pending.conversationId);
       readyToSend = conv?.state?.runState === 'RUN_STATE_IDLE';
     }
     if (!readyToSend) return;
   } else if (action === 'send' && hasConversationService && pending.conversationId) {
     const stopReq = readStopRequest(binding, pending.conversationId);
     if (stopReq && !stopReq.consumed) return;
-    const conv = await callDesktopService<RawConversation>('GetConversation', {
-      conversationId: pending.conversationId,
-    });
+    const conv = await probes.get(pending.conversationId);
     // Only dispatch on explicitly confirmed RUN_STATE_IDLE; never submit during
     // RUNNING, CANCELLING, UNKNOWN, or failed status lookup.
     if (conv?.state?.runState !== 'RUN_STATE_IDLE') return;
@@ -506,7 +614,15 @@ async function dispatchOne(pending: ReturnType<typeof commands>[number]) {
       ok,
       ...(createdConversationId ? { conversationId: createdConversationId } : {}),
     });
-    if (ok) void syncConversations();
+    if (ok) {
+      if (
+        action === 'send' &&
+        pending.conversationId &&
+        snapshot.conversations.some((c) => c.id === pending.conversationId)
+      )
+        dirty.add(pending.conversationId);
+      else refreshDirectory(true);
+    }
   } finally {
     inFlightConversations.delete(lockKey);
   }
@@ -574,14 +690,14 @@ async function reconcileActiveOperations() {
       if (prevCheck && prevCheck.transcriptSig === sig && !prevCheck.foundBoundary) {
         continue;
       }
+      let idleConfirmed = false;
       if (prevCheck && prevCheck.transcriptSig === sig && prevCheck.foundBoundary) {
         if (prevCheck.idleChecked) continue;
         // Boundary already observed and transcript has not grown; only re-read
         // transcript once GetConversation confirms RUN_STATE_IDLE.
-        const conv = await callDesktopService<RawConversation>('GetConversation', {
-          conversationId: convId,
-        });
+        const conv = await probes.get(convId);
         if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
+        idleConfirmed = transcriptSignature(binding.dataRoot, convId) === sig;
       }
 
       const steps = readTranscriptSteps(binding.dataRoot, convId);
@@ -604,10 +720,8 @@ async function reconcileActiveOperations() {
       if (!existsSync(startedFile)) {
         putObject(startedFile, { at: Date.now() });
       }
-      const conv = await callDesktopService<RawConversation>('GetConversation', {
-        conversationId: convId,
-      });
-      if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
+      if (!idleConfirmed && (await probes.get(convId))?.state?.runState !== 'RUN_STATE_IDLE')
+        continue;
       lastReconcileCheck.set(command.operationId, {
         transcriptSig: sig,
         foundBoundary: true,
@@ -749,7 +863,7 @@ async function dispatchThreadCreations() {
           },
           error: null,
         });
-        void syncConversations();
+        refreshDirectory(true);
       } catch {
         putObject(join(dir, 'result.json'), {
           phase: 'outcome-unknown',
@@ -802,7 +916,7 @@ async function dispatchChatActions() {
         const updated = res?.conversation ?? res;
         if (updated?.id === record.threadId) {
           putObject(join(dir, 'result.json'), { phase: 'confirmed', error: null });
-          void syncConversations();
+          refreshDirectory(true);
         } else {
           putObject(join(dir, 'result.json'), {
             phase: 'outcome-unknown',
@@ -824,9 +938,14 @@ async function dispatchChatActions() {
 heartbeat();
 void refreshModels().catch(() => {});
 setInterval(() => void refreshModels().catch(() => {}), 60_000);
-void syncConversations();
+refreshDirectory(true);
 setInterval(heartbeat, 4000);
-setInterval(() => void syncConversations().catch(() => {}), 2500);
+if (hasConversationService) {
+  setInterval(() => {
+    refreshDirectory();
+    void updateStates().catch(() => {});
+  }, statusIntervalMs);
+}
 setInterval(() => void dispatch().catch(() => {}), 350);
 setInterval(() => void dispatchThreadCreations().catch(() => {}), 350);
 setInterval(() => void dispatchChatActions().catch(() => {}), 350);

@@ -27,8 +27,8 @@ try {
   for (const pkg of [
     'packages/protocol',
     'packages/service-runtime',
-    'packages/codex-adapter',
     'packages/notification-runtime',
+    'packages/codex-adapter',
     'packages/dev-preview',
     'apps/host-agent',
   ]) {

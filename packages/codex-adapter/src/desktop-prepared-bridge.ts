@@ -527,17 +527,23 @@ export class DesktopPreparedBridge implements DesktopCreationBridge {
       }
     } catch (error) {
       if (!this.closed) {
+        const listenerTimeout =
+          error instanceof BeforeDesktopSubmit && error.reasonCode === 'metadata-listener-timeout';
         record.diagnostic = {
           stage: 'metadata',
           code:
             error instanceof MetadataPreparationError
               ? error.code
-              : error instanceof BeforeDesktopSubmit
-                ? 'metadata-not-started'
-                : 'metadata-unconfirmed',
+              : listenerTimeout
+                ? 'metadata-listener-timeout'
+                : error instanceof BeforeDesktopSubmit
+                  ? 'metadata-not-started'
+                  : 'metadata-unconfirmed',
           disposition: 'observe-only',
         };
-        record.error = '元数据准备尚未确认，原操作已保留';
+        record.error = listenerTimeout
+          ? '原桌面归属校验超时，空会话未创建；原操作已保留'
+          : '元数据准备尚未确认，原操作已保留';
         persist();
       }
       throw error;

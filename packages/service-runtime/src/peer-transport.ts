@@ -2041,6 +2041,79 @@ export async function fetchPeerCodexHistory(
   };
 }
 
+export type CodexCreationDeliveryStatus =
+  'confirmed' | 'submitted' | 'pending' | 'rejected' | 'outcome-unknown';
+
+export type CodexSendDeliveryStatus =
+  'delivered' | 'pending' | 'failed' | 'cancelled' | 'uncertain';
+
+const PRE_SUBMIT_PREPARATION_PHASES = new Set([
+  'intent',
+  'start-written',
+  'identified',
+  'materialized',
+  'released',
+  'input-preparing',
+  'input-retryable',
+]);
+
+export function classifyCodexCreationDelivery(
+  result: Record<string, unknown>,
+): CodexCreationDeliveryStatus {
+  const phase = typeof result.phase === 'string' ? result.phase : '';
+  if (phase === 'confirmed') return 'confirmed';
+  if (phase === 'rejected') return 'rejected';
+  const preparation =
+    result.preparation &&
+    typeof result.preparation === 'object' &&
+    !Array.isArray(result.preparation)
+      ? (result.preparation as Record<string, unknown>)
+      : undefined;
+  const prepPhase =
+    typeof preparation?.preparationPhase === 'string' ? preparation.preparationPhase : undefined;
+  if (phase === 'outcome-unknown') {
+    // DesktopCreationBroker briefly sets phase='outcome-unknown' with error=null
+    // immediately after driver.create() returns, while confirm() verifies ownership
+    // and first input (typically <1s). Keep polling inside the bounded window until
+    // confirm() sets 'confirmed' or records an error.
+    const confirmingInFlight =
+      result.error == null &&
+      prepPhase === 'submitted' &&
+      typeof preparation?.preparedThreadId === 'string' &&
+      preparation.preparedThreadId.length > 0 &&
+      preparation.diagnostic === undefined;
+    return confirmingInFlight ? 'pending' : 'outcome-unknown';
+  }
+  if (phase === 'submitted') {
+    // Live DesktopPreparedBridge exposes preparationPhase while execute() is still
+    // verifying ownership / creating metadata / opening desktop; until input-submitting
+    // or submitted is reached, the operation can still flip to rejected (metadata-not-started).
+    if (prepPhase !== undefined && PRE_SUBMIT_PREPARATION_PHASES.has(prepPhase)) {
+      return 'pending';
+    }
+    return 'submitted';
+  }
+  return 'pending';
+}
+
+export function classifyCodexSendDelivery(
+  result: Record<string, unknown>,
+): CodexSendDeliveryStatus {
+  const state = typeof result.state === 'string' ? result.state : '';
+  if (
+    state === 'submitted' ||
+    state === 'queued' ||
+    state === 'inProgress' ||
+    state === 'completed'
+  ) {
+    return 'delivered';
+  }
+  if (state === 'received' || state === 'submitting') return 'pending';
+  if (state === 'failed') return 'failed';
+  if (state === 'cancelled') return 'cancelled';
+  return 'uncertain';
+}
+
 export async function sendPeerCodexMessage(
   registry: UnifiedPeerRegistry,
   selector: string,
@@ -2052,6 +2125,8 @@ export async function sendPeerCodexMessage(
     expectedTurnId?: string;
     effort?: string;
     permissionMode?: string;
+    confirmTimeoutMs?: number;
+    pollIntervalMs?: number;
   },
 ): Promise<{
   operationId: string;
@@ -2059,6 +2134,8 @@ export async function sendPeerCodexMessage(
   threadId: string;
   endpointUsed: string;
   reusedExisting: boolean;
+  deliveryStatus: CodexSendDeliveryStatus;
+  deliveryConfirmed: boolean;
   result: Record<string, unknown>;
 }> {
   const operationId = (options.operationId ?? randomUUID()).toLowerCase();
@@ -2126,13 +2203,17 @@ export async function sendPeerCodexMessage(
       method: 'GET',
       timeoutMs: 8_000,
     });
+    const receiptData = JSON.parse(receiptRes.result.bodyText) as Record<string, unknown>;
+    const deliveryStatus = classifyCodexSendDelivery(receiptData);
     return {
       operationId,
       hostId: peer.target.hostId,
       threadId: options.threadId,
       endpointUsed: receiptRes.result.endpointUsed,
       reusedExisting: true,
-      result: JSON.parse(receiptRes.result.bodyText) as Record<string, unknown>,
+      deliveryStatus,
+      deliveryConfirmed: deliveryStatus === 'delivered',
+      result: receiptData,
     };
   }
 
@@ -2188,22 +2269,93 @@ export async function sendPeerCodexMessage(
     ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
   };
 
-  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
-    path: '/v1/replies',
-    method: 'POST',
-    body: JSON.stringify(bodyObj),
-    timeoutMs: 12_000,
-  });
-  if (result.statusCode !== 200) {
-    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+  let endpointUsed: string;
+  let receiptData: Record<string, unknown>;
+  try {
+    const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+      path: '/v1/replies',
+      method: 'POST',
+      body: JSON.stringify(bodyObj),
+      timeoutMs: 20_000,
+    });
+    if (result.statusCode !== 200) {
+      throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+    }
+    endpointUsed = result.endpointUsed;
+    receiptData = JSON.parse(result.bodyText) as Record<string, unknown>;
+  } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code !== 'OPERATION_OUTCOME_UNKNOWN') throw error;
+    // Never replay POST after a dispatched timeout; run one read-only receipt check so
+    // callers immediately learn whether the Host rejected pre-write (not-submitted) or accepted it.
+    let recovered: Record<string, unknown> | undefined;
+    let recoveredEndpoint = '';
+    try {
+      const qs = new URLSearchParams({
+        hostId: peer.target.hostId,
+        id: operationId,
+      });
+      const receiptRes = await executeAuthenticatedPeerRequest(registry, peer, {
+        path: `/v1/receipts?${qs.toString()}`,
+        method: 'GET',
+        timeoutMs: 10_000,
+      });
+      if (receiptRes.result.statusCode === 200) {
+        const parsed = JSON.parse(receiptRes.result.bodyText) as Record<string, unknown>;
+        const matchesHost = parsed.hostId === undefined || parsed.hostId === peer.target.hostId;
+        const matchesOp = parsed.clientMessageId === operationId;
+        const status = classifyCodexSendDelivery(parsed);
+        if (matchesHost && matchesOp && status !== 'pending' && parsed.state !== 'unknown') {
+          recovered = parsed;
+          recoveredEndpoint = receiptRes.result.endpointUsed;
+        }
+      }
+    } catch {
+      /* Preserve the original OPERATION_OUTCOME_UNKNOWN when receipt lookup also fails. */
+    }
+    if (!recovered) throw error;
+    endpointUsed = recoveredEndpoint;
+    receiptData = recovered;
+  }
+
+  let deliveryStatus = classifyCodexSendDelivery(receiptData);
+  const confirmTimeoutMs = Math.max(0, options.confirmTimeoutMs ?? 15_000);
+  const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 400);
+  const deadline = Date.now() + confirmTimeoutMs;
+  while (deliveryStatus === 'pending' && Date.now() < deadline) {
+    const waitMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
+    if (waitMs > 0) await new Promise((resolveWait) => setTimeout(resolveWait, waitMs));
+    try {
+      const qs = new URLSearchParams({
+        hostId: peer.target.hostId,
+        id: operationId,
+      });
+      const receiptRes = await executeAuthenticatedPeerRequest(registry, peer, {
+        path: `/v1/receipts?${qs.toString()}`,
+        method: 'GET',
+        timeoutMs: Math.min(10_000, Math.max(1_000, deadline - Date.now() + 1_000)),
+      });
+      if (receiptRes.result.statusCode === 200) {
+        endpointUsed = receiptRes.result.endpointUsed;
+        receiptData = JSON.parse(receiptRes.result.bodyText) as Record<string, unknown>;
+        deliveryStatus = classifyCodexSendDelivery(receiptData);
+      }
+    } catch {
+      /* Transient read timeout inside the confirmation window; retry GET only. */
+    }
   }
   return {
     operationId,
     hostId: peer.target.hostId,
     threadId: options.threadId,
-    endpointUsed: result.endpointUsed,
+    endpointUsed,
     reusedExisting: false,
-    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+    deliveryStatus,
+    deliveryConfirmed: deliveryStatus === 'delivered',
+    result: receiptData,
   };
 }
 
@@ -2216,6 +2368,8 @@ export async function createPeerCodexThread(
     text: string;
     effort?: string;
     permissionMode?: string;
+    confirmTimeoutMs?: number;
+    pollIntervalMs?: number;
   },
 ): Promise<{
   operationId: string;
@@ -2223,6 +2377,8 @@ export async function createPeerCodexThread(
   projectId: string | null;
   endpointUsed: string;
   reusedExisting: boolean;
+  deliveryStatus: CodexCreationDeliveryStatus;
+  deliveryConfirmed: boolean;
   result: Record<string, unknown>;
 }> {
   const operationId = (options.operationId ?? randomUUID()).toLowerCase();
@@ -2238,6 +2394,31 @@ export async function createPeerCodexThread(
   ensurePrivateDirectory(registry.configDir);
   ensurePrivateDirectory(registry.operationsDir);
   const ledgerPath = join(registry.operationsDir, `codex-create-${operationId}.json`);
+  const confirmTimeoutMs = Math.max(0, options.confirmTimeoutMs ?? 25_000);
+  const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 400);
+  const pollUntilSubmitted = async (
+    initialEndpoint: string,
+    initialData: Record<string, unknown>,
+  ) => {
+    let endpointUsed = initialEndpoint;
+    let currentData = initialData;
+    let deliveryStatus = classifyCodexCreationDelivery(currentData);
+    const deadline = Date.now() + confirmTimeoutMs;
+    while (deliveryStatus === 'pending' && Date.now() < deadline) {
+      const waitMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
+      if (waitMs > 0) await new Promise((resolveWait) => setTimeout(resolveWait, waitMs));
+      try {
+        const status = await fetchPeerCodexCreationStatus(registry, selector, { operationId });
+        endpointUsed = status.endpointUsed;
+        currentData = status.result;
+        deliveryStatus = classifyCodexCreationDelivery(currentData);
+      } catch {
+        /* Transient read timeout during delivery confirmation; retry GET only. */
+      }
+    }
+    return { endpointUsed, currentData, deliveryStatus };
+  };
+
   if (existsSync(ledgerPath)) {
     assertSafePrivateRead(ledgerPath);
     const saved = JSON.parse(readFileSync(ledgerPath, 'utf8')) as {
@@ -2258,13 +2439,17 @@ export async function createPeerCodexThread(
       throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
     }
     const status = await fetchPeerCodexCreationStatus(registry, selector, { operationId });
+    const confirmed = await pollUntilSubmitted(status.endpointUsed, status.result);
     return {
       operationId,
       hostId: peer.target.hostId,
       projectId,
-      endpointUsed: status.endpointUsed,
+      endpointUsed: confirmed.endpointUsed,
       reusedExisting: true,
-      result: status.result,
+      deliveryStatus: confirmed.deliveryStatus,
+      deliveryConfirmed:
+        confirmed.deliveryStatus === 'confirmed' || confirmed.deliveryStatus === 'submitted',
+      result: confirmed.currentData,
     };
   }
 
@@ -2313,40 +2498,39 @@ export async function createPeerCodexThread(
     );
   }
   const preparedData = JSON.parse(prepared.result.bodyText) as Record<string, unknown>;
-  if (preparedData.phase !== 'prepared') {
-    return {
-      operationId,
-      hostId: peer.target.hostId,
-      projectId,
-      endpointUsed: prepared.result.endpointUsed,
-      reusedExisting: false,
-      result: preparedData,
-    };
+  let endpointUsed = prepared.result.endpointUsed;
+  let finalData = preparedData;
+  if (preparedData.phase === 'prepared') {
+    const submitted = await executeAuthenticatedPeerRequest(registry, peer, {
+      path: '/v1/desktop/creations/submit',
+      method: 'POST',
+      body: JSON.stringify({
+        hostId: peer.target.hostId,
+        clientOperationId: operationId,
+      }),
+      timeoutMs: 20_000,
+    });
+    if (submitted.result.statusCode !== 200) {
+      throw createPeerHttpError(
+        submitted.result.statusCode,
+        submitted.result.bodyText,
+        `HTTP_${submitted.result.statusCode}`,
+      );
+    }
+    endpointUsed = submitted.result.endpointUsed;
+    finalData = JSON.parse(submitted.result.bodyText) as Record<string, unknown>;
   }
-
-  const submitted = await executeAuthenticatedPeerRequest(registry, peer, {
-    path: '/v1/desktop/creations/submit',
-    method: 'POST',
-    body: JSON.stringify({
-      hostId: peer.target.hostId,
-      clientOperationId: operationId,
-    }),
-    timeoutMs: 20_000,
-  });
-  if (submitted.result.statusCode !== 200) {
-    throw createPeerHttpError(
-      submitted.result.statusCode,
-      submitted.result.bodyText,
-      `HTTP_${submitted.result.statusCode}`,
-    );
-  }
+  const confirmed = await pollUntilSubmitted(endpointUsed, finalData);
   return {
     operationId,
     hostId: peer.target.hostId,
     projectId,
-    endpointUsed: submitted.result.endpointUsed,
+    endpointUsed: confirmed.endpointUsed,
     reusedExisting: false,
-    result: JSON.parse(submitted.result.bodyText) as Record<string, unknown>,
+    deliveryStatus: confirmed.deliveryStatus,
+    deliveryConfirmed:
+      confirmed.deliveryStatus === 'confirmed' || confirmed.deliveryStatus === 'submitted',
+    result: confirmed.currentData,
   };
 }
 
@@ -2623,7 +2807,7 @@ export async function setPeerCodexThreadArchived(
   const workspaceRes = await executeAuthenticatedPeerRequest(registry, peer, {
     path: '/v1/workspace',
     method: 'GET',
-    timeoutMs: 10_000,
+    timeoutMs: 20_000,
   });
   if (workspaceRes.result.statusCode !== 200) {
     throw createPeerHttpError(

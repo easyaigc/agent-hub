@@ -39,8 +39,31 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.4.2';
+export const AGENT_HUB_CLI_VERSION = '0.4.3';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
+
+const ANTIGRAVITY_DELIVERED_STATES = new Set([
+  'accepted',
+  'queued',
+  'submitting',
+  'running',
+  'completed',
+]);
+
+function evaluateAntigravityDelivery(receipt: Record<string, unknown>): {
+  deliveryConfirmed: boolean;
+  exitCode: number;
+  error?: string;
+} {
+  const state = typeof receipt.state === 'string' ? receipt.state : '';
+  if (ANTIGRAVITY_DELIVERED_STATES.has(state)) {
+    return { deliveryConfirmed: true, exitCode: 0 };
+  }
+  if (state === 'failed' || state === 'cancelled') {
+    return { deliveryConfirmed: false, exitCode: 1, error: 'ANTIGRAVITY_DELIVERY_FAILED' };
+  }
+  return { deliveryConfirmed: false, exitCode: 2, error: 'ANTIGRAVITY_OUTCOME_UNKNOWN' };
+}
 
 const NON_SECRET_FIELD_NAMES = new Set(['permissionKey', 'argName']);
 
@@ -477,6 +500,21 @@ export async function runAgentHubCli(
           ...(values.model ? { model: values.model } : {}),
           ...(values.effort ? { effort: values.effort } : {}),
         });
+        if (!res.deliveryConfirmed) {
+          printBoundedJson(
+            {
+              status: 'failed',
+              error:
+                res.deliveryStatus === 'failed'
+                  ? 'EASYWORK_DELIVERY_FAILED'
+                  : 'EASYWORK_DELIVERY_UNCONFIRMED',
+              ...res,
+            },
+            activeSecrets,
+            stdout,
+          );
+          return res.deliveryStatus === 'failed' ? 1 : 2;
+        }
         printBoundedJson(res, activeSecrets, stdout);
         return 0;
       }
@@ -497,6 +535,21 @@ export async function runAgentHubCli(
           ...(values.model ? { model: values.model } : {}),
           ...(values.effort ? { effort: values.effort } : {}),
         });
+        if (!res.deliveryConfirmed) {
+          printBoundedJson(
+            {
+              status: 'failed',
+              error:
+                res.deliveryStatus === 'failed'
+                  ? 'EASYWORK_DELIVERY_FAILED'
+                  : 'EASYWORK_DELIVERY_UNCONFIRMED',
+              ...res,
+            },
+            activeSecrets,
+            stdout,
+          );
+          return res.deliveryStatus === 'failed' ? 1 : 2;
+        }
         printBoundedJson(res, activeSecrets, stdout);
         return 0;
       }
@@ -614,8 +667,18 @@ export async function runAgentHubCli(
           waitForCompletion: values.wait === true,
           ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
         });
-        printBoundedJson({ operation: 'antigravity:create', ...res }, activeSecrets, stdout);
-        return 0;
+        const delivery = evaluateAntigravityDelivery(res.receipt as Record<string, unknown>);
+        printBoundedJson(
+          {
+            ...(delivery.deliveryConfirmed ? {} : { status: 'failed', error: delivery.error }),
+            operation: 'antigravity:create',
+            deliveryConfirmed: delivery.deliveryConfirmed,
+            ...res,
+          },
+          activeSecrets,
+          stdout,
+        );
+        return delivery.exitCode;
       }
       if (sub === 'send') {
         if (values['as-user'] && values['as-system']) {
@@ -645,8 +708,18 @@ export async function runAgentHubCli(
           waitForCompletion: values.wait === true,
           ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
         });
-        printBoundedJson({ operation: 'antigravity:send', ...res }, activeSecrets, stdout);
-        return 0;
+        const delivery = evaluateAntigravityDelivery(res.receipt as Record<string, unknown>);
+        printBoundedJson(
+          {
+            ...(delivery.deliveryConfirmed ? {} : { status: 'failed', error: delivery.error }),
+            operation: 'antigravity:send',
+            deliveryConfirmed: delivery.deliveryConfirmed,
+            ...res,
+          },
+          activeSecrets,
+          stdout,
+        );
+        return delivery.exitCode;
       }
       if (sub === 'archive' || sub === 'unarchive') {
         if (!values['conversation-id']) {
@@ -705,6 +778,20 @@ export async function runAgentHubCli(
             ? { permissionMode: values['permission-mode'] }
             : {}),
         });
+        if (!res.deliveryConfirmed) {
+          const errorCode =
+            res.deliveryStatus === 'rejected'
+              ? 'CODEX_CREATE_REJECTED'
+              : res.deliveryStatus === 'outcome-unknown'
+                ? 'CODEX_CREATE_OUTCOME_UNKNOWN'
+                : 'CODEX_CREATE_CONFIRMATION_TIMEOUT';
+          printBoundedJson(
+            { status: 'failed', error: errorCode, operation: 'codex:create', ...res },
+            activeSecrets,
+            stdout,
+          );
+          return res.deliveryStatus === 'rejected' ? 1 : 2;
+        }
         printBoundedJson({ operation: 'codex:create', ...res }, activeSecrets, stdout);
         return 0;
       }
@@ -737,6 +824,22 @@ export async function runAgentHubCli(
             ? { permissionMode: values['permission-mode'] }
             : {}),
         });
+        if (!res.deliveryConfirmed) {
+          const errorCode =
+            res.deliveryStatus === 'failed'
+              ? res.result.submissionState === 'not-submitted'
+                ? 'CODEX_SEND_NOT_SUBMITTED'
+                : 'CODEX_SEND_FAILED'
+              : res.deliveryStatus === 'cancelled'
+                ? 'CODEX_SEND_CANCELLED'
+                : 'CODEX_SEND_OUTCOME_UNKNOWN';
+          printBoundedJson(
+            { status: 'failed', error: errorCode, operation: 'codex:send', ...res },
+            activeSecrets,
+            stdout,
+          );
+          return res.deliveryStatus === 'failed' || res.deliveryStatus === 'cancelled' ? 1 : 2;
+        }
         printBoundedJson({ operation: 'codex:send', ...res }, activeSecrets, stdout);
         return 0;
       }

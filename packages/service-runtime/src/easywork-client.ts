@@ -1883,6 +1883,43 @@ function validateEasyWorkSendMode(mode?: string): EasyWorkSendMode {
   return resolved as EasyWorkSendMode;
 }
 
+export type EasyWorkDeliveryStatus = 'delivered' | 'failed' | 'uncertain';
+
+export function classifyEasyWorkDelivery(result: unknown): EasyWorkDeliveryStatus {
+  if (!isObjectRecord(result)) return 'uncertain';
+  const status = typeof result.status === 'string' ? result.status.toLowerCase() : '';
+  if (
+    status === 'failed' ||
+    status === 'rejected' ||
+    status === 'error' ||
+    status === 'cancelled' ||
+    status === 'canceled' ||
+    result.rejected === true ||
+    result.ok === false ||
+    result.steered === false
+  ) {
+    return 'failed';
+  }
+  if (status === 'uncertain' || status === 'unknown') return 'uncertain';
+  if (
+    status === 'queued' ||
+    status === 'running' ||
+    status === 'submitted' ||
+    status === 'inprogress' ||
+    status === 'completed' ||
+    status === 'accepted' ||
+    status === 'dispatched' ||
+    result.steered === true ||
+    result.queued === true ||
+    (typeof result.turnId === 'string' && result.turnId.length > 0) ||
+    (typeof result.messageId === 'string' && result.messageId.length > 0) ||
+    (typeof result.commandId === 'string' && result.commandId.length > 0)
+  ) {
+    return 'delivered';
+  }
+  return 'uncertain';
+}
+
 export async function createEasyWorkThread(
   registry: UnifiedPeerRegistry,
   peerSelector: string,
@@ -1943,6 +1980,8 @@ export async function createEasyWorkThread(
         })) as Record<string, unknown>;
       }
 
+      const deliveryStatus: EasyWorkDeliveryStatus =
+        validatedText !== undefined ? classifyEasyWorkDelivery(turnResult) : 'delivered';
       return {
         operation: 'easywork:create',
         operationId,
@@ -1953,6 +1992,8 @@ export async function createEasyWorkThread(
         threadId,
         projectId:
           typeof thread.projectId === 'string' ? thread.projectId : (options.projectId ?? null),
+        deliveryStatus,
+        deliveryConfirmed: deliveryStatus === 'delivered',
         ...(turnResult ? { turn: turnResult } : {}),
       };
     },
@@ -2063,6 +2104,7 @@ export async function sendEasyWorkMessage(
           },
           { requestId: operationId },
         );
+        const deliveryStatus = classifyEasyWorkDelivery(result);
         return {
           operation: 'easywork:send',
           operationId,
@@ -2071,9 +2113,12 @@ export async function sendEasyWorkMessage(
           name: peer.name,
           endpointUsed,
           threadId: options.threadId,
+          deliveryStatus,
+          deliveryConfirmed: deliveryStatus === 'delivered',
           result,
         };
       }
+      const deliveryStatus = classifyEasyWorkDelivery(result);
       return {
         operation: 'easywork:send',
         operationId,
@@ -2082,6 +2127,8 @@ export async function sendEasyWorkMessage(
         name: peer.name,
         endpointUsed,
         threadId: options.threadId,
+        deliveryStatus,
+        deliveryConfirmed: deliveryStatus === 'delivered',
         result,
       };
     },

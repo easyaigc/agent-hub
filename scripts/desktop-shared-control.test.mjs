@@ -366,6 +366,9 @@ test('explicit commands use the same loaded service, retain speed defaults and f
     );
     assert.equal(result.result.turn.id, 'accepted-turn');
     assert.equal(fenced, 1);
+    // connect() calls inspectService twice, follow() once (reused at read exit),
+    // command() once before thread/resume, and once fresh right before turn/start.
+    assert.ok(f.inspections() <= 5, `Expected <= 5 inspections, got ${f.inspections()}`);
     const attachment = f.calls.find((v) => v.method === 'thread/resume');
     assert.deepEqual(attachment.params, { threadId, excludeTurns: true });
     const writes = f.calls.filter((v) => v.method === 'turn/start');

@@ -29,7 +29,14 @@ export class CreationError extends Error {
     super(message);
   }
 }
-export class BeforeDesktopSubmit extends Error {}
+export class BeforeDesktopSubmit extends Error {
+  constructor(
+    message?: string,
+    readonly reasonCode?: string,
+  ) {
+    super(message);
+  }
+}
 export type CreationInputStage = 'owner' | 'attachments' | 'generation' | 'receipt' | 'execution';
 export interface CreationDiagnostic {
   stage: CreationInputStage | 'metadata' | 'confirmation';
@@ -223,9 +230,44 @@ export class DesktopCreationBroker {
         record.error = '桌面提交结果待确认，请查询创建状态';
       }
     }
+    this.compactSettledRecords();
     this.save();
   }
+  /** Drop stale existingThreadIds snapshots from older settled records so
+   * creations.json cannot balloon to tens of megabytes and stall the event loop.
+   * Keep non-terminal records, rejected records that may still own a prepared
+   * thread, and the 25 newest confirmed records untouched.
+   */
+  private compactSettledRecords(): boolean {
+    const confirmedWithIds: CreationRecord[] = [];
+    let changed = false;
+    for (const record of Object.values(this.records)) {
+      if (!Array.isArray(record.existingThreadIds) || record.existingThreadIds.length === 0) {
+        continue;
+      }
+      if (record.phase === 'confirmed') {
+        confirmedWithIds.push(record);
+      } else if (
+        record.phase === 'rejected' &&
+        record.threadId === null &&
+        record.preparation !== undefined &&
+        record.preparation.preparedThreadId === null
+      ) {
+        record.existingThreadIds = [];
+        changed = true;
+      }
+    }
+    const keepCount = 25;
+    if (confirmedWithIds.length > keepCount) {
+      for (const record of confirmedWithIds.slice(0, confirmedWithIds.length - keepCount)) {
+        record.existingThreadIds = [];
+        changed = true;
+      }
+    }
+    return changed;
+  }
   private save(): void {
+    this.compactSettledRecords();
     const temporary = this.file + '.' + randomUUID() + '.tmp';
     const fd = openPrivateFileSync(temporary, 'wx', 0o600);
     try {
@@ -516,7 +558,16 @@ export class DesktopCreationBroker {
     const record = this.record(id);
     if (record.phase === 'outcome-unknown' && record.threadId && !this.inFlight.has(id))
       await this.confirm(record);
-    return this.copy(record);
+    const copy = this.copy(record);
+    if (copy.phase === 'submitted' && this.inFlight.has(id)) {
+      try {
+        const observation = this.driver.observe?.(this.plan(copy));
+        if (observation) copy.preparation = structuredClone(observation);
+      } catch {
+        /* Read-only observation must never break status polling. */
+      }
+    }
+    return copy;
   }
   async query(id: string): Promise<CreationRecord> {
     const record = this.record(id);
@@ -559,7 +610,16 @@ export class DesktopCreationBroker {
       }
     }
     if (record.phase === 'outcome-unknown' && record.threadId) await this.confirm(record);
-    return this.copy(record);
+    const copy = this.copy(record);
+    if (copy.phase === 'submitted' && this.inFlight.has(id)) {
+      try {
+        const observation = this.driver.observe?.(this.plan(copy));
+        if (observation) copy.preparation = structuredClone(observation);
+      } catch {
+        /* Read-only observation must never break status polling. */
+      }
+    }
+    return copy;
   }
   async submit(id: string, background = false): Promise<CreationRecord> {
     const record = this.record(id);
@@ -672,7 +732,9 @@ export class DesktopCreationBroker {
       record.phase = error instanceof BeforeDesktopSubmit ? 'rejected' : 'outcome-unknown';
       record.error =
         error instanceof BeforeDesktopSubmit
-          ? '桌面提交前已拒绝；草稿与附件已保留'
+          ? error.reasonCode === 'metadata-listener-timeout'
+            ? '原桌面归属校验超时，提交前已拒绝；草稿与附件已保留'
+            : '桌面提交前已拒绝；草稿与附件已保留'
           : '桌面创建结果待确认，请查询状态，勿重复发送';
       this.save();
     }

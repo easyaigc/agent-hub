@@ -1,6 +1,10 @@
 # `agent-hub` CLI 命令参考
 
-所有命令默认输出带缩进的脱敏 JSON（超 16 KiB 时自动转为紧凑 JSON，总输出不超过 16 KiB；`--help` 输出纯文本）。退出码 `0` 表示成功（注意 `transfer status` 即使状态为 `prepared` 或 `not-found` 仍返回 `0`），`1` 表示失败，`2` 表示 `transfer send` / `transfer resume` 尚未进入 `completed`（如 `prepared` / `outcome-unknown`）。
+所有命令默认输出带缩进的脱敏 JSON（超 16 KiB 时自动转为紧凑 JSON，总输出不超过 16 KiB；`--help` 输出纯文本）。退出码约定：
+
+- `0`：成功；对于 `create` / `send` 发单命令，表示已**真实确认投递/受理**（`deliveryConfirmed: true`；注意 `transfer status` 与 `codex create-status` 等只读状态查询命令本身成功时仍返回 `0`）。
+- `1`：明确失败或提交前被拒绝（如 `CODEX_CREATE_REJECTED`、`CODEX_SEND_NOT_SUBMITTED`、`ANTIGRAVITY_DELIVERY_FAILED`、`EASYWORK_DELIVERY_FAILED`）。
+- `2`：结果待确认或短超时窗口内尚未越过提交边界（如 `CODEX_CREATE_CONFIRMATION_TIMEOUT`、`CODEX_CREATE_OUTCOME_UNKNOWN`、`CODEX_SEND_OUTCOME_UNKNOWN`、`ANTIGRAVITY_OUTCOME_UNKNOWN`、`EASYWORK_DELIVERY_UNCONFIRMED`，以及 `transfer send`/`resume` 尚未进入 `completed`）；遇到退出码 `2` **不得盲目重放**，请先用对应只读状态命令核对。
 
 ## 通用参数
 
@@ -138,7 +142,7 @@ agent-hub codex unarchive --peer <peer> --thread-id <threadId> [--operation-id <
 ```
 
 > 说明：Host 模式下不暴露低权限选项，`codex create` 与 `codex send`（`--mode auto` / `next-turn` / `queue`，含 `--mode auto` 遇忙转 `queue`）**一律强制使用完全权限 `full-access`**（即使调用方或模型误传低权限参数，CLI 也会直接改写为 `full-access`），同时省略 `effort`/`model`/`speed` 以保留目标现有模型与速度设置；只读评审、核对与回传等“不改文件”约束写在提示词中即可，不要传权限模式参数。`--mode steer` 与 `codex queue-execute` **禁止**传入权限参数或 `--effort`（`steer` 必须传入匹配的 `--expected-turn-id`），保留当前轮或原队列项的设置与意图。兼容旧端与旧版本账本（不重放、不改写旧回执）；若运行中桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
-> 异步约定：`codex create` / `codex send` 确认受理并记录 `operationId` 与目标 `threadId`（异步新建时以受理回执为准）后即结束本轮等待，不在本地循环轮询 `history`/`receipt`；由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动发回发起方原会话（除非用户明确要求持续等待／持续跟进）。
+> 异步与投递确认约定：**严格区分「等待对端执行完成（不阻塞）」与「确认消息已真实投递成功（必须确认）」**。`codex create` 在 `POST /v1/desktop/creations/submit` 若返回 `phase: "prepared"` 或预提交阶段（`preparationPhase` 为 `intent`/`start-written`/`identified`/`materialized`/`released`/`input-preparing`/`input-retryable`），CLI 会在 25s 短窗口内只读轮询 `create-status` 直到越过提交边界（`submitted` 之后阶段或 `confirmed`）才返回退出码 `0`（`deliveryConfirmed: true`）；若提交前拒绝（如 `metadata-not-started`、`metadata-listener-timeout`）则立刻返回退出码 `1` 与 `CODEX_CREATE_REJECTED`。`codex send` 在收到 `failed`/`not-submitted` 时返回退出码 `1`，在 `POST` 超时后自动做单次只读 `receipt` 核对（绝不重发）。确认 `deliveryConfirmed: true`（退出码 `0`）并记录 `operationId` 与目标 `threadId` 后即结束本轮等待，不在本地循环轮询等待任务执行完成；由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动发回发起方原会话（除非用户明确要求持续等待／持续跟进）。
 
 ## 4. Antigravity 协作命令（原生 v2）
 
@@ -204,28 +208,36 @@ agent-hub transfer resume --peer <peer> --operation-id <uuid>
 
 （仅部分认证／授权类错误码附带 `hint` 字段。）
 
-| `error`                                              | 含义与建议动作                                                                          |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `AUTH_GRANT_EXPIRED`                                 | 授权码或临时授权已过期；请在对端重新签发授权码并在本机桌面端重新配对                    |
-| `AUTH_GRANT_REVOKED`                                 | 授权已被对端撤销；需重新获取授权码并在本机桌面端配对                                    |
-| `AUTH_GRANT_CLAIM_LIMIT`                             | 授权码达到认领次数上限（如 `ahp_` 默认 1 次）；请生成新授权码                           |
-| `AGENT_SCOPE_FORBIDDEN`                              | 授权范围未覆盖目标 Agent（如仅授权了 Codex）                                            |
-| `CREDENTIALS_REJECTED`                               | 凭证失效（HTTP 401）；检查配对状态或在本机桌面端重新配对                                |
-| `PEER_NOT_AUTHORIZED` / `PEER_NOT_FOUND`             | 节点尚未配对或不存在；先查 `agent-hub peers`，缺失时在本机 Agent Hub Host Manager 配对  |
-| `PEER_FORBIDDEN`                                     | 对端拒绝访问（HTTP 403）；核对授权范围与目标状态                                        |
-| `AMBIGUOUS_PEER_SELECTOR`                            | `--peer` 模糊匹配到多个节点；请改用完整名称或精确 `hostId`                              |
-| `TLS_CERT_CHANGED`                                   | 目标节点 TLS 证书指纹变化（或自签名 LAN 与 Serve 路由证书不一致）；核实身份后再重新信任 |
-| `CONVERSATION_ID_REQUIRED`                           | Antigravity v2 `send` 缺少 `--conversation-id`；先查 `antigravity list` 或回传坐标      |
-| `ANTIGRAVITY_V2_REQUIRED`                            | 对端未就绪 Antigravity v2 接口；请先升级或核对对端 Host 能力                            |
-| `CHAT_MANAGEMENT_UNAVAILABLE`                        | 对端 Host 未开放 `threads:manage` 会话管理能力（旧端或受限连接）；记录后跳过归档即可    |
-| `ANTIGRAVITY_MESSAGE_TOO_LONG`                       | Antigravity 单条消息超过 4000 字符；请精简正文或改走文件传输                            |
-| `RESERVED_ANTIGRAVITY_MARKER`                        | 正文包含 Antigravity 保留标记；请移除后重试                                             |
-| `OPERATION_ID_CONFLICT`                              | 复用同一 `operationId` 但目标或正文变化；请改用新小写 UUID 或查询原回执                 |
-| `OPERATION_OUTCOME_UNKNOWN`                          | 写请求结果未知；请只读查询原回执／状态，绝不换 ID 重放                                  |
-| `WAIT_TIMEOUT`                                       | `--wait` 超时；改用 `antigravity status --operation-id <uuid>` 单次核对，切勿重发       |
-| `TASK_TEXT_TOO_LARGE_USE_FILE_TRANSFER`              | 正文超过 8 KiB UTF-8；请改用 `agent-hub transfer send`                                  |
-| `ENCODED_PAYLOAD_USE_FILE_TRANSFER`                  | 检测到 Base64/data URI；请改用 `agent-hub transfer send`                                |
-| `TRANSFER_INTENT_IMMUTABLE`                          | 同一传输 `operationId` 绑定了不同文件或目标；请查 `transfer status` 或使用新 UUID       |
-| `ORIGINAL_LOCAL_INTENT_REQUIRED`                     | 本地缺少该传输 `operationId` 的 `intent.json`，无法查询或续传                           |
-| `UNSAFE_PRIVATE_PATH` / `UNSAFE_PRIVATE_PERMISSIONS` | 私有配置目录或文件权限不安全（含符号链接或过宽权限）；修复目录 0700 / 文件 0600 或 DACL |
-| `CONTEXT_OUTPUT_TOO_LARGE`                           | 单次 CLI 输出超过 16 KiB 上限；请缩小 `--limit` 分页读取                                |
+| `error`                                                       | 含义与建议动作                                                                                                                                                                |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AUTH_GRANT_EXPIRED`                                          | 授权码或临时授权已过期；请在对端重新签发授权码并在本机桌面端重新配对                                                                                                          |
+| `AUTH_GRANT_REVOKED`                                          | 授权已被对端撤销；需重新获取授权码并在本机桌面端配对                                                                                                                          |
+| `AUTH_GRANT_CLAIM_LIMIT`                                      | 授权码达到认领次数上限（如 `ahp_` 默认 1 次）；请生成新授权码                                                                                                                 |
+| `AGENT_SCOPE_FORBIDDEN`                                       | 授权范围未覆盖目标 Agent（如仅授权了 Codex）                                                                                                                                  |
+| `CREDENTIALS_REJECTED`                                        | 凭证失效（HTTP 401）；检查配对状态或在本机桌面端重新配对                                                                                                                      |
+| `PEER_NOT_AUTHORIZED` / `PEER_NOT_FOUND`                      | 节点尚未配对或不存在；先查 `agent-hub peers`，缺失时在本机 Agent Hub Host Manager 配对                                                                                        |
+| `PEER_FORBIDDEN`                                              | 对端拒绝访问（HTTP 403）；核对授权范围与目标状态                                                                                                                              |
+| `AMBIGUOUS_PEER_SELECTOR`                                     | `--peer` 模糊匹配到多个节点；请改用完整名称或精确 `hostId`                                                                                                                    |
+| `TLS_CERT_CHANGED`                                            | 目标节点 TLS 证书指纹变化（或自签名 LAN 与 Serve 路由证书不一致）；核实身份后再重新信任                                                                                       |
+| `CONVERSATION_ID_REQUIRED`                                    | Antigravity v2 `send` 缺少 `--conversation-id`；先查 `antigravity list` 或回传坐标                                                                                            |
+| `ANTIGRAVITY_V2_REQUIRED`                                     | 对端未就绪 Antigravity v2 接口；请先升级或核对对端 Host 能力                                                                                                                  |
+| `CHAT_MANAGEMENT_UNAVAILABLE`                                 | 对端 Host 未开放 `threads:manage` 会话管理能力（旧端或受限连接）；记录后跳过归档即可                                                                                          |
+| `ANTIGRAVITY_MESSAGE_TOO_LONG`                                | Antigravity 单条消息超过 4000 字符；请精简正文或改走文件传输                                                                                                                  |
+| `RESERVED_ANTIGRAVITY_MARKER`                                 | 正文包含 Antigravity 保留标记；请移除后重试                                                                                                                                   |
+| `OPERATION_ID_CONFLICT`                                       | 复用同一 `operationId` 但目标或正文变化；请改用新小写 UUID 或查询原回执                                                                                                       |
+| `CODEX_CREATE_REJECTED`                                       | `codex create` 在提交桌面执行前被拒绝（如 `metadata-not-started` / `metadata-listener-timeout`）；未启动模型轮，检查 `result.preparation.diagnostic` 与目标状态后按需新建重试 |
+| `CODEX_CREATE_CONFIRMATION_TIMEOUT`                           | `codex create` 在短确认窗口内仍停留在 `prepared` 或预提交阶段（退出码 `2`）；先查 `codex create-status --operation-id <uuid>`，勿盲目重放                                     |
+| `CODEX_CREATE_OUTCOME_UNKNOWN`                                | `codex create` 进入 `outcome-unknown`（退出码 `2`）；只读查询 `codex create-status --operation-id <uuid>`，勿换 ID 重放                                                       |
+| `CODEX_SEND_NOT_SUBMITTED`                                    | `codex send` 在写入原桌面之前明确未提交（`submissionState: "not-submitted"`，如监听/归属校验超时）；确认原因后可安全重试                                                      |
+| `CODEX_SEND_FAILED` / `CODEX_SEND_CANCELLED`                  | `codex send` 明确失败或取消（退出码 `1`）；核对 `result.error` 与目标会话状态                                                                                                 |
+| `CODEX_SEND_OUTCOME_UNKNOWN`                                  | `codex send` 回执为 `uncertain` 或确认超时（退出码 `2`）；只读查 `codex receipt --operation-id <uuid>`，勿盲目重放                                                            |
+| `ANTIGRAVITY_DELIVERY_FAILED` / `ANTIGRAVITY_OUTCOME_UNKNOWN` | Antigravity 回执为 `failed`/`cancelled`（退出码 `1`）或 `uncertain`（退出码 `2`）；查 `antigravity status --operation-id <uuid>`                                              |
+| `EASYWORK_DELIVERY_FAILED` / `EASYWORK_DELIVERY_UNCONFIRMED`  | EasyWork 发单返回失败/拒绝（退出码 `1`）或缺少明确受理状态（退出码 `2`）；查 `easywork receipt --operation-id <uuid>`                                                         |
+| `OPERATION_OUTCOME_UNKNOWN`                                   | 写请求结果未知；请只读查询原回执／状态，绝不换 ID 重放                                                                                                                        |
+| `WAIT_TIMEOUT`                                                | `--wait` 超时；改用 `antigravity status --operation-id <uuid>` 单次核对，切勿重发                                                                                             |
+| `TASK_TEXT_TOO_LARGE_USE_FILE_TRANSFER`                       | 正文超过 8 KiB UTF-8；请改用 `agent-hub transfer send`                                                                                                                        |
+| `ENCODED_PAYLOAD_USE_FILE_TRANSFER`                           | 检测到 Base64/data URI；请改用 `agent-hub transfer send`                                                                                                                      |
+| `TRANSFER_INTENT_IMMUTABLE`                                   | 同一传输 `operationId` 绑定了不同文件或目标；请查 `transfer status` 或使用新 UUID                                                                                             |
+| `ORIGINAL_LOCAL_INTENT_REQUIRED`                              | 本地缺少该传输 `operationId` 的 `intent.json`，无法查询或续传                                                                                                                 |
+| `UNSAFE_PRIVATE_PATH` / `UNSAFE_PRIVATE_PERMISSIONS`          | 私有配置目录或文件权限不安全（含符号链接或过宽权限）；修复目录 0700 / 文件 0600 或 DACL                                                                                       |
+| `CONTEXT_OUTPUT_TOO_LARGE`                                    | 单次 CLI 输出超过 16 KiB 上限；请缩小 `--limit` 分页读取                                                                                                                      |

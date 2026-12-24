@@ -19,6 +19,10 @@ import {
 const execute = promisify(execFile);
 
 export const DESKTOP_SHARED_LISTENER_TIMEOUT = 'DESKTOP_SHARED_LISTENER_TIMEOUT';
+const MACOS_PROCESS_PROBE_TIMEOUT_MS = 5000;
+const SHARED_VERIFY_RECENT_WINDOW_MS = 500;
+const SHARED_PREPARE_VERIFY_MAX_ATTEMPTS = 3;
+const SHARED_PREPARE_VERIFY_RETRY_MS = 300;
 
 export function isDesktopSharedListenerTimeout(error: unknown): boolean {
   return (
@@ -43,7 +47,7 @@ function privatePath(path: string, directory = false): void {
 }
 
 async function readProcessFields(pid: number, fields: string): Promise<string> {
-  const deadline = AbortSignal.timeout(2000);
+  const deadline = AbortSignal.timeout(MACOS_PROCESS_PROBE_TIMEOUT_MS);
   try {
     const { stdout } = await execute('/bin/ps', ['-p', String(pid), '-o', fields], {
       encoding: 'utf8',
@@ -168,7 +172,7 @@ export async function verifyDesktopSharedService(
     processIdentity(Number(owner.ownerPid)),
     processIdentity(Number(owner.electronPid)),
   ]);
-  const listenerDeadline = AbortSignal.timeout(2000);
+  const listenerDeadline = AbortSignal.timeout(MACOS_PROCESS_PROBE_TIMEOUT_MS);
   const [desktop, sockets] = await Promise.all([
     processIdentity(utility.parent),
     // TCP ownership does not require stat/readlink on mounted file systems.
@@ -321,6 +325,10 @@ export class DesktopSharedControl {
       this.requests.set(id, { id, method, params, completed: false });
       this.publishRequests(threadId);
     };
+  }
+  private async verifyRecent(maxAgeMs = SHARED_VERIFY_RECENT_WINDOW_MS): Promise<string> {
+    if (this.ready && Date.now() - this.verifiedAt < maxAgeMs) return this.identity;
+    return this.verify(true);
   }
   private async verify(fresh = false): Promise<string> {
     if (!fresh && this.ready && Date.now() - this.verifiedAt < 1000) return this.identity;
@@ -559,7 +567,7 @@ export class DesktopSharedControl {
         }
       }
     }
-    await this.verify();
+    await this.verifyRecent();
     if (!this.ready || generation !== this.generation) return;
     const settings = {
       model: thread.model,
@@ -619,10 +627,34 @@ export class DesktopSharedControl {
     let generation: number;
     try {
       cwd = realpathSync(target.cwd);
-      await this.verify(true);
+      for (let attempt = 0; attempt < SHARED_PREPARE_VERIFY_MAX_ATTEMPTS; attempt++) {
+        try {
+          await this.verify(true);
+          break;
+        } catch (error) {
+          if (
+            this.ready &&
+            isDesktopSharedListenerTimeout(error) &&
+            attempt + 1 < SHARED_PREPARE_VERIFY_MAX_ATTEMPTS
+          ) {
+            await new Promise<void>((done) => setTimeout(done, SHARED_PREPARE_VERIFY_RETRY_MS));
+            continue;
+          }
+          throw error;
+        }
+      }
       if (!this.ready) throw new Error('Shared desktop disconnected');
       generation = this.generation;
-    } catch {
+    } catch (error) {
+      if (isDesktopSharedListenerTimeout(error)) {
+        throw Object.assign(
+          new BeforeDesktopSubmit(
+            '原 Codex 桌面归属校验超时，空会话未创建',
+            'metadata-listener-timeout',
+          ),
+          { listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT },
+        );
+      }
       throw new BeforeDesktopSubmit('原 Codex 桌面共享准备未开始');
     }
     let startWritten = false;
@@ -718,7 +750,6 @@ export class DesktopSharedControl {
         });
         if (object(result.thread).id !== id)
           throw new Error('Shared desktop attachment target mismatch');
-        await this.verify(true);
         this.attached.add(id);
       } catch (error) {
         // Brand-new zero-turn threads on current codex app-server are positively
@@ -732,7 +763,6 @@ export class DesktopSharedControl {
           list(state.turns).length === 0 &&
           ['thread-follower-start-turn', 'thread-follower-update-thread-settings'].includes(method);
         if (!zeroTurnNoRollout) throw error;
-        await this.verify(true);
         this.attached.add(id);
       }
     }

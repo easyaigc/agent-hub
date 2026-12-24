@@ -6,8 +6,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DesktopPreparedBridge } from '../packages/codex-adapter/dist/desktop-prepared-bridge.js';
-import { BeforeDesktopSubmit } from '../packages/codex-adapter/dist/desktop-creation.js';
-import { DesktopSharedControl } from '../packages/codex-adapter/dist/desktop-shared-control.js';
+import {
+  BeforeDesktopSubmit,
+  DesktopCreationBroker,
+} from '../packages/codex-adapter/dist/desktop-creation.js';
+import { DesktopCommandNotSubmitted } from '../packages/codex-adapter/dist/desktop-ipc.js';
+import {
+  DESKTOP_SHARED_LISTENER_TIMEOUT,
+  DesktopSharedControl,
+} from '../packages/codex-adapter/dist/desktop-shared-control.js';
 import {
   METADATA_PREPARE_CLOSE_TIMEOUT_MS,
   METADATA_PREPARE_RPC_TIMEOUT_MS,
@@ -262,6 +269,22 @@ process.exit(99);
         if (mode === 'pre-write-verify-fail' && verifyCount >= 3) {
           throw new Error('Original desktop owner changed');
         }
+        if (mode === 'pre-write-listener-timeout' && verifyCount >= 3) {
+          throw Object.assign(
+            new DesktopCommandNotSubmitted('原桌面监听进程校验超时，请稍后重试'),
+            {
+              listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
+            },
+          );
+        }
+        if (mode === 'pre-write-listener-timeout-recover' && verifyCount === 3) {
+          throw Object.assign(
+            new DesktopCommandNotSubmitted('原桌面进程归属校验超时，请稍后重试'),
+            {
+              listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
+            },
+          );
+        }
         return 'verified-shared-desktop';
       },
       client: {
@@ -389,6 +412,34 @@ process.exit(99);
           assert.equal(await cliWasSpawned(), false);
           assert.equal(inputs, 0);
         },
+        'pre-write-listener-timeout': async () => {
+          await assert.rejects(
+            () => bridge.create(plan),
+            (error) =>
+              error instanceof BeforeDesktopSubmit &&
+              error.reasonCode === 'metadata-listener-timeout',
+          );
+          const record = await readRecord();
+          assert.equal(record.preparedVia, 'shared-desktop');
+          assert.equal(record.phase, 'intent');
+          assert.deepEqual(record.diagnostic, {
+            stage: 'metadata',
+            code: 'metadata-listener-timeout',
+            disposition: 'observe-only',
+          });
+          assert.equal(verifyCount, 5);
+          assert.equal(rpcCalls.includes('thread/start'), false);
+          assert.equal(await cliWasSpawned(), false);
+          assert.equal(inputs, 0);
+        },
+        'pre-write-listener-timeout-recover': async () => {
+          assert.equal(await bridge.create(plan), threadId);
+          const record = await readRecord();
+          assert.equal(record.preparedVia, 'shared-desktop');
+          assert.equal(record.phase, 'submitted');
+          assert.equal(rpcCalls.filter((m) => m === 'thread/start').length, 1);
+          assert.equal(inputs, 1);
+        },
         'start-timeout': async () => {
           await assert.rejects(() => bridge.create(plan), /空会话元数据准备结果待确认/);
           const record = await readRecord();
@@ -425,7 +476,87 @@ process.exit(99);
     }
   };
 
-  for (const mode of ['ok', 'pre-write-verify-fail', 'start-timeout', 'read-mismatch']) {
+  for (const mode of [
+    'ok',
+    'pre-write-verify-fail',
+    'pre-write-listener-timeout',
+    'pre-write-listener-timeout-recover',
+    'start-timeout',
+    'read-mismatch',
+  ]) {
     await runSharedCase(mode);
+  }
+});
+
+test('DesktopCreationBroker compacts stale existingThreadIds and exposes live in-flight observation + listener-timeout rejection text', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-broker-compact-'));
+  const hostId = randomUUID();
+  const projectId = randomUUID();
+  const cwd = join(dir, 'project');
+  await mkdir(cwd);
+  let releaseInFlight;
+  let inFlightPhase = 'intent';
+  const driver = {
+    available: true,
+    reason: null,
+    independentTargets: true,
+    async create(plan) {
+      if (plan.text === 'in-flight') {
+        await new Promise((resolve) => {
+          releaseInFlight = resolve;
+        });
+        throw new BeforeDesktopSubmit('原 Codex 桌面归属校验超时', 'metadata-listener-timeout');
+      }
+      return randomUUID();
+    },
+    observe(plan) {
+      if (plan.text === 'in-flight') {
+        return { preparedThreadId: null, preparationPhase: inFlightPhase };
+      }
+      return undefined;
+    },
+  };
+  const broker = new DesktopCreationBroker(dir, hostId, driver, async () => true);
+  try {
+    const sampleExisting = Array.from({ length: 10 }, () => randomUUID());
+    const ids = [];
+    for (let i = 0; i < 28; i++) {
+      const id = `op-confirmed-${String(i).padStart(2, '0')}`;
+      ids.push(id);
+      broker.prepare(
+        { hostId, clientOperationId: id, projectId, text: `msg-${i}`, attachments: [] },
+        { hostId, projectId, directory: cwd, existingThreadIds: sampleExisting },
+      );
+      const done = await broker.submit(id, false);
+      assert.equal(done.phase, 'confirmed');
+    }
+    const persisted = JSON.parse(await readFile(join(dir, 'creations.json'), 'utf8'));
+    assert.deepEqual(persisted[ids[0]].existingThreadIds, []);
+    assert.deepEqual(persisted[ids[2]].existingThreadIds, []);
+    assert.equal(persisted[ids[3]].existingThreadIds.length, 10);
+    assert.equal(persisted[ids[27]].existingThreadIds.length, 10);
+
+    // Live in-flight inspect() exposes preparation phase before execute() completes,
+    // and listener-timeout rejection persists the accurate error message.
+    const inflightId = 'op-inflight-001';
+    broker.prepare(
+      { hostId, clientOperationId: inflightId, projectId, text: 'in-flight', attachments: [] },
+      { hostId, projectId, directory: cwd, existingThreadIds: sampleExisting },
+    );
+    const bg = await broker.submit(inflightId, true);
+    assert.equal(bg.phase, 'prepared');
+    await new Promise((r) => setImmediate(r));
+    inFlightPhase = 'start-written';
+    const live = await broker.inspect(inflightId);
+    assert.equal(live.phase, 'submitted');
+    assert.equal(live.preparation?.preparationPhase, 'start-written');
+    releaseInFlight();
+    await new Promise((r) => setTimeout(r, 20));
+    const settled = await broker.inspect(inflightId);
+    assert.equal(settled.phase, 'rejected');
+    assert.equal(settled.error, '原桌面归属校验超时，提交前已拒绝；草稿与附件已保留');
+  } finally {
+    broker.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

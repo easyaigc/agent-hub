@@ -18,7 +18,15 @@ import test from 'node:test';
 import { PrivateConnections } from '../apps/host-agent/dist/private-connections.js';
 import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
 import { PeerConnectionManager } from '../apps/host-desktop/dist/main/peer-client.js';
-import { runAgentHubCli, UnifiedPeerRegistry } from '../packages/service-runtime/dist/index.js';
+import {
+  classifyCodexCreationDelivery,
+  classifyCodexSendDelivery,
+  classifyEasyWorkDelivery,
+  createPeerCodexThread,
+  runAgentHubCli,
+  sendPeerCodexMessage,
+  UnifiedPeerRegistry,
+} from '../packages/service-runtime/dist/index.js';
 import { main as runContactHost } from '../skills/cross-host-agent-coordination/scripts/contact-host.mjs';
 import { main as runTransferHost } from '../skills/cross-host-agent-coordination/scripts/transfer-host.mjs';
 import { permissionSettings } from '../packages/codex-adapter/dist/generation-settings.js';
@@ -1031,7 +1039,9 @@ test('agent-hub CLI supports codex create/queue/queue-execute/receipt, default f
       '--text',
       'refuse-silent-downgrade-on-readonly-thread',
     ]);
-    assert.equal(mismatchedQueueSend.code, 0);
+    assert.equal(mismatchedQueueSend.code, 1);
+    assert.equal(mismatchedQueueSend.json.error, 'CODEX_SEND_NOT_SUBMITTED');
+    assert.equal(mismatchedQueueSend.json.deliveryConfirmed, false);
     assert.equal(mismatchedQueueSend.json.result.state, 'failed');
     assert.equal(mismatchedQueueSend.json.result.submissionState, 'not-submitted');
     assert.equal(lastReplyBody.permissionMode, 'full-access');
@@ -2026,6 +2036,533 @@ test('agent-hub CLI archives and unarchives Codex and Antigravity sessions idemp
     assert.equal(agyNoCap.code, 1);
     assert.equal(agyNoCap.json.error, 'CHAT_MANAGEMENT_UNAVAILABLE');
     assert.equal(agyPostCount, 2);
+  } finally {
+    await new Promise((r) => server.close(r));
+    for (const d of [certDir, unifiedDir]) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
+});
+
+test('delivery confirmation enforces non-prepared states across codex, antigravity, and easywork without false exit 0 or blind replay', async () => {
+  const certDir = makeTempPrivateDir('delivery-cert-');
+  const unifiedDir = makeTempPrivateDir('delivery-cfg-');
+  const cert = makeSelfSignedCert(certDir, 'Delivery-Confirm-Host');
+  const hostId = 'delivery-host-1';
+  const token = randomBytes(24).toString('base64url');
+  const agyConversationId = randomUUID();
+  const target = {
+    agentId: 'codex',
+    hostId,
+    workspaceId: hostId,
+    runtimeId: 'desktop-runtime',
+  };
+
+  let createPolls = new Map();
+  let createPosts = 0;
+  let createSubmits = 0;
+  let replyPosts = 0;
+  let agyState = 'failed';
+  const creations = new Map();
+  const receipts = new Map();
+  let scenarioByOp = new Map();
+
+  const server = createHttpsServer({ cert: cert.cert, key: cert.key }, (req, res) => {
+    const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+    const auth = req.headers.authorization ?? '';
+    if (auth !== `Bearer ${token}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/desktop/creations') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        createPosts += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const rec = {
+          hostId,
+          clientOperationId: body.clientOperationId,
+          projectId: body.projectId,
+          phase: 'prepared',
+          threadId: null,
+          error: null,
+        };
+        creations.set(body.clientOperationId, rec);
+        createPolls.set(body.clientOperationId, 0);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(rec));
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/desktop/creations/submit') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        createSubmits += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const rec = creations.get(body.clientOperationId);
+        // Simulate backgroundSubmission returning prepared before execution finishes.
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(rec));
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/desktop/creation-receipts') {
+      const id = url.searchParams.get('id');
+      const scenario = scenarioByOp.get(id);
+      const poll = (createPolls.get(id) ?? 0) + 1;
+      createPolls.set(id, poll);
+      let rec;
+      if (scenario === 'prepared-to-rejected') {
+        rec =
+          poll === 1
+            ? {
+                hostId,
+                clientOperationId: id,
+                projectId: 'proj-1',
+                phase: 'submitted',
+                threadId: null,
+                error: null,
+                preparation: { preparedThreadId: null, preparationPhase: 'intent' },
+              }
+            : {
+                hostId,
+                clientOperationId: id,
+                projectId: 'proj-1',
+                phase: 'rejected',
+                threadId: null,
+                error: '桌面提交前已拒绝；草稿与附件已保留',
+                preparation: {
+                  preparedThreadId: null,
+                  preparationPhase: 'intent',
+                  diagnostic: {
+                    stage: 'metadata',
+                    code: 'metadata-not-started',
+                    disposition: 'observe-only',
+                  },
+                },
+              };
+      } else if (scenario === 'prepared-to-submitted') {
+        rec =
+          poll === 1
+            ? {
+                hostId,
+                clientOperationId: id,
+                projectId: 'proj-1',
+                phase: 'submitted',
+                threadId: null,
+                error: null,
+                preparation: { preparedThreadId: null, preparationPhase: 'intent' },
+              }
+            : {
+                hostId,
+                clientOperationId: id,
+                projectId: 'proj-1',
+                phase: 'submitted',
+                threadId: null,
+                error: null,
+                preparation: {
+                  preparedThreadId: 'thread-new-submitted',
+                  preparationPhase: 'input-submitting',
+                },
+              };
+      } else if (scenario === 'prepared-to-confirmed') {
+        rec =
+          poll === 1
+            ? {
+                hostId,
+                clientOperationId: id,
+                projectId: 'proj-1',
+                phase: 'submitted',
+                threadId: null,
+                error: null,
+                preparation: { preparedThreadId: null, preparationPhase: 'start-written' },
+              }
+            : {
+                hostId,
+                clientOperationId: id,
+                projectId: 'proj-1',
+                phase: 'confirmed',
+                threadId: 'thread-new-confirmed',
+                error: null,
+                preparation: {
+                  preparedThreadId: 'thread-new-confirmed',
+                  preparationPhase: 'submitted',
+                },
+              };
+      } else {
+        rec = creations.get(id);
+      }
+      creations.set(id, rec);
+      res.writeHead(rec ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(rec ?? { error: 'not_found' }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/replies') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        replyPosts += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const scenario = scenarioByOp.get(body.clientMessageId);
+        if (scenario === 'send-drop-then-not-submitted') {
+          receipts.set(body.clientMessageId, {
+            hostId,
+            threadId: body.threadId,
+            clientMessageId: body.clientMessageId,
+            state: 'failed',
+            submissionState: 'not-submitted',
+            error: '原桌面监听进程校验超时，请稍后重试',
+          });
+          // Drop connection after dispatch to trigger OPERATION_OUTCOME_UNKNOWN on POST.
+          req.socket.destroy();
+          return;
+        }
+        if (scenario === 'send-received-then-submitted') {
+          receipts.set(body.clientMessageId, {
+            hostId,
+            threadId: body.threadId,
+            clientMessageId: body.clientMessageId,
+            state: 'submitted',
+            turnId: 'turn-confirmed-1',
+            error: null,
+          });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              hostId,
+              threadId: body.threadId,
+              clientMessageId: body.clientMessageId,
+              state: 'received',
+              turnId: null,
+              error: null,
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            hostId,
+            threadId: body.threadId,
+            clientMessageId: body.clientMessageId,
+            state: 'submitted',
+          }),
+        );
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/receipts') {
+      const rec = receipts.get(url.searchParams.get('id'));
+      res.writeHead(rec ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(rec ?? { state: 'unknown' }));
+      return;
+    }
+
+    if (url.pathname === '/v1/antigravity') {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            version: 1,
+            mode: 'machine-v2',
+            capabilities: ['antigravity:desktop:v2', 'antigravity:queue:v1'],
+            target: {
+              agentId: 'antigravity',
+              hostId,
+              workspaceId: 'a'.repeat(64),
+              runtimeId: 'b'.repeat(64),
+            },
+            conversationId: agyConversationId,
+            ready: true,
+            phase: 'idle',
+            pending: false,
+            notificationReady: true,
+            operations: [],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              operationId: body.operationId,
+              conversationId: body.conversationId,
+              acceptedAt: new Date().toISOString(),
+              state: agyState,
+            }),
+          );
+        });
+        return;
+      }
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const endpoint = `https://127.0.0.1:${server.address().port}`;
+  try {
+    const certPath = join(certDir, 'cert.pem');
+    chmodSync(certPath, 0o600);
+    const registry = new UnifiedPeerRegistry(unifiedDir);
+    registry.upsertPeer(
+      {
+        id: `peer-${hostId}`,
+        agentId: 'codex',
+        name: 'Delivery Host',
+        alias: 'dhost',
+        target,
+        fingerprint: cert.fingerprint,
+        trustedFingerprint: cert.fingerprint,
+        certificatePath: certPath,
+        authorizationStatus: 'authorized',
+        authKind: 'device-token-v1',
+        routes: [{ kind: 'lan', endpoint, active: true, verifiedAt: new Date().toISOString() }],
+        capabilities: ['projects:read', 'threads:read', 'reply', 'antigravity:desktop:v2'],
+        source: 'desktop-manager',
+        lastVerifiedAt: new Date().toISOString(),
+      },
+      { deviceToken: token },
+    );
+
+    const runCli = async (args) => {
+      const lines = [];
+      const code = await runAgentHubCli(args, {
+        configDir: unifiedDir,
+        stdout: (line) => lines.push(line),
+      });
+      const text = lines.join('\n');
+      return { code, text, json: JSON.parse(text) };
+    };
+
+    // 1. codex create: prepared -> submitted(intent) -> rejected(metadata-not-started) => exit 1!
+    const rejectedOp = randomUUID();
+    scenarioByOp.set(rejectedOp, 'prepared-to-rejected');
+    const rejRes = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'dhost',
+      '--project-id',
+      'proj-1',
+      '--operation-id',
+      rejectedOp,
+      '--text',
+      'should reject after prepared',
+    ]);
+    assert.equal(rejRes.code, 1);
+    assert.equal(rejRes.json.error, 'CODEX_CREATE_REJECTED');
+    assert.equal(rejRes.json.deliveryConfirmed, false);
+    assert.equal(rejRes.json.result.phase, 'rejected');
+    assert.equal(rejRes.json.result.preparation.diagnostic.code, 'metadata-not-started');
+
+    // Re-entry with same rejected operationId stays read-only and still returns exit 1.
+    const postsBeforeReentry = createPosts;
+    const submitsBeforeReentry = createSubmits;
+    const rejReentry = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'dhost',
+      '--project-id',
+      'proj-1',
+      '--operation-id',
+      rejectedOp,
+      '--text',
+      'should reject after prepared',
+    ]);
+    assert.equal(rejReentry.code, 1);
+    assert.equal(rejReentry.json.reusedExisting, true);
+    assert.equal(createPosts, postsBeforeReentry);
+    assert.equal(createSubmits, submitsBeforeReentry);
+
+    // 2. codex create: prepared -> submitted(intent) -> submitted(input-submitting) => exit 0!
+    const submittedOp = randomUUID();
+    scenarioByOp.set(submittedOp, 'prepared-to-submitted');
+    const subRes = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'dhost',
+      '--project-id',
+      'proj-1',
+      '--operation-id',
+      submittedOp,
+      '--text',
+      'crosses boundary to input-submitting',
+    ]);
+    assert.equal(subRes.code, 0);
+    assert.equal(subRes.json.deliveryConfirmed, true);
+    assert.equal(subRes.json.deliveryStatus, 'submitted');
+    assert.equal(subRes.json.result.preparation.preparationPhase, 'input-submitting');
+
+    // 3. codex create: prepared -> submitted(start-written) -> confirmed => exit 0!
+    const confirmedOp = randomUUID();
+    scenarioByOp.set(confirmedOp, 'prepared-to-confirmed');
+    const confRes = await runCli([
+      'codex',
+      'create',
+      '--peer',
+      'dhost',
+      '--project-id',
+      'proj-1',
+      '--operation-id',
+      confirmedOp,
+      '--text',
+      'confirms new thread',
+    ]);
+    assert.equal(confRes.code, 0);
+    assert.equal(confRes.json.deliveryConfirmed, true);
+    assert.equal(confRes.json.deliveryStatus, 'confirmed');
+    assert.equal(confRes.json.result.threadId, 'thread-new-confirmed');
+
+    // 4. codex create stuck in prepared past confirmTimeoutMs => not confirmed (exit 2 via CLI semantics)
+    const stuckOp = randomUUID();
+    scenarioByOp.set(stuckOp, 'stuck-prepared');
+    const stuckDirect = await createPeerCodexThread(registry, 'dhost', {
+      projectId: 'proj-1',
+      operationId: stuckOp,
+      text: 'stays prepared',
+      confirmTimeoutMs: 180,
+      pollIntervalMs: 50,
+    });
+    assert.equal(stuckDirect.deliveryConfirmed, false);
+    assert.equal(stuckDirect.deliveryStatus, 'pending');
+    assert.equal(stuckDirect.result.phase, 'prepared');
+
+    // 5. codex send: connection drop on POST triggers single read-only receipt check => exit 1 not-submitted, zero replay!
+    const droppedSendOp = randomUUID();
+    scenarioByOp.set(droppedSendOp, 'send-drop-then-not-submitted');
+    const postsBeforeDrop = replyPosts;
+    const droppedRes = await runCli([
+      'codex',
+      'send',
+      '--peer',
+      'dhost',
+      '--thread-id',
+      'thread-1',
+      '--mode',
+      'next-turn',
+      '--operation-id',
+      droppedSendOp,
+      '--text',
+      'listener timeout test',
+    ]);
+    assert.equal(droppedRes.code, 1);
+    assert.equal(droppedRes.json.error, 'CODEX_SEND_NOT_SUBMITTED');
+    assert.equal(droppedRes.json.deliveryConfirmed, false);
+    assert.equal(droppedRes.json.result.submissionState, 'not-submitted');
+    assert.equal(droppedRes.json.result.error, '原桌面监听进程校验超时，请稍后重试');
+    assert.equal(replyPosts, postsBeforeDrop + 1);
+
+    // 6. codex send: received -> submitted within confirmation window => exit 0!
+    const pendingSendOp = randomUUID();
+    scenarioByOp.set(pendingSendOp, 'send-received-then-submitted');
+    const pendingSendRes = await sendPeerCodexMessage(registry, 'dhost', {
+      threadId: 'thread-1',
+      mode: 'next-turn',
+      operationId: pendingSendOp,
+      text: 'received then submitted',
+      confirmTimeoutMs: 2_000,
+      pollIntervalMs: 50,
+    });
+    assert.equal(pendingSendRes.deliveryConfirmed, true);
+    assert.equal(pendingSendRes.deliveryStatus, 'delivered');
+    assert.equal(pendingSendRes.result.state, 'submitted');
+
+    // 7. Antigravity failed (exit 1) and uncertain (exit 2) must not exit 0.
+    agyState = 'failed';
+    const agyFail = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'dhost',
+      '--conversation-id',
+      agyConversationId,
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'agy fail test',
+    ]);
+    assert.equal(agyFail.code, 1);
+    assert.equal(agyFail.json.error, 'ANTIGRAVITY_DELIVERY_FAILED');
+    assert.equal(agyFail.json.deliveryConfirmed, false);
+
+    agyState = 'uncertain';
+    const agyUncertain = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'dhost',
+      '--conversation-id',
+      agyConversationId,
+      '--operation-id',
+      randomUUID(),
+      '--text',
+      'agy uncertain test',
+    ]);
+    assert.equal(agyUncertain.code, 2);
+    assert.equal(agyUncertain.json.error, 'ANTIGRAVITY_OUTCOME_UNKNOWN');
+    assert.equal(agyUncertain.json.deliveryConfirmed, false);
+
+    // 8. Pure classifier checks including EasyWork and pre-submit preparation phases.
+    assert.equal(
+      classifyCodexCreationDelivery({
+        phase: 'submitted',
+        preparation: { preparationPhase: 'intent' },
+      }),
+      'pending',
+    );
+    assert.equal(
+      classifyCodexCreationDelivery({
+        phase: 'submitted',
+        preparation: { preparationPhase: 'released' },
+      }),
+      'pending',
+    );
+    assert.equal(
+      classifyCodexCreationDelivery({
+        phase: 'submitted',
+        preparation: { preparationPhase: 'input-submitting' },
+      }),
+      'submitted',
+    );
+    assert.equal(
+      classifyCodexCreationDelivery({
+        phase: 'outcome-unknown',
+        error: null,
+        preparation: { preparedThreadId: 'thread-x', preparationPhase: 'submitted' },
+      }),
+      'pending',
+    );
+    assert.equal(
+      classifyCodexCreationDelivery({
+        phase: 'outcome-unknown',
+        error: '尚未确认 Codex会话归属、首条输入和运行时',
+        preparation: { preparedThreadId: 'thread-x', preparationPhase: 'submitted' },
+      }),
+      'outcome-unknown',
+    );
+    assert.equal(classifyCodexSendDelivery({ state: 'queued' }), 'delivered');
+    assert.equal(classifyCodexSendDelivery({ state: 'received' }), 'pending');
+    assert.equal(classifyEasyWorkDelivery({ turnId: 't1', status: 'running' }), 'delivered');
+    assert.equal(classifyEasyWorkDelivery({ status: 'failed' }), 'failed');
+    assert.equal(classifyEasyWorkDelivery({ steered: false }), 'failed');
+    assert.equal(classifyEasyWorkDelivery({}), 'uncertain');
   } finally {
     await new Promise((r) => server.close(r));
     for (const d of [certDir, unifiedDir]) {

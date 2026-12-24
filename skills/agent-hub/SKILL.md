@@ -83,10 +83,15 @@ Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 ow
 
 以下回传流程仅适用于用户明确允许反馈的目标与范围。
 
-- **默认异步派发 + 对端同通道主动回传**：
-  - **发送方**：将任务发送到对端并**确认投递已受理**后，**立即结束本轮等待**，把当前会话交还给用户或继续其他工作：
+- **默认异步派发 + 对端同通道主动回传（严格区分「投递确认」与「执行完成」）**：
+  - **投递确认（必须确认，不等于等待执行完成）**：
+    - `codex create` / `codex send` / `antigravity create` / `antigravity send` / `easywork create` / `easywork send` **必须确认消息已真实投递/提交**（CLI 返回退出码 `0` 且 `deliveryConfirmed: true`）才算派发成功：
+      - **`codex create`**：仅 `phase: "prepared"`（尚未完成桌面归属校验与提交）**不算成功**。CLI 会自动在短超时窗口内（默认 25s）只读轮询 `create-status`，直到越过提交边界（`phase: "confirmed"`，或 `phase: "submitted"` 且不再处于 `intent`/`start-written`/`identified`/`materialized`/`released`/`input-preparing`/`input-retryable` 预提交阶段）才返回退出码 `0`。若提交前被拒绝（`phase: "rejected"`，如 `metadata-not-started` / `metadata-listener-timeout`），返回非零退出码 `1` 与 `CODEX_CREATE_REJECTED`；若进入 `outcome-unknown` 或短窗口内未确认提交，返回非零退出码 `2`（`CODEX_CREATE_OUTCOME_UNKNOWN` / `CODEX_CREATE_CONFIRMATION_TIMEOUT`），此时**切勿盲目重放**，应先查 `codex create-status`。
+      - **`codex send`**：仅 `submitted` / `queued` / `inProgress` / `completed` 视为投递确认（退出码 `0`）。若提交失败（含 `submissionState: "not-submitted"`），返回退出码 `1` 与 `CODEX_SEND_NOT_SUBMITTED` / `CODEX_SEND_FAILED`；若 `POST /v1/replies` 超时，CLI 会自动执行**单次只读** `receipt` 核对（不重发），直接暴露真实 `not-submitted` 或已提交回执。
+      - **`antigravity` / `easywork`**：同样核对回执确认已受理/已入队/已启动（`deliveryConfirmed: true` 且退出码 `0`）；`failed`/`cancelled` 返回退出码 `1`，`uncertain`/未确认返回退出码 `2`。
+  - **发送方在确认投递成功后立即结束等待（不等待对端执行完成）**：
     - 续聊和回传均按[消息时机](#已有对话的消息何时执行)选参。核对回执区分“追加到当前轮”“已排队”和“已开启新轮”，保存 `operationId` 与目标会话 ID 后即可结束等待。仅确认受理时如实记录受理状态。
-    - 异步新建（`codex create` / `antigravity create`）：确认受理并取得稳定 `operationId`（如 `accepted` / `submitted`）后即可结束等待（`antigravity create` 异步受理时 `conversationId` 可能暂为 `null`，新建会话 ID 将由对端回传消息中的来源头带回；仅在需要立即向该新会话追发下一条消息时，才单次查询一次状态）。
+    - 异步新建（`codex create` / `antigravity create`）：确认 `deliveryConfirmed: true`（退出码 `0`）并取得稳定 `operationId` 后即可结束等待（`codex create` 若尚在 `submitted` 未返回顶层 `threadId`，或 `antigravity create` 异步受理时 `conversationId` 暂为 `null`，新建会话 ID 将由对端回传消息中的来源头带回；仅在需要立即向该新会话追发下一条消息时，才单次查询一次状态）。
   - **禁止默认阻塞与定时轮询**：不得在发送后默认附加 `--wait` 长时阻塞，也**不得**通过 `sleep`、定时器或循环隔一段时间反复调用 `status` / `history` / `receipt` 持续空等结果。
   - **随任务附带精确回传坐标**：每条跨机任务消息正文开头必须写明发送方的精确回传坐标（**必填精确 `hostId`**、来源电脑名、Agent 类型、项目与当前 `threadId`/`conversationId`，以及 `taskId`/`operationId`；本机 `hostId` 可从本机 Host 运行状态文件如 `~/.local/share/agent-hub/host-runtime/runtime.json` 获取），并明确约定：**对端在收到任务后有疑问／需澄清、执行中遇到阻塞或关键变化（方案、范围、依赖、风险变更），以及产出阶段结果或任务完成时，均使用同一 `agent-hub` 跨机通道主动发回发送方的原电脑与原会话**。
   - **接收方主动反馈闭环（疑问／阻塞／变化／完成）**：

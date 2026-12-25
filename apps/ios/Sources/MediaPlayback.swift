@@ -306,7 +306,8 @@ private actor MediaByteReader {
       return next
     } catch {
       renewalFailure = error
-      await service.cancelMediaRead(client, file: source, readId: identifier)
+      let cancelled = await service.cancelMediaRead(client, file: source, readId: identifier)
+      if cancelled { readIds.remove(identifier) }
       // A cancelled renewal task cannot confirm its own DELETE. Keep the ID
       // for close(), whose independent cleanup context retries it.
       throw error
@@ -726,7 +727,7 @@ private final class ObservedMediaPlayer: AVPlayer {
             }
             let resource = MediaResourceLoader(reader: reader, file: descriptor.file, readId: identifier) { [weak self] error in
               Task { @MainActor in guard let self, !self.stopped, self.failure == nil else { return }; self.fail(error) }
-            }; loader = resource
+            }; loader = resource; readId = nil
             let asset = AVURLAsset(url: URL(string: "agent-hub-media://\(identifier)/asset.mp4")!,
               options: [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)])
             asset.resourceLoader.setDelegate(resource, queue: resource.queue)
@@ -1040,7 +1041,7 @@ private final class ObservedMediaPlayer: AVPlayer {
     pendingSeek = nil; nativeSeekDepth = 0; nativeSeekTarget = nil; player?.currentItem?.cancelPendingSeeks()
     failure = error.localizedDescription; phase = "failed"; showBuffering = false
     if let observed = player as? ObservedMediaPlayer { observed.performInternal { observed.pause() } } else { player?.pause() }
-    loader?.stop(); cancelRead(); releaseAudioSession(); record("failed")
+    loader?.stop(); loader = nil; cancelRead(); releaseAudioSession(); record("failed")
   }
   private func cancelRead() {
     guard let client, let file, let identifier = readId else { return }; readId = nil
@@ -1379,9 +1380,13 @@ struct MediaPlaybackPanel: View {
         VStack(spacing: 10) {
           Text(failure).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
             .accessibilityIdentifier("media-player-error")
-          Button(L10n.tr("重试"), action: retry)
-            .buttonStyle(.borderedProminent)
-            .accessibilityIdentifier("media-player-retry")
+          Button(action: retry) {
+            Text(L10n.tr("重试"))
+              .foregroundStyle(.black)
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(.white)
+          .accessibilityIdentifier("media-player-retry")
         }
         .padding(16)
         .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))

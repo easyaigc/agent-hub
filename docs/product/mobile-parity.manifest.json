@@ -27657,6 +27657,15 @@
         "scripts/antigravity-protocol-alignment.test.mjs": "f482d5936441077b46613b7014dd14f9b7c2354d15c20b66cf19b1bb4b700fac",
         "scripts/message-media-native-smoke.mjs": "38947f44be953309eb0273d41ea131989bc1ffa0b2924a56a0bd787d1a0b9307"
       }
+    },
+    {
+      "id": "ios-video-preview-retry-contrast-and-cancel-dedup-20261225",
+      "baseCommit": "7075261aac0649bb80392c61776142df9e52f314",
+      "features": ["F77"],
+      "summary": "修复 iOS 视频预览失败提示框内「重试」按钮在白色前景与白色 tint 下的白底白字不可见问题，并统一已交付 MediaByteReader 的 readId 取消归属消除切换/关闭时的重复 DELETE 请求，同步回填 iOS 模拟器与 iPhone 15 Pro Max 真机验收状态。",
+      "files": {
+        "apps/ios/Sources/MediaPlayback.swift": "3e7cd97a9f9d90b7e7fb42755e2174c993a0f5a9e7ce5aed71ddbc8c8a8849f1"
+      }
     }
   ]
 }

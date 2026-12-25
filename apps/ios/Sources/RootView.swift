@@ -1458,7 +1458,7 @@ private final class SidebarDrawerController: UIViewController {
 
 /// Presentation ownership is local to one chat window. An old cover can still
 /// obscure a newly selected target; only its matching dismissal releases it.
-@MainActor private final class ChatReadingCovers: ObservableObject {
+@MainActor final class ChatReadingCovers: ObservableObject {
   @Published private var owners: [UUID: String] = [:]
   private final class NativeMenu {
     weak var button: UIButton?
@@ -1527,7 +1527,7 @@ private struct ChatReadingCoversKey: EnvironmentKey {
 private struct ChatReadingContextKey: EnvironmentKey {
   static let defaultValue = ""
 }
-private extension EnvironmentValues {
+extension EnvironmentValues {
   var chatReadingCovers: ChatReadingCovers? {
     get { self[ChatReadingCoversKey.self] }
     set { self[ChatReadingCoversKey.self] = newValue }

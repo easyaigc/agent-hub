@@ -1567,11 +1567,13 @@ test('antigravity message & document links support encoded Chinese/spaces, plain
       const externalOutDir = join(dir, 'Samsung SSD', '自媒体项目产出');
       mkdirSync(externalOutDir, { recursive: true, mode: 0o700 });
       const externalPng = join(externalOutDir, 'readback-published-20261215.png');
+      const externalHeic = join(externalOutDir, 'photo 20261225.heic');
       const externalRedirectDir = join(dir, 'Samsung SSD', 'redirected');
       mkdirSync(externalRedirectDir, { recursive: true, mode: 0o700 });
       writeFileSync(externalPng, 'png-bytes-123');
+      writeFileSync(externalHeic, 'heic-bytes-123');
       const externalUrl = 'file://' + encodeURI(externalPng);
-      const externalText = `回读截图：[readback-published-20261215.png](${externalUrl})`;
+      const externalText = `回读截图：[readback-published-20261215.png](${externalUrl})\n<img src="${externalHeic}" alt="HEIC" />`;
       writeFileSync(
         join(brainDir, '.system_generated', 'logs', 'transcript.jsonl'),
         [
@@ -1587,6 +1589,16 @@ test('antigravity message & document links support encoded Chinese/spaces, plain
         async () => Buffer.alloc(0),
       );
       assert.equal(resolvedExternal.attachment.name, 'readback-published-20261215.png');
+
+      const resolvedHtmlHeic = await agy.respond(
+        { method: 'GET', headers: {} },
+        new URL(
+          `http://localhost/v1/antigravity/attachments/resolve-link?hostId=${hostId}&threadId=${convId}&messageId=agy-msg-1&reference=${encodeURIComponent(externalHeic)}`,
+        ),
+        async () => Buffer.alloc(0),
+      );
+      assert.equal(resolvedHtmlHeic.attachment.name, 'photo 20261225.heic');
+      assert.equal(resolvedHtmlHeic.attachment.mediaType, 'image/heic');
 
       // Replacing canonical target directory via symlink after pinning must be rejected
       rmSync(externalOutDir, { recursive: true, force: true });

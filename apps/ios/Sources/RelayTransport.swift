@@ -515,6 +515,7 @@ final class RelayE2eeTunnelClient: @unchecked Sendable {
     let isBinaryRoute = path.hasPrefix("/v1/uploads/chunk")
       || path.hasPrefix("/v1/file-transfers/content")
       || path.hasPrefix("/v1/attachments")
+      || path.hasPrefix("/v1/antigravity/attachments")
       || path.hasPrefix("/v1/voice/transcribe")
       || contentType.hasPrefix("application/octet-stream")
       || contentType.hasPrefix("image/")

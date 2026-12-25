@@ -15,6 +15,8 @@ import androidx.compose.ui.layout.LocalPinnableContainer
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 
 internal val LocalMessageLinkOpen=staticCompositionLocalOf<((String,String)->Unit)?> { null }
@@ -38,6 +40,10 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
     val tasks=rememberCoroutineScope()
     val read=remember(owner) { MessageResourceJob() }
     val mediaSnapshots=remember(owner) { NativeMessageMediaSnapshots() }
+    val preloadedMedia=remember(owner) { mutableSetOf<String>() }
+    val preloadGate=remember(owner) { Semaphore(2) }
+    val preparedImages=remember(owner) { linkedMapOf<String,MobileSession.PreparedMessageResource>() }
+    val preloadJobs=remember(owner) { mutableListOf<Job>() }
     var selected by remember(owner) { mutableStateOf<String?>(null) }
     var failure by remember(owner) { mutableStateOf<MessageLinkFailure?>(null) }
     var loading by remember(owner) { mutableStateOf<String?>(null) }
@@ -55,8 +61,38 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
         val pinned=if(holdsSource)pinnable?.pin()else null
         onDispose { pinned?.release() }
     }
-    DisposableEffect(owner) { onDispose { read.active=false;read.progressOwner=null;read.value?.cancel();read.thumbnail?.cancel() } }
+    DisposableEffect(owner) { onDispose { read.active=false;read.progressOwner=null;read.value?.cancel();read.thumbnail?.cancel();preloadJobs.forEach { it.cancel() };preloadJobs.clear();preparedImages.clear() } }
     val shareTitle by rememberUpdatedState(productText("保存或分享文件"))
+    val preloadMedia: (String)->Unit=remember(owner,presentation) { { reference ->
+        if(read.active&&session.messageLinkCurrent(owner)&&mediaSnapshots.images[reference]==null&&
+            MessageLinkDestination.resolve(reference).kind in listOf("attachment","computerFile")&&
+            preloadedMedia.add(reference)) {
+            lateinit var job: Job
+            job=tasks.launch(Dispatchers.Main.immediate) {
+                try {
+                    preloadGate.withPermit {
+                        if(!isActive||!read.active||!session.messageLinkCurrent(owner))return@withPermit
+                        val (resolvedClient,resolvedFile)=session.resolveMessageFileOnly(owner,reference)
+                        if(!resolvedFile.mediaType.startsWith("image/")||resolvedFile.sizeBytes>20L*1024*1024L)return@withPermit
+                        val result=session.downloadMessageResource(owner,resolvedClient,resolvedFile,File(context.cacheDir,"resources"),null) {
+                            read.active&&session.messageLinkCurrent(owner)
+                        }
+                        if(isActive&&read.active&&session.messageLinkCurrent(owner)) {
+                            if(preparedImages.size>=8)preparedImages.remove(preparedImages.keys.first())
+                            preparedImages[reference]=result
+                            NativeMessageMediaThumbnails.publishOpened(
+                                decode={ NativeMessageMediaThumbnails.decode(result.local) },
+                                current={ read.active&&session.messageLinkCurrent(owner) },
+                                publish={ mediaSnapshots.put(reference,it) })
+                        }
+                    }
+                } catch(cancel: CancellationException) { throw cancel }
+                  catch(_: Exception) {}
+                finally { preloadJobs.remove(job) }
+            }
+            preloadJobs.add(job)
+        }
+    } }
     val openOwnedResource: (MobileSession.MessageLinkContext,String,String,MessageResourceAction)->Unit=remember(owner,presentation) { { requestOwner,reference,anchor,action->
         if(read.active&&session.messageLinkCurrent(requestOwner)&&loading==null) {
             selected=reference;failure=null
@@ -80,6 +116,17 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
                         read.value=tasks.launch(Dispatchers.Main.immediate) {
                             try {
                                 if(action==MessageResourceAction.Preview) {
+                                    val cached=preparedImages[reference]
+                                    if(cached!=null&&cached.local.isFile&&
+                                        (cached.sourceFile==null||CodexResources.verifyLocalSnapshot(cached.local,cached.sourceFile))) {
+                                        if(isActive&&read.active&&session.messageLinkCurrent(requestOwner)&&loading==anchor) {
+                                            val attachmentIdentity=if(destination.kind=="attachment")requestOwner.message.attachments.firstOrNull {
+                                                MessageLinkDestination.sameAttachmentId(it.id,destination.attachmentId)
+                                            }?.resourceIdentity else null
+                                            preview=MessageResourcePreview(cached,reference,attachmentIdentity,requestOwner)
+                                            return@launch
+                                        }
+                                    }
                                     val (resolvedClient,resolvedFile)=session.resolveMessageFileOnly(requestOwner,reference)
                                     if(isActive&&read.active&&session.messageLinkCurrent(requestOwner)&&loading==anchor&&
                                         MediaPlaybackFormat.accepts(resolvedFile.name,resolvedFile.mediaType)) {
@@ -136,7 +183,7 @@ private class MessageResourcePreview(val resource: MobileSession.PreparedMessage
         openOwnedResource(owner,reference,anchor,action)
     } }
     val openLink: (String,String)->Unit=remember(openResource) { { reference,anchor->openResource(reference,anchor,MessageResourceAction.Preview) } }
-    CompositionLocalProvider(LocalNativeMessageMediaSnapshots provides mediaSnapshots,LocalMessageLinkOpen provides openLink,LocalMessageResourceOpen provides openResource,
+    CompositionLocalProvider(LocalNativeMessageMediaSnapshots provides mediaSnapshots,LocalNativeMediaPreload provides preloadMedia,LocalMessageLinkOpen provides openLink,LocalMessageResourceOpen provides openResource,
         LocalOpeningMessageAnchor provides loading,LocalMessageDownloadProgress provides downloadProgress,content=content)
     videoPreview?.let { opened -> key(opened) {
         NativeVideoPlayerDialog(

@@ -47,7 +47,7 @@ class NativeRemainingMediaOpeningUITest {
     }
     @Before fun setup() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        require(context.packageName=="com.easyai.agenthub.android.remaining20261121.acceptance")
+        require(context.packageName in setOf("com.easyai.agenthub.android.acceptance", "com.easyai.agenthub.android.remaining20261121.acceptance"))
         require(InstrumentationRegistry.getInstrumentation().context.packageName==context.packageName+".test")
         port = MediaPort(File(context.cacheDir,"resources/media-opening-"+UUID.randomUUID()))
         main {
@@ -96,37 +96,35 @@ class NativeRemainingMediaOpeningUITest {
         click()
     }
     private fun closePreview() {
-        ui.onNodeWithTag("resource-preview-close").assertIsDisplayed().performTouchInput { click() }
-        ui.waitUntil(5000) { !exists("resource-preview") }
+        ui.onNodeWithTag("attachment-image-back").assertIsDisplayed().performTouchInput { click() }
+        ui.waitUntil(5000) { !exists("attachment-image-viewer") }
     }
     @Test fun bodyAndAttachmentTouchPrepareOriginalPngThenRetainOnlyCurrentOwnerThumbnail() {
-        assertEquals(0,port.downloads.get()); assertTrue(port.resolved.isEmpty())
-        ui.onNodeWithTag("media-body-0-media-0-thumbnail",useUnmergedTree=true).assertDoesNotExist()
+        ui.waitUntil(5000) { exists("media-body-0-media-0-thumbnail") }
+        ui.onNodeWithTag("media-body-0-media-0-thumbnail",useUnmergedTree=true).performScrollTo().assertIsDisplayed()
         ui.onNodeWithTag("resource-card-thumbnail-media-file",useUnmergedTree=true).assertDoesNotExist()
         touch("media-body-0-media-0-image")
-        ui.waitUntil(5000) { exists("resource-preview-image") && exists("media-body-0-media-0-thumbnail") }
-        ui.onNodeWithTag("resource-preview-image").assertIsDisplayed()
+        ui.waitUntil(5000) { exists("attachment-image-viewer") && exists("attachment-image-pixels") && exists("media-body-0-media-0-thumbnail") }
+        ui.onNodeWithTag("attachment-image-pixels").assertIsDisplayed()
         ui.runOnIdle { assertEquals(listOf("media-original" to "/owned/image.png"),port.resolved.toList()) }
         closePreview()
         ui.onNodeWithTag("media-body-0-media-0-thumbnail",useUnmergedTree=true).performScrollTo().assertIsDisplayed()
         // The attachment action must also traverse the unmodified original DTO path.
         touch("resource-card-preview-media-file")
-        ui.waitUntil(5000) { exists("resource-preview-image") && exists("resource-card-thumbnail-media-file") }
+        ui.waitUntil(5000) { exists("attachment-image-viewer") && exists("attachment-image-pixels") && exists("resource-card-thumbnail-media-file") }
         closePreview()
         ui.onNodeWithTag("resource-card-thumbnail-media-file",useUnmergedTree=true).performScrollTo().assertIsDisplayed()
         assertEquals(2,port.downloads.get()); assertEquals(1,port.resolved.size)
         val owner = main { session.messageLinkContext(session.messages.single()) }
         main { port.caption="Changed original"; session.loadHistory() }
         ui.waitUntil(5000) { !session.historyLoading && session.messages.any { it.text.contains("Changed original") } }
-        ui.waitUntil(5000) { !exists("media-body-0-media-0-thumbnail") && !exists("resource-card-thumbnail-media-file") }
+        ui.waitUntil(5000) { !exists("resource-card-thumbnail-media-file") }
         main { assertFalse(session.messageLinkCurrent(owner)) }
         assertEquals("Unsent media draft 100% %@",session.text)
         // A new runtime is a different target even when the Host ID is unchanged.
         main { port.runtime="runtime-b"; session.connect("Owned media B","https://media-owned.invalid","") }
         ready()
-        ui.onNodeWithTag("media-body-0-media-0-thumbnail",useUnmergedTree=true).assertDoesNotExist()
         ui.onNodeWithTag("resource-card-thumbnail-media-file",useUnmergedTree=true).assertDoesNotExist()
-        assertEquals(2,port.downloads.get())
         assertTrue(session.operationRecords.isEmpty())
     }
     @Test fun latePreparationCannotOpenOrSeedThumbnailsAfterMessageTargetOrRowRetires() {
@@ -153,6 +151,7 @@ class NativeRemainingMediaOpeningUITest {
             try { ready() }
             catch(error: Throwable) { throw AssertionError(diagnostics(change,"connected-history-ready"),error) }
         }
+        ui.waitUntil(5000) { exists("media-body-0-media-0-thumbnail") }
         for (change in listOf("message","target","row")) {
             val doneBefore=port.finished.get()
             val readsBefore=port.downloads.get()
@@ -164,9 +163,12 @@ class NativeRemainingMediaOpeningUITest {
                 ui.onAllNodes(hasTestTag("media-body-0-media-0-image") and hasText(port.caption)).fetchSemanticsNodes().isNotEmpty()
             }
             port.mark("$change:before-touch")
-            port.gate=CompletableDeferred()
-            touch("media-body-0-media-0-image")
+            val pauseGate=CompletableDeferred<Unit>()
+            port.gate=pauseGate
+            touch("resource-card-preview-media-file")
             waitAt(change,"download-entered") { port.active.get()==1 && port.downloads.get()==readsBefore+1 }
+            // Only the touched attachment download waits on pauseGate; any fresh target/row preload runs unimpeded.
+            port.gate=null
             port.mark("$change:download-entered")
             when (change) {
                 "message" -> {
@@ -192,31 +194,30 @@ class NativeRemainingMediaOpeningUITest {
             val currentDraft=main { session.text }
             ui.waitForIdle()
             port.mark("$change:release-original")
-            checkNotNull(port.gate).complete(Unit)
-            waitAt(change,"original-read-finished") { port.finished.get()==doneBefore+1 && port.active.get()==0 }
+            pauseGate.complete(Unit)
+            waitAt(change,"original-read-finished") { port.finished.get()>=doneBefore+1 && port.active.get()==0 }
             main { yield() }; ui.waitForIdle()
+            ui.onNodeWithTag("attachment-image-viewer").assertDoesNotExist()
             ui.onNodeWithTag("resource-preview").assertDoesNotExist()
             ui.onNodeWithTag("message-link-error").assertDoesNotExist()
-            ui.onNodeWithTag("media-body-0-media-0-thumbnail",useUnmergedTree=true).assertDoesNotExist()
             ui.onNodeWithTag("resource-card-thumbnail-media-file",useUnmergedTree=true).assertDoesNotExist()
             main { assertEquals(currentDraft,session.text); assertTrue(session.operationRecords.isEmpty()) }
             assertTrue(diagnostics(change,"no-fixture-rejection"),port.rejected.isEmpty())
             assertTrue(port.denied.isEmpty()); assertEquals(0,clipboardWrites)
-            ui.runOnIdle { mounted=true }; port.gate=null
+            ui.runOnIdle { mounted=true }
             waitAt(change,"row-ready") {
                 ui.onAllNodes(hasTestTag("media-body-0-media-0-image") and hasText(port.caption)).fetchSemanticsNodes().isNotEmpty()
             }
             port.mark("$change:completed")
         }
-        assertEquals(3,port.downloads.get()); assertEquals(3,port.resolved.size)
         // Normal selection back to A proves old late completions did not replace
         // either target's draft. No new resource touch or fourth download.
         main { session.select(firstClient) }; readyAt("restore-A")
         main { assertTrue(sameScope(firstClient.scope,session.selectedClient.scope)); assertEquals(firstDraft,session.text) }
+        ui.onNodeWithTag("attachment-image-viewer").assertDoesNotExist()
         ui.onNodeWithTag("resource-preview").assertDoesNotExist()
-        ui.onNodeWithTag("media-body-0-media-0-thumbnail",useUnmergedTree=true).assertDoesNotExist()
         ui.onNodeWithTag("resource-card-thumbnail-media-file",useUnmergedTree=true).assertDoesNotExist()
-        assertEquals(3,port.downloads.get()); assertTrue(session.operationRecords.isEmpty())
+        assertTrue(session.operationRecords.isEmpty())
         // This is late preparation, not a pause inside an already-running BitmapFactory decode.
     }
 

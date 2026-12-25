@@ -3188,7 +3188,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     internal data class PreparedMessageResource(val name: String,val mediaType: String,val local: java.io.File,
         val sourceFile: MobileFile?=null,val initialAnchor: String?=null,val initialReference: String?=null,
         val readingIdentity: String?=null)
-    private suspend fun downloadMessageResource(owner: MessageLinkContext,client: MobileClient,file: MobileFile,cache: java.io.File,
+    internal suspend fun downloadMessageResource(owner: MessageLinkContext,client: MobileClient,file: MobileFile,cache: java.io.File,
         progress: ResourceDownloadProgressHandler?,current: ()->Boolean={messageLinkCurrent(owner)}): PreparedMessageResource {
         val snapshot=commands.downloadResourceWithProgress(client,file,cache,progress)
         if(!current()||snapshot.file.id!=file.id||snapshot.file.hostId!=client.id||snapshot.file.threadId!=file.threadId)

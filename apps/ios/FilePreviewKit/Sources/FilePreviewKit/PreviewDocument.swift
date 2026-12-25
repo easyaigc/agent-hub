@@ -69,8 +69,13 @@ private struct Builder {
     guard visited <= 20_000, indent <= 32 else { throw PreviewError.complexity }
     let text = plain(node)
     let line = node.range?.lowerBound.line ?? 1
+    func htmlImages(_ html: String) -> [PreviewImage] {
+      extractHTMLImageTags(in: html)
+    }
     func images(_ value: any Markup) -> [PreviewImage] {
       if let image = value as? Markdown.Image { return [PreviewImage(label: plain(image), destination: image.source ?? "")] }
+      if let html = value as? InlineHTML { return htmlImages(html.rawHTML) }
+      if let html = value as? HTMLBlock { return htmlImages(html.rawHTML) }
       return value.children.flatMap { images($0) }
     }
     func append(_ kind: PreviewBlock.Kind, markdown: String? = nil, text override: String? = nil,
@@ -93,7 +98,7 @@ private struct Builder {
       guard rows.count <= 1_000, rows.allSatisfy({ $0.count <= 32 }) else { throw PreviewError.complexity }
       append(.table, markdown: "", rows: rows)
     case is ThematicBreak: append(.divider)
-    case let html as HTMLBlock: append(.html, markdown: "", text: html.rawHTML)
+    case let html as HTMLBlock: append(.html, markdown: "", text: stripExtractedHTMLImageTags(in: html.rawHTML))
     case is Paragraph: append(.paragraph)
     case is BlockQuote:
       append(.quote, markdown: "")
@@ -149,9 +154,47 @@ private struct Builder {
   }
 }
 
+private func scanHTMLImageTags(in html: String) -> [(range: NSRange, image: PreviewImage)] {
+  guard html.range(of: "<img", options: .caseInsensitive) != nil,
+    let tagRegex = try? NSRegularExpression(pattern: #"<img\b([^>]{1,8192})>"#, options: [.caseInsensitive]),
+    let srcRegex = try? NSRegularExpression(pattern: #"\bsrc\s*=\s*(?:"([^"\r\n]{1,2048})"|'([^'\r\n]{1,2048})')"#, options: [.caseInsensitive]),
+    let altRegex = try? NSRegularExpression(pattern: #"\balt\s*=\s*(?:"([^"\r\n]{0,1024})"|'([^'\r\n]{0,1024})')"#, options: [.caseInsensitive]) else { return [] }
+  let ns = html as NSString
+  var found: [(range: NSRange, image: PreviewImage)] = []
+  for match in tagRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+    let attrs = ns.substring(with: match.range(at: 1))
+    let attrsNS = attrs as NSString
+    let attrsFull = NSRange(location: 0, length: attrsNS.length)
+    guard let srcMatch = srcRegex.firstMatch(in: attrs, range: attrsFull) else { continue }
+    let srcRange = srcMatch.range(at: 1).location != NSNotFound ? srcMatch.range(at: 1) : srcMatch.range(at: 2)
+    let src = attrsNS.substring(with: srcRange).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !src.isEmpty else { continue }
+    var alt = ""
+    if let altMatch = altRegex.firstMatch(in: attrs, range: attrsFull) {
+      let altRange = altMatch.range(at: 1).location != NSNotFound ? altMatch.range(at: 1) : altMatch.range(at: 2)
+      alt = attrsNS.substring(with: altRange)
+    }
+    found.append((match.range, PreviewImage(label: alt, destination: src)))
+  }
+  return found
+}
+
+private func extractHTMLImageTags(in html: String) -> [PreviewImage] {
+  scanHTMLImageTags(in: html).map(\.image)
+}
+
+private func stripExtractedHTMLImageTags(in html: String) -> String {
+  let hits = scanHTMLImageTags(in: html)
+  guard !hits.isEmpty else { return html }
+  let mutable = NSMutableString(string: html)
+  for hit in hits.reversed() { mutable.replaceCharacters(in: hit.range, with: "") }
+  return String(mutable)
+}
+
 // Swift Markdown's formatter omits destination angle brackets. Encode URI
 // delimiters before formatting so Foundation does not turn valid spaced links
 // into literal Markdown. Rewrite the tree to also cover links inside emphasis.
+// Extracted Markdown and HTML images render in dedicated preview cards rather than duplicate inline text.
 private struct PreviewLinkFormatting: MarkupRewriter {
   mutating func visitLink(_ link: Markdown.Link) -> (any Markup)? {
     guard var value = defaultVisit(link) as? Markdown.Link else { return link }
@@ -159,9 +202,13 @@ private struct PreviewLinkFormatting: MarkupRewriter {
     return value
   }
   mutating func visitImage(_ image: Markdown.Image) -> (any Markup)? {
-    guard var value = defaultVisit(image) as? Markdown.Image else { return image }
-    value.source = value.source.map(encodedDestination)
-    return value
+    let source = (image.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return source.isEmpty ? defaultVisit(image) : nil
+  }
+  mutating func visitInlineHTML(_ html: InlineHTML) -> (any Markup)? {
+    let stripped = stripExtractedHTMLImageTags(in: html.rawHTML)
+    if stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+    return InlineHTML(stripped)
   }
 }
 
@@ -177,7 +224,7 @@ private func encodedDestination(_ value: String) -> String {
 
 private func formattedInline(_ node: any Markup) -> String {
   var formatter = PreviewLinkFormatting()
-  return (formatter.visit(node) ?? node).format()
+  return formatter.visit(node)?.format() ?? ""
 }
 
 private func styled(_ text: String) -> AttributedString {

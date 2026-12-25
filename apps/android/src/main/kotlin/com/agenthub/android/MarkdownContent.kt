@@ -119,7 +119,7 @@ private data class ParsedMarkdown(val source: String, val document: Node)
 @Composable internal fun MarkdownBlock(node: Node, tag: String, source: String) {
     val colors = MaterialTheme.colorScheme
     when (node) {
-        is Heading -> Column { NativeNoticeReadText(tag,rememberInline(node,tag), fontSize = when (node.level) { 1 -> 22.sp; 2 -> 20.sp; else -> 17.sp }, fontWeight = FontWeight.SemiBold, lineHeight = 28.sp, modifier = Modifier.padding(top=4.dp).testTag(tag));MessageLinkWait(tag) }
+        is Heading -> Column { NativeNoticeReadText(tag,rememberInline(node,tag), fontSize = when (node.level) { 1 -> 22.sp; 2 -> 20.sp; else -> 17.sp }, fontWeight = FontWeight.SemiBold, lineHeight = 28.sp, modifier = Modifier.padding(top=4.dp).testTag(tag));NativeMessageMediaCards(node,tag);MessageLinkWait(tag) }
         is FencedCodeBlock -> CodeContent(NativeMarkdown.codeBody(node, source), node.info.orEmpty(), tag)
         is IndentedCodeBlock -> CodeContent(node.literal, "", tag)
         is BlockQuote -> Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).testTag(tag)) {
@@ -133,7 +133,7 @@ private data class ParsedMarkdown(val source: String, val document: Node)
         }
         is TableBlock -> MarkdownTable(node, tag)
         is ThematicBreak -> HorizontalDivider(Modifier.padding(vertical=4.dp))
-        is HtmlBlock -> NativeNoticeReadText(tag,node.literal, fontFamily=FontFamily.Monospace, fontSize=13.sp)
+        is HtmlBlock -> Column { NativeNoticeReadText(tag,node.literal, fontFamily=FontFamily.Monospace, fontSize=13.sp);NativeMessageMediaCards(node,tag);MessageLinkWait(tag) }
         else -> Column { NativeNoticeReadText(tag,rememberInline(node,tag), fontSize = 17.sp, lineHeight = 24.sp, modifier = Modifier.testTag(tag));NativeMessageMediaCards(node,tag);MessageLinkWait(tag) }
     }
 }

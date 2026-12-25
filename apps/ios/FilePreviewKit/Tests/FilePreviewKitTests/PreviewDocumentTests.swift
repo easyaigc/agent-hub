@@ -82,4 +82,24 @@ final class PreviewDocumentTests: XCTestCase {
     XCTAssertTrue(table.rows.last?[0].contains("tool-191") == true)
     XCTAssertNotEqual(first.digest, try PreviewDocument.parse(Data((source + "changed").utf8)).digest)
   }
+
+  func testMarkdownAndHtmlImagesExtractedFromPreviewBlocks() throws {
+    let source = """
+    ![截图](<./shots/first image.png>)
+
+    <img src="/tmp/second shot.webp" alt="第二张" width="400" />
+    """
+    let document = try PreviewDocument.parse(Data(source.utf8))
+    let allImages = document.blocks.flatMap(\.images)
+    XCTAssertEqual(allImages.count, 2)
+    XCTAssertEqual(allImages[0].label, "截图")
+    XCTAssertEqual(allImages[0].destination, "./shots/first image.png")
+    XCTAssertEqual(allImages[1].label, "第二张")
+    XCTAssertEqual(allImages[1].destination, "/tmp/second shot.webp")
+    for block in document.blocks {
+      XCTAssertFalse(String(block.attributed.characters).contains("截图"))
+      XCTAssertFalse(block.text.contains("<img"))
+      XCTAssertFalse(String(block.attributed.characters).contains("<img"))
+    }
+  }
 }

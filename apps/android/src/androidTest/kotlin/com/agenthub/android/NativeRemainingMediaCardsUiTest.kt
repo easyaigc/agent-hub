@@ -95,5 +95,21 @@ class NativeRemainingMediaCardsUiTest {
         val expectedPixels=with(ui.density) { 8.dp.roundToPx() }.toFloat()
         assertEquals("Plain body must preserve exactly one parent 8dp spacing",expectedPixels,after.top-before.bottom,0f)
     }
+    @Test fun markdownDocumentHandlerAlsoRendersAndOpensMediaCards() {
+        val opened=mutableListOf<String>()
+        val snapshots=NativeMessageMediaSnapshots()
+        val image=android.graphics.Bitmap.createBitmap(2,2,android.graphics.Bitmap.Config.ARGB_8888)
+        snapshots.put("./shots/my shot.png",image)
+        ui.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMarkdownLinkHandler provides { ref -> opened.add(ref) },LocalNativeMessageMediaSnapshots provides snapshots) {
+                    NativeMessageMediaCards(NativeMarkdown.parse("![doc-img](<./shots/my shot.png>)"),"doc")
+                }
+            }
+        }
+        ui.onNodeWithTag("doc-media-0-thumbnail",useUnmergedTree=true).assertExists()
+        ui.onNodeWithTag("doc-media-0-image").performClick()
+        ui.runOnIdle { assertEquals(listOf("./shots/my shot.png"),opened) }
+    }
 
 }

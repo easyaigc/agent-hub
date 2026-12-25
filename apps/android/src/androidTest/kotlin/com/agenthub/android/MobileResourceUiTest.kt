@@ -369,9 +369,10 @@ class MobileResourceUiTest {
             if(bitmap!==original)bitmap.recycle()
         }
         val data=java.io.ByteArrayOutputStream().also { original.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it) }.toByteArray();original.recycle()
-        ResourceUiFixture().use { f->f.bytes=data;f.mediaType="image/png";f.name="关闭.png";f.updateLinks();connect(f);tap();preview()
+        ResourceUiFixture().use { f->f.bytes=data;f.mediaType="image/png";f.name="关闭.png";f.updateLinks();connect(f);tap()
             try {
-                ui.waitUntil(5_000) { ui.onAllNodesWithTag("resource-preview-image").fetchSemanticsNodes().size==1 }
+                ui.waitUntil(5_000) { ui.onAllNodesWithTag("attachment-image-viewer").fetchSemanticsNodes().size==1 &&
+                    ui.onAllNodesWithTag("attachment-image-pixels").fetchSemanticsNodes().size==1 }
             } catch(error: Throwable) {
                 val candidates=File(activity.cacheDir,"resources").walkTopDown().filter { it.isFile&&it.name==f.name }.map { file->
                     val options=android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds=true }
@@ -383,7 +384,7 @@ class MobileResourceUiTest {
                     .put("files",JSONArray(candidates)).toString())
                 runCatching { owned.dialogShot("failed-native-resource-image") };throw error
             }
-            ui.onNodeWithTag("resource-preview-name").assertTextEquals("关闭.png");owned.dialogShot("native-resource-image")
+            ui.onNodeWithTag("attachment-image-name").assertTextEquals("关闭.png");owned.dialogShot("native-resource-image")
             assertEquals(1,f.binaries());assertTrue(f.server.requests.all { it.method=="GET" })
         }
     }

@@ -25,7 +25,12 @@ import { AttachmentFiles, AttachmentFileError, attachmentFileError } from './att
 import { realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { appendRuntimeDiagnostic } from './runtime-diagnostics.js';
-import { localMessagePath, messageLinks, mobileVisualizationLinks } from './message-links.js';
+import {
+  htmlImageSources,
+  localMessagePath,
+  messageLinks,
+  mobileVisualizationLinks,
+} from './message-links.js';
 import {
   permissionModes,
   permissionSettings,
@@ -4236,8 +4241,13 @@ export class RuntimeSession {
           this.state.projects.find((p) => p.id === thread.projectId)?.roots[0] ??
           this.options.root);
     let changed = false;
-    for (const link of parsedLinks ?? messageLinks(mobileVisualizationLinks(message.text))) {
-      const local = localMessagePath(link.reference);
+    const rendered = mobileVisualizationLinks(message.text);
+    const linkReferences = [
+      ...(parsedLinks ?? messageLinks(rendered)).map((link) => link.reference),
+      ...htmlImageSources(rendered),
+    ];
+    for (const reference of linkReferences) {
+      const local = localMessagePath(reference);
       if (!local) continue;
       const sources = (this.state.messageFileLinks ??= []);
       if (
@@ -4245,14 +4255,14 @@ export class RuntimeSession {
           (entry) =>
             entry.threadId === thread.id &&
             entry.messageId === message.id &&
-            entry.reference === link.reference,
+            entry.reference === reference,
         )
       )
         continue;
       sources.push({
         threadId: thread.id,
         messageId: message.id,
-        reference: link.reference,
+        reference,
         path: resolve(root, local),
       });
       if (sources.length > 4096) sources.shift();
@@ -4315,6 +4325,13 @@ export class RuntimeSession {
           '.webp': 'image/webp',
           '.gif': 'image/gif',
           '.heic': 'image/heic',
+          '.heif': 'image/heif',
+          '.bmp': 'image/bmp',
+          '.ico': 'image/x-icon',
+          '.tif': 'image/tiff',
+          '.tiff': 'image/tiff',
+          '.avif': 'image/avif',
+          '.svg': 'image/svg+xml',
           '.mp4': 'video/mp4',
           '.m4v': 'video/x-m4v',
           '.mov': 'video/quicktime',
@@ -4453,8 +4470,10 @@ export class RuntimeSession {
     } catch {
       throw new RuntimeError(422, '暂不支持此文件的文本编码', 'DOCUMENT_ENCODING_UNSUPPORTED');
     }
-    const link = messageLinks(text).find((entry) => pathOf(entry.reference) === local);
-    if (!link)
+    const linkReference =
+      messageLinks(text).find((entry) => pathOf(entry.reference) === local)?.reference ??
+      htmlImageSources(text).find((entry) => pathOf(entry) === local);
+    if (!linkReference)
       throw new RuntimeError(403, '链接不属于当前文档，请重新打开原文件', 'DOCUMENT_LINK_MISMATCH');
     let file: Attachment;
     try {
@@ -4462,7 +4481,7 @@ export class RuntimeSession {
         thread,
         'document:' + source.id,
         resolve(dirname(source.path), local),
-        this.runtime instanceof DesktopRuntime ? link.reference : undefined,
+        this.runtime instanceof DesktopRuntime ? linkReference : undefined,
       );
     } catch (error) {
       const failure = attachmentFileError(error);

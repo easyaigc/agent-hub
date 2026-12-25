@@ -137,3 +137,34 @@ export function mobileVisualizationLinks(text: string): string {
     }
   });
 }
+
+/** Extract HTML <img> src destinations outside Markdown code spans/fences. */
+export function htmlImageSources(text: string): string[] {
+  if (!/<img\b/i.test(text)) return [];
+  let plain = '';
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\\') {
+      plain += text.slice(i, i + 2);
+      i += 1;
+      continue;
+    }
+    if (text[i] === '`') {
+      let end = i + 1;
+      while (text[end] === '`') end += 1;
+      const close = text.indexOf(text.slice(i, end), end);
+      if (close < 0) break;
+      i = close + end - i - 1;
+      plain += ' ';
+      continue;
+    }
+    plain += text[i];
+  }
+  const sources: string[] = [];
+  for (const match of plain.matchAll(
+    /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"\r\n]{1,2048})"|'([^'\r\n]{1,2048})')[^>]*>/gi,
+  )) {
+    const src = (match[1] ?? match[2] ?? '').trim();
+    if (src) sources.push(src);
+  }
+  return sources;
+}

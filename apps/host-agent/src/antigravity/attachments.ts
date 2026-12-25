@@ -28,6 +28,7 @@ import {
 import {
   RuntimeError,
   assertPrivateFile,
+  htmlImageSources,
   localMessagePath,
   makePrivateDirectorySync,
   messageLinks,
@@ -136,6 +137,19 @@ function mediaTypeForFilename(name: string): string {
       return 'image/webp';
     case '.gif':
       return 'image/gif';
+    case '.heic':
+      return 'image/heic';
+    case '.heif':
+      return 'image/heif';
+    case '.bmp':
+      return 'image/bmp';
+    case '.ico':
+      return 'image/x-icon';
+    case '.tif':
+    case '.tiff':
+      return 'image/tiff';
+    case '.avif':
+      return 'image/avif';
     case '.svg':
       return 'image/svg+xml';
     case '.pdf':
@@ -207,6 +221,10 @@ function extractNormalizedReferences(text: string): Set<string> {
   const rendered = mobileVisualizationLinks(text);
   for (const link of messageLinks(rendered)) {
     const normalized = normalizeReferencePath(link.reference);
+    if (normalized) refs.add(referenceMatchKey(normalized));
+  }
+  for (const src of htmlImageSources(rendered)) {
+    const normalized = normalizeReferencePath(src);
     if (normalized) refs.add(referenceMatchKey(normalized));
   }
   const plain = stripCodeBlocksAndSpans(rendered);

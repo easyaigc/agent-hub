@@ -104,6 +104,7 @@ export { appendRuntimeDiagnostic, startRuntimeDiagnostics } from './runtime-diag
 
 export { beginCpuStage, startCpuStages } from './cpu-stages.js';
 export {
+  htmlImageSources,
   localMessagePath,
   messageLinks,
   mobileVisualizationLinks,

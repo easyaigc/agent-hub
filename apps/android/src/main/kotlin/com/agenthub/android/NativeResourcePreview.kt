@@ -105,6 +105,30 @@ internal typealias NativeDocumentResourceResolver = suspend (MobileSession.Prepa
           catch(_: SecurityException) { systemFailure=true }
           catch(_: IllegalArgumentException) { systemFailure=true }
     }
+    val value=content
+    if(value==null && resource.mediaType.startsWith("image/")) {
+        return
+    }
+    if(value?.image!=null) {
+        NativeAttachmentImageViewer(
+            items=listOf(NativeAttachmentImage(id=resource.local.path,name=resource.name,load={ value.image })),
+            initialId=resource.local.path,
+            current=current,
+            close=close,
+        ) { _,valid ->
+            Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
+                TextButton(onClick={ if(valid())external(true) },modifier=Modifier.heightIn(min=48.dp).testTag("resource-preview-share")) {
+                    Text(shareTitle,color=androidx.compose.ui.graphics.Color.White)
+                }
+                TextButton(onClick={ if(valid())external(false) },modifier=Modifier.heightIn(min=48.dp).testTag("resource-preview-open-with")) {
+                    Text(productText("用其他应用打开"),color=androidx.compose.ui.graphics.Color.White)
+                }
+            }
+        }
+        if(systemFailure)AlertDialog(onDismissRequest={ systemFailure=false },title={ Text(productText("无法打开链接")) },
+            text={ Text(productText("手机上没有可打开此链接的应用。")) },confirmButton={ TextButton(onClick={ systemFailure=false }) { Text(productText("好")) } })
+        return
+    }
     ModalBottomSheet(onDismissRequest=close,sheetState=state,containerColor=MaterialTheme.colorScheme.surface,
         contentWindowInsets={ WindowInsets.safeDrawing }) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(.9f).testTag("resource-preview")) {
@@ -117,18 +141,10 @@ internal typealias NativeDocumentResourceResolver = suspend (MobileSession.Prepa
                     .testTag("resource-preview-name"),fontSize=17.sp,fontWeight=FontWeight.SemiBold)
             }
             HorizontalDivider()
-            val value=content
             when {
                 value==null -> Box(Modifier.fillMaxWidth().weight(1f),contentAlignment=Alignment.Center) { CircularProgressIndicator(Modifier.testTag("resource-preview-loading")) }
                 value.text!=null -> SelectionContainer(Modifier.weight(1f).fillMaxWidth()) {
                     Text(value.text,Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).testTag("resource-preview-text"),fontSize=16.sp,lineHeight=24.sp)
-                }
-                value.image!=null -> {
-                    var scale by remember(resource) { mutableFloatStateOf(1f) }
-                    var x by remember(resource) { mutableFloatStateOf(0f) };var y by remember(resource) { mutableFloatStateOf(0f) }
-                    Box(Modifier.fillMaxWidth().weight(1f).clipToBounds().pointerInput(resource) {
-                        detectTransformGestures { _,pan,zoom,_->scale=(scale*zoom).coerceIn(1f,6f);val dx=size.width*(scale-1f)/2;val dy=size.height*(scale-1f)/2;x=(x+pan.x).coerceIn(-dx,dx);y=(y+pan.y).coerceIn(-dy,dy) }
-                    }) { Image(value.image.asImageBitmap(),resource.name,Modifier.fillMaxSize().graphicsLayer { scaleX=scale;scaleY=scale;translationX=x;translationY=y }.testTag("resource-preview-image"),contentScale=ContentScale.Fit) }
                 }
                 else -> Box(Modifier.fillMaxWidth().weight(1f).padding(24.dp),contentAlignment=Alignment.Center) {
                     Text(productText("此文件无法直接预览，可保存或使用其他应用打开。"),Modifier.testTag("resource-preview-external-format"))

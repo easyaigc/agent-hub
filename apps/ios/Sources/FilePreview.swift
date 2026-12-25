@@ -2,6 +2,7 @@ import SwiftUI
 import QuickLook
 import WebKit
 import CryptoKit
+import ImageIO
 import MobileCore
 import FilePreviewKit
 
@@ -153,10 +154,16 @@ private struct DocumentFilePreview: View {
   @State private var linkError: String?
   @State private var webURL: PreviewWebLink?
   @State private var linkedFile: FilePreviewItem?
+  @State private var imagePreview: ResourceImagePreviewItem?
   @State private var pendingLink: URL?
   @State private var linkDownloadProgress = FileDownloadProgress()
   @State private var linkDownloadOwner: UUID?
   @State private var selectedLink: URL?
+  @State private var imageThumbnails: [String: UIImage] = [:]
+  @State private var imageFiles: [String: (url: URL, file: RemoteAttachment)] = [:]
+  @State private var imagePreloadAttempted: Set<String> = []
+  @State private var imagePreloadTasks: [String: Task<Void, Never>] = [:]
+  @State private var imagePreloadGate = MediaPreloadGate()
   @FocusState private var searchFocused: Bool
 
   private var positionKey: String { item.scopeKey + ":" + (document?.digest ?? "") }
@@ -223,6 +230,7 @@ private struct DocumentFilePreview: View {
       .sheet(item: $share) { FileShareSheet(url: $0.url) }
       .sheet(item: $webURL) { MessageWebPreview(url: $0.url) }
       .filePreview($linkedFile)
+      .fullScreenCover(item: $imagePreview) { ResourceImagePreview(item: $0) }
       .overlay(alignment: .bottom) {
         if pendingLink != nil {
           HStack(spacing: 12) {
@@ -245,6 +253,10 @@ private struct DocumentFilePreview: View {
           }
         }
         do {
+          if let cached = imageFiles[url.absoluteString] ?? imageFiles[selectedLink?.absoluteString ?? ""],
+            await presentDocumentImageIfSupported(local: cached.url, file: cached.file) {
+            return
+          }
           let service = try AgentClients.resolve(item.client)
           let file = try await service.resolveDocumentFile(item.client, file: item.file, reference: url.absoluteString, sourceSha256: document.digest)
           try Task.checkCancellation()
@@ -260,6 +272,10 @@ private struct DocumentFilePreview: View {
           })
           try Task.checkCancellation()
           guard linkDownloadOwner == owner, pendingLink == url else { return }
+          if file.mediaType.hasPrefix("image/") {
+            rememberDocumentImage(key: url.absoluteString, local: local, file: file)
+            if await presentDocumentImageIfSupported(local: local, file: file) { return }
+          }
           var next = FilePreviewItem(url: local, file: file, client: item.client)
           next.initialAnchor = url.fragment?.removingPercentEncoding
           linkedFile = next
@@ -269,7 +285,11 @@ private struct DocumentFilePreview: View {
           }
         }
       }
-      .onDisappear { linkDownloadOwner = nil; pendingLink = nil }
+      .onDisappear {
+        linkDownloadOwner = nil; pendingLink = nil
+        for task in imagePreloadTasks.values { task.cancel() }
+        imagePreloadTasks = [:]
+      }
       .quickLookPreview($systemURL)
       .alert(L10n.tr("无法打开链接"), isPresented: Binding(get: { linkError != nil }, set: { if !$0 { linkError = nil } })) {
         if let selectedLink {
@@ -279,6 +299,9 @@ private struct DocumentFilePreview: View {
       } message: { Text(linkError ?? "") }
       .environment(\.openURL, OpenURLAction { url in openLink(url); return .handled })
       .task(id: item.id) {
+        for task in imagePreloadTasks.values { task.cancel() }
+        imagePreloadTasks = [:]; imagePreloadAttempted = []; imageThumbnails = [:]; imageFiles = [:]; imagePreloadGate = MediaPreloadGate()
+        document = nil; failure = nil
         let url = item.url
         let load = renderer.load
         let maximum = Int(FilePreviewRules.shared.maximumMarkdownBytes)
@@ -349,7 +372,13 @@ private struct DocumentFilePreview: View {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 16) {
           ForEach(document.blocks) { block in
-            PreviewBlockView(block: block, highlighted: matches.contains(block.id), openLink: openLink)
+            PreviewBlockView(
+              block: block,
+              highlighted: matches.contains(block.id),
+              thumbnails: imageThumbnails,
+              onAppearImage: { destination, url in preloadDocumentImage(destination: destination, url: url, document: document) },
+              openLink: openLink
+            )
               .padding(.leading, CGFloat(min(block.indent, 6) * 12))
               .frame(maxWidth: .infinity, alignment: .leading).id(block.id)
           }
@@ -390,6 +419,66 @@ private struct DocumentFilePreview: View {
       pendingLink = url
     } else {
       linkError = L10n.tr("此引用尚未由电脑提供为可访问资源，可在源码中查看原链接。")
+    }
+  }
+
+  private func presentDocumentImageIfSupported(local: URL, file: RemoteAttachment) async -> Bool {
+    guard file.mediaType.hasPrefix("image/") else { return false }
+    guard let snapshot = try? await Task.detached(priority: .userInitiated, operation: {
+      try VerifiedResourceExport(file: file, url: local).validatedSnapshot()
+    }).value,
+    let decoded = try? await Task.detached(priority: .userInitiated, operation: {
+      try ResourceImageDecoder.load(snapshot)
+    }).value else { return false }
+    guard !Task.isCancelled else { return true }
+    imagePreview = ResourceImagePreviewItem(file: file, url: snapshot, image: decoded)
+    return true
+  }
+
+  private func rememberDocumentImage(key: String, local: URL, file: RemoteAttachment) {
+    if imageFiles.count >= 16 { imageFiles = [:] }
+    imageFiles[key] = (local, file)
+    Task { @MainActor in
+      let decoded = await Task.detached(priority: .utility) { () -> UIImage? in
+        guard let source = CGImageSourceCreateWithURL(local as CFURL, nil),
+          let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 640,
+          ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+      }.value
+      guard !Task.isCancelled, let decoded, document?.digest == file.sha256 || imageFiles[key]?.file.sha256 == file.sha256 else { return }
+      if imageThumbnails.count >= 16 { imageThumbnails = [:] }
+      imageThumbnails[key] = decoded
+    }
+  }
+
+  private func preloadDocumentImage(destination: String, url: URL, document currentDoc: PreviewDocument) {
+    let key = url.absoluteString
+    guard imageThumbnails[key] == nil, imageThumbnails[destination] == nil,
+      imagePreloadTasks[key] == nil else { return }
+    let kind = FilePreviewRules.shared.linkKind(reference: key)
+    guard kind != "anchor", kind != "web", kind != "external",
+      case .computerFile = MessageLinkDestination.resolve(url) else { return }
+    let ext = url.pathExtension.lowercased()
+    guard !["mp4", "m4v", "mov", "webm", "mkv", "mp3", "m4a", "wav", "aac", "flac", "ogg"].contains(ext),
+      imagePreloadAttempted.insert(key).inserted else { return }
+    let expectedItemId = item.id
+    let gate = imagePreloadGate
+    imagePreloadTasks[key] = Task { @MainActor in
+      defer { imagePreloadTasks.removeValue(forKey: key) }
+      await gate.withSlot {
+        guard !Task.isCancelled, item.id == expectedItemId else { return }
+        guard let service = try? AgentClients.resolve(item.client),
+          let file = try? await service.resolveDocumentFile(item.client, file: item.file, reference: key, sourceSha256: currentDoc.digest),
+          !Task.isCancelled, item.id == expectedItemId,
+          file.mediaType.hasPrefix("image/"), file.sizeBytes <= 20 * 1024 * 1024,
+          let local = try? await service.download(item.client, file: file, progress: nil),
+          !Task.isCancelled, item.id == expectedItemId else { return }
+        rememberDocumentImage(key: key, local: local, file: file)
+        if destination != key { imageFiles[destination] = (local, file) }
+      }
     }
   }
 }
@@ -475,6 +564,8 @@ private struct PreviewWebLink: Identifiable { let url: URL; var id: String { url
 private struct PreviewBlockView: View {
   let block: PreviewBlock
   let highlighted: Bool
+  let thumbnails: [String: UIImage]
+  let onAppearImage: (String, URL) -> Void
   let openLink: (URL) -> Void
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -502,12 +593,40 @@ private struct PreviewBlockView: View {
       case .quote:
         Label(L10n.tr("引用"), systemImage: "text.quote").font(.caption).foregroundStyle(Palette.secondary)
       case .divider: Divider()
-      case .html: Text(verbatim: block.text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-      case .paragraph: Text(block.attributed)
+      case .html:
+        if !block.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          Text(verbatim: block.text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+        }
+      case .paragraph:
+        if block.images.isEmpty || !String(block.attributed.characters).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          Text(block.attributed)
+        }
       }
       ForEach(Array(block.images.enumerated()), id: \.offset) { _, image in
-        if let url = URL(string: image.destination) {
-          Button { openLink(url) } label: { Label(image.label.isEmpty ? L10n.tr("查看图片") : image.label, systemImage: "photo") }
+        if let url = MessageLinkDestination.url(from: image.destination) {
+          let labelText = image.label.isEmpty
+            ? (url.lastPathComponent.isEmpty ? L10n.tr("查看图片") : url.lastPathComponent)
+            : image.label
+          let thumb = thumbnails[url.absoluteString] ?? thumbnails[image.destination]
+          Button { openLink(url) } label: {
+            VStack(alignment: .leading, spacing: 8) {
+              if let thumb {
+                Image(uiImage: thumb).resizable().scaledToFit().frame(maxHeight: 220)
+                  .clipShape(RoundedRectangle(cornerRadius: 8))
+                  .accessibilityIdentifier("file-preview-image-thumbnail")
+              }
+              HStack(spacing: 12) {
+                Image(systemName: "photo").font(.title2)
+                Text(labelText).multilineTextAlignment(.leading)
+                Spacer(minLength: 8)
+                Image(systemName: "arrow.up.right")
+              }
+            }.padding(12).frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+              .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 12)).contentShape(Rectangle())
+          }.buttonStyle(.plain).tint(Palette.link)
+            .accessibilityLabel(labelText)
+            .accessibilityIdentifier("file-preview-media-image")
+            .task(id: url.absoluteString) { onAppearImage(image.destination, url) }
         }
       }
     }.textSelection(.enabled).tint(Palette.link).lineSpacing(5).background(highlighted ? Palette.link.opacity(0.12) : Color.clear)

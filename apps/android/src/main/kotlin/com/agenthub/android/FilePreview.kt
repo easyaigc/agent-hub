@@ -31,6 +31,8 @@ import androidx.core.content.FileProvider
 import androidx.core.view.doOnLayout
 import com.agenthub.core.FilePreviewRules
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.commonmark.node.Node
 import org.commonmark.node.Code
 import org.commonmark.node.FencedCodeBlock
@@ -107,7 +109,12 @@ private class PreviewDocumentLinkRead { var owner: Any?=null;var job: Job?=null 
     val isCurrent by rememberUpdatedState(current)
     val lease=remember(resource) { PreviewSurfaceLease() }
     val linkRead=remember(resource) { PreviewDocumentLinkRead() }
-    DisposableEffect(lease) { onDispose { lease.active=false;linkRead.owner=null;linkRead.job?.cancel() } }
+    val mediaSnapshots=remember(resource) { NativeMessageMediaSnapshots() }
+    val preloadedMedia=remember(resource) { mutableSetOf<String>() }
+    val preloadGate=remember(resource) { Semaphore(2) }
+    val preparedImages=remember(resource) { linkedMapOf<String,MobileSession.PreparedMessageResource>() }
+    val preloadJobs=remember(resource) { mutableListOf<Job>() }
+    DisposableEffect(lease) { onDispose { lease.active=false;linkRead.owner=null;linkRead.job?.cancel();preloadJobs.forEach { it.cancel() };preloadJobs.clear();preparedImages.clear() } }
     val resolver by rememberUpdatedState(resolveDocument)
     fun alive()=lease.active&&runCatching { isCurrent() }.getOrDefault(false)
     val readingScope=remember(resource) { resource.readingIdentity ?: resource.local.canonicalPath }
@@ -197,6 +204,12 @@ private class PreviewDocumentLinkRead { var owner: Any?=null;var job: Job?=null 
                         val owner=Any();linkRead.owner=owner;linkLoading=true;linkProgress=ResourceDownloadProgress()
                         linkRead.job=scope.launch(Dispatchers.Main.immediate) {
                             try {
+                                val cached=preparedImages[reference]
+                                if(cached!=null&&cached.local.isFile&&
+                                    (cached.sourceFile==null||CodexResources.verifyLocalSnapshot(cached.local,cached.sourceFile))) {
+                                    if(alive()&&document===value&&linkRead.owner===owner)linkedFile=cached
+                                    return@launch
+                                }
                                 val next=load(resource,reference,value.digest) { progress ->
                                     scope.launch(Dispatchers.Main.immediate) {
                                         if(alive()&&document===value&&linkRead.owner===owner)linkProgress=progress
@@ -220,6 +233,35 @@ private class PreviewDocumentLinkRead { var owner: Any?=null;var job: Job?=null 
                 }
             }
         }
+        }
+    } }
+    val preloadMedia: (String)->Unit=remember(document,lease) { { reference ->
+        val value=document
+        val load=resolver
+        if(alive()&&value!=null&&load!=null&&resource.sourceFile!=null&&documentDepth<16&&
+            mediaSnapshots.images[reference]==null&&MessageLinkDestination.documentReference(reference)&&
+            preloadedMedia.add(reference)) {
+            lateinit var job: Job
+            job=scope.launch(Dispatchers.Main.immediate) {
+                try {
+                    preloadGate.withPermit {
+                        if(!isActive||!alive()||document!==value)return@withPermit
+                        val next=load(resource,reference,value.digest,null)
+                        if(next.mediaType.startsWith("image/")&&next.local.length()<=20L*1024*1024L&&
+                            isActive&&alive()&&document===value) {
+                            if(preparedImages.size>=16)preparedImages.remove(preparedImages.keys.first())
+                            preparedImages[reference]=next
+                            NativeMessageMediaThumbnails.publishOpened(
+                                decode={ NativeMessageMediaThumbnails.decode(next.local) },
+                                current={ alive()&&document===value },
+                                publish={ mediaSnapshots.put(reference,it) })
+                        }
+                    }
+                } catch(cancel: CancellationException) { throw cancel }
+                  catch(_: Exception) {}
+                finally { preloadJobs.remove(job) }
+            }
+            preloadJobs.add(job)
         }
     } }
     Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)) {
@@ -268,7 +310,7 @@ private class PreviewDocumentLinkRead { var owner: Any?=null;var job: Job?=null 
                         }
                     },onReset=null,onRelease={view->sourcePosition.offset=view.scrollY},
                         update={if(it.text.toString()!=value.source)it.text=value.source;it.setTextColor(sourceColor)},modifier=Modifier.weight(1f).fillMaxWidth().testTag("file-preview-source"))
-                    else CompositionLocalProvider(LocalMarkdownLinkHandler provides openLink) {
+                    else CompositionLocalProvider(LocalMarkdownLinkHandler provides openLink,LocalNativeMessageMediaSnapshots provides mediaSnapshots,LocalNativeMediaPreload provides preloadMedia) {
                         SelectionContainer(Modifier.weight(1f).fillMaxWidth()) {
                             LazyColumn(state=list,contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(16.dp),modifier=Modifier.testTag("file-preview-content")) {
                                 itemsIndexed(value.blocks) { index,node ->

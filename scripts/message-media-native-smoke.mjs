@@ -25,6 +25,8 @@ check("escaped", #"\![x](a.png)"#, [.text(#"\![x](a.png)"#)])
 check("balanced", "![a[b]c](path/a(b).png)", [.media(title: "a[b]c", reference: "path/a(b).png", kind: image)])
 check("angle unicode spaces title", "![中文](<目录/图 像.png> \"标题\")", [.media(title: "中文", reference: "目录/图 像.png", kind: image)])
 check("escaped destination", #"![a\]b](path/a\(b\).png 'title')"#, [.media(title: "a]b", reference: "path/a(b).png", kind: image)])
+check("html img", "前 <img src=\"/tmp/shot 1.png\" alt=\"截图\" width=\"320\"> 后 \u{60}<img src=\"/secret.png\">\u{60} <img src='file:///tmp/b.MOV'/>", [.text("前 "), .media(title: "截图", reference: "/tmp/shot 1.png", kind: image), .text(" 后 \u{60}<img src=\"/secret.png\">\u{60} "), .media(title: "", reference: "file:///tmp/b.MOV", kind: video)])
+check("windows backslash", #"![win](C:\Users\alice\shot.png)"#, [.media(title: "win", reference: #"C:\Users\alice\shot.png"#, kind: image)])
 for bad in ["![x](", "![x](<bad.png)", "![x](a.png \"unfinished)", "![x](https://u:p@example.com/a.png)"] { check("malformed " + bad, bad, [.text(bad)]) }
 let long = String(repeating: "字", count: 100_000) + " ![x](end.png)"
 check("long", long, [.text(String(repeating: "字", count: 100_000) + " "), .media(title: "x", reference: "end.png", kind: image)])

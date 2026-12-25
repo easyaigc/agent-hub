@@ -6,6 +6,9 @@ import ImageIO
 private struct MessageMediaSnapshotsKey: EnvironmentKey {
   static let defaultValue: [URL: URL] = [:]
 }
+private struct MessageMediaPreloadKey: EnvironmentKey {
+  static let defaultValue: (@MainActor @Sendable (URL) -> Void)? = nil
+}
 
 private struct OpeningMessageLinkKey: EnvironmentKey {
   static let defaultValue: URL? = nil
@@ -22,6 +25,10 @@ extension EnvironmentValues {
     get { self[MessageMediaSnapshotsKey.self] }
     set { self[MessageMediaSnapshotsKey.self] = newValue }
   }
+  var messageMediaPreload: (@MainActor @Sendable (URL) -> Void)? {
+    get { self[MessageMediaPreloadKey.self] }
+    set { self[MessageMediaPreloadKey.self] = newValue }
+  }
   var openingMessageLink: URL? {
     get { self[OpeningMessageLinkKey.self] }
     set { self[OpeningMessageLinkKey.self] = newValue }
@@ -37,13 +44,36 @@ extension EnvironmentValues {
 }
 
 
+@MainActor final class MediaPreloadGate {
+  private let limit: Int
+  private var active = Set<UUID>()
+
+  init(limit: Int = 2) { self.limit = limit }
+
+  func withSlot(_ work: @MainActor () async -> Void) async {
+    while active.count >= limit {
+      if Task.isCancelled { return }
+      try? await Task.sleep(for: .milliseconds(40))
+    }
+    guard !Task.isCancelled else { return }
+    let slot = UUID()
+    active.insert(slot)
+    defer { active.remove(slot) }
+    await work()
+  }
+}
+
 struct MessageLinkOpening: ViewModifier {
   @Environment(\.mediaPlayback) private var mediaPlayback
+  @Environment(\.chatReadingCovers) private var readingCovers
+  @Environment(\.chatReadingContext) private var readingContext
   let messageId: String
   let threadId: String?
   let client: Client?
   let attachments: [RemoteAttachment]
   @State private var preview: FilePreviewItem?
+  @State private var imagePreview: ResourceImagePreviewItem?
+  @State private var imageCoverOwner = UUID()
   @State private var webURL: BrowserLink?
   @State private var devURL: BrowserLink?
   @State private var error: String?
@@ -52,6 +82,10 @@ struct MessageLinkOpening: ViewModifier {
   @State private var loading = false
   @State private var download: Task<Void, Never>?
   @State private var mediaSnapshots: [URL: URL] = [:]
+  @State private var mediaFiles: [URL: RemoteAttachment] = [:]
+  @State private var preloadAttempted: Set<URL> = []
+  @State private var preloadTasks: [URL: Task<Void, Never>] = [:]
+  @State private var preloadGate = MediaPreloadGate()
 
   func body(content: Content) -> some View {
     content
@@ -59,8 +93,10 @@ struct MessageLinkOpening: ViewModifier {
     .environment(\.openingMessageLinkAnchor, loading ? selectedAnchor : nil)
     .environment(\.messageLinkOpen, { url, anchor in open(url, anchor: anchor) })
     .environment(\.messageMediaSnapshots, mediaSnapshots)
+    .environment(\.messageMediaPreload, { url in preload(url) })
     .environment(\.openURL, OpenURLAction { url in open(url); return .handled })
     .filePreview($preview)
+    .fullScreenCover(item: $imagePreview) { ResourceImagePreview(item: $0) }
     .sheet(item: $webURL) { link in MessageWebPreview(url: link.url) }
     .sheet(item: $devURL) { link in
       if let client, let threadId { DevServiceEntry(client: client, threadId: threadId, initialURL: link.url.absoluteString) }
@@ -75,6 +111,8 @@ struct MessageLinkOpening: ViewModifier {
       download?.cancel()
       download = nil
       loading = false
+      for task in preloadTasks.values { task.cancel() }
+      preloadTasks = [:]
     }
     .onChange(of: threadId) { _, _ in reset() }
     .onChange(of: messageId) { _, _ in reset() }
@@ -86,8 +124,27 @@ struct MessageLinkOpening: ViewModifier {
 
   private func reset() {
     download?.cancel(); download = nil; loading = false
-    preview = nil; webURL = nil; devURL = nil; error = nil; selectedURL = nil; selectedAnchor = nil
-    mediaSnapshots = [:]
+    for task in preloadTasks.values { task.cancel() }
+    preloadTasks = [:]; preloadAttempted = []; preloadGate = MediaPreloadGate()
+    preview = nil; imagePreview = nil; webURL = nil; devURL = nil; error = nil; selectedURL = nil; selectedAnchor = nil
+    mediaSnapshots = [:]; mediaFiles = [:]
+  }
+
+  private func presentImageIfSupported(local: URL, file: RemoteAttachment) async -> Bool {
+    guard file.mediaType.hasPrefix("image/") else { return false }
+    guard let snapshot = try? await Task.detached(priority: .userInitiated, operation: {
+      try VerifiedResourceExport(file: file, url: local).validatedSnapshot()
+    }).value,
+    let decoded = try? await Task.detached(priority: .userInitiated, operation: {
+      try ResourceImageDecoder.load(snapshot)
+    }).value else { return false }
+    guard !Task.isCancelled else { return true }
+    let item = ResourceImagePreviewItem(file: file, url: snapshot, image: decoded)
+    if let readingCovers, readingCovers.presentImage(item, owner: imageCoverOwner, context: readingContext) {
+      return true
+    }
+    imagePreview = item
+    return true
   }
 
   private func open(_ url: URL, anchor: UUID? = nil) {
@@ -111,10 +168,17 @@ struct MessageLinkOpening: ViewModifier {
           if MediaPlaybackFormat.accepts(name: file.name, type: file.mediaType), let mediaPlayback {
             mediaPlayback.open(client: client, file: file, anchor: anchor); return
           }
+          if let cachedLocal = mediaSnapshots[url], let cachedFile = mediaFiles[url],
+            cachedFile.sha256 == file.sha256,
+            await presentImageIfSupported(local: cachedLocal, file: cachedFile) {
+            return
+          }
           let local = try await AgentClients.resolve(client).download(client, file: file)
           guard !Task.isCancelled else { return }
-          rememberMedia(url, local: local)
-          preview = FilePreviewItem(url: local, file: file, client: client)
+          rememberMedia(url, local: local, file: file)
+          if !(await presentImageIfSupported(local: local, file: file)) {
+            preview = FilePreviewItem(url: local, file: file, client: client)
+          }
         } catch {
           guard !Task.isCancelled else { return }
           self.error = error.localizedDescription
@@ -136,6 +200,10 @@ struct MessageLinkOpening: ViewModifier {
       download = Task { @MainActor in
         defer { if !Task.isCancelled { loading = false; download = nil } }
         do {
+          if let cachedLocal = mediaSnapshots[url], let cachedFile = mediaFiles[url],
+            await presentImageIfSupported(local: cachedLocal, file: cachedFile) {
+            return
+          }
           let service = try AgentClients.resolve(client)
           let file = try await service.resolveMessageFile(client, threadId: threadId, messageId: messageId, reference: url.absoluteString)
           guard !Task.isCancelled else { return }
@@ -144,8 +212,10 @@ struct MessageLinkOpening: ViewModifier {
           }
           let local = try await service.download(client, file: file)
           guard !Task.isCancelled else { return }
-          rememberMedia(url, local: local)
-          preview = FilePreviewItem(url: local, file: file, client: client)
+          rememberMedia(url, local: local, file: file)
+          if !(await presentImageIfSupported(local: local, file: file)) {
+            preview = FilePreviewItem(url: local, file: file, client: client)
+          }
         } catch {
           guard !Task.isCancelled else { return }
           self.error = error.localizedDescription
@@ -162,11 +232,57 @@ struct MessageLinkOpening: ViewModifier {
     }
   }
 
-  private func rememberMedia(_ reference: URL, local: URL) {
+  private func preload(_ url: URL) {
+    guard mediaSnapshots[url] == nil, preloadTasks[url] == nil else { return }
+    let destination = MessageLinkDestination.resolve(url)
+    switch destination {
+    case .attachment(let id):
+      guard let client,
+        let file = attachments.first(where: {
+          ($0.id == id || (UUID(uuidString: id) != nil && UUID(uuidString: $0.id) == UUID(uuidString: id))) && $0.hostId == client.id
+        }),
+        file.mediaType.hasPrefix("image/"),
+        file.sizeBytes <= 20 * 1024 * 1024,
+        preloadAttempted.insert(url).inserted else { return }
+      let gate = preloadGate
+      preloadTasks[url] = Task { @MainActor in
+        defer { preloadTasks.removeValue(forKey: url) }
+        await gate.withSlot {
+          guard !Task.isCancelled else { return }
+          guard let local = try? await AgentClients.resolve(client).download(client, file: file),
+            !Task.isCancelled else { return }
+          rememberMedia(url, local: local, file: file)
+        }
+      }
+    case .computerFile:
+      guard let client, let threadId,
+        preloadAttempted.insert(url).inserted else { return }
+      let gate = preloadGate
+      preloadTasks[url] = Task { @MainActor in
+        defer { preloadTasks.removeValue(forKey: url) }
+        await gate.withSlot {
+          guard !Task.isCancelled else { return }
+          guard let service = try? AgentClients.resolve(client),
+            let file = try? await service.resolveMessageFile(client, threadId: threadId, messageId: messageId, reference: url.absoluteString),
+            !Task.isCancelled,
+            file.mediaType.hasPrefix("image/"),
+            file.sizeBytes <= 20 * 1024 * 1024,
+            let local = try? await service.download(client, file: file),
+            !Task.isCancelled else { return }
+          rememberMedia(url, local: local, file: file)
+        }
+      }
+    default:
+      return
+    }
+  }
+
+  private func rememberMedia(_ reference: URL, local: URL, file: RemoteAttachment? = nil) {
     // Only file URLs, never decoded media bytes. The authenticated downloader
     // owns the versioned cache; rows discard these pointers on target changes.
-    if mediaSnapshots.count >= 8 { mediaSnapshots = [:] }
+    if mediaSnapshots.count >= 8 { mediaSnapshots = [:]; mediaFiles = [:] }
     mediaSnapshots[reference] = local
+    if let file { mediaFiles[reference] = file }
   }
 }
 
@@ -261,8 +377,33 @@ enum MessageMediaMarkdown {
     case text(String)
     case media(title: String, reference: String, kind: Kind)
   }
+  private static func safeURL(_ reference: String) -> URL? {
+    let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.unicodeScalars.contains(where: { $0.value < 32 }) else { return nil }
+    if let direct = URL(string: trimmed) { return direct }
+    var allowed = CharacterSet.urlFragmentAllowed
+    allowed.insert(charactersIn: "%#[]/:?&=@+$,;!*'()")
+    let escaped = trimmed.replacingOccurrences(of: "%(?![0-9A-Fa-f]{2})", with: "%25", options: .regularExpression)
+    return escaped.addingPercentEncoding(withAllowedCharacters: allowed).flatMap { URL(string: $0) }
+  }
+  private static func mediaKind(for url: URL) -> Kind {
+    switch url.pathExtension.lowercased() {
+    case "mp4", "m4v", "mov", "webm", "mkv": return .video
+    case "mp3", "m4a", "wav", "aac", "flac", "ogg": return .audio
+    default: return .image
+    }
+  }
+  private static func htmlAttribute(_ name: String, in attrs: String) -> String? {
+    let pattern = "\\b" + name + "\\s*=\\s*(?:\"([^\"\\r\\n]{0,2048})\"|'([^'\\r\\n]{0,2048})')"
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    let ns = attrs as NSString
+    guard let match = regex.firstMatch(in: attrs, range: NSRange(location: 0, length: ns.length)) else { return nil }
+    let r = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+    return r.location != NSNotFound ? ns.substring(with: r) : nil
+  }
   static func parts(_ source: String) -> [Part] {
-    guard source.contains("![") else { return [.text(source)] }
+    let hasHtmlImg = source.range(of: "<img", options: .caseInsensitive) != nil
+    guard source.contains("![") || hasHtmlImg else { return [.text(source)] }
     let text = source as NSString, units = Array(source.utf16)
     var parts: [Part] = [], index = 0, start = 0
     func slice(_ a: Int, _ b: Int) -> String { text.substring(with: NSRange(location: a, length: b - a)) }
@@ -280,6 +421,37 @@ enum MessageMediaMarkdown {
         let close = text.range(of: marker, range: search)
         index = close.location == NSNotFound ? units.count : NSMaxRange(close)
         continue
+      }
+      if hasHtmlImg && units[index] == 60 && index + 4 < units.count {
+        let prefix = slice(index, min(index + 5, units.count)).lowercased()
+        if prefix.hasPrefix("<img"), let nextChar = (prefix.count == 5 ? units[index + 4] : nil),
+           space(nextChar) || nextChar == 47 {
+          var cursor = index + 4
+          var quote: UInt16 = 0
+          while cursor < units.count && cursor - index <= 8192 {
+            let char = units[cursor]
+            if quote != 0 {
+              if char == quote { quote = 0 }
+            } else {
+              if char == 34 || char == 39 { quote = char }
+              else if char == 62 { break }
+            }
+            cursor += 1
+          }
+          if cursor < units.count && units[cursor] == 62 && quote == 0 {
+            let attrs = slice(index + 4, cursor)
+            if let rawSrc = htmlAttribute("src", in: attrs)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawSrc.isEmpty,
+               let url = safeURL(rawSrc),
+               url.user == nil, url.password == nil {
+              let alt = htmlAttribute("alt", in: attrs) ?? ""
+              if start < index { parts.append(.text(slice(start, index))) }
+              parts.append(.media(title: alt, reference: rawSrc, kind: mediaKind(for: url)))
+              index = cursor + 1; start = index
+              continue
+            }
+          }
+        }
       }
       guard units[index] == 33, index + 1 < units.count, units[index + 1] == 91 else { index += 1; continue }
       var cursor = index + 2, depth = 0
@@ -330,17 +502,10 @@ enum MessageMediaMarkdown {
       }
       guard cursor < units.count, units[cursor] == 41 else { index += 2; continue }
       let reference = unescape(slice(destinationStart, destinationEnd))
-      guard let url = URL(string: reference),
-        !reference.unicodeScalars.contains(where: { $0.value < 32 }),
+      guard let url = safeURL(reference),
         url.user == nil, url.password == nil else { index = cursor + 1; continue }
-      let kind: Kind
-      switch url.pathExtension.lowercased() {
-      case "mp4", "m4v", "mov", "webm", "mkv": kind = .video
-      case "mp3", "m4a", "wav", "aac", "flac", "ogg": kind = .audio
-      default: kind = .image
-      }
       if start < index { parts.append(.text(slice(start, index))) }
-      parts.append(.media(title: unescape(slice(labelStart, labelEnd)), reference: reference, kind: kind))
+      parts.append(.media(title: unescape(slice(labelStart, labelEnd)), reference: reference, kind: mediaKind(for: url)))
       index = cursor + 1; start = index
     }
     if start < units.count { parts.append(.text(slice(start, units.count))) }
@@ -353,7 +518,7 @@ struct MarkdownParagraph: View {
   @State private var parsed: [MessageMediaMarkdown.Part]?
   @State private var parsedSource: String?
   var body: some View {
-    if !text.contains("![") {
+    if !text.contains("![") && text.range(of: "<img", options: .caseInsensitive) == nil {
       MarkdownTextParagraph(text: text)
     } else {
     VStack(alignment: .leading, spacing: 8) {
@@ -383,10 +548,11 @@ private struct MessageMediaCard: View {
   @Environment(\.openingMessageLink) private var openingLink
   @Environment(\.openingMessageLinkAnchor) private var openingAnchor
   @Environment(\.messageMediaSnapshots) private var snapshots
+  @Environment(\.messageMediaPreload) private var messageMediaPreload
   @Environment(\.mediaPlayback) private var mediaPlayback
   @State private var anchor = UUID()
   @State private var thumbnail: UIImage?
-  private var url: URL? { URL(string: reference) }
+  private var url: URL? { MessageLinkDestination.url(from: reference) }
   private var name: String {
     if !title.isEmpty { return title }
     return url?.lastPathComponent.isEmpty == false ? url!.lastPathComponent : L10n.tr("预览")
@@ -406,6 +572,7 @@ private struct MessageMediaCard: View {
       VStack(alignment: .leading, spacing: 8) {
         if let thumbnail {
           Image(uiImage: thumbnail).resizable().scaledToFit().frame(maxHeight: 220)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
             .accessibilityIdentifier("message-media-thumbnail")
         }
         HStack(spacing: 12) {
@@ -420,11 +587,16 @@ private struct MessageMediaCard: View {
     }.buttonStyle(.plain).tint(Palette.link)
       .disabled(loading).accessibilityLabel(name)
       .accessibilityIdentifier("message-media-" + kind.rawValue)
+      .task(id: reference) {
+        guard kind == .image, let url, snapshots[url] == nil else { return }
+        switch MessageLinkDestination.resolve(url) {
+        case .attachment, .computerFile: messageMediaPreload?(url)
+        default: break
+        }
+      }
       .task(id: url.flatMap { snapshots[$0] }) {
         thumbnail = nil
         guard kind == .image, let url, let local = snapshots[url] else { return }
-        // Explicit open already authenticated and downloaded this file. Generate
-        // only a small local thumbnail; never fetch media while rendering history.
         let image = await Task.detached(priority: .utility) { () -> UIImage? in
           guard let source = CGImageSourceCreateWithURL(local as CFURL, nil),
             let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [

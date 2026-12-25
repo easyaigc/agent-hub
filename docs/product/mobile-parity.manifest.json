@@ -27625,6 +27625,38 @@
         "scripts/attachment-range-http.test.mjs": "3d859990dd473615fb75eddea59e091cb99991351877c883147dae7f2d2bab36",
         "scripts/mobile/android-video-weak-network-acceptance.mjs": "b1dcdc0ee02d1d90fd8c97a8b2e90da75061322ebce7a6bcae88d4b90fca4332"
       }
+    },
+    {
+      "id": "markdown-image-native-preview-20261225",
+      "baseCommit": "728737315cb2c841616a0d907c0b58547e800cdf",
+      "features": ["F19", "F32", "F72"],
+      "summary": "修复手机端 Antigravity Markdown 内部图片预览展示，并支持全终端与 iOS/Android 平台聊天及 .md 文档内联图片有界预加载与点击打开原生图片预览器（ResourceImagePreview / NativeAttachmentImageViewer）。",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/MobileResourceUiTest.kt": "5b2a31b44400cadedc4f7f60056b5e8e4b2cae0c86367b65f56d59bd97b88cbe",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/NativeRemainingMediaCardsUiTest.kt": "eaa260570c90e38c3fd2671a86323fc7055966b2b561b1eb2e3b8f5a51aaae36",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/NativeRemainingMediaOpeningUITest.kt": "5d9d7cfd04de4d7c106c20554318a8a3c82d9e68a0fa3fed5fe0237cd337519e",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/NativeRemainingMediaProjectionTest.kt": "802c2d4e8f68c233707d29192215759324843d8b2b8fe82d1b5899d6dc6b3cf3",
+        "apps/android/src/main/kotlin/com/agenthub/android/FilePreview.kt": "960bbfb95ca8c86db7fae79277fe478a012b4d487747f1c07c96006d8d4e5936",
+        "apps/android/src/main/kotlin/com/agenthub/android/MarkdownContent.kt": "8b1f824179ffb4072cb695b1c1753a94e551d5172062e691e5c3f58d1aad1fde",
+        "apps/android/src/main/kotlin/com/agenthub/android/MessageLinkDestination.kt": "8dfc56cd3dc225ba0457273064c8f50a8e390488f20db11d3635b0c26c20508f",
+        "apps/android/src/main/kotlin/com/agenthub/android/MessageLinks.kt": "4b268cbb1c2bd12e954a67a3c394c7ad455722a0a416188dfe2036d702ebfab1",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "9f61d135f5f5529fa94b77eea94f376b2f08dbd8ecad929de48e0246a76c112d",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeMessageMedia.kt": "82d60532989b1072bf998af0f065b20e9437b4abf9fd48111b754a9ffef57fce",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeResourcePreview.kt": "e5d92b123ad36fcd18f733037f89481061917f6a33d5680aee08c9d0ce73d025",
+        "apps/host-agent/src/antigravity/attachments.ts": "3bfe99eaca23f9058fad8eb4af3b2345106983019bd25c6d961b0bf1de96241c",
+        "apps/ios/FilePreviewKit/Sources/FilePreviewKit/PreviewDocument.swift": "7d1558139aa2d75d9ddb60663e0758c1b5b1ddb60697ddf0a7dea965504962c8",
+        "apps/ios/FilePreviewKit/Tests/FilePreviewKitTests/PreviewDocumentTests.swift": "3eb80213bd7c9240cab32813e73a700449c5856d99f245e8e5699ee3fd9a91ee",
+        "apps/ios/Sources/FilePreview.swift": "73fcd86290474144e6d9a64072485aa57f1f7988bf6c58ec5a3f25e7167da7cf",
+        "apps/ios/Sources/MessageLinkDestination.swift": "1508bb3a676c22a95c20633e174dd29135333075ec021c81db8d562db53cd4ec",
+        "apps/ios/Sources/MessageLinks.swift": "6d040dc15f22cbdb5a0f40128c1c1464bded2a44e144bdca8f68aa4e1e4a5e72",
+        "apps/ios/Sources/RelayTransport.swift": "37ba4c33e4a6df5ef68a679e16439917be7456caad8c02985ca794978f7971a0",
+        "apps/ios/Sources/RootView.swift": "79576270e9958b5c0d64c11ae5ac382fce185dc84cd9cde6a40f656b8360e8be",
+        "packages/codex-adapter/src/index.ts": "6d5e7c407db3a0399151a2e62fb4778349af989cb193f1b052c0ff059bbd1bdc",
+        "packages/codex-adapter/src/message-links.ts": "b34eceda7a69b01de42d340c95983b139ff7f25d2ff61047c36a52b14e62e5b5",
+        "packages/codex-adapter/src/runtime-session.ts": "7e4b451c2a90eda60c0fabe43b5ef6a7373bf5939fd5c010150d7755252cd4dc",
+        "scripts/antigravity-protocol-alignment.test.mjs": "f482d5936441077b46613b7014dd14f9b7c2354d15c20b66cf19b1bb4b700fac",
+        "scripts/message-media-native-smoke.mjs": "38947f44be953309eb0273d41ea131989bc1ffa0b2924a56a0bd787d1a0b9307"
+      }
     }
   ]
 }

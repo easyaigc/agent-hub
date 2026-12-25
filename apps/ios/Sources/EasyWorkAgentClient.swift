@@ -828,9 +828,11 @@ struct EasyWorkAgentClient: AgentClient {
           messages.append(ChatMessage(id: "\(id):\(index)", role: "tool", text: text, kind: isDiff ? "fileChange" : "tool", status: toolStatus, detail: isDiff ? diff : detail, blocks: blocks))
         }
       }
+      let createdAt = message["createdAt"] as? String
       for index in messageStart..<messages.count {
         messages[index].runId = message["sourceRunId"] as? String
         messages[index].replyMessageId = id
+        messages[index].createdAt = createdAt
       }
     }
     return messages

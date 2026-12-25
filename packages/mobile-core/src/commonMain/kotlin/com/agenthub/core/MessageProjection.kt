@@ -1,11 +1,18 @@
 package com.agenthub.core
 
 class TimelineMessage(val id: String, val role: String, val text: String, val kind: String?,
-    val status: String?, val runId: String?, val replyPhase: String?, val replyMessageId: String?) {
+    val status: String?, val runId: String?, val replyPhase: String?, val replyMessageId: String?,
+    val createdAt: String? = null) {
+    constructor(id: String, role: String, text: String, kind: String?,
+        status: String?, runId: String?, replyPhase: String?, replyMessageId: String?) :
+        this(id, role, text, kind, status, runId, replyPhase, replyMessageId, null)
     internal val groupedTool: Boolean get() = role == "tool" &&
         kind !in listOf("contextCompaction", "plan", "planImplementation", "error", "turnFailure", "subAgent")
 }
-class TimelineRow(val kind: String, val id: String, val indices: List<Int>, val text: String?, val runId: String? = null)
+class TimelineRow(val kind: String, val id: String, val indices: List<Int>, val text: String?, val runId: String? = null, val createdAt: String? = null) {
+    constructor(kind: String, id: String, indices: List<Int>, text: String?, runId: String? = null) :
+        this(kind, id, indices, text, runId, null)
+}
 class TimelineProjection(val rows: List<TimelineRow>, val hasEarlierMessages: Boolean)
 
 /** Projects indices without altering source messages, runtime identity or protocol content. */
@@ -45,8 +52,10 @@ object MessageProjection {
             val last = candidates.lastOrNull() ?: continue
             var parts = candidates.filter { it.replyPhase == "final_answer" }
             if (parts.isEmpty() && last.replyMessageId != null) parts = candidates.filter { it.replyMessageId == last.replyMessageId }
-            replies[indices.last()] = TimelineRow("replyActions", (parts.lastOrNull() ?: last).id,
-                emptyList(), if (parts.isEmpty()) last.text else parts.joinToString("\n\n") { it.text }, (parts.lastOrNull() ?: last).runId)
+            val reply = parts.lastOrNull() ?: last
+            val replyCreatedAt = reply.createdAt ?: candidates.lastOrNull { !it.createdAt.isNullOrBlank() }?.createdAt
+            replies[indices.last()] = TimelineRow("replyActions", reply.id,
+                emptyList(), if (parts.isEmpty()) last.text else parts.joinToString("\n\n") { it.text }, reply.runId, replyCreatedAt)
         }
         var start = (messages.size - messageLimit.coerceAtLeast(1)).coerceAtLeast(0)
         while (start > 0 && messages[start].groupedTool && messages[start - 1].groupedTool) start--

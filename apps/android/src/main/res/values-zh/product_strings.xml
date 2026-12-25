@@ -2015,6 +2015,9 @@
     <string name="product_1c31b4e090bcc5b7979c5656" formatted="false">"网络较慢，已自动切换为流畅模式"</string>
     <string name="product_333880a189d3335bf53d7a7a" formatted="false">"已切换为流畅模式"</string>
     <string name="product_13469fe86cd9e93305ed5ea4" formatted="false">"已切换为原画质"</string>
+    <string name="product_de6785d99e028971c6bfb19d" formatted="false">"刚刚"</string>
+    <string name="product_fad6e8e66bbc04cfb34876b3" formatted="false">"%@分钟前"</string>
+    <string name="product_a9d7969dbe194c0c8c61e0f8" formatted="false">"昨天 %@"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"原有连接、草稿和聊天已保留。请重试读取，恢复前不会保存空数据。"</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"开始一段新对话"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"从侧栏选择项目或继续对话。"</string>

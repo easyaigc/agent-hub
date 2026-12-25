@@ -167,7 +167,7 @@ object HostReadCodec {
             MobileFile(file.getString("id"), file.getString("name"), file.getString("mediaType"),
                 file.getLong("sizeBytes"), file.getString("hostId"), file.getString("threadId"), file.getString("sha256"),
                     file.resourceIdentityOrNull())
-        }.orEmpty(), it.optJSONArray("blocks")?.toString()?.let(NativeHistoryStrings::share))
+        }.orEmpty(), it.optJSONArray("blocks")?.toString()?.let(NativeHistoryStrings::share), it.optional("createdAt"))
     private fun validated(wire: String, definition: String): JSONObject {
         require(CodexHttpContract.validate(wire, definition) == null) { "电脑返回的数据格式无效" }
         return JSONObject(wire)

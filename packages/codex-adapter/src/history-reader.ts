@@ -877,7 +877,16 @@ export class CodexHistoryReader {
         throw new Error('Official item identity unavailable');
       items = array(result.data)
         .reverse()
-        .map((entry) => ({ ...object(object(entry).item), runId: object(entry).turnId }));
+        .map((entry) => {
+          const row = object(entry);
+          const item = object(row.item);
+          return {
+            ...(row.startedAtMs !== undefined ? { startedAtMs: row.startedAtMs } : {}),
+            ...(row.completedAtMs !== undefined ? { completedAtMs: row.completedAtMs } : {}),
+            ...item,
+            runId: row.turnId,
+          };
+        });
       nextCursor = cursor(result.nextCursor);
       if (lineage && nextCursor !== null && (!nextCursor || nextCursor === pageCursor))
         throw new Error('Official history cursor did not advance');
@@ -917,9 +926,15 @@ export class CodexHistoryReader {
       turns = this.turnEvidence(rawTurns);
       const last = turns.at(-1);
       if (!pageCursor && last) latestTurn = { id: last.id, status: last.status };
-      items = rawTurns.flatMap((turn) =>
-        array(object(turn).items).map((item) => ({ ...object(item), runId: object(turn).id })),
-      );
+      items = rawTurns.flatMap((rawTurn) => {
+        const turn = object(rawTurn);
+        return array(turn.items).map((item) => ({
+          ...(turn.startedAt !== undefined ? { startedAt: turn.startedAt } : {}),
+          ...(turn.completedAt !== undefined ? { completedAt: turn.completedAt } : {}),
+          ...object(item),
+          runId: turn.id,
+        }));
+      });
     }
     const messages: ReadMessage[] = [];
     for (const value of items) {

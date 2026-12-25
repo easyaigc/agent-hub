@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.sp
 import com.agenthub.core.*
 
 // Match iOS grouping without changing the persisted/provider role.
-internal fun MobileMessage.timelineMessage() = TimelineMessage(id,role,text,kind,status,runId,replyPhase,replyMessageId)
+internal fun MobileMessage.timelineMessage() = TimelineMessage(id,role,text,kind,status,runId,replyPhase,replyMessageId,createdAt)
 
 internal fun shouldWrapToolDetail(kind: String?,detail: String?): Boolean {
     if(kind=="commandExecution" || detail.isNullOrBlank()) return false

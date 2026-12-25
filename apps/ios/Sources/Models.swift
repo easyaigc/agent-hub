@@ -234,8 +234,65 @@ struct ChatMessage: Identifiable, Codable, Equatable {
   var replyMessageId: String? = nil
   var readingProjection: ReadContentProjection? = nil
   var planArtifact: PlanArtifactSnapshot? = nil
+  var createdAt: String? = nil
 
   var isGroupedTool: Bool { role == "tool" && !["subAgent", "contextCompaction", "plan", "planImplementation", "error", "turnFailure"].contains(kind ?? "") }
+}
+
+enum ReplyTimestampFormatter {
+  private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+  static func parse(_ raw: String?) -> Date? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+      return nil
+    }
+    let withFractional = ISO8601DateFormatter()
+    withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let parsed = withFractional.date(from: trimmed) { return parsed }
+    let standard = ISO8601DateFormatter()
+    standard.formatOptions = [.withInternetDateTime]
+    return standard.date(from: trimmed)
+  }
+
+  static func isRelative(_ raw: String?, now: Date = Date()) -> Bool {
+    guard let date = parse(raw) else { return false }
+    let elapsed = now.timeIntervalSince(date)
+    return elapsed >= -300 && elapsed < 3600
+  }
+
+  static func format(_ raw: String?, now: Date = Date(), timeZone: TimeZone = .current) -> String? {
+    guard let date = parse(raw) else { return nil }
+    let elapsed = now.timeIntervalSince(date)
+    if elapsed >= -300 && elapsed < 60 {
+      return L10n.tr("刚刚")
+    }
+    if elapsed >= 60 && elapsed < 3600 {
+      let minutes = max(1, Int(elapsed / 60))
+      return L10n.tr("\(minutes)分钟前")
+    }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = timeZone
+    let formatter = DateFormatter()
+    formatter.locale = posixLocale
+    formatter.calendar = calendar
+    formatter.timeZone = timeZone
+    formatter.dateFormat = "HH:mm"
+    let clock = formatter.string(from: date)
+    if calendar.isDate(date, inSameDayAs: now) {
+      return clock
+    }
+    if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+      calendar.isDate(date, inSameDayAs: yesterday)
+    {
+      return L10n.tr("昨天 \(clock)")
+    }
+    if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+      formatter.dateFormat = "MM/dd HH:mm"
+      return formatter.string(from: date)
+    }
+    formatter.dateFormat = "yyyy/MM/dd HH:mm"
+    return formatter.string(from: date)
+  }
 }
 
 // Presentation only: keep the original messages and their runtime IDs intact.
@@ -245,7 +302,7 @@ final class ChatTimeline {
     case tools(id: String, messages: [ChatMessage])
     case compaction(ChatMessage)
     case errors(id: String, messages: [ChatMessage])
-    case replyActions(id: String, text: String, turnId: String?)
+    case replyActions(id: String, text: String, turnId: String?, createdAt: String? = nil)
 
     var id: String {
       switch self {
@@ -253,7 +310,7 @@ final class ChatTimeline {
       case .tools(let id, _): return "tools-\(id)"
       case .compaction(let message): return "compaction-\(message.id)"
       case .errors(let id, _): return "errors-\(id)"
-      case .replyActions(let id, _, _): return "reply-actions-\(id)"
+      case .replyActions(let id, _, _, _): return "reply-actions-\(id)"
       }
     }
   }
@@ -276,7 +333,7 @@ final class ChatTimeline {
       case "tools": return [.tools(id: row.id, messages: values)]
       case "errors": return [.errors(id: row.id, messages: values)]
       case "compaction": return [.compaction(values[0])]
-      case "replyActions": return [.replyActions(id: row.id, text: row.text ?? "", turnId: row.runId)]
+      case "replyActions": return [.replyActions(id: row.id, text: row.text ?? "", turnId: row.runId, createdAt: row.createdAt)]
       default: return [.message(values[0])]
       }
     }

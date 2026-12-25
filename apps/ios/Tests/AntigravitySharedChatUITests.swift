@@ -499,4 +499,145 @@ final class AntigravitySharedChatUITests: XCTestCase {
     XCTAssertFalse(app.buttons["thread-\(convBeta)"].exists, "Antigravity threads must stay isolated from Codex sidebar")
     screenshot(app, "06-codex-regression")
   }
+
+  @MainActor func testReplyTimestampsCodexAndAntigravity() async throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let rawUrl = env["REPLY_TIMESTAMP_FIXTURE"] ?? env["TEST_RUNNER_REPLY_TIMESTAMP_FIXTURE"],
+      let url = URL(string: rawUrl)
+    else {
+      throw XCTSkip("Requires scripts/reply-timestamp-ios-acceptance.mjs fixture")
+    }
+    let (data, _) = try await URLSession.shared.data(from: url)
+    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+    let hostId = try XCTUnwrap(fixture["hostId"])
+    let endpoint = try XCTUnwrap(fixture["endpoint"])
+    let token = try XCTUnwrap(fixture["token"])
+    let expectedCodexOlder = try XCTUnwrap(fixture["expectedCodexOlder"])
+    let expectedCodex2h = try XCTUnwrap(fixture["expectedCodex2h"])
+    let expectedCodex5mZh = try XCTUnwrap(fixture["expectedCodex5mZh"])
+    let expectedCodex5mEn = try XCTUnwrap(fixture["expectedCodex5mEn"])
+    let expectedAgy2h = try XCTUnwrap(fixture["expectedAgy2h"])
+    let expectedAgy12mZh = try XCTUnwrap(fixture["expectedAgy12mZh"])
+    let expectedAgyJustNowZh = try XCTUnwrap(fixture["expectedAgyJustNowZh"])
+    let screenshotDir = fixture["screenshotDir"]
+
+    let app = XCUIApplication()
+    app.launchArguments = ["-ui-testing", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+    app.launch()
+    XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30))
+
+    // 1. Connect isolated local mock host (Codex + Antigravity)
+    app.buttons["client-switch"].tap()
+    let addClient = app.buttons["add-client"]
+    for _ in 0..<5 where !addClient.isHittable { app.swipeUp() }
+    XCTAssertTrue(addClient.waitForExistence(timeout: 15))
+    addClient.tap()
+
+    let methodButton = app.buttons["client-connection-method"]
+    XCTAssertTrue(methodButton.waitForExistence(timeout: 15))
+    let addressField = app.textFields["client-address"]
+    for _ in 0..<3 where !addressField.exists {
+      methodButton.tap()
+      let manualButton = app.buttons["手动连接"].firstMatch
+      if manualButton.waitForExistence(timeout: 5) {
+        manualButton.tap()
+      }
+      if addressField.waitForExistence(timeout: 5) { break }
+    }
+    XCTAssertTrue(addressField.waitForExistence(timeout: 10), "Missing client-address. Hierarchy:\n\(app.debugDescription)")
+    replace(addressField, with: endpoint)
+    if app.buttons["完成输入"].isHittable { app.buttons["完成输入"].tap() }
+
+    let tokenField = app.secureTextFields["client-token"]
+    XCTAssertTrue(tokenField.waitForExistence(timeout: 10))
+    replace(tokenField, with: token)
+    if app.buttons["完成输入"].isHittable { app.buttons["完成输入"].tap() }
+
+    app.buttons["connect-client"].tap()
+    let paired = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "exists == false"),
+      object: app.secureTextFields["client-token"])
+    XCTAssertEqual(XCTWaiter.wait(for: [paired], timeout: 30), .completed)
+    dismissSystemPasswordOffer(app)
+
+    func saveShot(_ name: String) {
+      let shot = app.screenshot()
+      let attachment = XCTAttachment(screenshot: shot)
+      attachment.name = name
+      attachment.lifetime = .keepAlways
+      add(attachment)
+      if let screenshotDir, !screenshotDir.isEmpty {
+        try? shot.pngRepresentation.write(to: URL(fileURLWithPath: screenshotDir).appendingPathComponent("\(name).png"))
+      }
+    }
+
+    // 2. Verify Codex reply timestamps (older MM/dd HH:mm, 2h ago 24h HH:mm, 5m ago relative)
+    let codex5m = app.staticTexts["reply-timestamp-codex-reply-5m"]
+    XCTAssertTrue(codex5m.waitForExistence(timeout: 20), "Missing Codex 5m timestamp. Hierarchy:\n\(app.debugDescription)")
+    XCTAssertEqual(codex5m.label, expectedCodex5mZh)
+
+    let codex2h = app.staticTexts["reply-timestamp-codex-reply-2h"]
+    XCTAssertTrue(codex2h.waitForExistence(timeout: 10))
+    XCTAssertEqual(codex2h.label, expectedCodex2h)
+
+    let codexOlder = app.staticTexts["reply-timestamp-codex-reply-older"]
+    if !codexOlder.exists {
+      app.swipeDown()
+    }
+    XCTAssertTrue(codexOlder.waitForExistence(timeout: 10))
+    XCTAssertEqual(codexOlder.label, expectedCodexOlder)
+
+    // Verify action icons sit right beside the timestamp in the same reply-actions row
+    let actionsRow = app.descendants(matching: .any).matching(identifier: "run-reply-actions-codex-reply-5m").firstMatch
+    XCTAssertTrue(actionsRow.exists)
+    XCTAssertTrue(actionsRow.buttons["copy-reply"].exists)
+    XCTAssertTrue(actionsRow.buttons["share-reply"].exists)
+    saveShot("01-ios-codex-timestamps-zh")
+
+    // 3. Switch to Antigravity card and verify Antigravity transcript timestamps
+    app.buttons["client-switch"].tap()
+    let agyCard = app.buttons["client-antigravity-\(hostId)"]
+    XCTAssertTrue(agyCard.waitForExistence(timeout: 15))
+    for _ in 0..<5 where !agyCard.isHittable { app.swipeUp() }
+    agyCard.tap()
+
+    let agyJustNow = app.staticTexts["reply-timestamp-agy-msg-5"]
+    XCTAssertTrue(agyJustNow.waitForExistence(timeout: 25), "Missing Antigravity just-now timestamp. Hierarchy:\n\(app.debugDescription)")
+    XCTAssertEqual(agyJustNow.label, expectedAgyJustNowZh)
+
+    let agy12m = app.staticTexts["reply-timestamp-agy-msg-3"]
+    XCTAssertTrue(agy12m.waitForExistence(timeout: 10))
+    XCTAssertEqual(agy12m.label, expectedAgy12mZh)
+
+    let agy2h = app.staticTexts["reply-timestamp-agy-msg-1"]
+    if !agy2h.exists {
+      app.swipeDown()
+    }
+    XCTAssertTrue(agy2h.waitForExistence(timeout: 10))
+    XCTAssertEqual(agy2h.label, expectedAgy2h)
+    saveShot("02-ios-antigravity-timestamps-zh")
+
+    // 4. Switch app language to English and verify relative labels update while 24h stays 24h
+    app.buttons["open-sidebar"].tap()
+    XCTAssertTrue(app.buttons["open-settings"].waitForExistence(timeout: 10))
+    app.buttons["open-settings"].tap()
+    XCTAssertTrue(app.buttons["language-picker"].waitForExistence(timeout: 10))
+    app.buttons["language-picker"].tap()
+    app.buttons["English"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+    app.buttons["Done"].tap()
+
+    XCTAssertEqual(app.staticTexts["reply-timestamp-agy-msg-5"].label, "Just now")
+    XCTAssertEqual(app.staticTexts["reply-timestamp-agy-msg-3"].label, "12m ago")
+    saveShot("03-ios-antigravity-timestamps-en")
+
+    app.buttons["client-switch"].tap()
+    let codexCard = app.buttons["client-\(hostId)"]
+    XCTAssertTrue(codexCard.waitForExistence(timeout: 15))
+    codexCard.tap()
+    XCTAssertTrue(codex5m.waitForExistence(timeout: 20))
+    XCTAssertEqual(codex5m.label, expectedCodex5mEn)
+    XCTAssertEqual(codex2h.label, expectedCodex2h)
+    saveShot("04-ios-codex-timestamps-en")
+  }
 }

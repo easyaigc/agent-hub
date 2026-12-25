@@ -286,6 +286,45 @@ export interface RenderItem {
   paths: string[];
   runId?: string;
   replyPhase?: 'commentary' | 'final_answer';
+  createdAt?: string;
+}
+
+function isoTimestamp(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const ms = value < 1e11 ? value * 1000 : value;
+    return new Date(ms).toISOString();
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  return undefined;
+}
+
+function itemCreatedAt(item: WireObject, kind: string): string | undefined {
+  const candidates =
+    kind === 'agentMessage' || kind === 'plan'
+      ? [
+          item.completedAtMs,
+          item.completedAt,
+          item.startedAtMs,
+          item.startedAt,
+          item.createdAtMs,
+          item.createdAt,
+        ]
+      : [
+          item.startedAtMs,
+          item.startedAt,
+          item.completedAtMs,
+          item.completedAt,
+          item.createdAtMs,
+          item.createdAt,
+        ];
+  for (const candidate of candidates) {
+    const iso = isoTimestamp(candidate);
+    if (iso) return iso;
+  }
+  return undefined;
 }
 
 export function subagentStatus(value: string): string {
@@ -414,6 +453,7 @@ export function renderItem(value: unknown, detailLimit = 200_000): RenderItem {
     const path = localMessagePath(link.reference);
     if (path) paths.push(path);
   }
+  const createdAt = itemCreatedAt(item, kind);
   return {
     id: string(item.id),
     role:
@@ -443,5 +483,6 @@ export function renderItem(value: unknown, detailLimit = 200_000): RenderItem {
     ...(['commentary', 'final_answer'].includes(string(item.phase))
       ? { replyPhase: item.phase as 'commentary' | 'final_answer' }
       : {}),
+    ...(createdAt ? { createdAt } : {}),
   };
 }

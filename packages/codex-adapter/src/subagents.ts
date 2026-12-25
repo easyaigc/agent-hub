@@ -172,7 +172,15 @@ export function subagentHistoryMessages(
           status: item.status === 'accepted' ? 'completed' : 'inProgress',
         };
       }
-      const { paths, ...message } = renderItem({ ...item, runId: turn.turnId || turn.id });
+      const completedById = object(turn.agentMessageCompletedAtMsById);
+      const completedAtMs = completedById[string(item.id)];
+      const { paths, ...message } = renderItem({
+        ...(turn.startedAt !== undefined ? { startedAt: turn.startedAt } : {}),
+        ...(turn.completedAt !== undefined ? { completedAt: turn.completedAt } : {}),
+        ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+        ...item,
+        runId: turn.turnId || turn.id,
+      });
       void paths;
       if (!message.id) return [];
       if (message.kind === 'reasoning' && !message.text) return [];

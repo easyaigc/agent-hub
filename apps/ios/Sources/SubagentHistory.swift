@@ -119,7 +119,7 @@ struct ChatTimelineEntryView: View {
         }
       }.font(.caption).foregroundStyle(Palette.secondary)
         .accessibilityIdentifier("runtime-error-group-\(id)")
-    case .replyActions(_, let text, _):
+    case .replyActions(_, let text, _, _):
       IconButton(symbol: "doc.on.doc", label: L10n.tr("复制回复"), id: "copy-child-reply") {
         UIPasteboard.general.string = text
       }

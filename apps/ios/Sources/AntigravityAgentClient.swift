@@ -239,7 +239,8 @@ struct AntigravityAgentClient: AgentClient {
             replyPhase: message.replyPhase,
             replyMessageId: message.replyMessageId,
             readingProjection: message.readingProjection,
-            planArtifact: message.planArtifact))
+            planArtifact: message.planArtifact,
+            createdAt: message.createdAt))
         } else {
           result.append(ChatMessage(
             id: item.id,
@@ -249,7 +250,8 @@ struct AntigravityAgentClient: AgentClient {
             kind: item.kind,
             status: item.status,
             detail: item.detail,
-            runId: message.runId))
+            runId: message.runId,
+            createdAt: message.createdAt))
         }
       }
     }

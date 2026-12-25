@@ -2038,3 +2038,6 @@
 "网络较慢，已自动切换为流畅模式" = "Slow network detected; switched to smooth preview";
 "已切换为流畅模式" = "Switched to smooth preview";
 "已切换为原画质" = "Switched to original quality";
+"刚刚" = "Just now";
+"%@分钟前" = "%@m ago";
+"昨天 %@" = "Yesterday %@";

@@ -179,7 +179,7 @@ class EasyWorkAgentClient(private val sessions: EasyWorkChannels): AgentReads,Ag
                     if(isDiff)blocks.put(JSONObject().put("type","diff").put("id",key).put("text",detail))
                     listOf(MobileMessage(key,"tool",text,toolState,if(isDiff)"fileChange" else "tool",detail,blocks=blocks.toString()))
                 }
-            }.map { it.copy(runId=original.optional("sourceRunId"),replyMessageId=id) }
+            }.map { it.copy(runId=original.optional("sourceRunId"),replyMessageId=id,createdAt=original.optional("createdAt")) }
         }
     }
     override suspend fun subagentHistory(client: MobileClient,request: MobileSubagentHistoryRequest): MobileSubagentHistory {

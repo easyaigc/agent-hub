@@ -953,6 +953,7 @@ export interface TranscriptStep {
   source?: string;
   status?: string;
   model?: string;
+  created_at?: string;
   tool_calls?: TranscriptToolCall[];
   truncated_fields?: string[];
 }
@@ -1155,6 +1156,15 @@ export interface AntigravityChatMessage {
   attachments?: CommandAttachmentSummary[];
   model?: string;
   status: string;
+  createdAt?: string;
+}
+
+function normalizeIsoTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
 }
 
 export interface AntigravitySubagentChildRef {
@@ -1776,6 +1786,7 @@ function projectTranscriptMessages(
     body: string,
     sender: string | undefined,
     isLiveTail: boolean,
+    createdAt?: string,
   ) => {
     // 1. Merge sub-agent replies, idle notices, and BROWSER_HOST_FACTS directly into
     //    the native subAgent interaction (same card + child history drill-down).
@@ -1791,6 +1802,7 @@ function projectTranscriptMessages(
         text: body,
         files: [],
         status: 'completed',
+        ...(createdAt ? { createdAt } : {}),
       });
       return;
     }
@@ -1816,6 +1828,7 @@ function projectTranscriptMessages(
           ...(body ? { detail: sanitizeToolDetail(body, 2000) } : {}),
           files: [],
           status: replyStatus,
+          ...(createdAt ? { createdAt } : {}),
         });
         subagentByChildId.set(senderLower, { msgIndex, msgId: id, title });
         subagentLinks.set(id, [{ id: senderLower, title, status: replyStatus }]);
@@ -1909,13 +1922,16 @@ function projectTranscriptMessages(
 
     // 3. Fallback for runtime notifications whose origin is outside the transcript
     //    window or which are standalone system notices (board/monitor/quota/etc.).
-    messages.push(projectInternalRuntimeNotification(id, body, sender, isLiveTail));
+    const runtimeNotice = projectInternalRuntimeNotification(id, body, sender, isLiveTail);
+    if (createdAt) runtimeNotice.createdAt = createdAt;
+    messages.push(runtimeNotice);
   };
 
   for (let idx = 0; idx < steps.length; idx += 1) {
     const step = steps[idx];
     if (!step) continue;
     const stepId = typeof step.step_index === 'number' ? step.step_index : idx;
+    const stepCreatedAt = normalizeIsoTimestamp(step.created_at);
 
     if (step.type === 'CHECKPOINT') {
       messages.push({
@@ -1925,6 +1941,7 @@ function projectTranscriptMessages(
         text: '已压缩上下文',
         files: [],
         status: 'completed',
+        ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
       });
       continue;
     }
@@ -1947,6 +1964,7 @@ function projectTranscriptMessages(
           files: cmdAttachments ? cmdAttachments.map((a) => a.name) : [],
           ...(cmdAttachments && cmdAttachments.length > 0 ? { attachments: cmdAttachments } : {}),
           status: 'completed',
+          ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
         });
       }
       pendingToolMessageIndices = [];
@@ -1978,6 +1996,7 @@ function projectTranscriptMessages(
             files: cmdAttachments ? cmdAttachments.map((a) => a.name) : [],
             ...(cmdAttachments && cmdAttachments.length > 0 ? { attachments: cmdAttachments } : {}),
             status: 'completed',
+            ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
           });
         }
         pendingToolMessageIndices = [];
@@ -1994,6 +2013,7 @@ function projectTranscriptMessages(
           unwrapped.body,
           unwrapped.sender,
           isLastStep && runState === 'RUN_STATE_RUNNING',
+          stepCreatedAt,
         );
       }
       continue;
@@ -2013,6 +2033,7 @@ function projectTranscriptMessages(
           ...(thinkingDetail ? { detail: thinkingDetail } : {}),
           files: [],
           status: 'completed',
+          ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
         });
       }
       const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
@@ -2043,6 +2064,7 @@ function projectTranscriptMessages(
               ...(promptDetail ? { detail: promptDetail } : {}),
               files: [],
               status: 'inProgress',
+              ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
             });
             return;
           }
@@ -2064,6 +2086,7 @@ function projectTranscriptMessages(
                 ...(briefDetail ? { detail: briefDetail } : {}),
                 files: [],
                 status: 'inProgress',
+                ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
               });
               if (workerName) {
                 workerNameByMsgId.set(msgId, workerName);
@@ -2128,6 +2151,7 @@ function projectTranscriptMessages(
             ),
             files: [],
             status: 'completed',
+            ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
           });
         });
       } else {
@@ -2148,6 +2172,7 @@ function projectTranscriptMessages(
               ? { model: step.model.trim() }
               : {}),
             status: streaming && embedded.length === 0 ? 'inProgress' : 'completed',
+            ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
           });
         }
         embedded.forEach((item, embIdx) => {
@@ -2157,6 +2182,7 @@ function projectTranscriptMessages(
             item.body,
             item.sender,
             streaming && embIdx === embedded.length - 1,
+            stepCreatedAt,
           );
         });
         pendingToolMessageIndices = [];
@@ -2264,6 +2290,7 @@ function projectTranscriptMessages(
           ...(safeDetail ? { detail: safeDetail } : {}),
           files: [],
           status: 'failed',
+          ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
         });
       }
     }
@@ -2319,6 +2346,7 @@ function projectTranscriptMessages(
     if (!seenOpIds.has(command.operationId)) {
       seenOpIds.add(command.operationId);
       const isSystem = command.asUser === false;
+      const cmdCreatedAt = normalizeIsoTimestamp(command.acceptedAt);
       messages.push({
         id: isSystem ? `agy-sys-${command.operationId}` : `agy-user-${command.operationId}`,
         role: isSystem ? 'assistant' : 'user',
@@ -2329,6 +2357,7 @@ function projectTranscriptMessages(
           ? { attachments: command.attachments }
           : {}),
         status: 'completed',
+        ...(cmdCreatedAt ? { createdAt: cmdCreatedAt } : {}),
       });
     }
   }

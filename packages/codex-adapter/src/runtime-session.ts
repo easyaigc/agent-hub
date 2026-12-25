@@ -2017,8 +2017,9 @@ export class RuntimeSession {
         )
           throw new RuntimeError(503, '完整历史的原 owner 已变化，请重试', 'DESKTOP_OWNER_CHANGED');
         const cachedById = new Map(thread.messages.map((v) => [v.id, v]));
-        const messages = desktopTurns(complete).flatMap((turn) =>
-          list(turn.items).flatMap((value) => {
+        const messages = desktopTurns(complete).flatMap((turn) => {
+          const completedById = object(turn.agentMessageCompletedAtMsById);
+          return list(turn.items).flatMap((value) => {
             const wire = object(value);
             if (['todo-list', 'planImplementation', 'steered'].includes(string(wire.type)))
               return [];
@@ -2034,8 +2035,15 @@ export class RuntimeSession {
             const projected =
               item.type === 'subAgentActivity' ? runtime.projectSubagent(item, complete) : item;
             if (!projected) return [];
+            const completedAtMs = completedById[string(projected.id)];
             const { paths, ...message } = renderItem(
-              { ...projected, runId: turn.turnId },
+              {
+                ...(turn.startedAt !== undefined ? { startedAt: turn.startedAt } : {}),
+                ...(turn.completedAt !== undefined ? { completedAt: turn.completedAt } : {}),
+                ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+                ...projected,
+                runId: turn.turnId,
+              },
               Infinity,
             );
             message.id = historyIdentity(message.id, message.runId);
@@ -2055,8 +2063,8 @@ export class RuntimeSession {
                 attachments: cached?.attachments ?? [],
               },
             ];
-          }),
-        );
+          });
+        });
         if (
           messages.reduce(
             (changed, message) =>
@@ -2750,10 +2758,17 @@ export class RuntimeSession {
       );
       const current = thread.messages;
       thread.messages = [];
-      for (const entry of list(page.data).reverse())
+      for (const entry of list(page.data).reverse()) {
+        const row = object(entry);
         await this.readWithReplyFence(target, () =>
-          this.upsert(thread, { ...object(object(entry).item), runId: object(entry).turnId }),
+          this.upsert(thread, {
+            ...(row.startedAtMs !== undefined ? { startedAtMs: row.startedAtMs } : {}),
+            ...(row.completedAtMs !== undefined ? { completedAtMs: row.completedAtMs } : {}),
+            ...object(row.item),
+            runId: row.turnId,
+          }),
         );
+      }
       thread.messages.push(
         ...current.filter((v) => !thread.messages.some((older) => older.id === v.id)),
       );
@@ -2834,7 +2849,12 @@ export class RuntimeSession {
       for (const turn of turns)
         for (const item of list(turn.items))
           await this.readWithReplyFence(target, () =>
-            this.upsert(projected, { ...object(item), runId: turn.id }),
+            this.upsert(projected, {
+              ...(turn.startedAt !== undefined ? { startedAt: turn.startedAt } : {}),
+              ...(turn.completedAt !== undefined ? { completedAt: turn.completedAt } : {}),
+              ...object(item),
+              runId: turn.id,
+            }),
           );
       if (object(result.thread).historyMode === 'paginated' && !recreatedEmpty) {
         const turnPage = await this.readWithReplyFence(target, () =>
@@ -2852,10 +2872,17 @@ export class RuntimeSession {
             sortDirection: 'desc',
           }),
         );
-        for (const entry of list(page.data).reverse())
+        for (const entry of list(page.data).reverse()) {
+          const row = object(entry);
           await this.readWithReplyFence(target, () =>
-            this.upsert(projected, { ...object(object(entry).item), runId: object(entry).turnId }),
+            this.upsert(projected, {
+              ...(row.startedAtMs !== undefined ? { startedAtMs: row.startedAtMs } : {}),
+              ...(row.completedAtMs !== undefined ? { completedAtMs: row.completedAtMs } : {}),
+              ...object(row.item),
+              runId: row.turnId,
+            }),
           );
+        }
         thread.historyCursor = string(page.nextCursor) || null;
       }
       if (this.mode === 'shared-runtime') {
@@ -4211,6 +4238,9 @@ export class RuntimeSession {
     const index = indexes
       ? (indexes.get(message.id) ?? -1)
       : thread.messages.findIndex((v) => v.id === message.id);
+    if (!message.createdAt && index >= 0 && thread.messages[index]?.createdAt) {
+      message.createdAt = thread.messages[index]!.createdAt;
+    }
     if (index >= 0) thread.messages[index] = message;
     else {
       indexes?.set(message.id, thread.messages.length);
@@ -6346,13 +6376,16 @@ export class RuntimeSession {
         );
         if (receipt) receipt.turnId = string(params.turnId);
       }
+      const rawItem = object(params.item);
       void this.upsert(thread, {
-        ...object(params.item),
+        ...rawItem,
         runId: params.turnId,
-        status:
-          method === 'item/started'
-            ? 'inProgress'
-            : string(object(params.item).status) || 'completed',
+        status: method === 'item/started' ? 'inProgress' : string(rawItem.status) || 'completed',
+        ...(method === 'item/completed' &&
+        rawItem.completedAtMs === undefined &&
+        rawItem.completedAt === undefined
+          ? { completedAtMs: Date.now() }
+          : {}),
       })
         .then(() => this.emit(threadId, method, false))
         .catch(() => undefined);
@@ -6380,6 +6413,7 @@ export class RuntimeSession {
           status: 'inProgress',
           detail: '',
           attachments: [],
+          createdAt: new Date().toISOString(),
         };
         thread.messages.push(message);
       }
@@ -6465,9 +6499,16 @@ export class RuntimeSession {
     const reply = list(finished?.items)
       .map(object)
       .findLast((item) => item.type === 'agentMessage');
+    const completedById = object(finished?.agentMessageCompletedAtMsById);
+    const completedAtMs = reply ? completedById[string(reply.id)] : undefined;
     return reply
       ? {
-          ...renderItem(reply),
+          ...renderItem({
+            ...(finished?.startedAt !== undefined ? { startedAt: finished.startedAt } : {}),
+            ...(finished?.completedAt !== undefined ? { completedAt: finished.completedAt } : {}),
+            ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+            ...reply,
+          }),
           id: historyIdentity(string(reply.id), string(finished?.turnId)),
           status: ['interrupted', 'failed'].includes(string(finished?.status))
             ? string(finished?.status)
@@ -6969,6 +7010,7 @@ export class RuntimeSession {
             continue;
           }
           const completed = object(turn.agentMessageCompletedAtMsById);
+          const completedAtMs = completed[string(wire.id)];
           const status =
             wire.type === 'contextCompaction'
               ? turn.status === 'completed' || wire.completed === true
@@ -6990,6 +7032,9 @@ export class RuntimeSession {
                   ? turn.status
                   : wire.status;
           await upsert({
+            ...(turn.startedAt !== undefined ? { startedAt: turn.startedAt } : {}),
+            ...(turn.completedAt !== undefined ? { completedAt: turn.completedAt } : {}),
+            ...(completedAtMs !== undefined ? { completedAtMs } : {}),
             ...wire,
             runId: turn.turnId,
             ...(typeof status === 'string' ? { status } : {}),

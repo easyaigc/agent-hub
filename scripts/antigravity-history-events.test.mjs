@@ -74,17 +74,20 @@ test('Antigravity history projection hydrates full text, pairs GENERIC tool outp
       {
         step_index: 0,
         type: 'USER_INPUT',
+        created_at: '2026-12-25T05:00:00Z',
         content: 'Truncated... [truncated]',
         truncated_fields: ['content'],
       },
       {
         step_index: 1,
         type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-25T05:01:00Z',
         content: 'System notice\n\n[Agent Hub operation aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa]',
       },
       {
         step_index: 2,
         type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T05:02:00Z',
         thinking: 'Checking the repository layout',
         tool_calls: [{ name: 'run_command', args: { CommandLine: 'pnpm check' } }],
       },
@@ -97,6 +100,7 @@ test('Antigravity history projection hydrates full text, pairs GENERIC tool outp
       {
         step_index: 4,
         type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T05:03:00Z',
         content: 'Streaming final answer',
       },
     ];
@@ -149,8 +153,13 @@ test('Antigravity history projection hydrates full text, pairs GENERIC tool outp
       ],
     );
     assert.equal(full.messages[0].text, 'Full user prompt from transcript_full');
+    assert.equal(full.messages[0].createdAt, '2026-12-25T05:00:00.000Z');
     assert.equal(full.messages[1].text, 'System notice');
+    assert.equal(full.messages[1].createdAt, '2026-12-25T05:01:00.000Z');
+    assert.equal(full.messages[2].createdAt, '2026-12-25T05:02:00.000Z');
     assert.equal(full.messages[3].text, '[run_command] pnpm check');
+    assert.equal(full.messages[4].createdAt, '2026-12-25T05:03:00.000Z');
+    assert.ok(full.messages[5].createdAt);
     assert.ok(!full.messages.some((m) => m.text.includes('Huge noisy raw stdout')));
 
     const page1 = readConversationHistory(binding, convId, undefined, 2);

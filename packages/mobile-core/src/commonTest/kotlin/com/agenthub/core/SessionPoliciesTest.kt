@@ -246,4 +246,17 @@ class SessionPoliciesTest {
             runtimePresent = true, isAntigravity = true, hasUserMessage = true, canSubmitRecoveryText = true))
     }
 
+    @Test fun replyActionsPropagateCreatedAtFromFinalReply() {
+        val messages = listOf(
+            TimelineMessage("u1", "user", "hi", "userMessage", "completed", "run-1", null, null, "2026-12-25T05:00:00Z"),
+            TimelineMessage("a1-commentary", "assistant", "checking", "agentMessage", "completed", "run-1", "commentary", "msg-1", "2026-12-25T05:00:10Z"),
+            TimelineMessage("a1-final", "assistant", "done", "agentMessage", "completed", "run-1", "final_answer", "msg-1", "2026-12-25T05:01:23Z"),
+        )
+        val projection = MessageProjection.project(messages, 40, null, false)
+        val action = projection.rows.single { it.kind == "replyActions" }
+        assertEquals("a1-final", action.id)
+        assertEquals("run-1", action.runId)
+        assertEquals("2026-12-25T05:01:23Z", action.createdAt)
+    }
+
 }

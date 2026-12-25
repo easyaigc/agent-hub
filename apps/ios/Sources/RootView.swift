@@ -2197,8 +2197,8 @@ struct RootView: View {
                     store.chatSearchJump?.message.id == message.id {
                     LocatedChatMessageView(message: store.chatSearchJump!.message, query: store.chatSearchJump!.query,
                       client: store.devPreviewClient, threadId: store.selectedThreadId)
-                  } else if case .replyActions(let id, let text, let turnId) = item {
-                    ReplyActionsView(store: store, id: id, text: text, turnId: turnId, source: store.forkSource)
+                  } else if case .replyActions(let id, let text, let turnId, let createdAt) = item {
+                    ReplyActionsView(store: store, id: id, text: text, turnId: turnId, createdAt: createdAt, source: store.forkSource)
                   } else {
                     ChatTimelineEntryView(item: item, client: store.devPreviewClient, threadId: store.selectedThreadId,
                       targetKey: target, isRunning: store.isRunning,
@@ -3424,6 +3424,26 @@ private struct HostedNativeReplyActionAnchor: UIViewRepresentable {
 }
 #endif
 
+private struct ReplyTimestampView: View {
+  @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
+  let id: String
+  let rawTimestamp: String
+
+  var body: some View {
+    TimelineView(.periodic(from: .now, by: 30)) { context in
+      if let label = ReplyTimestampFormatter.format(rawTimestamp, now: context.date) {
+        Text(label)
+          .font(.caption)
+          .monospacedDigit()
+          .foregroundStyle(Palette.secondary)
+          .lineLimit(1)
+          .padding(.leading, 2)
+          .accessibilityIdentifier("reply-timestamp-\(id)")
+      }
+    }
+  }
+}
+
 private struct ReplyActionsView: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
@@ -3431,6 +3451,7 @@ private struct ReplyActionsView: View {
   let id: String
   let text: String
   let turnId: String?
+  let createdAt: String?
   let source: ThreadForkSource?
 
   var body: some View {
@@ -3468,6 +3489,9 @@ private struct ReplyActionsView: View {
       ShareLink(item: text) {
         Image(systemName: "square.and.arrow.up").easyWorkCompactMenuSymbol(store.usesNativeEasyWorkUI && dynamicTypeSize.isAccessibilitySize).frame(width: 44, height: 44)
       }.accessibilityLabel(L10n.tr("分享回复")).accessibilityIdentifier("share-reply")
+      if let createdAt, !createdAt.isEmpty {
+        ReplyTimestampView(id: id, rawTimestamp: createdAt)
+      }
     }.foregroundStyle(Palette.secondary).padding(.leading, -10)
       .background {
         #if DEBUG

@@ -137,6 +137,16 @@
               "const": null
             }
           ]
+        },
+        "createdAt": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
         }
       }
     },

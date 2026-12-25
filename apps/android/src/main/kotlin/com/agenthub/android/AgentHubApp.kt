@@ -703,7 +703,7 @@ import com.agenthub.core.*
             items(timeline.rows,key={ session.targetKey+":"+it.kind+":"+it.id }) { row ->
                 val located=session.chatSearchJump?.takeIf { it.message.id==row.id&&row.kind=="message" }
                 if(located!=null)LocatedChatMessage(located) else when(row.kind) {
-                "replyActions" -> ReplyActions(session,row.id,row.text.orEmpty(),row.runId)
+                "replyActions" -> ReplyActions(session,row.id,row.text.orEmpty(),row.runId,row.createdAt)
                 "tools" -> ToolGroup(row.id,row.indices.map { messages[it] })
                 "errors" -> Column { row.indices.forEach { Text(messages[it].text,color=MaterialTheme.colorScheme.error,fontSize=14.sp) } }
                 "compaction" -> Text(productText(ToolPresentation.compaction(messages[row.indices.first()].status, session.running)),Modifier.fillMaxWidth().testTag("compaction-${row.id}"),fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
@@ -756,13 +756,90 @@ import com.agenthub.core.*
     }
 }
 @Composable private fun AttachmentNames(message: MobileMessage) { MessageResourceCards(message) }
-@Composable private fun ReplyActions(session: MobileSession,id: String,text: String,turnId: String?) {
+internal object ReplyTimestampFormatter {
+    private val clockFormatter = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT)
+    private val monthDayFormatter = java.time.format.DateTimeFormatter.ofPattern("MM/dd HH:mm", java.util.Locale.ROOT)
+    private val fullDateFormatter = java.time.format.DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", java.util.Locale.ROOT)
+
+    fun parse(raw: String?): java.time.Instant? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return try {
+            java.time.Instant.parse(trimmed)
+        } catch (_: Exception) {
+            try {
+                java.time.OffsetDateTime.parse(trimmed).toInstant()
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    fun isRelative(raw: String?, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        val instant = parse(raw) ?: return false
+        val elapsedMs = nowMillis - instant.toEpochMilli()
+        return elapsedMs in -300_000L until 3_600_000L
+    }
+
+    fun format(
+        raw: String?,
+        nowMillis: Long = System.currentTimeMillis(),
+        zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+        translate: (String, Array<out Any?>) -> String,
+    ): String? {
+        val instant = parse(raw) ?: return null
+        val elapsedMs = nowMillis - instant.toEpochMilli()
+        if (elapsedMs in -300_000L until 60_000L) {
+            return translate("刚刚", emptyArray())
+        }
+        if (elapsedMs in 60_000L until 3_600_000L) {
+            val minutes = (elapsedMs / 60_000L).coerceAtLeast(1L)
+            return translate("%@分钟前", arrayOf(minutes))
+        }
+        val dateTime = instant.atZone(zoneId)
+        val nowTime = java.time.Instant.ofEpochMilli(nowMillis).atZone(zoneId)
+        val dateDay = dateTime.toLocalDate()
+        val nowDay = nowTime.toLocalDate()
+        val clock = clockFormatter.format(dateTime)
+        if (dateDay == nowDay) return clock
+        if (dateDay == nowDay.minusDays(1)) return translate("昨天 %@", arrayOf(clock))
+        if (dateDay.year == nowDay.year) return monthDayFormatter.format(dateTime)
+        return fullDateFormatter.format(dateTime)
+    }
+}
+
+@Composable private fun ReplyTimestampLabel(rawTimestamp: String, modifier: Modifier = Modifier) {
+    val t = currentProductText()
+    var nowMillis by remember(rawTimestamp) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(rawTimestamp) {
+        while (ReplyTimestampFormatter.isRelative(rawTimestamp, nowMillis)) {
+            kotlinx.coroutines.delay(30_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
+    val label = ReplyTimestampFormatter.format(rawTimestamp, nowMillis) { key, args -> t.tr(key, *args) }
+    if (!label.isNullOrEmpty()) {
+        Text(
+            text = label,
+            modifier = modifier.padding(start = 2.dp),
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+        )
+    }
+}
+
+@Composable private fun ReplyActions(session: MobileSession,id: String,text: String,turnId: String?,createdAt: String? = null) {
     val clipboard=LocalClipboardManager.current; val context=LocalContext.current
     val shareLabel=productText("分享回复")
-    Row(Modifier.testTag("reply-actions-$id")) {
+    Row(Modifier.testTag("reply-actions-$id"),verticalAlignment=Alignment.CenterVertically) {
         IconAction("copy",productText("复制回复"),"copy-reply-$id") { clipboard.setText(AnnotatedString(text)) }
         ThreadForkMenu(session,turnId)
         IconAction("share",shareLabel,"share-reply-$id") { context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type="text/plain"; putExtra(Intent.EXTRA_TEXT,text) },shareLabel)) }
+        if (!createdAt.isNullOrBlank()) {
+            ReplyTimestampLabel(createdAt, Modifier.testTag("reply-timestamp-$id"))
+        }
     }
 }
 

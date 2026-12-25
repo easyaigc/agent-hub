@@ -119,7 +119,7 @@ enum SharedMobileRules {
   }
   static func timelineMessage(_ message: ChatMessage) -> TimelineMessage {
     TimelineMessage(id: message.id, role: message.role, text: message.text, kind: message.kind, status: message.status,
-      runId: message.runId, replyPhase: message.replyPhase, replyMessageId: message.replyMessageId)
+      runId: message.runId, replyPhase: message.replyPhase, replyMessageId: message.replyMessageId, createdAt: message.createdAt)
   }
   static func toolSummary(_ messages: [ChatMessage], native: ToolPresentationText) -> String { ToolPresentation.shared.localizedSummary(messages: messages.map(timelineMessage), native: native) }
   static func toolTitle(_ message: ChatMessage, single: Bool, native: ToolPresentationText) -> String { ToolPresentation.shared.localizedTitle(message: timelineMessage(message), single: single, native: native) }
@@ -160,7 +160,7 @@ enum SharedMobileRules {
     focusedMessageId: String? = nil) -> TimelineProjection {
     let values = messages.map {
       TimelineMessage(id: $0.id, role: $0.role, text: $0.text, kind: $0.kind, status: $0.status,
-        runId: $0.runId, replyPhase: $0.replyPhase, replyMessageId: $0.replyMessageId)
+        runId: $0.runId, replyPhase: $0.replyPhase, replyMessageId: $0.replyMessageId, createdAt: $0.createdAt)
     }
     return MessageProjection.shared.focus(projection: MessageProjection.shared.project(messages: values,
       messageLimit: Int32(limit), activeRunId: activeRunId, running: running), messages: values, messageId: focusedMessageId)

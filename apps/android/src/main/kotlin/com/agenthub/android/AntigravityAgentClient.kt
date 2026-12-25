@@ -708,6 +708,7 @@ class AntigravityAgentClient(
                             kind = item.kind,
                             detail = item.detail,
                             runId = message.runId,
+                            createdAt = message.createdAt,
                         ),
                     )
                 }

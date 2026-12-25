@@ -9,7 +9,7 @@ func signature(_ timeline: ChatTimeline) -> [String] {
     case .tools(let id, let messages): return "t:" + id + ":" + messages.map(\.id).joined(separator: ",")
     case .compaction(let m): return "c:" + m.id
     case .errors(let id, let messages): return "e:" + id + ":" + messages.map(\.id).joined(separator: ",")
-    case .replyActions(let id, let text, _): return "r:" + id + ":" + text
+    case .replyActions(let id, let text, _, _): return "r:" + id + ":" + text
     }
   }
 }

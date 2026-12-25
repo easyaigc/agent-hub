@@ -2015,6 +2015,9 @@
     <string name="product_1c31b4e090bcc5b7979c5656" formatted="false">"Slow network detected; switched to smooth preview"</string>
     <string name="product_333880a189d3335bf53d7a7a" formatted="false">"Switched to smooth preview"</string>
     <string name="product_13469fe86cd9e93305ed5ea4" formatted="false">"Switched to original quality"</string>
+    <string name="product_de6785d99e028971c6bfb19d" formatted="false">"Just now"</string>
+    <string name="product_fad6e8e66bbc04cfb34876b3" formatted="false">"%@m ago"</string>
+    <string name="product_a9d7969dbe194c0c8c61e0f8" formatted="false">"Yesterday %@"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"Your connections, drafts, and conversations are preserved. Retry reading. Empty data will not be saved before recovery."</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"Start a new conversation"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"Choose a project or continue a conversation from the sidebar."</string>

@@ -16,6 +16,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -36,6 +37,7 @@ import {
 import { antigravityDesktop } from '../apps/host-agent/dist/antigravity/routes.js';
 import { AntigravityTranscription } from '../apps/host-agent/dist/antigravity/transcription.js';
 import {
+  accept,
   localBinding,
   putObject,
   readConversationHistory,
@@ -1931,3 +1933,278 @@ test(
     assert.equal(uploadResp.status, 413);
   },
 );
+
+test('Regression: Antigravity reconciler settles tool-only turns without text reply across restart/idle and running next-turn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-reconcile-restart-'));
+  let mockLs;
+  let sidecar;
+  try {
+    const bridgeDir = join(dir, 'bridge');
+    const dataRoot = join(dir, 'antigravity');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+
+    const convRestartIdle = randomUUID();
+    const opRestartIdle = randomUUID();
+    const convNextRunning = randomUUID();
+    const opNextRunning = randomUUID();
+
+    // 1) Conversation where steer/send ran tools (PLANNER_RESPONSE with empty content + GENERIC),
+    // then stopped (e.g. quota/account switch/restart) without any text reply or ERROR_MESSAGE.
+    const logsRestart = join(dataRoot, 'brain', convRestartIdle, '.system_generated', 'logs');
+    mkdirSync(logsRestart, { recursive: true });
+    writeFileSync(
+      join(logsRestart, 'transcript.jsonl'),
+      [
+        {
+          step_index: 0,
+          type: 'USER_INPUT',
+          source: 'SYSTEM_SDK',
+          status: 'DONE',
+          content: `Run task\n\n[Agent Hub operation ${opRestartIdle}]`,
+        },
+        { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: '' },
+        { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: 'tool output' },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+    );
+
+    // 2) Conversation where an earlier operation had no text reply and the user already started
+    // a subsequent desktop turn (`继续`), so the conversation is currently RUN_STATE_RUNNING.
+    const logsNext = join(dataRoot, 'brain', convNextRunning, '.system_generated', 'logs');
+    mkdirSync(logsNext, { recursive: true });
+    writeFileSync(
+      join(logsNext, 'transcript.jsonl'),
+      [
+        {
+          step_index: 0,
+          type: 'USER_INPUT',
+          source: 'SYSTEM_SDK',
+          status: 'DONE',
+          content: `Initial turn\n\n[Agent Hub operation ${opNextRunning}]`,
+        },
+        { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: '' },
+        { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', content: 'tool output' },
+        {
+          step_index: 3,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          content: '<USER_REQUEST>\n继续\n</USER_REQUEST>',
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+    );
+
+    mockLs = createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              conversations: [
+                {
+                  id: convRestartIdle,
+                  state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-26T14:35:00Z' },
+                },
+                {
+                  id: convNextRunning,
+                  state: { runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-26T14:40:00Z' },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          const runState =
+            body.conversationId === convNextRunning ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE';
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: body.conversationId, state: { runState } }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+    const port = mockLs.address().port;
+
+    const bindingFile = join(dir, 'binding.json');
+    writePrivateJson(bindingFile, {
+      mode: 'machine-v2',
+      directory: bridgeDir,
+      dataRoot,
+    });
+    const binding = localBinding(bindingFile);
+
+    // Seed opRestartIdle claimed BEFORE sidecar started (simulating restart / account switch)
+    const pastDate = new Date(Date.now() - 60_000);
+    const restartOpDir = join(bridgeDir, 'operations', opRestartIdle);
+    const restartClaimDir = join(restartOpDir, 'claim');
+    mkdirSync(restartClaimDir, { recursive: true, mode: 0o700 });
+    utimesSync(restartClaimDir, pastDate, pastDate);
+    putObject(join(restartOpDir, 'command.json'), {
+      operationId: opRestartIdle,
+      action: 'send',
+      conversationId: convRestartIdle,
+      mode: 'steer',
+      text: 'Steered turn before restart',
+      acceptedAt: pastDate.toISOString(),
+    });
+    putObject(join(restartOpDir, 'started.json'), { at: pastDate.getTime() });
+
+    // Seed opNextRunning claimed right now while next turn is RUN_STATE_RUNNING
+    const nextOpDir = join(bridgeDir, 'operations', opNextRunning);
+    mkdirSync(join(nextOpDir, 'claim'), { recursive: true, mode: 0o700 });
+    putObject(join(nextOpDir, 'command.json'), {
+      operationId: opNextRunning,
+      action: 'send',
+      conversationId: convNextRunning,
+      mode: 'steer',
+      text: 'Steered turn before next turn',
+      acceptedAt: new Date().toISOString(),
+    });
+    putObject(join(nextOpDir, 'started.json'), { at: Date.now() });
+
+    sidecar = spawn(
+      process.execPath,
+      [resolve('apps/host-agent/dist/antigravity/sidecar-entry.js'), bindingFile],
+      {
+        env: {
+          ...process.env,
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
+          ANTIGRAVITY_DISABLE_AUTO_HOOK: '1',
+        },
+        stdio: 'ignore',
+      },
+    );
+
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      if (
+        existsSync(join(restartOpDir, 'completion.json')) &&
+        existsSync(join(nextOpDir, 'completion.json'))
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    assert.equal(existsSync(join(restartOpDir, 'completion.json')), true);
+    const restartCompletion = JSON.parse(
+      readFileSync(join(restartOpDir, 'completion.json'), 'utf8'),
+    );
+    assert.equal(restartCompletion.outcome, 'interrupted');
+    assert.equal(restartCompletion.reply, '');
+
+    assert.equal(existsSync(join(nextOpDir, 'completion.json')), true);
+    const nextCompletion = JSON.parse(readFileSync(join(nextOpDir, 'completion.json'), 'utf8'));
+    assert.equal(nextCompletion.outcome, 'completed');
+    assert.equal(nextCompletion.reply, '');
+
+    // Follow-up next-turn send on convRestartIdle must succeed (no 409 deadlock!)
+    const followUpId = randomUUID();
+    const followUpReceipt = accept(binding, {
+      operationId: followUpId,
+      action: 'send',
+      conversationId: convRestartIdle,
+      mode: 'next-turn',
+      text: 'New turn after restart and account switch',
+    });
+    assert.equal(followUpReceipt.state, 'accepted');
+  } finally {
+    sidecar?.kill('SIGKILL');
+    mockLs?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: Antigravity accept() does not deadlock next-turn sends on uncertain or dead-process started operations', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-uncertain-unblock-'));
+  try {
+    const bridgeDir = join(dir, 'bridge');
+    const dataRoot = join(dir, 'antigravity');
+    mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+
+    const bindingFile = join(dir, 'binding.json');
+    writePrivateJson(bindingFile, {
+      mode: 'machine-v2',
+      directory: bridgeDir,
+      dataRoot,
+    });
+    const binding = localBinding(bindingFile);
+
+    const sidecarStartedAt = Date.now() - 20_000;
+    putObject(join(bridgeDir, 'heartbeat.json'), {
+      mode: 'machine-v2',
+      startedAt: sidecarStartedAt,
+      hasConversationService: true,
+    });
+
+    const convId = randomUUID();
+    // 1) Failed dispatch (uncertain)
+    const failedDispatchId = randomUUID();
+    const failedDir = join(bridgeDir, 'operations', failedDispatchId);
+    mkdirSync(join(failedDir, 'claim'), { recursive: true, mode: 0o700 });
+    putObject(join(failedDir, 'command.json'), {
+      operationId: failedDispatchId,
+      action: 'send',
+      conversationId: convId,
+      mode: 'queue',
+      text: 'Failed dispatch',
+      acceptedAt: new Date(sidecarStartedAt - 60_000).toISOString(),
+    });
+    putObject(join(failedDir, 'dispatch.json'), { ok: false });
+
+    // 2) Started in a dead sidecar before restart (>10s ago) and never entered transcript
+    const orphanedStartedId = randomUUID();
+    const orphanDir = join(bridgeDir, 'operations', orphanedStartedId);
+    mkdirSync(join(orphanDir, 'claim'), { recursive: true, mode: 0o700 });
+    putObject(join(orphanDir, 'command.json'), {
+      operationId: orphanedStartedId,
+      action: 'send',
+      conversationId: convId,
+      mode: 'steer',
+      text: 'Orphaned started turn',
+      acceptedAt: new Date(sidecarStartedAt - 30_000).toISOString(),
+    });
+    putObject(join(orphanDir, 'started.json'), { at: sidecarStartedAt - 25_000 });
+
+    const [failedCmd, orphanCmd] = commands(binding);
+    assert.equal(receipt(binding, failedCmd).state, 'uncertain');
+    assert.equal(receipt(binding, orphanCmd).state, 'uncertain');
+
+    // Sending a fresh next-turn message must NOT throw 409!
+    const freshId = randomUUID();
+    const freshReceipt = accept(binding, {
+      operationId: freshId,
+      action: 'send',
+      conversationId: convId,
+      mode: 'next-turn',
+      text: 'Fresh next-turn message',
+    });
+    assert.equal(freshReceipt.state, 'accepted');
+
+    // Active submitting/running operation still guards next-turn with 409
+    assert.throws(
+      () =>
+        accept(binding, {
+          operationId: randomUUID(),
+          action: 'send',
+          conversationId: convId,
+          mode: 'next-turn',
+          text: 'Duplicate while active',
+        }),
+      (err) => err.status === 409 && err.message.includes('pending'),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

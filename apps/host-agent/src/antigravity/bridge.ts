@@ -775,13 +775,19 @@ export function receipt(binding: Binding, command: Command) {
   const claimed = existsSync(claim);
   const observationExpired =
     claimed && !cancelled && Date.now() - statSync(claim).mtimeMs > 120_000;
+  const live = readHeartbeat(binding);
+  const staleStartedAfterRestart = Boolean(
+    started && live && live.startedAt > started.at && Date.now() - live.startedAt > 10_000,
+  );
   const isQueuedCommand = !claimed && !completion && !cancelled && command.mode === 'queue';
   const state: ReceiptState = cancelled
     ? 'cancelled'
     : (completion?.outcome ??
       (started
-        ? 'running'
-        : result?.ok === false || observationExpired || (claimed && !sidecarReady(binding))
+        ? !live || staleStartedAfterRestart
+          ? 'uncertain'
+          : 'running'
+        : result?.ok === false || observationExpired || (claimed && !live)
           ? 'uncertain'
           : claimed
             ? 'submitting'
@@ -2864,6 +2870,12 @@ export function accept(
   }
 
   const existingCommands = commands(binding);
+  const activePendingStates = new Set<ReceiptState>([
+    'accepted',
+    'queued',
+    'submitting',
+    'running',
+  ]);
   if (binding.mode === 'bound-v1') {
     if (input.mode === 'queue' || input.mode === 'steer') {
       throw new BridgeError(409, 'Antigravity 固定会话模式不支持排队或立即追加');
@@ -2871,7 +2883,12 @@ export function accept(
     if (observation(binding)?.phase !== 'idle') {
       throw new BridgeError(409, 'Antigravity desktop is not ready for a new message');
     }
-    if (existingCommands.some((command) => !receipt(binding, command).completion)) {
+    if (
+      existingCommands.some((command) => {
+        const rec = receipt(binding, command);
+        return !rec.completion && activePendingStates.has(rec.state);
+      })
+    ) {
       throw new BridgeError(409, 'An earlier Antigravity operation is still pending');
     }
   } else {
@@ -2906,11 +2923,16 @@ export function accept(
           }
         }
       } else {
-        // Legacy / next-turn mode: retain single in-flight guard for backward compatibility.
+        // Legacy / next-turn mode: retain single in-flight guard for active operations
+        // without permanently deadlocking on already-uncertain historical operations.
         if (
           existingCommands.some((command) => {
             const rec = receipt(binding, command);
-            return !rec.completion && rec.conversationId === targetConv;
+            return (
+              !rec.completion &&
+              rec.conversationId === targetConv &&
+              activePendingStates.has(rec.state)
+            );
           })
         ) {
           throw new BridgeError(

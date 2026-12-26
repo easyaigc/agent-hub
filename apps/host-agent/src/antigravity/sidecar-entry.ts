@@ -474,9 +474,15 @@ const MAX_SETTLED_CACHE = 50_000;
 const settledOperations = new Set<string>();
 const settledThreadCreations = new Set<string>();
 const settledChatActions = new Set<string>();
+const IDLE_SETTLE_WITHOUT_REPLY_GRACE_MS = 5_000;
 const lastReconcileCheck = new Map<
   string,
-  { transcriptSig: string; foundBoundary: boolean; idleChecked: boolean; checkedAt: number }
+  {
+    transcriptSig: string;
+    foundBoundary: boolean;
+    idleObservedSince?: number;
+    checkedAt: number;
+  }
 >();
 
 function rememberSettled(cache: Set<string>, id: string): void {
@@ -690,13 +696,31 @@ async function reconcileActiveOperations() {
       if (prevCheck && prevCheck.transcriptSig === sig && !prevCheck.foundBoundary) {
         continue;
       }
+      const claimStat = statSync(join(directory, 'claim'), { throwIfNoEntry: false });
+      const restartedAfterClaim = Boolean(claimStat && startedAt > claimStat.mtimeMs);
       let idleConfirmed = false;
       if (prevCheck && prevCheck.transcriptSig === sig && prevCheck.foundBoundary) {
-        if (prevCheck.idleChecked) continue;
         // Boundary already observed and transcript has not grown; only re-read
-        // transcript once GetConversation confirms RUN_STATE_IDLE.
+        // transcript once GetConversation confirms RUN_STATE_IDLE (immediately after
+        // a sidecar restart, or after continuous idle grace for in-process stops/switches).
         const conv = await probes.get(convId);
-        if (conv?.state?.runState !== 'RUN_STATE_IDLE') continue;
+        if (conv?.state?.runState !== 'RUN_STATE_IDLE') {
+          delete prevCheck.idleObservedSince;
+          prevCheck.checkedAt = Date.now();
+          continue;
+        }
+        if (!restartedAfterClaim) {
+          const now = Date.now();
+          if (prevCheck.idleObservedSince === undefined) {
+            prevCheck.idleObservedSince = now;
+            prevCheck.checkedAt = now;
+            continue;
+          }
+          if (now - prevCheck.idleObservedSince < IDLE_SETTLE_WITHOUT_REPLY_GRACE_MS) {
+            prevCheck.checkedAt = now;
+            continue;
+          }
+        }
         idleConfirmed = transcriptSignature(binding.dataRoot, convId) === sig;
       }
 
@@ -708,29 +732,18 @@ async function reconcileActiveOperations() {
           typeof step.content === 'string' &&
           step.content.includes(marker),
       );
-      lastReconcileCheck.set(command.operationId, {
-        transcriptSig: sig,
-        foundBoundary: boundary >= 0,
-        idleChecked: false,
-        checkedAt: Date.now(),
-      });
-      if (boundary < 0) continue;
+      if (boundary < 0) {
+        lastReconcileCheck.set(command.operationId, {
+          transcriptSig: sig,
+          foundBoundary: false,
+          checkedAt: Date.now(),
+        });
+        continue;
+      }
 
       const startedFile = join(directory, 'started.json');
       if (!existsSync(startedFile)) {
         putObject(startedFile, { at: Date.now() });
-      }
-      if (!idleConfirmed && (await probes.get(convId))?.state?.runState !== 'RUN_STATE_IDLE')
-        continue;
-      lastReconcileCheck.set(command.operationId, {
-        transcriptSig: sig,
-        foundBoundary: true,
-        idleChecked: true,
-        checkedAt: Date.now(),
-      });
-      const staleStop = readStopRequest(binding, convId);
-      if (staleStop && (staleStop.consumed || Date.now() - staleStop.requestedAt > 5_000)) {
-        clearStopRequest(binding, convId);
       }
 
       // Bound reply attribution strictly before the next real USER_INPUT or Agent Hub
@@ -757,6 +770,28 @@ async function reconcileActiveOperations() {
           step.content.trim().length > 0,
       );
       const reply = typeof result?.content === 'string' ? result.content.slice(0, 100_000) : '';
+      const hasError = turnSteps.some((step) => step.type === 'ERROR_MESSAGE');
+
+      // When a subsequent turn has already started, this operation's turn is definitively
+      // over even if the conversation is currently RUN_STATE_RUNNING on the newer turn.
+      const isIdle =
+        nextTurnOffset >= 0 ||
+        idleConfirmed ||
+        (await probes.get(convId))?.state?.runState === 'RUN_STATE_IDLE';
+      if (!isIdle) {
+        lastReconcileCheck.set(command.operationId, {
+          transcriptSig: sig,
+          foundBoundary: true,
+          checkedAt: Date.now(),
+        });
+        continue;
+      }
+
+      const staleStop = readStopRequest(binding, convId);
+      if (staleStop && (staleStop.consumed || Date.now() - staleStop.requestedAt > 5_000)) {
+        clearStopRequest(binding, convId);
+      }
+
       if (!readObject(join(directory, 'completion.json'))) {
         if (reply) {
           putObject(join(directory, 'completion.json'), {
@@ -772,7 +807,7 @@ async function reconcileActiveOperations() {
           });
           rememberSettled(settledOperations, command.operationId);
           lastReconcileCheck.delete(command.operationId);
-        } else if (turnSteps.some((step) => step.type === 'ERROR_MESSAGE')) {
+        } else if (hasError) {
           putObject(join(directory, 'completion.json'), {
             outcome: 'interrupted',
             reply: '',
@@ -787,6 +822,37 @@ async function reconcileActiveOperations() {
           const hadPlanner = turnSteps.some((step) => step.type === 'PLANNER_RESPONSE');
           putObject(join(directory, 'completion.json'), {
             outcome: hadPlanner ? 'completed' : 'interrupted',
+            reply: '',
+            finishedAt: new Date().toISOString(),
+          });
+          rememberSettled(settledOperations, command.operationId);
+          lastReconcileCheck.delete(command.operationId);
+        } else {
+          // Turn reached RUN_STATE_IDLE without a text reply, ERROR_MESSAGE, or next turn
+          // (e.g. quota stop, account switch, or mid-turn process restart). Settle once
+          // either a restart is observed or continuous idle persists past the grace window.
+          const now = Date.now();
+          const idleSince =
+            prevCheck &&
+            prevCheck.transcriptSig === sig &&
+            prevCheck.idleObservedSince !== undefined
+              ? prevCheck.idleObservedSince
+              : now;
+          if (!restartedAfterClaim && now - idleSince < IDLE_SETTLE_WITHOUT_REPLY_GRACE_MS) {
+            lastReconcileCheck.set(command.operationId, {
+              transcriptSig: sig,
+              foundBoundary: true,
+              idleObservedSince: idleSince,
+              checkedAt: now,
+            });
+            continue;
+          }
+          if (transcriptSignature(binding.dataRoot, convId) !== sig) {
+            lastReconcileCheck.delete(command.operationId);
+            continue;
+          }
+          putObject(join(directory, 'completion.json'), {
+            outcome: 'interrupted',
             reply: '',
             finishedAt: new Date().toISOString(),
           });

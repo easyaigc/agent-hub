@@ -26,9 +26,6 @@ struct RemoteAttachment: Codable, Equatable {
 struct PlanArtifactSnapshot: Codable, Equatable {}
 enum EasyWorkPlanArtifactProjection { static func decode(_ data: [String: Any]) -> PlanArtifactSnapshot? { PlanArtifactSnapshot() } }
 enum L10n { static func tr(_ text: String) -> String { text } }
-struct ChatMessage: Codable, Equatable {
-  let id: String; let role: String; var text: String; var files: [String] = []; var kind: String?; var status: String?; var detail: String?; var attachments: [RemoteAttachment]?; var blocks: [AgentContentPart]? = nil; var runId: String? = nil; var replyMessageId: String? = nil; var planArtifact: PlanArtifactSnapshot? = nil
-}
 typealias AgentRuntimeTarget = EasyWorkTarget
 
 struct Activity { let id: String; let title: String }
@@ -106,7 +103,8 @@ func page(_ messages: [[String: Any]], revision: Any = 7, root: String = "root",
     run[field] = field == "branchRevision" ? 8 : "wrong"; tree["runs"] = [run]; snap["subagentRunTrees"] = [tree]; altered["snapshot"] = snap
     rejects("run identity \(field)") { _ = try EasyWorkSubagentHistory.select(altered, threadId: "parent", messageId: "subagent:child", childId: nil) }
   }
-  let complex: [[String: Any]] = [["id": "complex", "role": "assistant", "status": "failed", "sourceRunId": "child", "content": [
+  let timestamp = "2026-12-27T03:04:05.678Z"
+  let complex: [[String: Any]] = [["id": "complex", "createdAt": timestamp, "role": "assistant", "status": "failed", "sourceRunId": "child", "content": [
     ["type": "text", "text": "原始\nUTF-8 👩🏽‍💻"], ["type": "reasoning", "text": "思考\noriginal"],
     ["type": "plan-artifact", "markdown": "# plan\n- step"],
     ["type": "tool-call", "toolName": "shell", "args": ["target": "shell", "patch": "*** Begin Patch\n+x\n"], "result": ["output": "原输出\n\u{0009}end", "diff": "+x\n"], "isError": true],
@@ -115,6 +113,7 @@ func page(_ messages: [[String: Any]], revision: Any = 7, root: String = "root",
   let projected = try await EasyWorkAgentClient().testProject(complex, client: client, channel: testSession)
   let childResult = try await provider.subagentHistory(client, parentThreadId: "parent", messageId: "subagent:child", childId: nil, cursor: nil)
   check(Array(childResult.messages.dropLast()) == projected, "parent child projection equivalence")
+  check(projected.allSatisfy { $0.createdAt == timestamp }, "all parts preserve the source timestamp")
   check(projected.count == 5 && projected[0].text == "原始\nUTF-8 👩🏽‍💻" && projected[1].detail == "思考\noriginal", "text reasoning bytes")
   check(projected[2].kind == "plan" && projected[3].kind == "fileChange" && projected[3].status == "failed" && projected[3].detail == "+x\n" && projected[4].kind == "turnFailure", "plan tool diff failure")
   if case .tool(_, _, _, _, let output)? = projected[3].blocks?.dropFirst().first { let decoded = try JSONSerialization.jsonObject(with: Data((output ?? "").utf8)) as? [String: String]; check(decoded?["output"] == "原输出\n\u{0009}end", "tool output preserved") } else { fatalError("tool block") }

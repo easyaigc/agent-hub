@@ -1,3 +1,5 @@
+import { interactionSequence } from './mobile/antigravity-approval-fixture.mjs';
+import { InteractionWorker } from '../apps/host-agent/dist/antigravity/interaction-worker.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -125,12 +127,13 @@ writePrivateJson(bindingFile, {
   dataRoot,
   projectConfigRoot,
 });
+const owner = Date.now();
 function writeHeartbeat() {
   writePrivateJson(join(bridgeDir, 'heartbeat.json'), {
     mode: 'machine-v2',
-    startedAt: Date.now(),
+    startedAt: owner,
     hasConversationService: true,
-    handlers: ['thread-creations', 'chat-actions'],
+    handlers: ['thread-creations', 'chat-actions', 'approvals'],
     effortModels: [
       {
         id: 'gemini-4-carbon',
@@ -275,12 +278,19 @@ writeJsonl(
 const binding = localBinding(bindingFile);
 const hookEntry = resolve('apps/host-agent/dist/antigravity/hook-entry.js');
 ensureAntigravityHookConfigured(binding, hookEntry, bindingFile);
+const questions = interactionSequence(convBeta);
+const approvals = new InteractionWorker(binding, owner, {
+  ...questions,
+  running: async (id) => id === convBeta,
+});
 const processedOps = new Set();
 const processedCreations = new Set();
 const processedActions = new Set();
 
 // Simulated live Antigravity sidecar fulfilling accepted commands, thread creations, and chat actions
 const sidecarTimer = setInterval(() => {
+  void approvals.observe(convBeta, !!questions.current(), String(questions.index), () => 0);
+  void approvals.dispatch();
   for (const req of threadCreations(binding)) {
     if (processedCreations.has(req.clientOperationId)) continue;
     processedCreations.add(req.clientOperationId);
@@ -474,7 +484,7 @@ const sidecarTimer = setInterval(() => {
       join(dataRoot, 'brain', cmd.conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
       targetSteps,
     );
-    setTimeout(() => {
+    const replyToCommand = () => {
       const reply =
         cmd.conversationId === convBeta
           ? 'Antigravity beta live reply'
@@ -508,7 +518,9 @@ const sidecarTimer = setInterval(() => {
         reply,
         finishedAt: new Date().toISOString(),
       });
-    }, 650);
+    };
+    if (cmd.conversationId === convBeta && questions.index === -1) questions.start(replyToCommand);
+    else setTimeout(replyToCommand, 650);
   }
 }, 200);
 sidecarTimer.unref();
@@ -1173,6 +1185,7 @@ try {
       (recorded.earlierHistoryPages ?? 0) >= 2,
       `Expected at least 2 remote earlier-history pages for convAlpha; got ${recorded.earlierHistoryPages ?? 0}`,
     );
+    questions.verify();
     console.log('Antigravity shared chat native iOS acceptance PASSED:', {
       simId,
       resultBundle,

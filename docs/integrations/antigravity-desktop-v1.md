@@ -12,6 +12,29 @@
 
 更新桥接后，对照 `heartbeat.json` 中的 `entryPath` 与已登记的 Sidecar 入口，核对心跳仍在更新。管理器重新同步随包程序时可能替换本机入口。
 
+## 机器模式的提问与单次权限
+
+原桌面在等待回答时仍可报告 `RUN_STATE_RUNNING`。机器模式的 Sidecar 复用会话探测，仅对运行中的会话按日志变化和时间间隔读取 `GetCascadeTrajectorySteps`。只有原轨迹中同时具备 `CORTEX_STEP_STATUS_WAITING`、可识别的 `requestedInteraction` 和完整来源的步骤才能生成操作卡。日志末尾的工具调用、未配对的 `GENERIC` 步骤和历史消息都不能用作审批依据。
+
+配对设备必须有 Antigravity 作用域。Host 根据机器模式实时心跳的 `approvals` 处理器通告 `antigravity:approvals:v1`。iOS 和 Android 将这个能力映射到现有 `approvals`，在共用对话页展示问题和单次权限请求。目录可附带 `waitingForApproval`，历史和事件可附带 `approvals`。卡片出现或消失会改变事件游标。手机显示 `waiting-for-approval` 时，原桌面的运行状态保持原值，队列不能提前发送。旧 Host、固定模式与不提供该处理器的旧 Sidecar 保留原流程。
+
+- 对 `askQuestion`，手机提交选项文字和自填回答。适配层按同一问题映射原选项 ID，保留非空自填文字的首尾空格与换行。没有可靠的选项映射或遇到未知交互时，在原桌面处理。
+- 对 `permission`，只处理目标明确的命令和受支持的文件操作。手机显示原操作和目标，只允许一次或拒绝，提交范围固定为 `PERMISSION_SCOPE_ONCE`。工作流、任务范围授权、记住决定以及其他原生确认类型留在原桌面。测试用的 `PreToolUse` 强制提示不属于产品安装步骤。
+- [审批请求与回执](../protocol-runtime.md#antigravity-提问和权限决定)绑定机器目标、会话、原轨迹、步骤和请求指纹。Sidecar 独占领取前再次核对运行状态与等待项，调用一次 `HandleCascadeUserInteraction`。仅在同一步新增的 `completedInteractions` 中核对原请求和完整回答后报告成功。桌面先处理、心跳失效或交互已变化时请刷新。
+- 断线后按原操作 ID 查询，已领取的操作即使重启也只读对账。结果未知时保留预留记录，先在两分钟内限频核对，之后查询原回执可触发后续核对。原生接口没有供手机传入的操作 ID，无法把桌面同时作出的完全相同决定归因到某台设备。
+
+升级时同步分发 Host 和 Sidecar，按实际心跳开放能力。降级前先在原桌面核对未确认的决定，保留桥接目录中的原始意图、领取记录、待核对队列和结果。回到支持此能力的版本后按原 ID 查询。不同桌面版本可能限制内部服务访问，未取得有效等待项时仍可在原桌面处理。
+
+### 启用与验证边界
+
+[全局 Sidecar](https://antigravity.google/docs/sidecars/) 默认关闭。放置 `sidecar.json` 后，在原桌面的 Automations 中启用对应项，按提示核对所需权限及参数。确认专属项目、当前进程的心跳和处理器后，再检查等待项。仅凭清单存在或短时未收到心跳，无法判断是否已启用或需要重启。普通工具进程的调用权限也不能代表 Sidecar。
+
+实测 Antigravity 2.43.1 在 Automations 启用后直接启动了新 Sidecar。小米真机选项和自填均已写回原会话。自填响应丢失后，手机按原操作 ID 查询，桌面只记录一次回答。该版本的测试命令被自动放行，未出现权限卡。
+
+iOS 模拟器连接 Antigravity 2.41.1，在原生卡片上完成单选、自填、允许一次和拒绝。自填测试在 Host 确认决定后、发出响应头前断开 TCP 连接。客户端通过新连接向同一路径发起一次 GET，携带原目标、会话和 `operationId`，取得 `confirmed` 回执。原步骤只记录了一次回答，首尾空格和换行完整保留。本次未验证物理 iPhone。
+
+同一小米验收包连接 Antigravity 2.41.1，已验证允许一次和拒绝。仅在隔离验收中，按[官方 Hook 说明](https://antigravity.google/docs/hooks)对指定测试会话的精确命令使用 `force_ask` 触发原生提示。`ask` 会尊重既有的自动放行设置。验收时还要核对原步骤的决定、交互次数、命令结果及会话状态。详见[验收记录](../acceptance/mobile-parity.md)。
+
 ## 本机绑定
 
 1. 在原 Antigravity App 的目标工作区创建专用会话并取得真实 UUID。配置写入由当前系统用户持有的私有 JSON 文件。conversationId 是会话 UUID，workspace 是工作区绝对路径，directory 是桥接状态目录的绝对路径。可选 dataRoot 指定 Antigravity App 数据根，默认 ~/.gemini/antigravity。
@@ -27,9 +50,9 @@ Host 持久化不可变请求，原桌面 Sidecar 取得独占本地提交标记
 
 Google agentapi 将消息显示为系统消息。首版提供指定会话的发送记录和回复。新建、主动打开、附件输入、停止和审批未开放。
 
-## iOS 接入机器模式（v2）与共用对话页
+## iOS 和 Android 接入机器模式（v2）与共用对话页
 
-iOS 从客户端列表或自动发现进入同一 Host 的 Antigravity 后，通过 `AntigravityAgentClient` 直接进入复用 Codex 导航、侧栏与时间线的共用聊天页；不支持 `antigravity:history:v1` 的旧 Host 自动退化为操作回执投影，并可在对话菜单与设置中打开独立“Antigravity 协调消息与回执”表单（固定模式继续走版本号 1 与绑定目标）。
+手机从客户端列表或自动发现进入同一 Host 的 Antigravity 后，通过 `AntigravityAgentClient` 直接进入复用 Codex 导航、侧栏与时间线的共用聊天页；不支持 `antigravity:history:v1` 的旧 Host 自动退化为操作回执投影，并可在对话菜单与设置中打开独立“Antigravity 协调消息与回执”表单（固定模式继续走版本号 1 与绑定目标）。
 
 Host 在 `antigravity:desktop:v2` 基础上按能力通告 `antigravity:history:v1`，新增同一 device/host 鉴权下的只读历史与增量端点：
 

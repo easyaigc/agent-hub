@@ -1,3 +1,11 @@
+import {
+  approvalCapability,
+  approvalOwner,
+  decisionStatus,
+  projected,
+  submitDecision,
+  currentItems,
+} from './approvals.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
@@ -176,6 +184,7 @@ export function antigravityDesktop(
             ANTIGRAVITY_STRICT_WRITE_CAPABILITY,
             ANTIGRAVITY_ATTACHMENTS_REFERENCE_CAPABILITY,
             ANTIGRAVITY_QUEUE_CAPABILITY,
+            ...(approvalOwner(binding) ? [approvalCapability] : []),
             ...(live?.effortModels?.length ? ['antigravity:effort:v1'] : []),
             ...(hookReady ? [ANTIGRAVITY_STEER_CAPABILITY, ANTIGRAVITY_STOP_CAPABILITY] : []),
             ...(supportsSidecarHandler(live, 'thread-creations')
@@ -243,6 +252,38 @@ export function antigravityDesktop(
       body: (request: IncomingMessage, limit: number) => Promise<Buffer>,
       signal?: AbortSignal,
     ) {
+      if (url.pathname === '/v1/antigravity/approvals') {
+        if (binding.mode !== 'machine-v2')
+          throw new BridgeError(404, 'Antigravity approval unavailable');
+        const query = url.searchParams;
+        const allowed =
+          request.method === 'GET' ? ['hostId', 'target', 'threadId', 'operationId'] : ['hostId'];
+        if (
+          query.get('hostId') !== parent.hostId ||
+          [...query.keys()].some((k) => !allowed.includes(k) || query.getAll(k).length !== 1)
+        )
+          throw new BridgeError(400, 'Invalid approval target');
+        try {
+          if (request.method === 'GET') {
+            const threadId = query.get('threadId'),
+              op = query.get('operationId');
+            if (!uuid(threadId) || !uuid(op))
+              throw new BridgeError(400, 'Invalid approval identity');
+            verifyOptionalTarget(JSON.parse(query.get('target') ?? 'null'));
+            return decisionStatus(binding, target, threadId, op);
+          }
+          if (request.method !== 'POST') throw new BridgeError(405, 'Unsupported approval method');
+          return await submitDecision(
+            binding,
+            target,
+            JSON.parse((await body(request, 16384)).toString('utf8')),
+            verifyOptionalTarget,
+          );
+        } catch (error) {
+          if (error instanceof SyntaxError) throw new BridgeError(400, 'Invalid approval JSON');
+          throw error;
+        }
+      }
       if (url.pathname === '/v1/antigravity/stop') {
         if (request.method !== 'POST') {
           throw new BridgeError(405, 'Unsupported Antigravity stop method');
@@ -1025,7 +1066,15 @@ export function antigravityDesktop(
         const snap = readConversationsSnapshot(binding);
         const page = snap.conversations.slice(offset, offset + limit).map((conv) => {
           const readState = readStateStore.project(conv.id, readerIdParam);
-          return readState ? { ...conv, readState } : conv;
+          const waiting =
+            conv.runState === 'RUN_STATE_RUNNING' &&
+            uuid(conv.id) &&
+            currentItems(binding, conv.id).length > 0;
+          return {
+            ...conv,
+            ...(readState ? { readState } : {}),
+            ...(waiting ? { waitingForApproval: true } : {}),
+          };
         });
         const nextCursor =
           offset + page.length < snap.conversations.length ? String(offset + page.length) : null;
@@ -1090,6 +1139,9 @@ export function antigravityDesktop(
           hostId: parent.hostId,
           target,
           ...history,
+          ...(approvalOwner(binding)
+            ? { approvals: projected(binding, target, conversationId, history.runState) }
+            : {}),
           ...(readState ? { readState } : {}),
         };
       }
@@ -1116,7 +1168,12 @@ export function antigravityDesktop(
           throw new BridgeError(409, 'Antigravity conversation binding changed');
         }
         const after = url.searchParams.get('after');
-        let currentSig = transcriptSignature(binding, conversationId);
+        const signature = () => {
+          const base = transcriptSignature(binding, conversationId);
+          const items = currentItems(binding, conversationId);
+          return items.length ? base + '|' + items.map((it) => it.fingerprint).join(',') : base;
+        };
+        let currentSig = signature();
         if (after && after === currentSig) {
           const deadline = Date.now() + 20_000;
           while (!signal?.aborted && Date.now() < deadline) {
@@ -1133,7 +1190,7 @@ export function antigravityDesktop(
               );
             });
             if (signal?.aborted) break;
-            currentSig = transcriptSignature(binding, conversationId);
+            currentSig = signature();
             if (currentSig !== after) break;
           }
         }
@@ -1154,6 +1211,9 @@ export function antigravityDesktop(
                     turnInProgress: snap.turnInProgress,
                     ...(snap.activeTurnId ? { activeTurnId: snap.activeTurnId } : {}),
                     runState: snap.runState,
+                    ...(approvalOwner(binding)
+                      ? { approvals: projected(binding, target, conversationId, snap.runState) }
+                      : {}),
                   },
                 ]
               : [],

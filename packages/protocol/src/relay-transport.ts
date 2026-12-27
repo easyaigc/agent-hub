@@ -838,6 +838,8 @@ export const RELAY_AUTHENTICATED_ROUTES = new Set<string>([
   'POST /v1/antigravity/threads',
   'GET /v1/antigravity/actions',
   'POST /v1/antigravity/actions',
+  'GET /v1/antigravity/approvals',
+  'POST /v1/antigravity/approvals',
   'GET /v1/antigravity/models',
   'POST /v1/antigravity/read',
   'GET /v1/antigravity/attachments',
@@ -898,6 +900,7 @@ export function relayRouteRequestBodyPolicy(
     key === 'POST /v1/antigravity' ||
     key === 'POST /v1/antigravity/threads' ||
     key === 'POST /v1/antigravity/actions' ||
+    key === 'POST /v1/antigravity/approvals' ||
     key === 'POST /v1/antigravity/read'
   ) {
     return { maxDecompressedBytes: ANTIGRAVITY_JSON_POST_LIMIT, allowCompression: true };

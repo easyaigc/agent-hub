@@ -766,6 +766,8 @@ HTTPS/WSS 提供传输保护；内容端到端加密另行设计与验证。选�
 
 ## Antigravity 原桌面
 
+机器模式下，Sidecar 从原桌面等待步骤投影提问和工具权限。Host 按完整目标发布共用审批卡并持久化决定，独占提交由桌面 Sidecar 负责。手机和 Relay 不接收原始轨迹或桌面凭据。身份、并发和恢复语义见[运行时协议](protocol-runtime.md#antigravity-提问和权限决定)。
+
 Sidecar 分开更新完整目录和单个会话的运行状态。慢查询、失败分页和重复游标不会让部分目录覆盖完整快照。侧栏和队列避免同时查询同一会话，排队发送仍独立确认空闲。
 
 机器模式的 Sidecar 通过桌面只读 `GetAvailableModels` 获取模型组，交叉核对可选模型 ID、思考能力和档位，仅在实时心跳中传递精简目录。Host 通过 `antigravity:effort:v1` 和模型列表的可选 `effortModels` 提供分档能力。CLI 和双端发送使用带完整目标的 v3 请求。Host 将模型组、强度和精确模型 ID 绑定到原操作，投递前由 Sidecar 复核，实际回复模型由同轮桌面记录独立给出。详见[接入说明](integrations/antigravity-desktop-v1.md)。
@@ -774,7 +776,7 @@ Sidecar 分开更新完整目录和单个会话的运行状态。慢查询、失
 
 旧机器模式没有能力表时，移动端首次只读目录查询只带电脑 ID 和条数，前后复核同一目标。具备能力表或使用翻页游标时保留完整目标和阅读标识。此兼容路径不重试命令、不重放输入。
 
-Host 的固定模式（v1）使用私有配置绑定原 Antigravity App 会话和工作区。机器模式（v2）向已授权客户端提供原桌面会话与可选项目元数据目录，并按 `antigravity:history:v1` 能力提供只读历史投影（`/v1/antigravity/history`）与签名长轮询事件（`/v1/antigravity/events`）。iOS 通过注册的 `AntigravityAgentClient` 适配器接入共用对话页，支持标准对话输入（`asUser: true`）并按同机 `agentId` 隔离 Codex 与 Antigravity 的工作区、选区及本地缓存，同时保留独立协调消息表单；Android 仍使用固定模式。两端沿用已认证电脑连接和通知订阅，Host 保存不可变操作，原桌面 Sidecar 唯一提交，Hooks 按准确会话读取日志和终态。见 [接入和验收](integrations/antigravity-desktop-v1.md)。
+Host 的固定模式（v1）使用私有配置绑定原 Antigravity App 会话和工作区。机器模式（v2）向已授权客户端提供原桌面会话与可选项目元数据目录，并按 `antigravity:history:v1` 能力提供只读历史投影（`/v1/antigravity/history`）与签名长轮询事件（`/v1/antigravity/events`）。iOS 和 Android 通过注册的 `AntigravityAgentClient` 适配器接入共用对话页，支持标准对话输入（`asUser: true`）并按同机 `agentId` 隔离 Codex 与 Antigravity 的工作区、选区及本地缓存，同时保留独立协调消息表单。两端沿用已认证电脑连接和通知订阅，Host 保存不可变操作，原桌面 Sidecar 唯一提交，Hooks 按准确会话读取日志和终态。见 [接入和验收](integrations/antigravity-desktop-v1.md)。
 
 iOS 自动发现从现有 `/host` 探测响应的 `X-Agent-Hub-Antigravity` 标头读取展示提示，保持 v1 描述、证书和目标验证契约。任何发现标记只用于展示。已配对设备按鉴权后的工作区能力决定是否在客户端列表开放 Antigravity。
 

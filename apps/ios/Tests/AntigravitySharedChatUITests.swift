@@ -336,6 +336,14 @@ final class AntigravitySharedChatUITests: XCTestCase {
       sendButton.tap()
     }
 
+    let color = app.buttons["question-option-q0-AH-BLUE"].firstMatch
+    XCTAssertTrue(color.waitForExistence(timeout: 20), "Missing blocking question")
+    color.tap()
+    app.buttons["answer-question"].firstMatch.tap()
+    let deny = app.buttons["approval-deny"].firstMatch
+    XCTAssertTrue(deny.waitForExistence(timeout: 20), "Missing command permission")
+    deny.tap()
+
     // Wait for live assistant reply pushed via /v1/antigravity/events
     let sentBubble = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", expectedSentText)).firstMatch
     let liveReply = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Antigravity beta live reply")).firstMatch

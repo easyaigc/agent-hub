@@ -4724,7 +4724,8 @@ struct ApprovalCard: View {
   private var isAsync: Bool { approval.interactionMode == "async" }
   private var submittedAnswers: [String: [String]] {
     Dictionary(uniqueKeysWithValues: approval.questions.map { question in
-      let custom = (draft.wrappedValue.customAnswers[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let raw = draft.wrappedValue.customAnswers[question.id] ?? ""
+      let custom = raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : raw
       return (question.id, isAsync && !custom.isEmpty ? [custom] : (draft.wrappedValue.answers[question.id] ?? []) + (custom.isEmpty ? [] : [custom]))
     })
   }

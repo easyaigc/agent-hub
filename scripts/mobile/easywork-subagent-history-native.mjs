@@ -10,9 +10,10 @@ const paths = [
   'apps/ios/Sources/EasyWorkReading.swift',
   'apps/ios/Sources/SessionStore.swift',
   'apps/ios/Sources/Models.swift',
+  'apps/ios/Sources/ThreadReading.swift',
   'scripts/mobile/easywork-subagent-history-native.swift',
 ];
-const [source, agent, reading, store, models, fixture] = await Promise.all(
+const [source, agent, reading, store, models, threadReading, fixture] = await Promise.all(
   paths.map((p) => readFile(p, 'utf8')),
 );
 function between(s, a, b) {
@@ -43,6 +44,12 @@ const defaults = between(
   '\n  func connectionMetadata(',
 );
 const integer = between(reading, '  static func integer(', '\n  static func position(');
+const chatMessage = between(models, 'struct ChatMessage:', '\nenum ReplyTimestampFormatter');
+const readContent = between(
+  threadReading,
+  'struct ReadContentProjection:',
+  '\nstruct ReadPosition:',
+);
 const documentMessageSource = between(
   models,
   'struct DocumentMessageSource:',
@@ -101,7 +108,7 @@ const combined = join(dir, 'boundary.swift'),
   executable = join(dir, 'boundary');
 const program = fixture.replace(
   '// PRODUCTION_BOUNDARIES',
-  `${documentMessageSource}\n${subagentSnapshot}\nenum EasyWorkReading {\n${integer}\n}\n${attachment}\n${helper}\nextension AgentClient {\n${defaults}\n}\nstruct EasyWorkAgentClient: AgentClient {\n${projection}\n${provider}\n  func testProject(_ originals: [[String: Any]], client: Client, channel: EasyWorkRemoteSession) async throws -> [ChatMessage] { try await projectMessages(originals, client: client, threadId: "parent", channel: channel) }\n}`,
+  `${documentMessageSource}\n${readContent}\n${chatMessage}\n${subagentSnapshot}\nenum EasyWorkReading {\n${integer}\n}\n${attachment}\n${helper}\nextension AgentClient {\n${defaults}\n}\nstruct EasyWorkAgentClient: AgentClient {\n${projection}\n${provider}\n  func testProject(_ originals: [[String: Any]], client: Client, channel: EasyWorkRemoteSession) async throws -> [ChatMessage] { try await projectMessages(originals, client: client, threadId: "parent", channel: channel) }\n}`,
 );
 assert.notEqual(program, fixture);
 try {
@@ -121,7 +128,7 @@ try {
           paths.map((p, i) => [
             p,
             createHash('sha256')
-              .update([source, agent, reading, store, models, fixture][i])
+              .update([source, agent, reading, store, models, threadReading, fixture][i])
               .digest('hex'),
           ]),
         ),

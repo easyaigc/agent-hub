@@ -153,7 +153,7 @@ struct AntigravityAgentClient: AgentClient {
           hostId: client.id,
           projectId: projectId,
           title: title,
-          state: Self.mapRunState(item.runState),
+          state: item.waitingForApproval == true && caps.contains("approvals") ? "waiting-for-approval" : Self.mapRunState(item.runState),
           readState: item.readState,
           archived: item.archived))
       }
@@ -264,12 +264,19 @@ struct AntigravityAgentClient: AgentClient {
       let remote = try await HostService.antigravityHistory(
         client, conversationId: threadId, cursor: cursor, readerId: client.readingScopeId)
       let seq = await state.currentSequence(hostId: client.id, conversationId: threadId)
+      let caps = await state.capabilities(for: client.id)
+      let approvals = caps?.contains("approvals") == true ? (remote.approvals ?? []) : []
+      guard Set(approvals.map(\.id)).count == approvals.count,
+        approvals.allSatisfy({ $0.threadId == threadId && UUID(uuidString: $0.id) != nil &&
+          UUID(uuidString: $0.turnId) != nil && Set($0.questions.map(\.id)).count == $0.questions.count })
+      else { throw HostServiceError.invalidResponse }
+      let runtimeState = approvals.isEmpty ? Self.mapRunState(remote.runState) : "waiting-for-approval"
       let runtime = ThreadRuntime(
-        state: Self.mapRunState(remote.runState),
+        state: runtimeState,
         turnId: remote.activeTurnId,
         plan: remote.plan ?? [],
         error: nil,
-        approvals: [],
+        approvals: approvals,
         receipts: remote.receipts ?? [],
         canControl: nil,
         generationSettings: remote.lastObservedModel.map {
@@ -278,7 +285,7 @@ struct AntigravityAgentClient: AgentClient {
       let projectedThread = remote.readState.map {
         Conversation(
           id: threadId, hostId: client.id, projectId: nil, title: "",
-          state: Self.mapRunState(remote.runState), readState: $0)
+          state: runtimeState, readState: $0)
       }
       let windowSpec = HistoryWindowPolicy.shared.antigravityWindow(
         hasNextCursor: remote.nextCursor != nil,
@@ -672,7 +679,48 @@ struct AntigravityAgentClient: AgentClient {
   func approve(
     _ client: Client, approval: Approval, decision: String, answers: [String: [String]]
   ) async throws -> CommandResult {
-    throw HostServiceError.unavailable
+    let (_, snapshot, caps) = try await resolvedTarget(client)
+    guard caps.contains("approvals"), snapshot.connectionMode == .machine else { throw HostServiceError.unavailable }
+    struct Receipt: Decodable {
+      let version: Int
+      let target: AgentRuntimeTarget
+      let threadId, turnId, approvalId, operationId, phase: String
+      let ok: Bool
+    }
+    let operationId = UUID().uuidString.lowercased()
+    let path = "v1/antigravity/approvals"
+    let body: [String: Any] = [
+      "version": 1, "target": try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot.target)),
+      "threadId": approval.threadId, "turnId": approval.turnId, "approvalId": approval.id,
+      "operationId": operationId, "decision": decision, "answers": answers,
+    ]
+    func status() async throws -> Receipt {
+      try await HostService.load(HostService.request(try HostService.url(client, path, [
+        "target": try encodedTarget(snapshot.target), "threadId": approval.threadId, "operationId": operationId,
+      ]), token: CredentialVault.token(client.id)))
+    }
+    func checked(_ receipt: Receipt) throws -> Receipt {
+      guard receipt.version == 1, receipt.target == snapshot.target, receipt.threadId == approval.threadId,
+        receipt.turnId == approval.turnId, receipt.approvalId == approval.id, receipt.operationId == operationId
+      else { throw HostServiceError.wrongHost }
+      return receipt
+    }
+    var result: Receipt
+    do {
+      result = try await HostService.post(client, path, body)
+    } catch {
+      guard !Task.isCancelled, let recovered = try? await status() else { throw error }
+      result = recovered
+    }
+    result = try checked(result)
+    if result.phase == "pending" {
+      try await Task.sleep(nanoseconds: 600_000_000)
+      result = try checked(await status())
+    }
+    guard result.phase == "confirmed", result.ok else {
+      throw HostServiceError.message(L10n.tr("回复未确认，请刷新请求"))
+    }
+    return CommandResult(ok: true)
   }
 
   func voiceReadiness(_ client: Client) async throws -> VoiceTranscriptionReadiness {
@@ -1363,6 +1411,7 @@ struct AntigravityDesktopHistorySnapshot: Decodable {
   let plan: [PlanStep]?
   let receipts: [DeliveryReceipt]?
   let runState: String
+  let approvals: [Approval]?
   let readState: ThreadReadState?
 }
 

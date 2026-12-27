@@ -1,3 +1,5 @@
+import { InteractionWorker } from './interaction-worker.js';
+import { trajectoryOffset } from './bridge.js';
 import { ConversationProbes, DirectoryRefresh, statusIntervalMs } from './conversation-sync.js';
 import { projectEffortModels, resolveVariant, type EffortModel } from './model-catalog.js';
 import { execFile } from 'node:child_process';
@@ -77,6 +79,8 @@ if (binding.mode === 'machine-v2' && process.env.ANTIGRAVITY_DISABLE_AUTO_HOOK !
 
 async function callDesktopService<T>(
   method:
+    | 'GetCascadeTrajectorySteps'
+    | 'HandleCascadeUserInteraction'
     | 'GetAvailableModels'
     | 'ListConversations'
     | 'GetConversation'
@@ -87,7 +91,9 @@ async function callDesktopService<T>(
 ): Promise<T | undefined> {
   if (!lsAddress || !csrfToken) return undefined;
   const service =
-    method === 'GetAvailableModels'
+    method === 'GetAvailableModels' ||
+    method === 'GetCascadeTrajectorySteps' ||
+    method === 'HandleCascadeUserInteraction'
       ? 'exa.language_server_pb.LanguageServerService'
       : 'product.v1.ConversationService';
   const parsed = new URL(`http://${lsAddress}/${service}/${method}`);
@@ -193,6 +199,26 @@ function refreshModels(): Promise<EffortModel[]> {
   return refreshingModels;
 }
 
+const interactions =
+  binding.mode === 'machine-v2' && hasConversationService
+    ? new InteractionWorker(binding, startedAt, {
+        read: (cascadeId, stepOffset) =>
+          callDesktopService('GetCascadeTrajectorySteps', { cascadeId, stepOffset }, 3000),
+        send: (body) => callDesktopService('HandleCascadeUserInteraction', body, 4000),
+        running: async (conversationId) => {
+          const raw = await callDesktopService<RawConversation>(
+            'GetConversation',
+            { conversationId },
+            3000,
+          );
+          return (
+            raw?.id === conversationId &&
+            !raw.annotations?.archived &&
+            raw.state?.runState === 'RUN_STATE_RUNNING'
+          );
+        },
+      })
+    : undefined;
 const heartbeat = () =>
   putObject(join(binding.directory, 'heartbeat.json'), {
     mode: binding.mode,
@@ -201,7 +227,9 @@ const heartbeat = () =>
     hasConversationService,
     entryPath: fileURLToPath(import.meta.url),
     ...(effortModels.length ? { effortModels } : {}),
-    handlers: hasConversationService ? ['thread-creations', 'chat-actions'] : [],
+    handlers: hasConversationService
+      ? ['thread-creations', 'chat-actions', ...(interactions ? ['approvals'] : [])]
+      : [],
   });
 
 const projectCacheFile = join(binding.directory, 'projects-cache.json');
@@ -308,6 +336,17 @@ const probes = new ConversationProbes<RawConversation>(async (conversationId) =>
         }
       }
       dirty.delete(conversationId);
+      if (interactions) {
+        const sig = transcriptSignature(binding.dataRoot, conversationId);
+        void interactions
+          .observe(
+            conversationId,
+            entry.runState === 'RUN_STATE_RUNNING' && !entry.archived,
+            sig,
+            () => trajectoryOffset(binding.dataRoot, conversationId),
+          )
+          .catch(() => console.warn('Antigravity interaction observation failed'));
+      }
     }
   }
   return raw;
@@ -1006,6 +1045,14 @@ void refreshModels().catch(() => {});
 setInterval(() => void refreshModels().catch(() => {}), 60_000);
 refreshDirectory(true);
 setInterval(heartbeat, 4000);
+if (interactions)
+  setInterval(
+    () =>
+      void interactions
+        .dispatch()
+        .catch(() => console.warn('Antigravity approval receipt unavailable')),
+    500,
+  );
 if (hasConversationService) {
   setInterval(() => {
     refreshDirectory();

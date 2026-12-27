@@ -223,7 +223,7 @@ class AntigravitySharedChatAcceptanceTest {
         ui.waitUntil(10_000) { session.decision.action == "send" && session.decision.enabled }
         ui.onNodeWithTag("send-message").performClick()
 
-        ui.waitUntil(10_000) { session.aiSharingRequest != null || hasTag("ai-sharing-allow") || session.messages.any { it.text.contains("Antigravity beta live reply") } }
+        ui.waitUntil(10_000) { session.aiSharingRequest != null || hasTag("ai-sharing-allow") || hasTag("question-option-q0-AH-BLUE") }
         if (session.aiSharingRequest != null || hasTag("ai-sharing-allow")) {
             waitForText("Antigravity")
             ui.onNodeWithTag("ai-sharing-allow").performScrollTo().performClick()
@@ -231,6 +231,19 @@ class AntigravitySharedChatAcceptanceTest {
             ui.onNodeWithTag("send-message").performClick()
         }
 
+        waitForTag("question-option-q0-AH-BLUE")
+        ui.onNodeWithTag("question-option-q0-AH-BLUE").performScrollTo().performClick()
+        ui.onNodeWithTag("answer-question").performScrollTo().assertIsEnabled().performClick()
+        // A reply may require its own model-specific content grant. Consent
+        // alone must not send the answer or clear the selected option.
+        ui.waitUntil(20_000) { hasTag("approval-deny") || hasTag("ai-sharing-allow") || session.error != null }
+        if (hasTag("ai-sharing-allow")) {
+            ui.onNodeWithTag("ai-sharing-allow").performScrollTo().performClick()
+            ui.waitUntil(10_000) { session.aiSharingRequest == null && !hasTag("ai-sharing-allow") }
+            ui.onNodeWithTag("answer-question").performScrollTo().assertIsEnabled().performClick()
+        }
+        waitForTag("approval-deny")
+        ui.onNodeWithTag("approval-deny").performScrollTo().assertIsEnabled().performClick()
         waitForText("Antigravity beta live reply", timeoutMs = 25_000L)
 
         // 4. Draft isolation between convAlpha & convBeta

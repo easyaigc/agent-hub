@@ -38,6 +38,15 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands, A
             else if(path=="v1/antigravity" && body.optInt("version") in setOf(2,3)) validateAntigravityV2OrV3(body)
             else if(path=="v1/antigravity/threads") validateAntigravityThreadCreation(body)
             else if(path in setOf("v1/antigravity/stop","v1/antigravity/queue/cancel","v1/antigravity/queue/execute")) validateAntigravityQueueOrStop(path,body)
+            else if(path=="v1/antigravity/approvals") {
+                require(definition=="antigravityApproval" && body.getInt("version")==1)
+                require(sameScope(HostReadCodec.target(body.getJSONObject("target")),client.scope) && client.scope?.agentId=="antigravity")
+                for (key in listOf("threadId","turnId","approvalId","operationId")) {
+                    val id=body.getString(key)
+                    require(java.util.UUID.fromString(id).toString()==id)
+                }
+                require(body.getString("decision") in setOf("","approve","deny") && body.get("answers") is JSONObject)
+            }
             else if(path=="v1/antigravity/actions") { require(definition=="chatActionRequest");require(com.agenthub.core.ChatManagementRules.validIntent(body.toString())) { "Antigravity 聊天操作格式无效" } }
             else CodexCommandCodec.validate(body,definition)
         }
@@ -46,7 +55,7 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands, A
             (!isAntigravityTarget && (path in setOf("v1/file-transfers","v1/file-transfers/content") || path.startsWith("v1/voice/"))) ||
                 (!post && path in RESOURCE_QUERYLESS_ROUTES) ||
                 path == "v1/antigravity" ||
-                (post && path in setOf("v1/antigravity/threads","v1/antigravity/actions","v1/antigravity/read","v1/antigravity/stop","v1/antigravity/queue/cancel","v1/antigravity/queue/execute"))
+                (post && path in setOf("v1/antigravity/approvals","v1/antigravity/threads","v1/antigravity/actions","v1/antigravity/read","v1/antigravity/stop","v1/antigravity/queue/cancel","v1/antigravity/queue/execute"))
         val parameters=if(path=="v1/usage")query else mapOf("hostId" to client.id)+query+if(omitTargetQuery || "target" in query) emptyMap() else mapOf("target" to CodexCommandCodec.target(client.scope!!).toString())
         if (RelayTransportManager.shouldUseRelay(client)) {
             val reqHeaders = mutableMapOf(
@@ -226,6 +235,37 @@ class NativeCodexCommands(private val token: (String)->String): CodexCommands, A
             request(client, "v1/antigravity", body = body, definition = "antigravityMessage"),
             expectedConversationId = send.conversationId,
         )
+    }
+
+    override suspend fun antigravityAnswer(
+        client: MobileClient, threadId: String, turnId: String, approvalId: String,
+        decision: String, answers: Map<String, List<String>>,
+    ) {
+        val target = requireNotNull(client.scope)
+        val path = "v1/antigravity/approvals"
+        val operationId = java.util.UUID.randomUUID().toString()
+        val body = JSONObject().put("version", 1).put("hostId", client.id)
+            .put("target", CodexCommandCodec.target(target)).put("threadId", threadId)
+            .put("turnId", turnId).put("approvalId", approvalId).put("operationId", operationId)
+            .put("decision", decision).put("answers", JSONObject(answers))
+        suspend fun status() = request(client, path, mapOf("threadId" to threadId, "operationId" to operationId))
+        fun checked(receipt: JSONObject): JSONObject {
+            require(receipt.getInt("version") == 1 && sameScope(HostReadCodec.target(receipt.getJSONObject("target")), target) &&
+                receipt.getString("threadId") == threadId && receipt.getString("turnId") == turnId &&
+                receipt.getString("approvalId") == approvalId && receipt.getString("operationId") == operationId) { "审批回执目标不匹配" }
+            return receipt
+        }
+        var receipt = checked(try {
+            request(client, path, body = body, definition = "antigravityApproval")
+        } catch (failure: CodexCommandError) {
+            if (failure.status != null) throw failure
+            try { status() } catch (_: CodexCommandError) { throw failure }
+        })
+        if (receipt.getString("phase") == "pending") {
+            kotlinx.coroutines.delay(600)
+            receipt = checked(status())
+        }
+        require(receipt.getString("phase") == "confirmed" && receipt.opt("ok") == true) { "回复未确认，请刷新请求" }
     }
 
     override suspend fun antigravityStop(
@@ -732,7 +772,7 @@ private fun validateAntigravityQueueOrStop(path: String, body: JSONObject) {
     }
 }
 private fun hash(bytes: ByteArray)=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-private val POST_ROUTES=setOf("v1/antigravity","v1/antigravity/threads","v1/antigravity/actions","v1/antigravity/read","v1/antigravity/stop","v1/antigravity/queue/cancel","v1/antigravity/queue/execute","v1/antigravity/attachments","v1/uploads","v1/uploads/chunk","v1/uploads/complete","v1/uploads/cancel","v1/file-transfers","v1/file-transfers/content","v1/threads/read","v1/workspace-management","v1/threads/actions","v1/replies","v1/threads/fork","v1/threads","v1/desktop/creations","v1/desktop/creations/submit","v1/desktop/creations/detach","v1/desktop/open","v1/stop","v1/queue/execute","v1/queue/cancel","v1/approvals","v1/attachments","v1/desktop/creation-attachments","v1/voice/transcriptions","v1/voice/transcriptions/audio")
+private val POST_ROUTES=setOf("v1/antigravity","v1/antigravity/approvals","v1/antigravity/threads","v1/antigravity/actions","v1/antigravity/read","v1/antigravity/stop","v1/antigravity/queue/cancel","v1/antigravity/queue/execute","v1/antigravity/attachments","v1/uploads","v1/uploads/chunk","v1/uploads/complete","v1/uploads/cancel","v1/file-transfers","v1/file-transfers/content","v1/threads/read","v1/workspace-management","v1/threads/actions","v1/replies","v1/threads/fork","v1/threads","v1/desktop/creations","v1/desktop/creations/submit","v1/desktop/creations/detach","v1/desktop/open","v1/stop","v1/queue/execute","v1/queue/cancel","v1/approvals","v1/attachments","v1/desktop/creation-attachments","v1/voice/transcriptions","v1/voice/transcriptions/audio")
 private val RESOURCE_QUERYLESS_ROUTES=setOf("v1/attachments/resolve","v1/attachments/resolve-link","v1/attachments/resolve-document-link")
 private val RESOURCE_READ_ROUTES=setOf("v1/uploads","v1/uploads/capabilities","v1/attachments","v1/attachments/resolve","v1/attachments/resolve-link","v1/attachments/resolve-document-link","v1/antigravity/attachments","v1/antigravity/attachments/resolve","v1/antigravity/attachments/resolve-link","v1/antigravity/attachments/resolve-document-link")
 private val ROUTES=POST_ROUTES+RESOURCE_READ_ROUTES+setOf("v1/antigravity/models","v1/threads/fork-options","v1/models","v1/usage","v1/events","v1/receipts","v1/replies/status","v1/desktop/creation-receipts","v1/desktop/open-status","v1/voice/readiness")

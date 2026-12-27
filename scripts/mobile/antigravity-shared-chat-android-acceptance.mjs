@@ -1,3 +1,9 @@
+import { interactionSequence } from './antigravity-approval-fixture.mjs';
+import {
+  approval,
+  interaction,
+  waiting,
+} from '../../apps/host-agent/dist/antigravity/interaction.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -184,6 +190,13 @@ const versions = { [convAlpha]: 1, [convBeta]: 1, [convGamma]: 1 };
 const activeTurns = { [convGamma]: `agy-turn-${convGamma.slice(0, 8)}-0` };
 const queuedByConv = { [convGamma]: [] };
 const waiters = new Set();
+const questions = interactionSequence(convBeta);
+function currentApproval() {
+  const active = questions.current();
+  if (!active) return null;
+  const { runId, ...card } = approval(waiting(convBeta, active), agyTarget);
+  return { ...card, turnId: runId };
+}
 const operations = [];
 const recorded = {
   paths: [],
@@ -361,6 +374,7 @@ const hostServer = createServer(async (req, res) => {
           'generation-settings',
           'antigravity:write:v3',
           'antigravity:effort:v1',
+          'antigravity:approvals:v1',
           'antigravity:queue:v1',
           'antigravity:steer:v1',
           'antigravity:stop:v1',
@@ -461,6 +475,7 @@ const hostServer = createServer(async (req, res) => {
         turnInProgress: conv?.runState === 'RUN_STATE_RUNNING',
         activeTurnId: conv?.runState === 'RUN_STATE_RUNNING' ? (activeTurns[convId] ?? null) : null,
         receipts,
+        approvals: convId === convBeta && questions.current() ? [currentApproval()] : [],
         runState: conv?.runState ?? 'RUN_STATE_IDLE',
       }),
     );
@@ -520,6 +535,34 @@ const hostServer = createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'POST' && url.pathname === '/v1/antigravity/approvals') {
+    const body = JSON.parse((await readBody(req)).toString('utf8'));
+    const { target, threadId, operationId, approvalId, turnId } = body;
+    assert.deepEqual(target, agyTarget);
+    assert.equal(threadId, convBeta);
+    assert.equal(approvalId, currentApproval().id);
+    assert.equal(turnId, currentApproval().turnId);
+    await questions.send({
+      cascadeId: convBeta,
+      interaction: interaction(waiting(convBeta, questions.current()), body),
+    });
+    versions[convBeta]++;
+    notifyWaiters(convBeta);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        version: 1,
+        target,
+        threadId,
+        operationId,
+        approvalId,
+        turnId,
+        phase: 'confirmed',
+        ok: true,
+      }),
+    );
+    return;
+  }
   if (req.method === 'POST' && url.pathname === '/v1/antigravity/queue/cancel') {
     const body = JSON.parse((await readBody(req)).toString('utf8'));
     recorded.queueCancels.push(body);
@@ -664,7 +707,7 @@ const hostServer = createServer(async (req, res) => {
     versions[convId] = (versions[convId] ?? 1) + 1;
     notifyWaiters(convId);
 
-    setTimeout(() => {
+    const replyToCommand = () => {
       const reply =
         convId === convBeta ? 'Antigravity beta live reply' : 'Antigravity alpha live reply';
       msgList.push({
@@ -680,7 +723,9 @@ const hostServer = createServer(async (req, res) => {
       opRecord.completion = { outcome: 'completed', reply, finishedAt: new Date().toISOString() };
       versions[convId] = (versions[convId] ?? 1) + 1;
       notifyWaiters(convId);
-    }, 450);
+    };
+    if (convId === convBeta && questions.index === -1) questions.start(replyToCommand);
+    else setTimeout(replyToCommand, 450);
 
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
@@ -871,6 +916,7 @@ try {
     (recorded.earlierHistoryPages ?? 0) >= 2,
     `Expected at least 2 remote earlier-history pages for convAlpha, got ${recorded.earlierHistoryPages ?? 0}`,
   );
+  questions.verify();
   assert(recorded.legacyHistory404Count >= 1, 'Expected legacy 404 history fallback to run');
   console.log('\nPASS: Android Antigravity shared chat + queue/steer/stop acceptance verified.', {
     earlierHistoryPages: recorded.earlierHistoryPages,

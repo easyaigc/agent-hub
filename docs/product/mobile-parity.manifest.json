@@ -27666,6 +27666,45 @@
       "files": {
         "apps/ios/Sources/MediaPlayback.swift": "3e7cd97a9f9d90b7e7fb42755e2174c993a0f5a9e7ce5aed71ddbc8c8a8849f1"
       }
+    },
+    {
+      "id": "easywork-subagent-message-fixture-20261227",
+      "baseCommit": "e95437b7669a28d9139c934b968516360aeab543",
+      "features": ["F20"],
+      "summary": "子 Agent 历史原生边界测试直接使用生产消息定义，验证每个投影部分保留原消息时间戳。",
+      "files": {
+        "scripts/mobile/easywork-subagent-history-native.mjs": "09d49c0ae21b2d15cc86e892e3e92eac87f96c8d823d8c6eeb37b53b5c908933",
+        "scripts/mobile/easywork-subagent-history-native.swift": "c27891e44fac31dcbcc55cb941f18427ce256c5d64d803571aa89f3dccb90dc7"
+      }
+    },
+    {
+      "id": "antigravity-mobile-question-and-permission-20261227",
+      "baseCommit": "e95437b7669a28d9139c934b968516360aeab543",
+      "features": ["F41", "F42"],
+      "summary": "Antigravity 机器模式将原桌面等待中的提问和单次权限请求接入双端共用卡片，复核原请求、独占提交并按原操作查询结果。",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/AntigravitySharedChatAcceptanceTest.kt": "121096ba14a784224a7626ec6b223698cb3874efbca95b7f5a23a13255293e5c",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "68d52b9c571f01aa44c7fad969198887c880d9f590ab2c505357a5512d7584bb",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeCodexCommands.kt": "4a3e6a154f2685041635ce925607cbb399e74a42e0c35d6583d0a3540cc6a761",
+        "apps/host-agent/src/antigravity/approvals.ts": "f2b3130658d01816e2be5243f0427e43ea346307d0dfe3580c44417c3c1b01ca",
+        "apps/host-agent/src/antigravity/bridge.ts": "3436555bbf45953a43c88afad841fe47eb34de15429805e1fb1cd7d426171518",
+        "apps/host-agent/src/antigravity/interaction-worker.ts": "133b5b400f1b3e509e3e0ef7434968a5669d1393a957eaaf541eefbdf70ec9c1",
+        "apps/host-agent/src/antigravity/interaction.ts": "48643ad188dc25a1e2f407082bf8d28dbd59b1ec381c7d5a4c4d295a3a86bfef",
+        "apps/host-agent/src/antigravity/routes.ts": "2cb83eba703488b0af5b87b971610c2d359178b8edf896c8875d89c322896167",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "f53675973414c9fe2b6159de1edb00655df8f711bdffd5930d84521565bd9539",
+        "apps/host-agent/src/operation-scope.ts": "43eeeca751dbf1ae2a001dee07dd0a00ae7f0b7379ada749136e4948746107b7",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "0576f273ad0b5786a7c6d4b15713557cd55e5518cd64fcae7a99b968a3374032",
+        "apps/ios/Sources/HostService.swift": "6b94e4eb8d07d56e58e622c694ca894eaa4105c5264c6f79620f3b765fb389bf",
+        "apps/ios/Sources/RootView.swift": "0117af0e5f1054b03db2408199675a2fce0520b1d448f5f5e561996e0eade92d",
+        "apps/ios/Tests/AntigravitySharedChatUITests.swift": "ece752bed3c2aba9520e05ecab5bd060c272e2634bc04cbd219c3835a1a81bac",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/AntigravityPolicy.kt": "aff04608a4845f523aec3c416cc443e2e1e3f0f56d1356409b0d05f8312f0e2e",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/AntigravityPolicyTest.kt": "c6c0fb8069d3d15a9216cd5237c7350ad2ae4db3616bc71cdf8ff94578b253f7",
+        "packages/protocol/src/relay-transport.ts": "6ea4261027ffd94e133f76568a78f052b3a937b0294656e66f1c87c6b5d9a24a",
+        "scripts/antigravity-approvals.test.mjs": "4e5e09c7042d5c00a6bf61f872d3d9a99359b38e9d9447db3c66f0546e3d00a8",
+        "scripts/antigravity-shared-chat-ios-acceptance.mjs": "1dec591baa02dc6ba5e1f02fd660ff6326b99a32b40b887f7073bd099ac350d7",
+        "scripts/mobile/antigravity-approval-fixture.mjs": "b573fad75379ae65ee967bbb5c6cdaf0db9b1692bf2d371e1fe8f480f7988618",
+        "scripts/mobile/antigravity-shared-chat-android-acceptance.mjs": "bcc72604a9422384c653748be6525b111491957a82c5eec504f928447135061a"
+      }
     }
   ]
 }

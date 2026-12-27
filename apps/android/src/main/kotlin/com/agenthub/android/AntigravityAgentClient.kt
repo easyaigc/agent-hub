@@ -102,6 +102,7 @@ data class AntigravityDesktopConversation(
     val pinned: Boolean? = null,
     val updateTime: String? = null,
     val readState: JSONObject? = null,
+    val waitingForApproval: Boolean = false,
 ) {
     val displayTitle: String
         get() = title?.trim()?.takeIf { it.isNotEmpty() }
@@ -122,6 +123,7 @@ data class AntigravityDesktopConversation(
                 pinned = value.booleanOrNull("pinned"),
                 updateTime = value.optional("updateTime"),
                 readState = value.optJSONObject("readState"),
+                waitingForApproval = value.optBoolean("waitingForApproval", false),
             )
         }
     }
@@ -266,6 +268,7 @@ data class AntigravityDesktopHistorySnapshot(
     val receipts: JSONArray?,
     val runState: String,
     val readState: JSONObject?,
+    val approvals: JSONArray? = null,
 ) {
     companion object {
         fun decode(value: JSONObject, expectedHostId: String, expectedConversationId: String): AntigravityDesktopHistorySnapshot {
@@ -293,6 +296,7 @@ data class AntigravityDesktopHistorySnapshot(
                 lastObservedModel = value.optional("lastObservedModel"),
                 plan = value.optJSONArray("plan"),
                 receipts = value.optJSONArray("receipts"),
+                approvals = value.optJSONArray("approvals"),
                 runState = value.optional("runState") ?: "RUN_STATE_IDLE",
                 readState = value.optJSONObject("readState"),
             )
@@ -432,6 +436,9 @@ interface AntigravityWriteTransport {
     suspend fun antigravityUploadComputerFile(client: MobileClient, target: TargetScope, source: ComputerFileUpload, progress: (Long) -> Unit): ComputerFileReceipt
     suspend fun antigravityUploadCapability(client: MobileClient, target: TargetScope, manifest: NativeUploadManifest): NativeUploadCapability?
     suspend fun antigravityUploadRequest(client: MobileClient, target: TargetScope, manifest: NativeUploadManifest, action: NativeUploadAction, offset: Long = 0, bytes: ByteArray? = null): NativeUploadReceipt
+    suspend fun antigravityAnswer(client: MobileClient, threadId: String, turnId: String, approvalId: String, decision: String, answers: Map<String, List<String>>) {
+        throw CodexCommandError("此客户端暂不支持审批操作", appOwnedCopy = true)
+    }
     suspend fun antigravityStop(client: MobileClient, target: TargetScope, threadId: String, turnId: String) {
         throw CodexCommandError("Antigravity 暂不支持从手机端中断正在执行的回复", appOwnedCopy = true)
     }
@@ -583,7 +590,7 @@ class AntigravityAgentClient(
                         id = item.id,
                         hostId = client.id,
                         title = item.displayTitle,
-                        state = mapRunState(item.runState),
+                        state = if (item.waitingForApproval && "approvals" in caps) "waiting-for-approval" else mapRunState(item.runState),
                         projectId = projectId,
                         archived = item.archived,
                     ),
@@ -722,13 +729,14 @@ class AntigravityAgentClient(
         try {
             val remote = reads.antigravityHistory(client, threadId, cursor, readerId = client.readerId)
             val seq = state.currentSequence(client.id, threadId)
-            val runtimeState = mapRunState(remote.runState)
+            val approvals = remote.approvals?.takeIf { "approvals" in state.capabilities(client.id).orEmpty() } ?: JSONArray()
+            val runtimeState = if (approvals.length() > 0) "waiting-for-approval" else mapRunState(remote.runState)
             val runtimeJson = JSONObject()
                 .put("state", runtimeState)
                 .put("turnId", remote.activeTurnId ?: JSONObject.NULL)
                 .put("plan", remote.plan ?: JSONArray())
                 .put("error", JSONObject.NULL)
-                .put("approvals", JSONArray())
+                .put("approvals", approvals)
                 .put("receipts", remote.receipts ?: JSONArray())
                 .put("canControl", JSONObject.NULL)
                 .apply {
@@ -1153,7 +1161,9 @@ class AntigravityAgentClient(
         decision: String,
         answers: Map<String, List<String>>,
     ) {
-        throw CodexCommandError("Antigravity 暂不支持审批操作", appOwnedCopy = true)
+        val (snapshot, caps) = resolvedSnapshot(client)
+        require(snapshot.mode == AntigravityDesktopMode.MACHINE && "approvals" in caps) { "此客户端暂不支持审批操作" }
+        writes.antigravityAnswer(client.copy(scope = snapshot.target), threadId, turnId, approvalId, decision, answers)
     }
 
     override suspend fun upload(client: MobileClient, threadId: String, file: CreationFile, bytes: ByteArray): MobileFile {

@@ -48,6 +48,9 @@ object AntigravityPolicy {
         if ("antigravity:history:v1" in result) {
             appendUnique("events")
         }
+        if (connectionMode == "machine-v2" && "antigravity:history:v1" in result && "antigravity:approvals:v1" in result) {
+            appendUnique("approvals")
+        }
         if ("antigravity:queue:v1" in result) {
             appendUnique("queue")
         }

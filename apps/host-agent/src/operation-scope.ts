@@ -19,6 +19,7 @@ const ANTIGRAVITY_PATHS = new Set([
   '/v1/antigravity/events',
   '/v1/antigravity/threads',
   '/v1/antigravity/actions',
+  '/v1/antigravity/approvals',
   '/v1/antigravity/models',
   '/v1/antigravity/read',
   '/v1/antigravity/stop',

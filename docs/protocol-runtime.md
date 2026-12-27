@@ -1,5 +1,13 @@
 # 运行时 HTTP 协议 v1
 
+## Antigravity 提问和权限决定
+
+机器模式在原有设备鉴权和 Antigravity 作用域下按 `antigravity:approvals:v1` 协商下列映射。Codex 仍使用原有 `/v1/approvals`，EasyWork 和固定会话请求保持原契约。
+
+- 历史和事件的可选 `approvals` 使用原生共用审批卡结构。每项的 `threadId` 为桌面会话 UUID，`turnId` 为原交互轨迹 UUID，`id` 绑定目标、步骤、请求和已完成的交互序号。客户端不能把实时任务 ID 当成交互的 `turnId`。目录的可选 `waitingForApproval` 只影响展示。
+- `POST /v1/antigravity/approvals?hostId=…` 接收 JSON，限 16 KiB。必填 `version: 1`、`hostId`、完整 `target`、`threadId`、`turnId`、`approvalId`、`operationId`、`decision` 和 `answers`。交互和操作标识使用小写 UUID。问题沿用空决定和按问题 ID 索引的非空字符串数组。单次权限接受 `approve` 或 `deny`，回答对象必须为空。未知字段、错目标、过期交互、同 ID 改写和并发的第二个决定均拒绝。
+- `GET /v1/antigravity/approvals` 查询参数为 `hostId`、JSON 编码的完整 `target`、`threadId` 和 `operationId`。两种请求均返回版本、目标、会话、轨迹、审批 ID、操作 ID、`phase` 和 `ok`。只有 `confirmed` 且 `ok: true` 表示原交互已核对。其余为 `pending`、`rejected` 或 `outcome-unknown`。未确认时只查原操作，不重发。原生调用和恢复条件见[桌面接入](integrations/antigravity-desktop-v1.md#机器模式的提问与单次权限)。
+
 ## 目标隔离的 Host 公共服务与 Antigravity 对齐（2026-12-12，源码与辅助测试已实现）
 
 - **路由与授权作用域**：`GET /healthz` 与 `GET /v1/workspace` 在仅授权 Antigravity（`allowedAgents` 不含 `codex`）时不再读取或投影 Codex 项目、会话与运行时诊断，仅返回最小兼容引导信封与已授权能力；非目标化旧版 `/v1/voice/*`、`/v1/file-transfers*` 保持严格 Codex 授权，绝不因唯一在线 Agent 猜测为 Antigravity。

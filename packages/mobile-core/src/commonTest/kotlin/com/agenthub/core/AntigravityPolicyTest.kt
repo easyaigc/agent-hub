@@ -7,6 +7,14 @@ import kotlin.test.assertTrue
 
 class AntigravityPolicyTest {
     @Test
+    fun approvalsRequireAReadyMachineHandlerAndHistory() {
+        val caps = listOf("antigravity:history:v1", "antigravity:approvals:v1")
+        assertTrue("approvals" in AntigravityPolicy.normalizedCapabilities(caps, "machine-v2"))
+        assertFalse("approvals" in AntigravityPolicy.normalizedCapabilities(caps, "bound-v1"))
+        for (cap in caps) assertFalse("approvals" in AntigravityPolicy.normalizedCapabilities(listOf(cap), "machine-v2"))
+    }
+
+    @Test
     fun normalizesCapabilitiesConsistentlyAcrossModes() {
         val bound = AntigravityPolicy.normalizedCapabilities(listOf("antigravity:desktop:v1"), "bound-v1")
         assertEquals(

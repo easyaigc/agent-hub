@@ -291,7 +291,13 @@ export function localBinding(configPath: string): Binding {
   if (!lstatSync(join(directory, 'operations')).isDirectory())
     throw new Error('Invalid Antigravity operations directory');
   protectWindowsStateDirectory(join(directory, 'operations'));
-  for (const sub of ['thread-creations', 'chat-actions', 'stop-requests']) {
+  for (const sub of [
+    'thread-creations',
+    'chat-actions',
+    'stop-requests',
+    'approvals',
+    'approval-queue',
+  ]) {
     makePrivateDirectorySync(join(directory, sub));
     if (!lstatSync(join(directory, sub)).isDirectory())
       throw new Error(`Invalid Antigravity ${sub} directory`);
@@ -847,7 +853,7 @@ export const sidecarReady = (binding: Binding) => readHeartbeat(binding) !== und
 
 export function supportsSidecarHandler(
   live: HeartbeatRecord | undefined,
-  handler: 'thread-creations' | 'chat-actions',
+  handler: 'thread-creations' | 'chat-actions' | 'approvals',
 ): boolean {
   return (
     live?.mode === 'machine-v2' &&
@@ -1099,6 +1105,18 @@ function isKnownInternalRuntimeSystemPreview(content: unknown): boolean {
     if (uuid(unwrapped.sender.toLowerCase())) return true;
   }
   return KNOWN_INTERNAL_RUNTIME_BODY_REGEX.test(unwrapped.body);
+}
+
+// Read only the compact tail to bound live trajectory polling.
+export function trajectoryOffset(dataRoot: string, id: string) {
+  if (!uuid(id)) return 0;
+  const { steps } = readJsonlBounded(
+    join(dataRoot, 'brain', id, '.system_generated', 'logs'),
+    'transcript.jsonl',
+    128 * 1024,
+  );
+  const last = steps.at(-1)?.step_index;
+  return typeof last === 'number' && Number.isSafeInteger(last) && last > 12 ? last - 12 : 0;
 }
 
 export function readTranscriptSteps(dataRoot: string, conversationId: string): TranscriptStep[] {

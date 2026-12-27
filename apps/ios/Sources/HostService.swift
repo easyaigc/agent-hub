@@ -639,6 +639,7 @@ struct AntigravityDesktopConversation: Decodable, Identifiable {
   let summary: String?
   let projectId: String?
   let runState: String
+  let waitingForApproval: Bool?
   let archived: Bool?
   let pinned: Bool?
   let starred: Bool?

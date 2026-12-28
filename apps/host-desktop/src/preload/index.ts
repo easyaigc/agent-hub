@@ -46,6 +46,10 @@ const api: HostDesktopApi = {
   downloadUpdate: () => ipcRenderer.invoke(IPC_CHANNELS.downloadUpdate),
   cancelUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.cancelUpdateDownload),
   installDownloadedUpdate: () => ipcRenderer.invoke(IPC_CHANNELS.installDownloadedUpdate),
+  recoverPendingUpdate: (options) => ipcRenderer.invoke(IPC_CHANNELS.recoverPendingUpdate, options),
+  openUpdateDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.openUpdateDirectory),
+  getUpdateRecoveryPrompt: (context) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getUpdateRecoveryPrompt, context),
   confirmRendererReady: () => ipcRenderer.invoke(IPC_CHANNELS.confirmRendererReady),
   onUpdateStateChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>

@@ -5058,3 +5058,169 @@ exit 1
     /防重放|不可用|拒绝|待确认/,
   );
 });
+
+test('in-app update recovery resolves cleanup-pending (win32), dead init lock, and safe corrupted-record reset', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'ah-desktop-inapp-recovery-'));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  // 1. Windows cleanup-pending: staged Setup.exe initially locked/unremovable -> no macOS shell wording,
+  //    in-app recoverPendingUpdate() reports CLEANUP_FAILED cleanly while locked, then cleans & acknowledges once unlocked.
+  const winStateDir = join(workDir, 'win-cleanup-state');
+  const winUpdatesDir = join(winStateDir, 'desktop-updates');
+  const winCacheDir = join(winUpdatesDir, 'cache');
+  mkdirSync(winCacheDir, { recursive: true });
+  const stagedExe = join(winCacheDir, 'Agent-Hub-Host-Manager-Setup-0.1.28-x64.exe');
+  writeFileSync(stagedExe, 'fake-windows-setup-bytes');
+  const winTxPath = join(winUpdatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+  writeFileSync(
+    winTxPath,
+    JSON.stringify({
+      version: 1,
+      transactionId: 'tx-win-cleanup-1',
+      stage: 'installer-launch-requested',
+      fromVersion: '0.1.27',
+      targetVersion: '0.1.28',
+      assetFilename: 'Agent-Hub-Host-Manager-Setup-0.1.28-x64.exe',
+      assetSha256: 'a'.repeat(64),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }),
+  );
+  const winUpdater = new HostDesktopUpdater({
+    currentVersion: '0.1.28',
+    channel: 'stable',
+    stateDir: winStateDir,
+    platform: 'win32',
+    arch: 'x64',
+    deferReconciliation: true,
+  });
+  t.after(() => winUpdater.stopBackgroundChecks());
+
+  chmodSync(winCacheDir, 0o500);
+  try {
+    const notice = winUpdater.confirmAppReadyForReconciliation();
+    assert.equal(notice?.outcome, 'outcome-unknown');
+    assert.equal(notice?.recoveryKind, 'cleanup-pending');
+    assert.equal(notice?.reasonCode, 'CLEANUP_FAILED');
+    assert.doesNotMatch(notice?.message ?? '', /recover-swap\.sh/);
+    assert.doesNotMatch(notice?.message ?? '', /recover-desktop-update/);
+
+    const blockedRec = await winUpdater.recoverPendingUpdate();
+    assert.equal(blockedRec.resolved, false);
+    assert.equal(blockedRec.reason, 'CLEANUP_FAILED');
+    assert.match(blockedRec.agentPrompt ?? '', /Windows \(x64\)/);
+    assert.match(blockedRec.agentPrompt ?? '', /CLEANUP_FAILED/);
+    assert.match(blockedRec.agentPrompt ?? '', /Agent-Hub-Host-Manager-Setup-0\.1\.28-x64\.exe/);
+    assert.doesNotMatch(blockedRec.agentPrompt ?? '', /recover-swap\.sh/);
+    assert.equal(existsSync(stagedExe), true);
+    assert.equal(JSON.parse(readFileSync(winTxPath, 'utf8')).noticeAcknowledgedAt, undefined);
+  } finally {
+    chmodSync(winCacheDir, 0o700);
+  }
+
+  const resolvedRec = await winUpdater.recoverPendingUpdate();
+  assert.equal(resolvedRec.resolved, true);
+  assert.equal(existsSync(stagedExe), false, 'in-app recovery must delete staged Setup.exe');
+  assert.equal(resolvedRec.state.reconciledNotice?.outcome, 'succeeded');
+  assert.ok(
+    JSON.parse(readFileSync(winTxPath, 'utf8')).noticeAcknowledgedAt,
+    'acknowledged timestamp must be persisted after cleanup succeeds',
+  );
+  assert.equal(winUpdater.reconcilePendingTransaction(), undefined);
+
+  // 2. Dead init swap lock -> interrupted-recovery -> one-click recoverPendingUpdate clears lock & banner.
+  const initStateDir = join(workDir, 'init-lock-state');
+  const initUpdatesDir = join(initStateDir, 'desktop-updates');
+  mkdirSync(initUpdatesDir, { recursive: true });
+  const initTxPath = join(initUpdatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+  writeFileSync(
+    `${initTxPath}${SWAP_LOCK_FILENAME_SUFFIX}`,
+    JSON.stringify({
+      pid: 999999,
+      lockToken: 'dead-init-tok-inapp',
+      transactionId: 'tx-dead-init-inapp',
+      phase: 'init',
+      target: join(initStateDir, 'Agent Hub Host Manager.app'),
+      prev: '',
+      stage: '',
+    }),
+  );
+  const initUpdater = new HostDesktopUpdater({
+    currentVersion: '0.1.28',
+    channel: 'stable',
+    stateDir: initStateDir,
+    platform: 'darwin',
+    arch: 'arm64',
+    deferReconciliation: true,
+  });
+  t.after(() => initUpdater.stopBackgroundChecks());
+  const initNotice = initUpdater.confirmAppReadyForReconciliation();
+  assert.equal(initNotice?.outcome, 'outcome-unknown');
+  assert.equal(initNotice?.recoveryKind, 'interrupted-recovery');
+  const initRes = await initUpdater.recoverPendingUpdate();
+  assert.equal(initRes.resolved, true);
+  assert.equal(existsSync(`${initTxPath}${SWAP_LOCK_FILENAME_SUFFIX}`), false);
+  assert.equal(initRes.state.reconciledNotice, undefined);
+
+  // 3. Corrupted tx JSON -> metadata-invalid -> normal recover refuses with canResetRecord=true,
+  //    explicit resetCorruptedRecord=true safely archives record inside updatesDir and unblocks updates.
+  const corruptStateDir = join(workDir, 'corrupt-tx-state');
+  const corruptUpdatesDir = join(corruptStateDir, 'desktop-updates');
+  mkdirSync(corruptUpdatesDir, { recursive: true });
+  const corruptTxPath = join(corruptUpdatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+  writeFileSync(corruptTxPath, '{corrupted-json');
+  const externalSentinel = join(corruptStateDir, 'keep-me.txt');
+  writeFileSync(externalSentinel, 'untouched');
+
+  const openedDirs = [];
+  const store = new DesktopManagerStore(join(workDir, 'ctrl-store'));
+  const ctrl = new HostDesktopServiceController(store, {
+    hostStateDir: corruptStateDir,
+    appVersion: '0.1.28',
+    deferUpdateReconciliation: true,
+    openDirectoryPath: async (dirPath) => {
+      openedDirs.push(dirPath);
+    },
+  });
+  ctrl.confirmAppReadyForReconciliation();
+  const initialState = await ctrl.getUpdateState();
+  assert.equal(initialState.reconciledNotice?.outcome, 'outcome-unknown');
+  assert.equal(initialState.reconciledNotice?.recoveryKind, 'metadata-invalid');
+
+  const refusedRes = await ctrl.recoverPendingUpdate();
+  assert.equal(refusedRes.resolved, false);
+  assert.equal(refusedRes.canResetRecord, true);
+  assert.match(refusedRes.agentPrompt ?? '', /INVALID_TRANSACTION_IDENTITY/);
+  assert.match(refusedRes.agentPrompt ?? '', /desktop-update-transaction-v1\.json/);
+  assert.equal(readFileSync(corruptTxPath, 'utf8'), '{corrupted-json');
+
+  const promptRes = await ctrl.getUpdateRecoveryPrompt({
+    reasonCode: 'INVALID_TRANSACTION_IDENTITY',
+  });
+  assert.match(promptRes.prompt, /Agent Hub Host 桌面管理器/);
+  assert.match(promptRes.prompt, /INVALID_TRANSACTION_IDENTITY/);
+  assert.match(promptRes.prompt, /严禁修改、重置或删除本机独立运行的 Agent Hub Host/);
+
+  const openDirRes = await ctrl.openUpdateDirectory();
+  assert.equal(openDirRes.opened, true);
+  assert.equal(openedDirs.length, 1);
+  assert.equal(openedDirs[0], corruptUpdatesDir);
+
+  const resetRes = await ctrl.recoverPendingUpdate({ resetCorruptedRecord: true });
+  assert.equal(resetRes.resolved, true);
+  assert.equal(resetRes.state.reconciledNotice, undefined);
+  assert.equal(existsSync(corruptTxPath), false);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'untouched');
+  const archivedDirs = readdirSync(corruptUpdatesDir).filter((name) =>
+    name.startsWith('archived-records-'),
+  );
+  assert.equal(archivedDirs.length, 1, 'corrupted tx must be archived inside desktop-updates');
+  assert.equal(
+    readFileSync(
+      join(corruptUpdatesDir, archivedDirs[0], DESKTOP_UPDATE_TRANSACTION_FILENAME),
+      'utf8',
+    ),
+    '{corrupted-json',
+  );
+  ctrl.stopBackgroundUpdateChecks();
+});

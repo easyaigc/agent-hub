@@ -1,6 +1,14 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
-import { existsSync, linkSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { writeAtomicPrivateFile } from './host-lifecycle.js';
 
@@ -1345,18 +1353,192 @@ function recoverInterruptedMacOsSwapUnderMutex(updatesDir: string): {
   }
 }
 
+export type DesktopUpdateRecoveryKind =
+  'cleanup-pending' | 'interrupted-recovery' | 'metadata-invalid' | 'retry-update';
+
 export interface ReconciledTransactionNotice {
   outcome: 'succeeded' | 'failed' | 'outcome-unknown';
   fromVersion: string;
   targetVersion: string;
   observedAt: string;
   message: string;
+  recoveryKind?: DesktopUpdateRecoveryKind;
+  reasonCode?: string;
 }
 
 export interface ReconcileTransactionResult {
   notice?: ReconciledTransactionNotice;
   busy?: boolean;
   failed?: boolean;
+}
+
+export interface ResetCorruptedUpdateRecordsResult {
+  reset: boolean;
+  archivedFiles: string[];
+  archiveDir?: string;
+  reason?: string;
+}
+
+function formatRecoveryGuidanceSuffix(
+  platform: NodeJS.Platform,
+  actionLabel: '立即清理' | '一键修复' | '重置更新记录',
+): string {
+  if (platform === 'darwin') {
+    return `请点击「${actionLabel}」处理（若应用无法打开，可运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update）。`;
+  }
+  return `请点击「${actionLabel}」自动处理，或打开更新目录检查后重试。`;
+}
+
+/**
+ * Inspects whether recovering a dead macOS swap transaction will replace the currently running `.app`
+ * bundle with its `.prev` backup (in which case the Electron app must hand off to a detached recovery
+ * helper and quit cleanly rather than terminating itself mid-IPC).
+ */
+export function inspectPendingMacOsSelfBundleRollback(
+  updatesDir: string,
+  currentAppBundlePath?: string,
+): { requiresDetachedSelfRollback: boolean; targetAppPath?: string } {
+  if (process.platform !== 'darwin' || !currentAppBundlePath) {
+    return { requiresDetachedSelfRollback: false };
+  }
+  const normCurrent = normalizeAbsoluteSafePath(currentAppBundlePath);
+  if (!normCurrent || !normCurrent.endsWith('.app')) {
+    return { requiresDetachedSelfRollback: false };
+  }
+  const txPath = join(updatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+  const lockFile = `${txPath}${SWAP_LOCK_FILENAME_SUFFIX}`;
+  if (!existsSync(txPath) || !existsSync(lockFile)) {
+    return { requiresDetachedSelfRollback: false };
+  }
+  try {
+    const owner = readSwapLockOwner(lockFile);
+    if (!owner || owner.phase === 'init' || isPidAliveOrUnconfirmed(owner.pid)) {
+      return { requiresDetachedSelfRollback: false };
+    }
+    const rawTx = JSON.parse(readFileSync(txPath, 'utf8')) as unknown;
+    const validatedTx = validatePersistedTransactionRecord(rawTx);
+    if (
+      !validatedTx.ok ||
+      validatedTx.tx.stage === 'succeeded' ||
+      validatedTx.tx.transactionId !== owner.transactionId
+    ) {
+      return { requiresDetachedSelfRollback: false };
+    }
+    const tx = validatedTx.tx;
+    const pathCheck = validateRecoveryBundlePaths({
+      txId: owner.transactionId,
+      ownerTarget: owner.target,
+      ownerPrev: owner.prev,
+      ownerStage: owner.stage,
+      ...(typeof tx.expectedAppBundlePath === 'string'
+        ? { txExpectedAppBundlePath: tx.expectedAppBundlePath }
+        : {}),
+      ...(typeof tx.prevBackupPath === 'string' ? { txPrevBackupPath: tx.prevBackupPath } : {}),
+      requireExpectedTarget: true,
+    });
+    if (!pathCheck.ok) {
+      return { requiresDetachedSelfRollback: false };
+    }
+    const canonicalTarget = normalizeAbsoluteSafePath(tx.expectedAppBundlePath);
+    if (!canonicalTarget || canonicalTarget !== normCurrent) {
+      return { requiresDetachedSelfRollback: false };
+    }
+    const canonicalPrev = normalizeAbsoluteSafePath(
+      `${canonicalTarget}.prev.${owner.transactionId}`,
+    );
+    if (canonicalPrev && existsSync(canonicalPrev)) {
+      return { requiresDetachedSelfRollback: true, targetAppPath: canonicalTarget };
+    }
+    return { requiresDetachedSelfRollback: false };
+  } catch {
+    return { requiresDetachedSelfRollback: false };
+  }
+}
+
+/**
+ * Safely archives corrupted or path-unverified update metadata files strictly inside `updatesDir`
+ * (`desktop-update-transaction-v1.json`, `.swap-lock.json`, `.commit-incomplete`) so future updates
+ * are unblocked WITHOUT ever deleting external `.app`, `.prev`, or arbitrary paths.
+ * Serialized under the exact same OS kernel `flock(2)` mutex on macOS.
+ */
+export function resetCorruptedDesktopUpdateRecords(
+  updatesDir: string,
+): ResetCorruptedUpdateRecordsResult {
+  const txPath = join(updatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+  const lockFile = `${txPath}${SWAP_LOCK_FILENAME_SUFFIX}`;
+  const commitIncompleteMarker = `${txPath}.commit-incomplete`;
+  if (!existsSync(txPath) && !existsSync(lockFile) && !existsSync(commitIncompleteMarker)) {
+    return { reset: true, archivedFiles: [] };
+  }
+  const mutexFile = `${txPath}${SWAP_MUTEX_FILENAME_SUFFIX}`;
+  if (process.platform === 'darwin' && !isCurrentProcessHoldingMutex(mutexFile)) {
+    const res = spawnSync(
+      '/usr/bin/perl',
+      [
+        '-e',
+        PERL_FLOCK_DIRECT_EXEC_SCRIPT,
+        mutexFile,
+        process.execPath,
+        '--input-type=module',
+        '-e',
+        `import { resetCorruptedDesktopUpdateRecords } from ${JSON.stringify(import.meta.url)}; console.log(JSON.stringify(resetCorruptedDesktopUpdateRecords(${JSON.stringify(updatesDir)})));`,
+      ],
+      {
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+        },
+        encoding: 'utf8',
+        timeout: 15_000,
+      },
+    );
+    if (res.status === 75) {
+      return { reset: false, archivedFiles: [], reason: 'RECOVERY_IN_PROGRESS' };
+    }
+    if (res.status === 0 && res.stdout.trim()) {
+      try {
+        return JSON.parse(res.stdout.trim()) as ResetCorruptedUpdateRecordsResult;
+      } catch {
+        return { reset: false, archivedFiles: [], reason: 'RESET_FAILED' };
+      }
+    }
+    return { reset: false, archivedFiles: [], reason: 'RESET_FAILED' };
+  }
+
+  return resetCorruptedDesktopUpdateRecordsUnderMutex(updatesDir);
+}
+
+function resetCorruptedDesktopUpdateRecordsUnderMutex(
+  updatesDir: string,
+): ResetCorruptedUpdateRecordsResult {
+  const txPath = join(updatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+  const lockFile = `${txPath}${SWAP_LOCK_FILENAME_SUFFIX}`;
+  const commitIncompleteMarker = `${txPath}.commit-incomplete`;
+  if (existsSync(lockFile)) {
+    const owner = readSwapLockOwner(lockFile);
+    if (owner && isPidAliveOrUnconfirmed(owner.pid)) {
+      return { reset: false, archivedFiles: [], reason: 'SWAP_HELPER_STILL_ACTIVE' };
+    }
+  }
+  const candidates = [txPath, lockFile, commitIncompleteMarker].filter((p) => existsSync(p));
+  if (candidates.length === 0) {
+    return { reset: true, archivedFiles: [] };
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const archiveDir = join(updatesDir, `archived-records-${stamp}-${randomUUID().slice(0, 8)}`);
+  try {
+    mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+    const archivedFiles: string[] = [];
+    for (const filePath of candidates) {
+      const name = basename(filePath);
+      const dest = join(archiveDir, name);
+      renameSync(filePath, dest);
+      archivedFiles.push(name);
+    }
+    return { reset: true, archivedFiles, archiveDir };
+  } catch {
+    return { reset: false, archivedFiles: [], reason: 'RESET_FAILED' };
+  }
 }
 
 /**
@@ -1367,8 +1549,14 @@ export interface ReconcileTransactionResult {
  */
 export function reconcileDesktopUpdateTransaction(
   updatesDir: string,
-  options: { currentVersion: string; appBundlePath?: string; timeoutMs?: number },
+  options: {
+    currentVersion: string;
+    appBundlePath?: string;
+    timeoutMs?: number;
+    platform?: NodeJS.Platform;
+  },
 ): ReconcileTransactionResult {
+  const effectivePlatform = options.platform ?? process.platform;
   const txPath = join(updatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
   const lockFile = `${txPath}${SWAP_LOCK_FILENAME_SUFFIX}`;
   if (!existsSync(txPath) && !existsSync(lockFile)) {
@@ -1385,7 +1573,7 @@ export function reconcileDesktopUpdateTransaction(
         process.execPath,
         '--input-type=module',
         '-e',
-        `import { reconcileDesktopUpdateTransaction } from ${JSON.stringify(import.meta.url)}; console.log(JSON.stringify(reconcileDesktopUpdateTransaction(${JSON.stringify(updatesDir)}, ${JSON.stringify({ currentVersion: options.currentVersion, ...(options.appBundlePath ? { appBundlePath: options.appBundlePath } : {}) })})));`,
+        `import { reconcileDesktopUpdateTransaction } from ${JSON.stringify(import.meta.url)}; console.log(JSON.stringify(reconcileDesktopUpdateTransaction(${JSON.stringify(updatesDir)}, ${JSON.stringify({ currentVersion: options.currentVersion, ...(options.appBundlePath ? { appBundlePath: options.appBundlePath } : {}), ...(options.platform ? { platform: options.platform } : {}) })})));`,
       ],
       {
         env: {
@@ -1410,11 +1598,12 @@ export function reconcileDesktopUpdateTransaction(
       failed: true,
       notice: {
         outcome: 'outcome-unknown',
+        recoveryKind: 'interrupted-recovery',
+        reasonCode: 'RECONCILE_TIMEOUT',
         fromVersion: options.currentVersion,
         targetVersion: options.currentVersion,
         observedAt: new Date().toISOString(),
-        message:
-          '更新事务核对超时或执行异常，已保留原现场；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。',
+        message: `更新事务核对超时或执行异常，已保留原现场；${formatRecoveryGuidanceSuffix(effectivePlatform, '一键修复')}`,
       },
     };
   }
@@ -1423,12 +1612,13 @@ export function reconcileDesktopUpdateTransaction(
 }
 
 function verifyCleanupPathsRemoved(paths: { files: string[]; dirs: string[] }): boolean {
+  const maxRetries = process.platform === 'win32' ? 5 : 0;
   let ok = true;
   // Remove backup/stage directories FIRST so a read-only parent failure preserves ZIP/marker for retry!
   for (const d of paths.dirs) {
     if (!d || !existsSync(d)) continue;
     try {
-      rmSync(d, { recursive: true, force: true });
+      rmSync(d, { recursive: true, force: true, maxRetries, retryDelay: 150 });
       if (existsSync(d)) ok = false;
     } catch {
       ok = false;
@@ -1438,7 +1628,7 @@ function verifyCleanupPathsRemoved(paths: { files: string[]; dirs: string[] }): 
   for (const f of paths.files) {
     if (!f || !existsSync(f)) continue;
     try {
-      rmSync(f, { force: true });
+      rmSync(f, { force: true, maxRetries, retryDelay: 150 });
       if (existsSync(f)) ok = false;
     } catch {
       ok = false;
@@ -1449,8 +1639,9 @@ function verifyCleanupPathsRemoved(paths: { files: string[]; dirs: string[] }): 
 
 function reconcileDesktopUpdateTransactionUnderMutex(
   updatesDir: string,
-  options: { currentVersion: string; appBundlePath?: string },
+  options: { currentVersion: string; appBundlePath?: string; platform?: NodeJS.Platform },
 ): ReconcileTransactionResult {
+  const effectivePlatform = options.platform ?? process.platform;
   const txPath = join(updatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
   const lockFile = `${txPath}${SWAP_LOCK_FILENAME_SUFFIX}`;
   const commitIncompleteMarker = `${txPath}.commit-incomplete`;
@@ -1469,11 +1660,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
     return {
       notice: {
         outcome: 'outcome-unknown',
+        recoveryKind: owner ? 'interrupted-recovery' : 'metadata-invalid',
+        reasonCode: owner ? 'ORPHAN_INIT_LOCK' : 'INVALID_LOCK_OWNER',
         fromVersion: options.currentVersion,
         targetVersion: options.currentVersion,
         observedAt: now,
-        message:
-          '上次更新初始化中断并遗留事务锁（当前应用与历史备份未改动）；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 清理后再尝试更新。',
+        message: `上次更新初始化中断并遗留事务锁（当前应用与历史备份未改动）；${formatRecoveryGuidanceSuffix(effectivePlatform, owner ? '一键修复' : '重置更新记录')}`,
       },
     };
   }
@@ -1485,11 +1677,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
     return {
       notice: {
         outcome: 'outcome-unknown',
+        recoveryKind: 'metadata-invalid',
+        reasonCode: 'INVALID_TRANSACTION_IDENTITY',
         fromVersion: options.currentVersion,
         targetVersion: options.currentVersion,
         observedAt: now,
-        message:
-          '更新事务记录文件损坏或无法解析，已保留原现场未执行删除；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。',
+        message: `更新事务记录文件损坏或无法解析，已保留原现场未执行删除；${formatRecoveryGuidanceSuffix(effectivePlatform, '重置更新记录')}`,
       },
     };
   }
@@ -1502,6 +1695,8 @@ function reconcileDesktopUpdateTransactionUnderMutex(
     return {
       notice: {
         outcome: 'outcome-unknown',
+        recoveryKind: 'metadata-invalid',
+        reasonCode: checkedTx.reason,
         fromVersion:
           typeof partial.fromVersion === 'string' && partial.fromVersion
             ? partial.fromVersion
@@ -1511,7 +1706,7 @@ function reconcileDesktopUpdateTransactionUnderMutex(
             ? partial.targetVersion
             : options.currentVersion,
         observedAt: now,
-        message: `更新事务记录元数据校验未通过（${checkedTx.reason}），已保留现场未执行删除；请核对后使用 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 处理。`,
+        message: `更新事务记录元数据校验未通过（${checkedTx.reason}），已保留现场未执行删除；${formatRecoveryGuidanceSuffix(effectivePlatform, '重置更新记录')}`,
       },
     };
   }
@@ -1524,11 +1719,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
       return {
         notice: {
           outcome: 'outcome-unknown',
+          recoveryKind: 'metadata-invalid',
+          reasonCode: 'INVALID_LOCK_OWNER',
           fromVersion: options.currentVersion,
           targetVersion: options.currentVersion,
           observedAt: now,
-          message:
-            '检测到无效的更新事务锁，已保留现场；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。',
+          message: `检测到无效的更新事务锁，已保留现场；${formatRecoveryGuidanceSuffix(effectivePlatform, '重置更新记录')}`,
         },
       };
     }
@@ -1540,11 +1736,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
       return {
         notice: {
           outcome: 'outcome-unknown',
+          recoveryKind: owner.phase === 'init' ? 'interrupted-recovery' : 'metadata-invalid',
+          reasonCode: owner.phase === 'init' ? 'ORPHAN_INIT_LOCK' : 'TRANSACTION_ID_MISMATCH',
           fromVersion: options.currentVersion,
           targetVersion: options.currentVersion,
           observedAt: now,
-          message:
-            '上次更新初始化中断并遗留独立事务锁（未改动旧事务记录、当前应用与历史备份）；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 清理后再尝试更新。',
+          message: `上次更新初始化中断并遗留独立事务锁（未改动旧事务记录、当前应用与历史备份）；${formatRecoveryGuidanceSuffix(effectivePlatform, owner.phase === 'init' ? '一键修复' : '重置更新记录')}`,
         },
       };
     }
@@ -1568,10 +1765,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
         return {
           notice: {
             outcome: 'outcome-unknown',
+            recoveryKind: 'metadata-invalid',
+            reasonCode: validated.reason,
             fromVersion: tx.fromVersion,
             targetVersion: tx.targetVersion,
             observedAt: now,
-            message: `新版本 v${tx.targetVersion} 已启动，但待清理路径归属核验未通过（${validated.reason}），已保留现场未执行删除；请核对后使用 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 处理。`,
+            message: `新版本 v${tx.targetVersion} 已启动，但待清理路径归属核验未通过（${validated.reason}），已保留现场未执行删除；${formatRecoveryGuidanceSuffix(effectivePlatform, '重置更新记录')}`,
           },
         };
       }
@@ -1583,10 +1782,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
         return {
           notice: {
             outcome: 'outcome-unknown',
+            recoveryKind: 'cleanup-pending',
+            reasonCode: 'CLEANUP_FAILED',
             fromVersion: tx.fromVersion,
             targetVersion: tx.targetVersion,
             observedAt: now,
-            message: `新版本 v${tx.targetVersion} 已启动，但旧版本备份或暂存文件清理未完成，已保留恢复状态；请检查权限并运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 后再更新。`,
+            message: `新版本 v${tx.targetVersion} 已启动，但旧版本备份或暂存文件清理未完成，已保留恢复状态；${formatRecoveryGuidanceSuffix(effectivePlatform, '立即清理')}`,
           },
         };
       }
@@ -1612,10 +1813,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
       return {
         notice: {
           outcome: 'outcome-unknown',
+          recoveryKind: 'interrupted-recovery',
+          reasonCode: 'TERMINAL_LOCK_REMAINING',
           fromVersion: tx.fromVersion,
           targetVersion: tx.targetVersion,
           observedAt: now,
-          message: `上次从 v${tx.fromVersion} 更新至 v${tx.targetVersion} 中断或清理未完成，已保留事务锁；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。`,
+          message: `上次从 v${tx.fromVersion} 更新至 v${tx.targetVersion} 中断或清理未完成，已保留事务锁；${formatRecoveryGuidanceSuffix(effectivePlatform, '一键修复')}`,
         },
       };
     }
@@ -1627,10 +1830,11 @@ function reconcileDesktopUpdateTransactionUnderMutex(
     return {
       notice: {
         outcome: tx.stage === 'failed' ? 'failed' : 'outcome-unknown',
+        recoveryKind: 'retry-update',
         fromVersion: tx.fromVersion,
         targetVersion: tx.targetVersion,
         observedAt: now,
-        message: `上次从 v${tx.fromVersion} 更新至 v${tx.targetVersion} 未完成，当前仍稳定运行 v${options.currentVersion}；请点击“检查更新”重新获取已签名发布清单后重试，或在验签通过后前往受信发布页手动安装。`,
+        message: `上次从 v${tx.fromVersion} 更新至 v${tx.targetVersion} 未完成，当前仍稳定运行 v${options.currentVersion}；请点击「重新检查更新」重试，或前往受信发布页手动安装。`,
       },
     };
   }
@@ -1639,24 +1843,27 @@ function reconcileDesktopUpdateTransactionUnderMutex(
     return {
       notice: {
         outcome: 'outcome-unknown',
+        recoveryKind: 'metadata-invalid',
+        reasonCode: 'INVALID_TRANSACTION_STAGE',
         fromVersion: tx.fromVersion,
         targetVersion: tx.targetVersion,
         observedAt: now,
-        message:
-          '更新事务记录包含缺失或无法识别的阶段（INVALID_TRANSACTION_STAGE），已保留现场未执行删除；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。',
+        message: `更新事务记录包含缺失或无法识别的阶段（INVALID_TRANSACTION_STAGE），已保留现场未执行删除；${formatRecoveryGuidanceSuffix(effectivePlatform, '重置更新记录')}`,
       },
     };
   }
 
-  // Case 3: Pending transaction with a dead lock or commit-incomplete marker -> preserve for out-of-app recovery!
+  // Case 3: Pending transaction with a dead lock or commit-incomplete marker -> preserve for recovery!
   if (hasLock || existsSync(commitIncompleteMarker)) {
     return {
       notice: {
         outcome: 'outcome-unknown',
+        recoveryKind: 'interrupted-recovery',
+        reasonCode: existsSync(commitIncompleteMarker) ? 'COMMIT_INCOMPLETE' : 'INTERRUPTED_SWAP',
         fromVersion: tx.fromVersion,
         targetVersion: tx.targetVersion,
         observedAt: now,
-        message: `上次从 v${tx.fromVersion} 更新至 v${tx.targetVersion} 中断或终态未落盘，已保留原版本备份与事务锁；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 恢复后再尝试更新。`,
+        message: `上次从 v${tx.fromVersion} 更新至 v${tx.targetVersion} 中断或终态未落盘，已保留原版本备份与事务锁；${formatRecoveryGuidanceSuffix(effectivePlatform, '一键修复')}`,
       },
     };
   }
@@ -1670,7 +1877,7 @@ function reconcileDesktopUpdateTransactionUnderMutex(
     ? normalizeAbsoluteSafePath(options.appBundlePath)
     : null;
   const targetBundleVerified =
-    process.platform === 'darwin'
+    effectivePlatform === 'darwin'
       ? Boolean(
           normExpectedTarget &&
           normExpectedTarget.endsWith('.app') &&
@@ -1711,10 +1918,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
       return {
         notice: {
           outcome: 'outcome-unknown',
+          recoveryKind: 'metadata-invalid',
+          reasonCode: validated.reason,
           fromVersion: tx.fromVersion,
           targetVersion: tx.targetVersion,
           observedAt: now,
-          message: `新版本 v${tx.targetVersion} 已启动，但待清理路径归属核验未通过（${validated.reason}），已保留现场未执行删除；请核对后处理。`,
+          message: `新版本 v${tx.targetVersion} 已启动，但待清理路径归属核验未通过（${validated.reason}），已保留现场未执行删除；${formatRecoveryGuidanceSuffix(effectivePlatform, '重置更新记录')}`,
         },
       };
     }
@@ -1726,10 +1935,12 @@ function reconcileDesktopUpdateTransactionUnderMutex(
       return {
         notice: {
           outcome: 'outcome-unknown',
+          recoveryKind: 'cleanup-pending',
+          reasonCode: 'CLEANUP_FAILED',
           fromVersion: tx.fromVersion,
           targetVersion: tx.targetVersion,
           observedAt: now,
-          message: `新版本 v${tx.targetVersion} 已启动，但旧版本备份或暂存文件清理未完成，已保留恢复记录；请检查权限并运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 后再更新。`,
+          message: `新版本 v${tx.targetVersion} 已启动，但旧版本备份或暂存文件清理未完成，已保留恢复记录；${formatRecoveryGuidanceSuffix(effectivePlatform, '立即清理')}`,
         },
       };
     }
@@ -1750,10 +1961,11 @@ function reconcileDesktopUpdateTransactionUnderMutex(
         }
       : {
           outcome: finalStage === 'failed' ? 'failed' : 'outcome-unknown',
+          recoveryKind: 'retry-update',
           fromVersion: tx.fromVersion,
           targetVersion: tx.targetVersion,
           observedAt: now,
-          message: `上次从 v${tx.fromVersion} 更新至 v${tx.targetVersion} 未完成，当前仍稳定运行 v${options.currentVersion}；请点击“检查更新”重新获取已签名发布清单后重试，或在验签通过后前往受信发布页手动安装。`,
+          message: `上次从 v${tx.fromVersion} 更新至 v${tx.targetVersion} 未完成，当前仍稳定运行 v${options.currentVersion}；请点击「重新检查更新」重试，或前往受信发布页手动安装。`,
         },
   };
 }

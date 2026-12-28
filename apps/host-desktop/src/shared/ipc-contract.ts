@@ -54,6 +54,9 @@ export const IPC_CHANNELS = {
   downloadUpdate: 'hostDesktop:downloadUpdate',
   cancelUpdateDownload: 'hostDesktop:cancelUpdateDownload',
   installDownloadedUpdate: 'hostDesktop:installDownloadedUpdate',
+  recoverPendingUpdate: 'hostDesktop:recoverPendingUpdate',
+  openUpdateDirectory: 'hostDesktop:openUpdateDirectory',
+  getUpdateRecoveryPrompt: 'hostDesktop:getUpdateRecoveryPrompt',
   confirmRendererReady: 'hostDesktop:confirmRendererReady',
   onUpdateStateChanged: 'hostDesktop:onUpdateStateChanged',
   onOpenDownloadsFocus: 'hostDesktop:onOpenDownloadsFocus',
@@ -474,12 +477,27 @@ export interface DesktopUpdateAvailableDto {
   signedByIdentity?: string;
 }
 
+export type DesktopUpdateRecoveryKind =
+  'cleanup-pending' | 'interrupted-recovery' | 'metadata-invalid' | 'retry-update';
+
 export interface DesktopUpdateTransactionNoticeDto {
   outcome: 'succeeded' | 'failed' | 'outcome-unknown';
   fromVersion: string;
   targetVersion: string;
   observedAt: string;
   message: string;
+  recoveryKind?: DesktopUpdateRecoveryKind;
+  reasonCode?: string;
+}
+
+export interface DesktopUpdateRecoveryResultDto {
+  resolved: boolean;
+  relaunchPending?: boolean;
+  canResetRecord?: boolean;
+  reason?: string;
+  message: string;
+  agentPrompt?: string;
+  state: DesktopUpdateStateDto;
 }
 
 export interface DesktopUpdateStateDto {
@@ -662,6 +680,14 @@ export interface HostDesktopApi {
   downloadUpdate: () => Promise<DesktopUpdateStateDto>;
   cancelUpdateDownload: () => Promise<DesktopUpdateStateDto>;
   installDownloadedUpdate: () => Promise<{ accepted: boolean; state: DesktopUpdateStateDto }>;
+  recoverPendingUpdate: (options?: {
+    resetCorruptedRecord?: boolean;
+  }) => Promise<DesktopUpdateRecoveryResultDto>;
+  openUpdateDirectory: () => Promise<{ opened: boolean; path?: string; message?: string }>;
+  getUpdateRecoveryPrompt: (context?: {
+    lastErrorMessage?: string;
+    reasonCode?: string;
+  }) => Promise<{ prompt: string }>;
   confirmRendererReady: () => Promise<{ confirmed: boolean }>;
   onUpdateStateChanged: (listener: (state: DesktopUpdateStateDto) => void) => () => void;
   onOpenDownloadsFocus: (listener: () => void) => () => void;

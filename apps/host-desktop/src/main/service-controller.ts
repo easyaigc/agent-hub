@@ -56,6 +56,7 @@ import type {
   CompanionInstallResultDto,
   CompanionStatusDto,
   CreateAccessGrantInputDto,
+  DesktopUpdateRecoveryResultDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
   DiscoverySessionDto,
@@ -142,6 +143,7 @@ export interface ServiceControllerOptions {
   trustAnchors?: readonly TrustAnchorKey[];
   openExternalUrl?: (url: string) => Promise<void>;
   openInstallerPath?: (filePath: string) => Promise<void>;
+  openDirectoryPath?: (dirPath: string) => Promise<void>;
   openEasyWorkApp?: () => Promise<{ opened: boolean; message: string }>;
   openAntigravityApp?: () => Promise<{ opened: boolean; message: string }>;
   openInstalledAgentApp?: (
@@ -592,6 +594,36 @@ export class HostDesktopServiceController {
 
   async installDownloadedUpdate(): Promise<{ accepted: boolean; state: DesktopUpdateStateDto }> {
     return await this.updater.installDownloadedUpdate();
+  }
+
+  async recoverPendingUpdate(options?: {
+    resetCorruptedRecord?: boolean;
+  }): Promise<DesktopUpdateRecoveryResultDto> {
+    return await this.updater.recoverPendingUpdate(options);
+  }
+
+  async openUpdateDirectory(): Promise<{ opened: boolean; path?: string; message?: string }> {
+    const dir = this.updater.getUpdatesDir();
+    if (!this.options.openDirectoryPath) {
+      return { opened: false, path: dir, message: '当前环境不支持直接打开文件夹' };
+    }
+    try {
+      await this.options.openDirectoryPath(dir);
+      return { opened: true, path: dir };
+    } catch (err) {
+      return {
+        opened: false,
+        path: dir,
+        message: err instanceof Error ? err.message : '打开更新目录失败',
+      };
+    }
+  }
+
+  async getUpdateRecoveryPrompt(context?: {
+    lastErrorMessage?: string;
+    reasonCode?: string;
+  }): Promise<{ prompt: string }> {
+    return { prompt: this.updater.buildRecoveryAgentPrompt(context) };
   }
 
   invalidateInstallationCache(): void {

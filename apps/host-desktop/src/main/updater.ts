@@ -28,6 +28,7 @@ import {
   DESKTOP_UPDATE_CACHE_DIRNAME,
   DESKTOP_UPDATE_TRANSACTION_FILENAME,
   ensurePrivateDirectory,
+  inspectPendingMacOsSelfBundleRollback,
   isSafeAssetArchiveFilename,
   normalizeAbsoluteSafePath,
   readSwapLockOwner,
@@ -35,6 +36,7 @@ import {
   recoverInterruptedMacOsSwap,
   releaseAtomicSwapLock,
   ReleaseManifestVerificationError,
+  resetCorruptedDesktopUpdateRecords,
   selectAutoUpdateAsset,
   SWAP_LOCK_FILENAME_SUFFIX,
   SWAP_MUTEX_FILENAME_SUFFIX,
@@ -49,6 +51,7 @@ import {
 export { DESKTOP_UPDATE_TRANSACTION_FILENAME, recoverInterruptedMacOsSwap };
 import type {
   DesktopUpdateAvailableDto,
+  DesktopUpdateRecoveryResultDto,
   DesktopUpdateStateDto,
   DesktopUpdateTransactionNoticeDto,
 } from '../shared/ipc-contract.js';
@@ -1597,6 +1600,7 @@ export class HostDesktopUpdater {
   private activeCheckPromise: Promise<DesktopUpdateStateDto> | null = null;
   private activeDownloadPromise: Promise<DesktopUpdateStateDto> | null = null;
   private installInProgress = false;
+  private recoveryInProgress = false;
   private downloadAbortController: AbortController | null = null;
   private backgroundTimer: ReturnType<typeof setInterval> | null = null;
   private lastBackgroundCheckAt = 0;
@@ -1662,16 +1666,152 @@ export class HostDesktopUpdater {
     return notice;
   }
 
+  getUpdatesDir(): string {
+    return this.updatesDir;
+  }
+
+  /**
+   * Builds a safe, self-contained troubleshooting prompt that users can copy with one click
+   * into an Agent app (Codex / Antigravity / EasyWork / Claude Code) when one-click recovery
+   * cannot automatically clear the update issue.
+   */
+  buildRecoveryAgentPrompt(context?: { lastErrorMessage?: string; reasonCode?: string }): string {
+    const notice = this.state.reconciledNotice;
+    const isWindows = this.platform === 'win32';
+    const osLabel = isWindows
+      ? `Windows (${this.arch})`
+      : this.platform === 'darwin'
+        ? `macOS (${this.arch})`
+        : `${this.platform} (${this.arch})`;
+    const reasonCode = context?.reasonCode ?? notice?.reasonCode ?? this.state.errorCode;
+    const recoveryKind =
+      notice?.recoveryKind ??
+      (notice?.outcome === 'failed' ? 'retry-update' : 'interrupted-recovery');
+    const kindLabel =
+      recoveryKind === 'cleanup-pending'
+        ? '新版本已启动，但旧版本备份或暂存文件清理未完成'
+        : recoveryKind === 'metadata-invalid'
+          ? '更新事务记录异常或路径归属校验未通过'
+          : recoveryKind === 'retry-update'
+            ? '上次自动更新未能完成'
+            : '上次更新中断或事务状态未完成确认';
+
+    const txPath = this.transactionPath;
+    const lockPath = `${txPath}${SWAP_LOCK_FILENAME_SUFFIX}`;
+    const commitIncompletePath = `${txPath}.commit-incomplete`;
+    const recoveryScriptPath = join(this.updatesDir, 'recover-swap.sh');
+
+    const observedFiles: string[] = [];
+    if (existsSync(txPath)) observedFiles.push(DESKTOP_UPDATE_TRANSACTION_FILENAME);
+    if (existsSync(lockPath)) {
+      observedFiles.push(`${DESKTOP_UPDATE_TRANSACTION_FILENAME}${SWAP_LOCK_FILENAME_SUFFIX}`);
+    }
+    if (existsSync(commitIncompletePath)) {
+      observedFiles.push(`${DESKTOP_UPDATE_TRANSACTION_FILENAME}.commit-incomplete`);
+    }
+    if (!isWindows && existsSync(recoveryScriptPath)) {
+      observedFiles.push('recover-swap.sh');
+    }
+    if (existsSync(this.cacheDir)) {
+      try {
+        for (const entry of readdirSync(this.cacheDir).slice(0, 8)) {
+          observedFiles.push(`${DESKTOP_UPDATE_CACHE_DIRNAME}/${entry}`);
+        }
+      } catch {
+        /* Best-effort listing only. */
+      }
+    }
+
+    const lastError = redactDiagnosticText(
+      context?.lastErrorMessage ?? this.state.errorMessage ?? notice?.message ?? '',
+    ).trim();
+
+    const envLines = [
+      `- 操作系统：${osLabel}`,
+      `- 当前运行版本：v${this.options.currentVersion}${
+        notice && notice.fromVersion && notice.targetVersion
+          ? `（更新事务：v${notice.fromVersion} → v${notice.targetVersion}）`
+          : ''
+      }`,
+      `- 异常类型：${kindLabel}${reasonCode ? `（${reasonCode}）` : ''}`,
+      ...(lastError ? [`- 应用内反馈：${lastError}`] : []),
+      `- 更新目录：${this.updatesDir}`,
+      ...(!isWindows && this.options.appBundlePath
+        ? [`- 应用包路径：${this.options.appBundlePath}`]
+        : []),
+      `- 更新目录当前文件：${observedFiles.length > 0 ? observedFiles.join('、') : '未检测到残留记录文件'}`,
+    ];
+
+    const stepLines: string[] = [];
+    if (recoveryKind === 'cleanup-pending') {
+      if (isWindows) {
+        stepLines.push(
+          '1. 检查更新目录中的 `desktop-update-transaction-v1.json` 与 `cache/` 下的残留安装程序，排查是否仍有后台安装进程（如 `Setup.exe` / `Update.exe`）、杀毒软件或文件权限占用该文件。',
+          '2. 在确认没有更新安装进程正在运行后，解除文件占用或修复目录写权限，安全清理本次事务对应的暂存安装包，并将 `desktop-update-transaction-v1.json` 核对收尾（或清理完后由我在桌面管理器点击「重试清理」）。',
+        );
+      } else {
+        stepLines.push(
+          '1. 检查更新目录中的 `desktop-update-transaction-v1.json`、`.swap-lock.json` 以及应用包所在目录的权限和 `.prev.*` 旧版本备份，排查清理失败的原因（权限不足、只读卷或文件被占用）。',
+          '2. 确认无活跃换包进程后，修复权限并安全清理本次事务对应的旧备份/暂存包（可运行更新目录中的 `recover-swap.sh` 或确认后由我在桌面管理器点击「重试清理」）。',
+        );
+      }
+    } else if (recoveryKind === 'metadata-invalid') {
+      stepLines.push(
+        '1. 只读检查更新目录中的 `desktop-update-transaction-v1.json`、`.swap-lock.json` 与 `.commit-incomplete`，定位格式损坏或路径校验不通过的具体字段；切勿根据损坏记录盲目删除外部路径。',
+        '2. 核实当前已安装的桌面管理器版本与应用完整性正常后，将异常记录文件备份归档到更新目录的子文件夹中，解除对后续更新的拦截。',
+      );
+    } else if (recoveryKind === 'retry-update') {
+      stepLines.push(
+        '1. 排查上次自动更新未能完成的原因（如目录写权限、磁盘空间、安装包校验/签名、杀毒软件拦截或网络访问异常）。',
+        '2. 修复环境阻塞项后，指导我在桌面管理器重新点击「重新检查更新」，或通过受信发布页手动安装对应版本。',
+      );
+    } else if (isWindows) {
+      stepLines.push(
+        '1. 检查更新目录中的 `desktop-update-transaction-v1.json` 与 `.swap-lock.json`，确认是否有仍在运行的安装进程。',
+        '2. 若无活跃更新进程，安全清理失效的锁文件或残留暂存安装包并核对当前版本状态，使桌面管理器可以正常检查后续更新。',
+      );
+    } else {
+      stepLines.push(
+        '1. 检查更新目录中的 `desktop-update-transaction-v1.json`、`.swap-lock.json`（确认记录的 PID 是否仍在运行）及应用同级的 `.prev.*` 备份。',
+        '2. 确认无活跃换包进程后，运行更新目录内的 `recover-swap.sh`（或 Host CLI `recover-desktop-update`）安全完成恢复或清理。',
+      );
+    }
+
+    stepLines.push(
+      '3. 严禁修改、重置或删除本机独立运行的 Agent Hub Host 后台服务配置、TLS 证书、主机身份或已配对的设备授权。',
+      '4. 处理完成后，请简明告诉我根因、已执行的操作，以及我回到「Agent Hub Host 桌面管理器」后应点击的下一步操作。',
+    );
+
+    return [
+      '请帮我排查并解决本机「Agent Hub Host 桌面管理器」无法一键完成的更新异常：',
+      '',
+      '【环境与现场信息】',
+      ...envLines,
+      '',
+      '【请按以下步骤安全处理】',
+      ...stepLines,
+    ].join('\n');
+  }
+
+  private formatRecoveryGuidance(actionLabel: '立即清理' | '一键修复' | '重置更新记录'): string {
+    if (this.platform === 'darwin') {
+      return `请点击「${actionLabel}」处理（若应用无法打开，可运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update）。`;
+    }
+    return `请点击「${actionLabel}」自动处理，或打开更新目录检查后重试。`;
+  }
+
   private buildPendingHelperTimeoutNotice(
     fromVersion: string,
     targetVersion: string,
   ): DesktopUpdateTransactionNoticeDto {
     return {
       outcome: 'outcome-unknown',
+      recoveryKind: 'interrupted-recovery',
+      reasonCode: 'SWAP_HELPER_TIMEOUT',
       fromVersion,
       targetVersion,
       observedAt: new Date().toISOString(),
-      message: `上次从 v${fromVersion} 更新至 v${targetVersion} 的换包助手在限定时间内未完成终态落盘，已保留原版本备份与事务锁；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。`,
+      message: `上次从 v${fromVersion} 更新至 v${targetVersion} 的换包助手在限定时间内未完成终态落盘，已保留原版本备份与事务锁；${this.formatRecoveryGuidance('一键修复')}`,
     };
   }
 
@@ -1885,11 +2025,12 @@ export class HostDesktopUpdater {
         } catch {
           const corruptNotice: DesktopUpdateTransactionNoticeDto = {
             outcome: 'outcome-unknown',
+            recoveryKind: 'metadata-invalid',
+            reasonCode: 'INVALID_TRANSACTION_IDENTITY',
             fromVersion: this.options.currentVersion,
             targetVersion: this.options.currentVersion,
             observedAt: new Date().toISOString(),
-            message:
-              '更新事务记录文件损坏或无法解析，已保留原事务锁与现场；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。',
+            message: `更新事务记录文件损坏或无法解析，已保留原事务锁与现场；${this.formatRecoveryGuidance('重置更新记录')}`,
           };
           this.log('warn', 'reconcile', corruptNotice.message);
           return corruptNotice;
@@ -1898,6 +2039,8 @@ export class HostDesktopUpdater {
         if (!checkedLockedTx.ok) {
           const invalidTxNotice: DesktopUpdateTransactionNoticeDto = {
             outcome: 'outcome-unknown',
+            recoveryKind: 'metadata-invalid',
+            reasonCode: checkedLockedTx.reason,
             fromVersion:
               typeof tx.fromVersion === 'string' && tx.fromVersion
                 ? tx.fromVersion
@@ -1907,7 +2050,7 @@ export class HostDesktopUpdater {
                 ? tx.targetVersion
                 : this.options.currentVersion,
             observedAt: new Date().toISOString(),
-            message: `更新事务记录元数据校验未通过（${checkedLockedTx.reason}），已保留原现场；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。`,
+            message: `更新事务记录元数据校验未通过（${checkedLockedTx.reason}），已保留原现场；${this.formatRecoveryGuidance('重置更新记录')}`,
           };
           this.log('warn', 'reconcile', invalidTxNotice.message);
           return invalidTxNotice;
@@ -1951,11 +2094,12 @@ export class HostDesktopUpdater {
               if (dirname(resolve(readySignalPath)) !== resolve(this.updatesDir)) {
                 const containmentNotice: DesktopUpdateTransactionNoticeDto = {
                   outcome: 'outcome-unknown',
+                  recoveryKind: 'metadata-invalid',
+                  reasonCode: 'INVALID_TRANSACTION_IDENTITY',
                   fromVersion: validTx.fromVersion,
                   targetVersion: validTx.targetVersion,
                   observedAt: new Date().toISOString(),
-                  message:
-                    '更新就绪信号路径越界保护触发（INVALID_TRANSACTION_IDENTITY），已保留原现场；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。',
+                  message: `更新就绪信号路径越界保护触发（INVALID_TRANSACTION_IDENTITY），已保留原现场；${this.formatRecoveryGuidance('重置更新记录')}`,
                 };
                 this.log('warn', 'reconcile', containmentNotice.message);
                 return containmentNotice;
@@ -2011,6 +2155,7 @@ export class HostDesktopUpdater {
       // OS kernel flock(2) mutex via zero-wrapper exec + ELECTRON_RUN_AS_NODE=1!
       const result = reconcileDesktopUpdateTransaction(this.updatesDir, {
         currentVersion: this.options.currentVersion,
+        platform: this.platform,
         ...(this.options.appBundlePath ? { appBundlePath: this.options.appBundlePath } : {}),
       });
       if (result.busy) {
@@ -2052,14 +2197,253 @@ export class HostDesktopUpdater {
     } catch {
       const unexpectedNotice: DesktopUpdateTransactionNoticeDto = {
         outcome: 'outcome-unknown',
+        recoveryKind: 'metadata-invalid',
+        reasonCode: 'RECONCILE_UNEXPECTED_ERROR',
         fromVersion: this.options.currentVersion,
         targetVersion: this.options.currentVersion,
         observedAt: new Date().toISOString(),
-        message:
-          '更新事务核对发生意外读取异常，已保留原现场未执行删除；请运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 核对恢复。',
+        message: `更新事务核对发生意外读取异常，已保留原现场未执行删除；${this.formatRecoveryGuidance('重置更新记录')}`,
       };
       this.log('warn', 'reconcile', unexpectedNotice.message);
       return unexpectedNotice;
+    }
+  }
+
+  /**
+   * In-app one-click resolution entrypoint for incomplete cleanup, interrupted swaps,
+   * or (when explicitly confirmed via `resetCorruptedRecord: true`) archiving corrupted metadata.
+   */
+  async recoverPendingUpdate(options?: {
+    resetCorruptedRecord?: boolean;
+  }): Promise<DesktopUpdateRecoveryResultDto> {
+    if (this.recoveryInProgress) {
+      return {
+        resolved: false,
+        reason: 'RECOVERY_IN_PROGRESS',
+        message: '正在执行更新恢复，请稍候…',
+        state: this.getState(),
+      };
+    }
+    this.recoveryInProgress = true;
+    try {
+      const clearSwapBlockedError = (): Partial<DesktopUpdateStateDto> => {
+        if (this.state.errorCode !== 'SWAP_IN_PROGRESS') return {};
+        delete this.state.errorCode;
+        delete this.state.errorKind;
+        delete this.state.errorMessage;
+        return {
+          status: this.state.available && this.state.stagedFileVerified ? 'downloaded' : 'idle',
+          installReady: Boolean(
+            this.state.available &&
+            this.state.available.deliveryMode === 'in_app' &&
+            this.state.stagedFileVerified,
+          ),
+        };
+      };
+
+      if (options?.resetCorruptedRecord) {
+        const resetRes = resetCorruptedDesktopUpdateRecords(this.updatesDir);
+        if (!resetRes.reset) {
+          const busy =
+            resetRes.reason === 'SWAP_HELPER_STILL_ACTIVE' ||
+            resetRes.reason === 'RECOVERY_IN_PROGRESS';
+          const message = busy
+            ? '后台更新进程仍在运行，请等待几秒后再试。'
+            : '重置异常更新记录失败，请点击「打开更新目录」检查权限后重试，或复制提示词交由 Agent 协助处理。';
+          return {
+            resolved: false,
+            canResetRecord: !busy,
+            ...(resetRes.reason ? { reason: resetRes.reason } : {}),
+            message,
+            agentPrompt: this.buildRecoveryAgentPrompt({
+              lastErrorMessage: message,
+              ...(resetRes.reason ? { reasonCode: resetRes.reason } : {}),
+            }),
+            state: this.getState(),
+          };
+        }
+        this.reconcileDeadlineMs = null;
+        this.reconcileTrackedTxId = null;
+        this.reconcileReadySentTxId = null;
+        delete this.state.reconciledNotice;
+        const state = this.emit(clearSwapBlockedError());
+        this.log(
+          'info',
+          'recover',
+          `已归档重置异常更新记录（${resetRes.archivedFiles.join(', ') || '无残留文件'}）`,
+        );
+        return {
+          resolved: true,
+          message: '已重置异常更新记录（原记录已归档保留），现在可以正常检查和安装更新。',
+          state,
+        };
+      }
+
+      if (this.platform === 'darwin') {
+        const selfRollback = inspectPendingMacOsSelfBundleRollback(
+          this.updatesDir,
+          this.options.appBundlePath,
+        );
+        const recoveryScriptPath = join(this.updatesDir, 'recover-swap.sh');
+        if (
+          selfRollback.requiresDetachedSelfRollback &&
+          selfRollback.targetAppPath &&
+          existsSync(recoveryScriptPath)
+        ) {
+          const child = spawn(
+            '/bin/sh',
+            [
+              '-c',
+              'sleep 0.5; /bin/sh "$1" >/dev/null 2>&1 && /usr/bin/open -n "$2" >/dev/null 2>&1',
+              '_',
+              recoveryScriptPath,
+              selfRollback.targetAppPath,
+            ],
+            { detached: true, stdio: 'ignore' },
+          );
+          child.unref();
+          this.log('info', 'recover', '已启动独立恢复助手，准备退出当前窗口以恢复上一版本应用');
+          setTimeout(() => {
+            this.options.requestAppQuit?.();
+          }, 250).unref();
+          return {
+            resolved: true,
+            relaunchPending: true,
+            message: '正在退出当前窗口并自动恢复上一版本应用…',
+            state: this.getState(),
+          };
+        }
+      }
+
+      const rec = recoverInterruptedMacOsSwap(this.updatesDir);
+      if (rec.reason === 'SWAP_HELPER_STILL_ACTIVE' || rec.reason === 'RECOVERY_IN_PROGRESS') {
+        const message = '后台更新进程仍在运行，请等待几秒后再点击重试。';
+        return {
+          resolved: false,
+          reason: rec.reason,
+          message,
+          agentPrompt: this.buildRecoveryAgentPrompt({
+            lastErrorMessage: message,
+            reasonCode: rec.reason,
+          }),
+          state: this.getState(),
+        };
+      }
+      if (rec.reason === 'CLEANUP_FAILED') {
+        const message =
+          '旧版本备份或暂存安装包仍被占用或缺少权限，请关闭正在运行的安装程序后点击「重试清理」，或点击「复制提示词给 Agent 处理」。';
+        return {
+          resolved: false,
+          reason: 'CLEANUP_FAILED',
+          message,
+          agentPrompt: this.buildRecoveryAgentPrompt({
+            lastErrorMessage: message,
+            reasonCode: 'CLEANUP_FAILED',
+          }),
+          state: this.getState(),
+        };
+      }
+      const metadataInvalidReasons = new Set([
+        'INVALID_TRANSACTION_IDENTITY',
+        'INVALID_TRANSACTION_STAGE',
+        'INVALID_LOCK_OWNER',
+        'TRANSACTION_ID_MISMATCH',
+        'BACKUP_PATH_UNVERIFIED',
+        'STAGE_PATH_UNVERIFIED',
+        'TARGET_APP_MISMATCH',
+        'COMMIT_MARKER_MISMATCH',
+        'INVALID_ASSET_FILENAME',
+        'TRANSACTION_MISSING',
+        'UNCONFIRMED_TARGET_VERSION',
+        'BACKUP_MISSING',
+      ]);
+      if (!rec.recovered && rec.reason && metadataInvalidReasons.has(rec.reason)) {
+        const notice: DesktopUpdateTransactionNoticeDto = {
+          outcome: 'outcome-unknown',
+          recoveryKind: 'metadata-invalid',
+          reasonCode: rec.reason,
+          fromVersion: this.state.reconciledNotice?.fromVersion ?? this.options.currentVersion,
+          targetVersion: this.state.reconciledNotice?.targetVersion ?? this.options.currentVersion,
+          observedAt: new Date().toISOString(),
+          message: `更新记录异常或路径校验未通过（${rec.reason}），为保护系统文件未自动删除旧备份；${this.formatRecoveryGuidance('重置更新记录')}`,
+        };
+        const state = this.emit({ reconciledNotice: notice });
+        const message =
+          '更新记录异常或路径校验未通过，为保护系统文件未自动删除旧备份。可点击「重置更新记录」归档异常记录，或复制提示词交由 Agent 核对处理。';
+        return {
+          resolved: false,
+          canResetRecord: true,
+          reason: rec.reason,
+          message,
+          agentPrompt: this.buildRecoveryAgentPrompt({
+            lastErrorMessage: message,
+            reasonCode: rec.reason,
+          }),
+          state,
+        };
+      }
+
+      this.reconcileDeadlineMs = null;
+      this.reconcileTrackedTxId = null;
+      const nextNotice = this.reconcilePendingTransaction();
+      if (!nextNotice) {
+        if (this.reconcileFollowUpTimer) {
+          const message = '后台更新任务仍在收尾，请稍候片刻再试。';
+          return {
+            resolved: false,
+            reason: 'SWAP_HELPER_STILL_ACTIVE',
+            message,
+            agentPrompt: this.buildRecoveryAgentPrompt({
+              lastErrorMessage: message,
+              reasonCode: 'SWAP_HELPER_STILL_ACTIVE',
+            }),
+            state: this.getState(),
+          };
+        }
+        delete this.state.reconciledNotice;
+        const state = this.emit(clearSwapBlockedError());
+        return {
+          resolved: true,
+          message: '已清理遗留的更新恢复状态，现在可以正常检查和安装更新。',
+          state,
+        };
+      }
+      if (nextNotice.outcome === 'succeeded') {
+        const state = this.emit({
+          ...clearSwapBlockedError(),
+          reconciledNotice: nextNotice,
+        });
+        return {
+          resolved: true,
+          message: `已完成更新清理，当前已稳定运行 v${this.options.currentVersion}。`,
+          state,
+        };
+      }
+      if (nextNotice.outcome === 'failed' || nextNotice.recoveryKind === 'retry-update') {
+        const state = this.emit({
+          ...clearSwapBlockedError(),
+          reconciledNotice: nextNotice,
+        });
+        return {
+          resolved: true,
+          message: '已清理上次中断的更新状态，现在可以重新检查更新。',
+          state,
+        };
+      }
+      const state = this.emit({ reconciledNotice: nextNotice });
+      return {
+        resolved: false,
+        canResetRecord: nextNotice.recoveryKind === 'metadata-invalid',
+        ...(nextNotice.reasonCode ? { reason: nextNotice.reasonCode } : {}),
+        message: nextNotice.message,
+        agentPrompt: this.buildRecoveryAgentPrompt({
+          lastErrorMessage: nextNotice.message,
+          ...(nextNotice.reasonCode ? { reasonCode: nextNotice.reasonCode } : {}),
+        }),
+        state,
+      };
+    } finally {
+      this.recoveryInProgress = false;
     }
   }
 
@@ -3194,13 +3578,25 @@ export class HostDesktopUpdater {
           unresolved = true;
         }
         if (unresolved) {
+          const prevNotice = this.state.reconciledNotice;
+          const refreshedNotice: DesktopUpdateTransactionNoticeDto = {
+            outcome: 'outcome-unknown',
+            recoveryKind: prevNotice?.recoveryKind ?? 'interrupted-recovery',
+            ...(prevNotice?.reasonCode ? { reasonCode: prevNotice.reasonCode } : {}),
+            fromVersion: prevNotice?.fromVersion ?? this.options.currentVersion,
+            targetVersion: prevNotice?.targetVersion ?? this.options.currentVersion,
+            observedAt: new Date().toISOString(),
+            message:
+              prevNotice?.message ??
+              `检测到未完成、未确认或格式异常的历史更新事务记录，已保留原记录拒绝覆盖；${this.formatRecoveryGuidance('一键修复')}`,
+          };
           const state = this.emit({
             status: 'error',
             installReady: false,
             errorCode: 'SWAP_IN_PROGRESS',
             errorKind: 'install',
-            errorMessage:
-              '检测到未完成、未确认或格式异常的历史更新事务记录，已保留原记录拒绝覆盖；请先运行 desktop-updates/recover-swap.sh 或 Host CLI recover-desktop-update 处理。',
+            errorMessage: `检测到未完成、未确认或格式异常的历史更新事务记录，已保留原记录拒绝覆盖；${this.formatRecoveryGuidance('一键修复')}`,
+            reconciledNotice: refreshedNotice,
             ...(fallbackUrl ? { manualFallbackUrl: fallbackUrl } : {}),
           });
           return { accepted: false, state };
@@ -3246,13 +3642,24 @@ export class HostDesktopUpdater {
         existsSync(commitIncompleteMarker) ||
         this.hasUnrecoveredPrevBackup(this.options.appBundlePath)
       ) {
+        const refreshedNotice: DesktopUpdateTransactionNoticeDto = {
+          outcome: 'outcome-unknown',
+          recoveryKind: 'interrupted-recovery',
+          reasonCode: existsSync(commitIncompleteMarker)
+            ? 'COMMIT_INCOMPLETE'
+            : 'UNRECOVERED_PREV_BACKUP',
+          fromVersion: this.options.currentVersion,
+          targetVersion: targetVersion,
+          observedAt: new Date().toISOString(),
+          message: `检测到未清理的历史更新备份或未完成落盘状态；${this.formatRecoveryGuidance('一键修复')}`,
+        };
         const state = this.emit({
           status: 'error',
           installReady: false,
           errorCode: 'SWAP_IN_PROGRESS',
           errorKind: 'install',
-          errorMessage:
-            '检测到未清理的历史更新备份或未完成落盘状态，请先执行恢复或清理后再启动新更新。',
+          errorMessage: `检测到未清理的历史更新备份或未完成落盘状态；${this.formatRecoveryGuidance('一键修复')}`,
+          reconciledNotice: refreshedNotice,
           ...(fallbackUrl ? { manualFallbackUrl: fallbackUrl } : {}),
         });
         return { accepted: false, state };

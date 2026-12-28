@@ -498,6 +498,28 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.downloadUpdate, () => controller.downloadUpdate());
   handle(IPC_CHANNELS.cancelUpdateDownload, () => controller.cancelUpdateDownload());
   handle(IPC_CHANNELS.installDownloadedUpdate, () => controller.installDownloadedUpdate());
+  handle(IPC_CHANNELS.recoverPendingUpdate, (options?: { resetCorruptedRecord?: boolean }) =>
+    controller.recoverPendingUpdate(
+      options && typeof options === 'object'
+        ? { resetCorruptedRecord: Boolean(options.resetCorruptedRecord) }
+        : undefined,
+    ),
+  );
+  handle(IPC_CHANNELS.openUpdateDirectory, () => controller.openUpdateDirectory());
+  handle(
+    IPC_CHANNELS.getUpdateRecoveryPrompt,
+    (context?: { lastErrorMessage?: string; reasonCode?: string }) =>
+      controller.getUpdateRecoveryPrompt(
+        context && typeof context === 'object'
+          ? {
+              ...(typeof context.lastErrorMessage === 'string'
+                ? { lastErrorMessage: context.lastErrorMessage }
+                : {}),
+              ...(typeof context.reasonCode === 'string' ? { reasonCode: context.reasonCode } : {}),
+            }
+          : undefined,
+      ),
+  );
   handle(IPC_CHANNELS.openEasyWorkEntry, () => controller.openEasyWorkEntry());
   handle(IPC_CHANNELS.openAntigravityApp, () => controller.openAntigravityApp());
   handle(IPC_CHANNELS.openLocalNetworkSettings, () => controller.openLocalNetworkSettings());
@@ -685,19 +707,27 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
 
   if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_PENDING_RECOVERY_ONLY === '1') {
     const deadline = Date.now() + 8_000;
+    let noticeReady = false;
     let noticeText = '';
     while (Date.now() < deadline) {
-      noticeText = (await win.webContents.executeJavaScript(
-        `document.querySelector('[data-banner="reconciled-notice"]')?.textContent ?? ''`,
-      )) as string;
-      if (noticeText.includes('recover-swap.sh') && noticeText.includes('recover-desktop-update')) {
+      const probe = (await win.webContents.executeJavaScript(`(() => {
+        const banner = document.querySelector('[data-banner="reconciled-notice"]');
+        const actionBtn = banner?.querySelector('[data-action="recover-update"], [data-action="reset-update-record"]');
+        return {
+          text: banner?.textContent ?? '',
+          hasAction: Boolean(actionBtn),
+        };
+      })()`)) as { text: string; hasAction: boolean };
+      noticeText = probe.text;
+      if (probe.hasAction && noticeText.trim().length > 0) {
+        noticeReady = true;
         break;
       }
       await wait(120);
     }
-    if (!noticeText.includes('recover-swap.sh') || !noticeText.includes('recover-desktop-update')) {
+    if (!noticeReady) {
       throw new Error(
-        `Pending recovery banner missing expected recovery entrypoints: ${noticeText}`,
+        `Pending recovery banner missing expected in-app recovery action: ${noticeText}`,
       );
     }
     await capture('10b-update-pending-recovery.png');
@@ -1181,6 +1211,12 @@ if (!squirrelEvent.handled) {
         openInstallerPath: async (filePath) => {
           if (acceptanceCaptureDir) return;
           const errMsg = await shell.openPath(filePath);
+          if (errMsg) throw new Error(errMsg);
+        },
+        openDirectoryPath: async (dirPath) => {
+          if (acceptanceCaptureDir) return;
+          mkdirSync(dirPath, { recursive: true });
+          const errMsg = await shell.openPath(dirPath);
           if (errMsg) throw new Error(errMsg);
         },
         requestAppQuit: () => {

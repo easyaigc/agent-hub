@@ -196,7 +196,9 @@ function Invoke-Fixture([string]$Action) {
     $global:LASTEXITCODE = 0
     $output = & $ScriptPath -Action $Action -NodePath $node -LauncherPath $launcher -WorkerPath $worker -ConfigPath $config -LauncherRootsBase64 ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($FixtureHelperRootsJson)))
     Assert-Fixture ($LASTEXITCODE -eq 0) 'Task script rejected a valid fixture'
-    $output | ConvertFrom-Json
+    $result = $output | ConvertFrom-Json
+    Assert-Fixture ($result.loginAutostart -is [bool]) 'Login registration must be a JSON boolean'
+    $result
 }
 
 # Deliver one mocked scheduler occurrence. This is not Windows timing evidence.

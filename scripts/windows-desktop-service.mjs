@@ -12,7 +12,10 @@ import {
   protectWindowsStateFile,
   windowsHostLauncherConfiguration,
 } from '../packages/codex-adapter/dist/desktop-platform.js';
-import { withWindowsProcessCreation } from '../packages/codex-adapter/dist/windows-process.js';
+import {
+  windowsHostScriptArgs,
+  withWindowsProcessCreation,
+} from '../packages/codex-adapter/dist/windows-process.js';
 
 import {
   discoverInstalledWindowsCodex,
@@ -226,9 +229,7 @@ const result = withWindowsProcessCreation(commandBudgetMs + 15_000, (timeout) =>
   execFileSync(
     powershell,
     [
-      '-NoProfile',
-      '-NonInteractive',
-      '-File',
+      ...windowsHostScriptArgs,
       join(repository, 'scripts/windows-host-task.ps1'),
       '-Action',
       action,

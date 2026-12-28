@@ -1,6 +1,7 @@
 # Read-only routing hint for an existing private regular installation. No
 # compiler, Task operation, configuration write or process start is present.
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 foreach($module in @('Microsoft.PowerShell.Management','Microsoft.PowerShell.Security','Microsoft.PowerShell.Utility')){Import-Module (Join-Path $PSHOME ('Modules\'+$module)) -ErrorAction Stop}
 . (Join-Path $PSScriptRoot '..\packages\codex-adapter\windows\private-bootstrap.ps1')
 $profileRoot=[Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)

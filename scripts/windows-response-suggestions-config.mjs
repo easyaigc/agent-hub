@@ -1,3 +1,4 @@
+import { windowsHostScriptArgs } from '../packages/codex-adapter/dist/windows-process.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
@@ -240,11 +241,12 @@ export async function responseSuggestionsConfig({
         ? await testReplace({ target, prepared, backup, expected: before })
         : JSON.parse(
             execFileSync(
-              'powershell.exe',
+              join(
+                process.env.SystemRoot ?? 'C:\\Windows',
+                'System32/WindowsPowerShell/v1.0/powershell.exe',
+              ),
               [
-                '-NoProfile',
-                '-NonInteractive',
-                '-File',
+                ...windowsHostScriptArgs,
                 helper,
                 '-Target',
                 target,

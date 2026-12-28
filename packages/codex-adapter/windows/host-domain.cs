@@ -166,7 +166,7 @@ public static class CodexManageHostDomain
             Need(commonLease.Sha256 == plan.commonSha256, "HOST_DOMAIN_SCRIPT_CHANGED");
             using (var self = Process.GetCurrentProcess()) Write(Path.Combine(directory,"entered.json"), new Entered { operationId=operation, pid=self.Id, creation=Creation(self.Handle).ToString(System.Globalization.CultureInfo.InvariantCulture), argumentCharacters=args[3].Length, adminRole=false, planSha256=planLease.Sha256 });
             phase = "limited-worker";
-            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe"), "-NoProfile -NonInteractive -File " + Quote(limited) + " -Plan " + Quote(planPath));
+            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe"), "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File " + Quote(limited) + " -Plan " + Quote(planPath));
             info.UseShellExecute=false; info.CreateNoWindow=true; info.WorkingDirectory=directory;
             info.EnvironmentVariables.Remove("PSModulePath"); info.EnvironmentVariables.Remove("PSMODULEPATH");
             child=Process.Start(info); Need(child != null, "HOST_DOMAIN_LIMITED_START_FAILED");

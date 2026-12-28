@@ -75,7 +75,12 @@ export async function runManagedProgram(
     const child = execFile(
       node,
       [join(program, 'scripts/desktop-manager-sync.mjs')],
-      { cwd: program, windowsHide: true, encoding: 'utf8' },
+      {
+        cwd: program,
+        windowsHide: true,
+        encoding: 'utf8',
+        env: { ...process.env, NODE_OPTIONS: '', NODE_PATH: '' },
+      },
       (error, stdout) => {
         let result;
         try {
@@ -85,7 +90,26 @@ export async function runManagedProgram(
           return;
         }
         if (error || !result.ok) {
-          reject(new Error('Host 程序同步未完成（' + result.code + '）'));
+          const code =
+            typeof result.code === 'string' && /^[A-Z][A-Z0-9_]{2,80}$/.test(result.code)
+              ? result.code
+              : 'HOST_MANAGER_SYNC_FAILED';
+          const script =
+            typeof result.script === 'string' &&
+            /^(windows-host-bootstrap-dirs|windows-host-regular-route|windows-host-regular-upgrade-task|windows-host-task|private-state)$/.test(
+              result.script,
+            )
+              ? result.script + '.ps1'
+              : '';
+          const status = Number.isInteger(result.status) ? '退出码 ' + result.status : '';
+          const details = [script, status].filter(Boolean).join('，');
+          reject(
+            new Error('Host 程序同步未完成' + (details ? '，' + details : '') + '（' + code + '）'),
+          );
+          return;
+        }
+        if (action.action === 'install' && result.receipt?.state !== 'confirmed') {
+          reject(new Error('本机 Host 启动尚未确认（HOST_PROGRAM_NOT_CONFIRMED）'));
           return;
         }
         if (result.reopenCodex) onReopenCodex();

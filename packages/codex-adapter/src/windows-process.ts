@@ -1,5 +1,23 @@
 import { Worker, isMainThread, threadId, workerData } from 'node:worker_threads';
 
+// Only for fixed, bundled -File helpers. Scope is the child process, with
+// MachinePolicy/UserPolicy taking precedence. Never change the user's registry.
+export const windowsHostScriptArgs = Object.freeze([
+  '-NoProfile',
+  '-NonInteractive',
+  '-ExecutionPolicy',
+  'RemoteSigned',
+  '-File',
+]);
+
+// PowerShell 5.1 reports a culture-independent exception name even if
+// redirected localized output isn't UTF-8. A plain ACL denial is different.
+export function isWindowsScriptBlocked(text: string): boolean {
+  return /\bPSSecurityException\b|running scripts is disabled|cannot be loaded because the execution of scripts is disabled|(?:禁止运行脚本|已禁用脚本执行|未经过数字签名)/i.test(
+    text,
+  );
+}
+
 const key = Symbol.for('codex-manage.windows-process-gate.v1');
 type Registry = {
   shared: SharedArrayBuffer;

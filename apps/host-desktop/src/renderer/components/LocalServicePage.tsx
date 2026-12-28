@@ -14,6 +14,7 @@ import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
 import { FingerprintGroups } from './HostDetailDrawer.js';
 
 interface Props {
+  installRecovery: React.ReactNode;
   installation: LocalInstallationDto | null;
   networkSnapshot: NetworkModeSnapshotDto | null;
   diagnostics: readonly DiagnosticEntryDto[];
@@ -83,6 +84,7 @@ function autostartMatrixDescription(inst: LocalInstallationDto): {
 }
 
 export function LocalServicePage({
+  installRecovery,
   installation,
   networkSnapshot,
   diagnostics,
@@ -305,7 +307,7 @@ export function LocalServicePage({
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">监听与登录自启（独立意图）</h2>
-          {installation.installed ? (
+          {installation.installed && !installRecovery && busyAction !== 'install' ? (
             <span className="pill pill-neutral">收起窗口不影响后台服务</span>
           ) : (
             <button
@@ -317,11 +319,14 @@ export function LocalServicePage({
             >
               {installation.state === 'configuring' || busyAction === 'install'
                 ? '初始化中...'
-                : '安装本机 Host'}
+                : installRecovery
+                  ? '重试安装 Host'
+                  : '安装本机 Host'}
             </button>
           )}
         </div>
 
+        {installRecovery}
         <div className="setting-row">
           <div>
             <div className="setting-label">本机监听服务</div>

@@ -22,7 +22,7 @@ import {
   windowsPowerShellEnvironment,
   type WindowsDesktopIdentity,
 } from './desktop-platform.js';
-import { withWindowsProcessCreation } from './windows-process.js';
+import { windowsHostScriptArgs, withWindowsProcessCreation } from './windows-process.js';
 
 const execute = promisify(execFile);
 
@@ -369,11 +369,7 @@ async function queryWindowsSharedServiceProcesses(
       execute(
         powerShellExe(),
         [
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
+          ...windowsHostScriptArgs,
           peerHelperPath(),
           '-Action',
           'verify-service',

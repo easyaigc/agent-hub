@@ -17,6 +17,10 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  isWindowsScriptBlocked,
+  windowsHostScriptArgs,
+} from '../packages/codex-adapter/dist/windows-process.js';
+import {
   applyMacOsHostLifecycle,
   computeConfigDigest,
   DEFAULT_MACOS_HOST_LABEL,
@@ -479,18 +483,53 @@ export async function macSync(
   }
 }
 
+function childErrorText(error) {
+  return [error?.stderr, error?.stdout, error?.message]
+    .map((value) => (Buffer.isBuffer(value) ? value.toString('utf8') : value))
+    .filter((value) => typeof value === 'string')
+    .join('\n');
+}
+
 export function extractSyncErrorCode(error) {
   const isCode = (value) => typeof value === 'string' && /^[A-Z][A-Z0-9_]{2,80}$/.test(value);
+  const text = childErrorText(error);
+  if (isWindowsScriptBlocked(text)) return 'WINDOWS_SCRIPT_EXECUTION_BLOCKED';
   if (isCode(error?.message)) return error.message;
   if (isCode(error?.code)) return error.code;
-  const text = [error?.stderr, error?.stdout, error?.message]
-    .filter((value) => typeof value === 'string' && value.length > 0)
-    .join('\n');
   const matched = text.match(
-    /\b((?:HOST|WINDOWS|UNSAFE_WINDOWS|BRIDGE|MANAGED|SHARED_TASK|LIFECYCLE)_[A-Z0-9_]{2,70})\b/,
+    /\b((?:(?:UNSAFE_|UNPROTECTED_|SHARED_)?(?:HOST|WINDOWS)|BRIDGE|MANAGED|SHARED_TASK|LIFECYCLE)_[A-Z0-9_]{2,70})\b/,
   );
   if (matched) return matched[1];
   return 'HOST_MANAGER_SYNC_FAILED';
+}
+
+// The protected child exits nonzero after emitting its structured receipt.
+// Only forward known step names and numeric status, never paths or command lines.
+export function syncFailure(error) {
+  const text = childErrorText(error);
+  const code = extractSyncErrorCode(error);
+  const script =
+    /\b(windows-host-bootstrap-dirs|windows-host-regular-route|windows-host-regular-upgrade-task|windows-host-task|private-state)(?:\.ps1\b|(?="))/i
+      .exec(text)?.[1]
+      ?.toLowerCase();
+  const status = Number.isInteger(error?.status) ? error.status : undefined;
+  return { ok: false, code, script, status };
+}
+
+// Older, already verified protected programs don't pass a process policy to
+// their own PowerShell helpers. Limit the compatibility setting to this child.
+function protectedChildEnvironment() {
+  return {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) => !['PSMODULEPATH', 'PSEXECUTIONPOLICYPREFERENCE'].includes(key.toUpperCase()),
+      ),
+    ),
+    PSExecutionPolicyPreference: 'RemoteSigned',
+    NODE_OPTIONS: '',
+    NODE_PATH: '',
+    CODEX_MANAGE_WINDOWS_NATIVE_STORAGE: 'profile-v1',
+  };
 }
 
 function defaultRunProtectedUpgrade(programDir, args) {
@@ -504,12 +543,8 @@ function defaultRunProtectedUpgrade(programDir, args) {
     windowsHide: true,
     timeout: 240_000,
     maxBuffer: 1024 * 1024,
-    env: {
-      ...process.env,
-      NODE_OPTIONS: '',
-      NODE_PATH: '',
-      CODEX_MANAGE_WINDOWS_NATIVE_STORAGE: 'profile-v1',
-    },
+    stdio: 'pipe',
+    env: protectedChildEnvironment(),
   });
   const lines = output
     .split(/\r?\n/)
@@ -528,13 +563,17 @@ function windowsSystemPowerShell() {
   );
 }
 
-function defaultBootstrapProtectedDirs(source, instanceId) {
+export function bootstrapProtectedDirs(source, instanceId, run = execFileSync) {
   const script = join(source, 'scripts/windows-host-bootstrap-dirs.ps1');
   if (!existsSync(script)) throw new Error('WINDOWS_BOOTSTRAP_SCRIPT_MISSING');
-  const args = ['-NoProfile', '-NonInteractive', '-File', script];
+  const args = [...windowsHostScriptArgs, script];
   if (instanceId) args.push('-InstanceId', instanceId);
-  const output = execFileSync(windowsSystemPowerShell(), args, {
+  const output = run(windowsSystemPowerShell(), args, {
     encoding: 'utf8',
+    stdio: 'pipe',
+    env: Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PSMODULEPATH'),
+    ),
     windowsHide: true,
     timeout: 45_000,
     maxBuffer: 16384,
@@ -558,12 +597,8 @@ function defaultRunProtectedSelf(programDir, payload) {
     windowsHide: true,
     timeout: 180_000,
     maxBuffer: 1024 * 1024,
-    env: {
-      ...process.env,
-      NODE_OPTIONS: '',
-      NODE_PATH: '',
-      CODEX_MANAGE_WINDOWS_NATIVE_STORAGE: 'profile-v1',
-    },
+    stdio: 'pipe',
+    env: protectedChildEnvironment(),
   });
   const lines = output
     .split(/\r?\n/)
@@ -655,9 +690,7 @@ async function runWindowsHostTaskFromProtectedProgram(
     execFileSync(
       windowsSystemPowerShell(),
       [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
+        ...windowsHostScriptArgs,
         join(programDir, 'scripts/windows-host-task.ps1'),
         '-Action',
         action,
@@ -1021,7 +1054,7 @@ export async function windowsFreshInstall(
   source,
   {
     verifyRuntime,
-    bootstrapDirs = defaultBootstrapProtectedDirs,
+    bootstrapDirs = bootstrapProtectedDirs,
     runProtectedSelf = defaultRunProtectedSelf,
     home = homedir(),
   } = {},
@@ -1063,7 +1096,7 @@ export async function windowsSync(
     queryLauncherPath,
     hashFile = digest,
     runProtectedUpgrade = defaultRunProtectedUpgrade,
-    bootstrapDirs = defaultBootstrapProtectedDirs,
+    bootstrapDirs = bootstrapProtectedDirs,
     runProtectedSelf = defaultRunProtectedSelf,
     loadSharedDesktopEnvironment,
     syncAntigravity = synchronizeAntigravity,
@@ -1203,7 +1236,10 @@ export async function windowsSync(
       loginAutostartPreference: options.loginAutostartPreference !== false,
     });
   }
-  if (snap.running) await confirm(options.stateDir, active.program, snap.hostId);
+  // current.json and the listening intent are published before Task registration.
+  // A configuration alone must not hide a failed start after Manager relaunch.
+  if (snap.running || snap.intent.desiredListening)
+    await confirm(options.stateDir, active.program, snap.hostId);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -1235,8 +1271,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log(JSON.stringify({ ok: true, receipt, reopenCodex }));
     }
   } catch (error) {
-    const code = extractSyncErrorCode(error);
-    console.log(JSON.stringify({ ok: false, code }));
+    console.log(JSON.stringify(syncFailure(error)));
     process.exitCode = 1;
   }
 }

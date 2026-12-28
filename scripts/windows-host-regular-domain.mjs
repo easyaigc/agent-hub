@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { parseRegularPreparation, preparationExpected } from './windows-host-regular-prepare.mjs';
 import {
   observePublicProgram,
+  regularHostScriptArgs,
   regularPowerShellEnvironment,
 } from './windows-host-regular-recovery.mjs';
 
@@ -358,9 +359,7 @@ export function regularHostDomain(argv = process.argv.slice(2)) {
         'System32/WindowsPowerShell/v1.0/powershell.exe',
       ),
       [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
+        ...regularHostScriptArgs,
         join(root, 'scripts/windows-host-regular-domain.ps1'),
         '-Action',
         action,

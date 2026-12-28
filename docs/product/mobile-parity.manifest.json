@@ -27705,6 +27705,27 @@
         "scripts/mobile/antigravity-approval-fixture.mjs": "b573fad75379ae65ee967bbb5c6cdaf0db9b1692bf2d371e1fe8f480f7988618",
         "scripts/mobile/antigravity-shared-chat-android-acceptance.mjs": "bcc72604a9422384c653748be6525b111491957a82c5eec504f928447135061a"
       }
+    },
+    {
+      "id": "windows-host-install-recovery-20261229",
+      "baseCommit": "5d8c45542e21946fcc4b3b668c4eebbb89872c52",
+      "features": ["F05"],
+      "summary": "Windows Host 随包脚本统一使用进程级 RemoteSigned，修复首装、服务和原桌面辅助程序受阻。管理器复核 Host 启动状态，保留重试和本机 Agent 修复入口。移动端协议与双端界面无变化。",
+      "files": {
+        "packages/codex-adapter/src/desktop-native-sample-platform.ts": "d63496252da85fc54c2670b198e0c056408ccc277e2d9b5afa9e991a28d72e85",
+        "packages/codex-adapter/src/desktop-platform.ts": "64ed3bdd7a1e121f29290fb9e37c039b447a3aecf1a10bfe6500d4e9f265b260",
+        "packages/codex-adapter/src/desktop-prepared-bridge.ts": "2f4a2ae92d72d9ba4628b57c9bf866dbef11c65fb4f739bd0ff570d8282301b0",
+        "packages/codex-adapter/src/desktop-response-peer.ts": "39f3106c733b569306b99a6eeb7b345dd5ec3bda03768a229fac1121afcc0fc8",
+        "packages/codex-adapter/src/desktop-trace-retention.ts": "2db3bc2ac17752fce679948c2e2790da62d73bbda5e150cdbf544b66a596a045",
+        "packages/codex-adapter/src/windows-process.ts": "0aa369f7b6455b2566165d33ac8e09fb1e92faa0693e6faec14cb9d382d99727",
+        "packages/codex-adapter/src/windows-shared-service.ts": "23f62bd0160d98cf52859af504aaf450b667b89b752301bec6c4cb4563b153be",
+        "packages/codex-adapter/windows/host-domain.cs": "840701764ce8c338d30718ba8437174871e16be7126d1464539a04a86088cfd8",
+        "scripts/windows-control-smoke.mjs": "69dd31655573188f6a41c9c3b6fdbcf8c066dc0296da695d0cbacd1bdb5bf715",
+        "scripts/windows-desktop-service.mjs": "585fde2079e6abce7b2bd890b99a82b8a3052dfc1ac37f83cf8c899476c49c09",
+        "scripts/windows-host-regular-domain.mjs": "83c2fbcf90772e5a1868316c324880a6e168fdd0dbb6ed11ac9a1e97980245a3",
+        "scripts/windows-startup-preflight.mjs": "e85d17e26270441de0ba8b325ad1ed03c6fe2e641129645fbbca67fcc16aac02",
+        "scripts/windows-startup-preflight.test.mjs": "46295208d0d6cc45c345b264e63a2cf1233ebe3bbdbac93ed921cc3be871d86a"
+      }
     }
   ]
 }

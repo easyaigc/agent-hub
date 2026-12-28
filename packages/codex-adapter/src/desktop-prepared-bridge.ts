@@ -1,5 +1,5 @@
 import type { MetadataExecutable } from './desktop-thread-preparer.js';
-import { withWindowsProcessCreation } from './windows-process.js';
+import { windowsHostScriptArgs, withWindowsProcessCreation } from './windows-process.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -219,9 +219,7 @@ export async function openOriginalDesktopThread(threadId: string): Promise<void>
     process.platform === 'darwin'
       ? ['-b', 'com.openai.codex', uri]
       : [
-          '-NoProfile',
-          '-NonInteractive',
-          '-File',
+          ...windowsHostScriptArgs,
           fileURLToPath(new URL('../windows/desktop-open.ps1', import.meta.url)),
           '-ThreadId',
           threadId,

@@ -68,6 +68,7 @@ if (-not [string]::IsNullOrWhiteSpace($InstanceId)) {
     Ensure-ProtectedHostDirectory $instanceDir
 }
 
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::Out.WriteLine((ConvertTo-Json -Compress @{
     ok = $true
     hub = $hub

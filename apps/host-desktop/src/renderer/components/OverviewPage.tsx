@@ -35,6 +35,7 @@ export {
 };
 
 interface Props {
+  installRecovery: React.ReactNode;
   installation: LocalInstallationDto | null;
   networkSnapshot?: NetworkModeSnapshotDto | null;
   initialLoading?: boolean;
@@ -80,6 +81,7 @@ function serviceStatePill(state: LocalInstallationDto['state']): { label: string
 }
 
 export function OverviewPage({
+  installRecovery,
   installation,
   networkSnapshot = null,
   initialLoading = false,
@@ -193,14 +195,18 @@ export function OverviewPage({
                       }`
                     : installation.state === 'configuring' || busyAction === 'install'
                       ? '正在自动初始化本机 Host 服务...'
-                      : installation.warnings.length > 0
-                        ? installation.warnings[installation.warnings.length - 1]
-                        : '本机 Host 尚未安装，点击右侧即可自动初始化并启动。'}
+                      : installRecovery
+                        ? '请重试自动安装，或复制下方提示词请 Agent 协助。'
+                        : installation.warnings.length > 0
+                          ? installation.warnings[installation.warnings.length - 1]
+                          : '本机 Host 尚未安装，点击右侧即可自动初始化并启动。'}
               </div>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-            {!localReady ? null : !installation.installed ? (
+            {!localReady ? null : !installation.installed ||
+              installRecovery ||
+              busyAction === 'install' ? (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -209,7 +215,7 @@ export function OverviewPage({
               >
                 {installation.state === 'configuring' || busyAction === 'install'
                   ? '初始化中...'
-                  : installation.warnings.length > 0
+                  : installRecovery || installation.warnings.length > 0
                     ? '重试安装 Host'
                     : '安装本机 Host'}
               </button>
@@ -243,6 +249,7 @@ export function OverviewPage({
           </div>
         </div>
 
+        {installRecovery}
         {/* Local Agents Visual Strip */}
         <div className="local-agent-strip">
           <div

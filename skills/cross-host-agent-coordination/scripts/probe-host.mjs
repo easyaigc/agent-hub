@@ -49,10 +49,31 @@ async function privateFile(path) {
           process.env.SystemRoot ?? 'C:\\Windows',
           'System32/WindowsPowerShell/v1.0/powershell.exe',
         ),
-        ['-NoProfile', '-NonInteractive', '-File', helper, '-Action', 'check', '-Path', path],
-        { stdio: 'pipe', timeout: 15_000 },
+        // This probe also runs standalone, without the compiled Adapter.
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'RemoteSigned',
+          '-File',
+          helper,
+          '-Action',
+          'check',
+          '-Path',
+          path,
+        ],
+        {
+          stdio: 'pipe',
+          timeout: 15_000,
+          windowsHide: true,
+          env: Object.fromEntries(
+            Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PSMODULEPATH'),
+          ),
+        },
       );
-    } catch {
+    } catch (error) {
+      if (/\bPSSecurityException\b/.test(String(error.stderr)))
+        throw new ProbeError('WINDOWS_SCRIPT_EXECUTION_BLOCKED');
       throw new ProbeError('UNSAFE_PRIVATE_FILE');
     }
   }

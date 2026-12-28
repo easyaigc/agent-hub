@@ -18,6 +18,16 @@ const errorCode = (error) =>
     : /^HOST_[A-Z0-9_]{1,100}$/.test(error.message ?? '')
       ? error.message
       : 'OBSERVATION_FAILED';
+// Frozen recovery packages must also work without a compiled Adapter.
+// Keep this process-only prefix in sync with windows-process.ts.
+export const regularHostScriptArgs = Object.freeze([
+  '-NoProfile',
+  '-NonInteractive',
+  '-ExecutionPolicy',
+  'RemoteSigned',
+  '-File',
+]);
+
 export function regularPowerShellEnvironment(source) {
   return Object.fromEntries(
     Object.entries(source).filter(([key]) => key.toUpperCase() !== 'PSMODULEPATH'),
@@ -220,7 +230,7 @@ export function regularRecoveryPreflight(argv = process.argv.slice(2)) {
         process.env.SystemRoot ?? 'C:\\Windows',
         'System32/WindowsPowerShell/v1.0/powershell.exe',
       ),
-      ['-NoProfile', '-NonInteractive', '-File', script],
+      [...regularHostScriptArgs, script],
       {
         input: JSON.stringify(request),
         env: environment,

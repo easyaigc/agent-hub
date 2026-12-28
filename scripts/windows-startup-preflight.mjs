@@ -5,7 +5,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
 import * as platform from '../packages/codex-adapter/dist/desktop-platform.js';
-import { withWindowsProcessCreation } from '../packages/codex-adapter/dist/windows-process.js';
+import {
+  windowsHostScriptArgs,
+  withWindowsProcessCreation,
+} from '../packages/codex-adapter/dist/windows-process.js';
 import { verifyHostRuntime } from './verify-host-runtime.mjs';
 import { validateWindowsHostEnvironment } from './windows-host-environment.mjs';
 import { safeWorkerFailure } from './host-worker-supervisor.mjs';
@@ -60,7 +63,7 @@ function runPowerShell(adapter, name, args, json = false) {
         process.env.SystemRoot ?? 'C:\\Windows',
         'System32/WindowsPowerShell/v1.0/powershell.exe',
       ),
-      ['-NoProfile', '-NonInteractive', '-File', join(adapter, 'windows', name), ...args],
+      [...windowsHostScriptArgs, join(adapter, 'windows', name), ...args],
       {
         encoding: 'utf8',
         stdio: 'pipe',

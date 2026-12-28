@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mock, test } from 'node:test';
+import { windowsHostScriptArgs } from '../packages/codex-adapter/dist/windows-process.js';
 import { safeWorkerFailure } from './host-worker-supervisor.mjs';
 import { validateWindowsHostEnvironment } from './windows-host-environment.mjs';
 
@@ -497,6 +498,7 @@ test('readonly orchestration preserves source metadata and refuses a Native fail
   });
   const gateMock = mock.module('../packages/codex-adapter/dist/windows-process.js', {
     namedExports: {
+      windowsHostScriptArgs,
       withWindowsProcessCreation(budget, operation) {
         assert.equal(budget, 30000);
         return operation(budget);
@@ -528,6 +530,13 @@ test('readonly orchestration preserves source metadata and refuses a Native fail
     assert(file.endsWith('powershell.exe'));
     assert.equal(options.timeout, 30000);
     assert.deepEqual(options.env, { SAFE_POWERSHELL_ENV: '1' });
+    assert.deepEqual(args.slice(0, 5), [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'RemoteSigned',
+      '-File',
+    ]);
     const name = args[args.indexOf('-File') + 1];
     psCalls.push(name);
     if (name.endsWith('startup-probe.ps1'))

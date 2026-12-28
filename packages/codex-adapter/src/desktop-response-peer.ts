@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { windowsPowerShellEnvironment } from './desktop-platform.js';
-import { withWindowsProcessCreation } from './windows-process.js';
+import { windowsHostScriptArgs, withWindowsProcessCreation } from './windows-process.js';
 
 export interface ResponseDesktopIdentity {
   pid: number;
@@ -24,9 +24,7 @@ export async function inspectResponseDesktop(peer?: {
 }): Promise<ResponsePeerIdentity> {
   if (process.platform !== 'win32') throw new Error('Native Windows required');
   const args = [
-    '-NoProfile',
-    '-NonInteractive',
-    '-File',
+    ...windowsHostScriptArgs,
     fileURLToPath(new URL('../windows/desktop-pipe.ps1', import.meta.url)),
     '-Action',
     peer ? 'response-peer' : 'inspect',

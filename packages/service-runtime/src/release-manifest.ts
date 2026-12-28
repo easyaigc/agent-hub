@@ -1820,7 +1820,7 @@ function reconcileDesktopUpdateTransactionUnderMutex(
           fromVersion: tx.fromVersion,
           targetVersion: tx.targetVersion,
           observedAt: now,
-          message: `桌面管理器已更新至 v${tx.targetVersion}（事务 ${txId.slice(0, 8)} 已核对），本机 Host 后台服务与设备授权保持不变。`,
+          message: `已核对管理器更新事务 ${txId.slice(0, 8)}。本机 Host 的安装与运行状态请查看总览。`,
         },
       };
     }
@@ -1975,7 +1975,7 @@ function reconcileDesktopUpdateTransactionUnderMutex(
           fromVersion: tx.fromVersion,
           targetVersion: tx.targetVersion,
           observedAt: now,
-          message: `桌面管理器已更新至 v${tx.targetVersion}（事务 ${txId.slice(0, 8)} 已核对），本机 Host 后台服务与设备授权保持不变。`,
+          message: `已核对管理器更新事务 ${txId.slice(0, 8)}。本机 Host 的安装与运行状态请查看总览。`,
         }
       : {
           outcome: finalStage === 'failed' ? 'failed' : 'outcome-unknown',

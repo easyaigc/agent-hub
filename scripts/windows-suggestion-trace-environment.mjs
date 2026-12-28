@@ -1,3 +1,4 @@
+import { windowsHostScriptArgs } from '../packages/codex-adapter/dist/windows-process.js';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -31,9 +32,7 @@ function registry(action, value, kind = 'String') {
     execFileSync(
       join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
       [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
+        ...windowsHostScriptArgs,
         fileURLToPath(
           new URL('../packages/codex-adapter/windows/trace-environment.ps1', import.meta.url),
         ),

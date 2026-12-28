@@ -819,6 +819,28 @@ body,
   border: 1px solid rgba(180, 83, 9, 0.22);
 }
 
+.host-install-recovery {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: stretch;
+  gap: 6px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.host-install-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.host-install-recovery summary {
+  cursor: pointer;
+  margin-bottom: 4px;
+}
+
 .banner-danger {
   background: var(--danger-bg);
   color: #9b1c1c;

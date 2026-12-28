@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installWindowsPrivateStateFixture } from './fixtures/windows-private-state-boundary.mjs';
+import { windowsHostScriptArgs } from '../packages/codex-adapter/dist/windows-process.js';
 
 // Native calls are stubbed; this is policy/migration evidence, not Windows acceptance.
 const directory = await realpath(await mkdtemp(join(tmpdir(), 'windows-control #%-')));
@@ -251,10 +252,12 @@ if(process.env.FIXTURE_MSIX_REDIRECT==='1')fs.realpathSync.native=(path,...optio
 };
 childProcess.execFile = () => {throw Error('Unexpected async native call')};
 childProcess.execFile[Symbol.for('nodejs.util.promisify.custom')] = async (file,args) => {
+  assert.deepEqual(args.slice(0,5), ['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File']);
   assert(args.includes('verify-service'));
   return { stdout: JSON.stringify({executorPid:111,proxyPid:222,executorPath:${JSON.stringify(cli)},proxyPath:'proxy.exe',executorStartedAtUnixMs:123456,proxyStartedAtUnixMs:123457,userSid:'fixture',sameUser:true,sameSession:process.env.FIXTURE_WRONG_SESSION !== '1'}) };
 };
 childProcess.execFileSync = (file, args, options) => {
+  if(args.includes('-File')) assert.deepEqual(args.slice(0,5), ['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File']);
   if(args.some(v=>v.includes('Get-AppxPackage'))) return ${JSON.stringify(appRoot)};
   if(process.env.FIXTURE_SHARED && args.includes('inspect')) throw Error('Unexpected legacy IPC');
   if(process.env.FIXTURE_SHARED && args.some(v=>v.endsWith('desktop-cli.ps1'))) return JSON.stringify({sha256:${JSON.stringify(cliHash)}});
@@ -655,9 +658,7 @@ writeFileSync(${JSON.stringify(workerSnapshot)}, JSON.stringify({
       const result = childProcess.spawnSync(
         powershell,
         [
-          '-NoProfile',
-          '-NonInteractive',
-          '-File',
+          ...windowsHostScriptArgs,
           fileURLToPath(new URL('./windows-host-task-fixture.ps1', import.meta.url)),
           '-ScriptPath',
           taskScript,

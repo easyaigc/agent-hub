@@ -25,7 +25,10 @@ import { verifyRegularRuntime } from './windows-host-regular-runtime.mjs';
 import { planRegularUpgrade } from './windows-host-regular-upgrade-plan.mjs';
 import { withoutRetiredWindowsResponses } from './windows-host-environment.mjs';
 import { retireWindowsResponsesUrl } from './windows-response-suggestions-config.mjs';
-import { regularPowerShellEnvironment } from './windows-host-regular-recovery.mjs';
+import {
+  regularHostScriptArgs,
+  regularPowerShellEnvironment,
+} from './windows-host-regular-recovery.mjs';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 const anchor = join(homedir(), '.config/agent-hub/windows-host-v1');
@@ -87,9 +90,10 @@ export function assertUpgradeRuntimeIdentity(file, hostId) {
 function ps(script, args, root = repository, environment = {}) {
   return execFileSync(
     join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-File', join(root, script), ...args],
+    [...regularHostScriptArgs, join(root, script), ...args],
     {
       encoding: 'utf8',
+      stdio: 'pipe',
       windowsHide: true,
       timeout: args.includes('verify-runtime') ? 45000 : 60000,
       maxBuffer: 16384,

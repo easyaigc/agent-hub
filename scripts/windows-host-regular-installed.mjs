@@ -5,7 +5,10 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { verifyRegularRuntime } from './windows-host-regular-runtime.mjs';
 import { protectedHostProgram } from './windows-host-regular-layout.mjs';
-import { regularPowerShellEnvironment } from './windows-host-regular-recovery.mjs';
+import {
+  regularHostScriptArgs,
+  regularPowerShellEnvironment,
+} from './windows-host-regular-recovery.mjs';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export function readRegularServiceRoute(repository) {
@@ -17,14 +20,10 @@ export function readRegularServiceRoute(repository) {
         process.env.SystemRoot ?? 'C:\\Windows',
         'System32/WindowsPowerShell/v1.0/powershell.exe',
       ),
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
-        join(repository, 'scripts/windows-host-regular-route.ps1'),
-      ],
+      [...regularHostScriptArgs, join(repository, 'scripts/windows-host-regular-route.ps1')],
       {
         encoding: 'utf8',
+        stdio: 'pipe',
         timeout: 30000,
         windowsHide: true,
         maxBuffer: 4096,

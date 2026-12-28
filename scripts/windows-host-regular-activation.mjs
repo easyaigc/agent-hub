@@ -6,7 +6,10 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { verifyRegularRuntime } from './windows-host-regular-runtime.mjs';
-import { regularPowerShellEnvironment } from './windows-host-regular-recovery.mjs';
+import {
+  regularHostScriptArgs,
+  regularPowerShellEnvironment,
+} from './windows-host-regular-recovery.mjs';
 import { verifyLegacyTestScope } from './windows-host-legacy-scope.mjs';
 
 async function prepareActivationStartup(configuration, directory) {
@@ -270,9 +273,7 @@ export function regularActivation(argv = process.argv.slice(2)) {
         'System32/WindowsPowerShell/v1.0/powershell.exe',
       ),
       [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
+        ...regularHostScriptArgs,
         join(root, 'scripts/windows-host-regular-activation.ps1'),
         '-Action',
         action,

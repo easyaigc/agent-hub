@@ -336,6 +336,7 @@ export interface DiscoverySessionDto {
 }
 
 export interface LocalInstallationDto {
+  installFailureCode?: string;
   platform: string;
   arch: string;
   serviceLabel: string;

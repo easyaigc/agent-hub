@@ -20,7 +20,10 @@ import {
   defaultWindowsSharedServiceDirectory,
   discoverInstalledWindowsCodex,
 } from '../packages/codex-adapter/dist/windows-shared-service.js';
-import { withWindowsProcessCreation } from '../packages/codex-adapter/dist/windows-process.js';
+import {
+  windowsHostScriptArgs,
+  withWindowsProcessCreation,
+} from '../packages/codex-adapter/dist/windows-process.js';
 import { applyProtectedHostEnvironment } from './windows-host-regular-layout.mjs';
 
 const execute = promisify(execFile);
@@ -78,25 +81,13 @@ function logEvent(event) {
 
 async function runPeerHelper(args, timeoutMs = 5000) {
   const { stdout } = await withWindowsProcessCreation(timeoutMs, (timeout) =>
-    execute(
-      powerShellExe(),
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        peerHelperPath,
-        ...args,
-      ],
-      {
-        encoding: 'utf8',
-        timeout,
-        maxBuffer: 16384,
-        windowsHide: true,
-        env: windowsPowerShellEnvironment(),
-      },
-    ),
+    execute(powerShellExe(), [...windowsHostScriptArgs, peerHelperPath, ...args], {
+      encoding: 'utf8',
+      timeout,
+      maxBuffer: 16384,
+      windowsHide: true,
+      env: windowsPowerShellEnvironment(),
+    }),
   );
   return JSON.parse(stdout.trim());
 }

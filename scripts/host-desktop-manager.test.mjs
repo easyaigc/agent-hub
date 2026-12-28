@@ -2101,3 +2101,30 @@ test('reconcileInstalledProgram auto-installs uninstalled Host by default and re
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Host install fallback carries only the platform, version and safe reason; task-running alone is not readiness', async () => {
+  const { hostInstallRecovery, hostInstallationReady } =
+    await import('../apps/host-desktop/dist/shared/host-install.js');
+  const failure = hostInstallRecovery(
+    'win32',
+    '0.1.30',
+    new Error(
+      "Error invoking remote method 'applyInstall': Error: Host 程序同步未完成，windows-host-bootstrap-dirs.ps1，退出码 1（WINDOWS_SCRIPT_EXECUTION_BLOCKED）",
+    ),
+  );
+  assert.equal(failure.code, 'WINDOWS_SCRIPT_EXECUTION_BLOCKED');
+  assert.match(failure.detail, /Windows 拦截/);
+  assert.match(failure.prompt, /Windows.*v0\.1\.30.*WINDOWS_SCRIPT_EXECUTION_BLOCKED/);
+  assert.match(failure.prompt, /不要绕过组策略/);
+  assert.match(failure.prompt, /Host ID、证书/);
+  const unknown = hostInstallRecovery(
+    'darwin',
+    '1.0.0\nunsafe-version',
+    new Error('C:\\private\\x token=private-value https://private.invalid'),
+  );
+  assert.match(unknown.prompt, /LaunchAgent/);
+  assert.doesNotMatch(unknown.prompt, /unsafe-version|private|windows-host-v1/);
+  const snap = { installed: true, running: true, hostId: 'fixture', localAdminAvailable: false };
+  assert.equal(hostInstallationReady(snap), false);
+  assert.equal(hostInstallationReady({ ...snap, localAdminAvailable: true }), true);
+});

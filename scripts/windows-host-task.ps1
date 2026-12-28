@@ -331,11 +331,12 @@ try {
         if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') { Assert-HostCommandBudget; Start-ScheduledTask -TaskName $taskName }
     }
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    $loginAutostart = $false
+    # $LoginAutostart is a string parameter. PowerShell variable names ignore case.
+    $observedLoginAutostart = $false
     $periodicRecovery = $false
     if ($null -ne $task -and $task.Settings.Enabled) {
         foreach ($trigger in $task.Triggers) {
-            if ($trigger.Enabled -and $trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and (Test-CurrentUserId $trigger.UserId $sid)) { $loginAutostart = $true }
+            if ($trigger.Enabled -and $trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and (Test-CurrentUserId $trigger.UserId $sid)) { $observedLoginAutostart = $true }
             if ($trigger.Enabled -and $trigger.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' -and
                 [string]::IsNullOrWhiteSpace($trigger.EndBoundary) -and
                 [string]::IsNullOrWhiteSpace($trigger.Repetition.Duration) -and
@@ -351,7 +352,7 @@ try {
     $info = if ($null -ne $task) { Get-ScheduledTaskInfo -TaskName $taskName } else { $null }
     $consoleLaunch = if ($null -eq $task) { 'not-installed' } elseif (Test-HostLauncher $task.Actions[0].Execute) { 'native-hidden-wait' } else { 'legacy-console' }
     Assert-HostCommandBudget
-    @{ taskPriority = if ($null -ne $task) { $task.Settings.Priority } else { $null }; consoleLaunch = $consoleLaunch; recoveryPolicy = 'observed-exit-restart'; outerRecoveryPolicy = 'periodic-trigger-ignore-running'; periodicRecovery = $periodicRecovery; periodicRecoveryInterval = if ($periodicRecovery) { 'PT1M' } else { $null }; liveHttpRecovery = 'diagnostic-only'; desktopRefresh = 'validated-at-worker-start'; commandElapsedMs = Get-HostCommandTime; commandBudgetMs = $CommandBudgetMs; processQueries = $processQueryCount; ownerChecks = $processOwnerCheckCount; trackedProcesses = $trackedProcessCount; installed = $null -ne $task; running = $null -ne $task -and $task.State -eq 'Running'; loginAutostart = $loginAutostart; task = $taskName; lastTaskResult = if ($null -ne $info) { $info.LastTaskResult } else { $null }; lastRunTime = if ($null -ne $info) { $info.LastRunTime.ToString('o') } else { $null }; nextRunTime = if ($null -ne $info -and $null -ne $info.NextRunTime) { $info.NextRunTime.ToString('o') } else { $null }; restartCount = if ($null -ne $task) { $task.Settings.RestartCount } else { $null }; restartInterval = if ($null -ne $task) { $task.Settings.RestartInterval } else { $null } } | ConvertTo-Json -Compress
+    @{ taskPriority = if ($null -ne $task) { $task.Settings.Priority } else { $null }; consoleLaunch = $consoleLaunch; recoveryPolicy = 'observed-exit-restart'; outerRecoveryPolicy = 'periodic-trigger-ignore-running'; periodicRecovery = $periodicRecovery; periodicRecoveryInterval = if ($periodicRecovery) { 'PT1M' } else { $null }; liveHttpRecovery = 'diagnostic-only'; desktopRefresh = 'validated-at-worker-start'; commandElapsedMs = Get-HostCommandTime; commandBudgetMs = $CommandBudgetMs; processQueries = $processQueryCount; ownerChecks = $processOwnerCheckCount; trackedProcesses = $trackedProcessCount; installed = $null -ne $task; running = $null -ne $task -and $task.State -eq 'Running'; loginAutostart = $observedLoginAutostart; task = $taskName; lastTaskResult = if ($null -ne $info) { $info.LastTaskResult } else { $null }; lastRunTime = if ($null -ne $info) { $info.LastRunTime.ToString('o') } else { $null }; nextRunTime = if ($null -ne $info -and $null -ne $info.NextRunTime) { $info.NextRunTime.ToString('o') } else { $null }; restartCount = if ($null -ne $task) { $task.Settings.RestartCount } else { $null }; restartInterval = if ($null -ne $task) { $task.Settings.RestartInterval } else { $null } } | ConvertTo-Json -Compress
 } catch {
     $known = @('UNRELATED_SCHEDULED_TASK', 'WRONG_TASK_OWNER', 'HOST_PROCESS_IDENTITY_CHANGED', 'WRONG_HOST_PROCESS_OWNER', 'HOST_STOP_TIMEOUT', 'HOST_CHILD_STOP_TIMEOUT', 'HOST_TREE_STOP_TIMEOUT', 'HOST_COMMAND_TIMEOUT', 'HOST_PROCESS_QUERY_REJECTED', 'HOST_PROCESS_QUERY_LIMIT', 'HOST_PROCESS_LIMIT', 'HOST_PROCESS_QUERY_FAILED', 'HOST_PROCESS_OWNER_QUERY_FAILED')
     $reason = if ($_.Exception.Message -in $known) { $_.Exception.Message } else { 'UNAVAILABLE' }

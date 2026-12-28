@@ -14,8 +14,11 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { regularHostScriptArgs } from './windows-host-regular-recovery.mjs';
 import { sharedDesktopEnvironment } from './desktop-shared-environment.mjs';
 import {
+  bootstrapProtectedDirs,
+  syncFailure,
   extractSyncErrorCode,
   macSync,
   synchronizeAntigravity,
@@ -654,7 +657,7 @@ test('Windows fresh install publishes verified runtime into protected programs d
   assert.equal(delegatedCalls[0].payload.stateDir, preservedStateDir);
 });
 
-test('Windows set-lifecycle and uninstall actions delegate to protected current.program', async (t) => {
+test('Windows incomplete installation, retry, set-lifecycle and uninstall reuse the protected current.program', async (t) => {
   const f = fixture(t);
   const runtimeSha = '5'.repeat(64);
   const anchor = join(f.home, '.config/agent-hub/windows-host-v1');
@@ -671,12 +674,19 @@ test('Windows set-lifecycle and uninstall actions delegate to protected current.
     program: currentProgram,
   });
   f.put(pointer, pointerContent);
+  f.put(configPath, JSON.stringify({ environment: {} }));
   const pointerSha = createHash('sha256').update(pointerContent).digest('hex');
 
   const delegated = [];
   const deps = {
     home: f.home,
     verifyRuntime: () => ({ files: {} }),
+    loadSharedDesktopEnvironment: () => ({ retargetProgram() {} }),
+    syncAntigravity() {},
+    confirm: async () => {
+      throw new Error('HOST_PROGRAM_NOT_CONFIRMED');
+    },
+    bootstrapDirs: () => assert.fail('must not replace a partially installed Host'),
     readRoute: () => ({
       pointer,
       route: {
@@ -691,6 +701,32 @@ test('Windows set-lifecycle and uninstall actions delegate to protected current.
       return { version: 1, operationId: 'op-1', kind: 'stop', state: 'confirmed' };
     },
   };
+
+  const existing = { hostId: f.hostId, running: false, intent: { desiredListening: true } };
+  const options = { stateDir: f.stateDir, windowsRuntimeSha256: runtimeSha };
+  await assert.rejects(
+    windowsSync({ ...options, action: 'sync' }, stagedSource, existing, deps),
+    /HOST_PROGRAM_NOT_CONFIRMED/,
+  );
+  await windowsSync(
+    { ...options, action: 'sync' },
+    stagedSource,
+    { ...existing, intent: { desiredListening: false } },
+    deps,
+  );
+  assert.deepEqual(delegated, []);
+  await windowsSync({ ...options, action: 'install' }, stagedSource, existing, deps);
+  assert.deepEqual(delegated.splice(0), [
+    {
+      programDir: currentProgram,
+      payload: {
+        action: 'windows-lifecycle-apply',
+        desiredListening: true,
+        loginAutostartPreference: true,
+      },
+    },
+  ]);
+  assert.equal(readFileSync(pointer, 'utf8'), pointerContent);
 
   await windowsSync(
     {
@@ -755,4 +791,102 @@ test('pure Node.js X.509 self-signed host TLS generator produces valid cert usab
     server.listen(0, '127.0.0.1', () => resolveListen());
   });
   await new Promise((resolveClose) => server.close(resolveClose));
+});
+
+test('fresh Windows bootstrap runs only the fixed packaged script under process RemoteSigned, including paths with spaces', (t) => {
+  const f = fixture(t);
+  const script = join(f.program, 'scripts/windows-host-bootstrap-dirs.ps1');
+  const parentPolicy = process.env.PSExecutionPolicyPreference;
+  const outerArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File'];
+  assert.deepEqual(
+    regularHostScriptArgs,
+    outerArgs,
+    'standalone recovery and upgrade must use the same scope',
+  );
+  assert.throws(
+    () => bootstrapProtectedDirs(f.program, f.hostId, () => assert.fail('missing script ran')),
+    /WINDOWS_BOOTSTRAP_SCRIPT_MISSING/,
+  );
+  // Harmless argument echo. Never create a real protected profile or a Task.
+  f.put(
+    script,
+    'param([string]$InstanceId)\n@{ok=$true;id=$InstanceId}|ConvertTo-Json -Compress\n',
+  );
+  const response = bootstrapProtectedDirs(f.program, f.hostId, (exe, args, opts) => {
+    assert.match(exe, /powershell\.exe$/i);
+    assert.deepEqual(args, [...outerArgs, script, '-InstanceId', f.hostId]);
+    assert.equal(
+      Object.keys(opts.env).some((k) => k.toUpperCase() === 'PSMODULEPATH'),
+      false,
+    );
+    assert.equal(opts.windowsHide, true);
+    assert.equal(opts.stdio, 'pipe');
+    const shell = process.platform === 'win32' ? exe : 'pwsh';
+    if (process.platform !== 'win32') {
+      try {
+        execFileSync('which', ['pwsh'], { stdio: 'ignore' });
+      } catch {
+        t.diagnostic('PowerShell absent, only argv contract checked');
+        return JSON.stringify({ ok: true, id: f.hostId });
+      }
+    }
+    if (process.platform === 'win32') {
+      // Reproduce the old invocation without touching CurrentUser/LocalMachine.
+      const restricted = {
+        ...opts,
+        env: { ...opts.env, PSExecutionPolicyPreference: 'Restricted' },
+      };
+      const effective = execFileSync(
+        shell,
+        ['-NoProfile', '-NonInteractive', '-Command', 'Get-ExecutionPolicy'],
+        restricted,
+      ).trim();
+      if (effective === 'Restricted') {
+        assert.throws(
+          () => execFileSync(shell, ['-NoProfile', '-NonInteractive', '-File', script], restricted),
+          (error) => extractSyncErrorCode(error) === 'WINDOWS_SCRIPT_EXECUTION_BLOCKED',
+        );
+      } else {
+        t.diagnostic('Group Policy takes precedence over the Restricted process fixture');
+      }
+      return execFileSync(shell, args, restricted);
+    }
+    return execFileSync(shell, args, opts);
+  });
+  assert.deepEqual(response, { ok: true, id: f.hostId });
+  assert.equal(process.env.PSExecutionPolicyPreference, parentPolicy);
+});
+
+test('script policy errors survive localized and nested child failures without disclosing stderr or paths', () => {
+  const blocked = 'WINDOWS_SCRIPT_EXECUTION_BLOCKED';
+  const refusal = Object.assign(new Error('Command failed'), {
+    status: 1,
+    stderr: Buffer.from(
+      'C:\\Users\\private\\windows-host-bootstrap-dirs.ps1 因为在此系统上禁止运行脚本。\n (:) [], PSSecurityException\nsecret=should-never-leak',
+    ),
+  });
+  const failure = syncFailure(refusal);
+  assert.deepEqual(failure, {
+    ok: false,
+    code: blocked,
+    script: 'windows-host-bootstrap-dirs',
+    status: 1,
+  });
+  assert.deepEqual(syncFailure({ status: 1, stdout: JSON.stringify(failure) }), failure);
+  assert.equal(
+    extractSyncErrorCode({
+      stderr: 'cannot be loaded because running scripts is disabled on this system',
+    }),
+    blocked,
+  );
+  assert.equal(extractSyncErrorCode({ stderr: '在此系统上禁止运行脚本' }), blocked);
+  assert.equal(
+    extractSyncErrorCode({ stderr: 'CategoryInfo : SecurityError: (:) [], PSSecurityException' }),
+    blocked,
+  );
+  assert.equal(extractSyncErrorCode({ stderr: 'Access is denied', code: 'EACCES' }), 'EACCES');
+  assert.equal(
+    extractSyncErrorCode({ stderr: 'UNSAFE_HOST_BOOTSTRAP_OWNER' }),
+    'UNSAFE_HOST_BOOTSTRAP_OWNER',
+  );
 });

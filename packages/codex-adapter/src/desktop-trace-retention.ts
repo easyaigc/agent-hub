@@ -19,7 +19,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { desktopTraceLifecycle } from './desktop-trace-lifecycle.js';
-import { withWindowsProcessCreation } from './windows-process.js';
+import { windowsHostScriptArgs, withWindowsProcessCreation } from './windows-process.js';
 import { DesktopPredictionTraceReader } from './desktop-prediction-trace.js';
 import {
   DesktopSuggestionStore,
@@ -841,11 +841,12 @@ export class DesktopTraceRetention {
           5000,
           () =>
             execute(
-              'powershell.exe',
+              join(
+                process.env.SystemRoot ?? 'C:\\Windows',
+                'System32/WindowsPowerShell/v1.0/powershell.exe',
+              ),
               [
-                '-NoProfile',
-                '-NonInteractive',
-                '-File',
+                ...windowsHostScriptArgs,
                 helper,
                 '-Receipt',
                 receipt,

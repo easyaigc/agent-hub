@@ -80,6 +80,7 @@ import type {
   UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
 import { isWorkspaceUnavailable } from '../shared/peer-status.js';
+import { hostInstallErrorCode } from '../shared/host-install.js';
 import { AgentInstallerManager } from './agent-installer.js';
 import {
   inferPeerPlatform,
@@ -639,6 +640,11 @@ export class HostDesktopServiceController {
   }
 
   invalidateInstallationCache(): void {
+    // A probe started before the installer published its state can finish
+    // afterwards. Detach it so it cannot repopulate the new instance's cache.
+    this.rawSnapshotInFlight = null;
+    this.installSnapshotInFlight = null;
+    this.localAdminHealthInFlight = null;
     this.rawSnapshotCache = null;
     this.installSnapshotCache = null;
     this.localAdminHealthCache = null;
@@ -700,6 +706,7 @@ export class HostDesktopServiceController {
     })
       .then((snap) => {
         const resolvedSnap = this.applyLocalAdminOverride(snap);
+        if (this.rawSnapshotInFlight !== task) return resolvedSnap;
         if (resolvedSnap.hostId) this.lastKnownLocalHostId = resolvedSnap.hostId;
         this.rawSnapshotCache = { value: resolvedSnap, expiresAt: Date.now() + 2_500 };
         return resolvedSnap;
@@ -747,7 +754,7 @@ export class HostDesktopServiceController {
           capabilities: health.capabilities,
           expiresAt: Date.now() + 2_500,
         };
-        this.localAdminHealthCache = entry;
+        if (this.localAdminHealthInFlight === task) this.localAdminHealthCache = entry;
         return entry;
       })
       .finally(() => {
@@ -880,7 +887,8 @@ export class HostDesktopServiceController {
       if (shouldProbeAdmin && snap.localAdminEndpoint) {
         try {
           const health = await this.probeLocalAdminHealth(snap.localAdminEndpoint, 2_500, force);
-          const cleanedWarnings = warnings.filter(
+          if (snap.hostId && health.hostId !== snap.hostId) throw new Error('HOST_ID_UNCONFIRMED');
+          const cleanedWarnings = (this.installFailureCode ? snap.warnings : warnings).filter(
             (w) => w !== '监听意图为开启，但 Host 进程当前未运行',
           );
           return toLocalInstallationDto({
@@ -895,17 +903,25 @@ export class HostDesktopServiceController {
             readiness: enrichedReadiness,
           });
         } catch {
-          /* Socket/pipe might be stale or transitioning; keep raw inspection. */
+          // A running scheduler task or a stale socket alone cannot confirm installation.
         }
       }
-      return toLocalInstallationDto({
+      const dto = toLocalInstallationDto({
         ...snap,
+        localAdminAvailable: false,
         state: !snap.installed && this.autoInstalling ? 'configuring' : snap.state,
         warnings,
         readiness: enrichedReadiness,
       });
+      if (this.installFailureCode) dto.installFailureCode = this.installFailureCode;
+      return dto;
     })()
       .then((dto) => {
+        if (this.installSnapshotInFlight !== task) return dto;
+        if (dto.localAdminAvailable && this.installFailureCode) {
+          this.programWarning = undefined;
+          this.installFailureCode = undefined;
+        }
         this.installSnapshotCache = { value: dto, expiresAt: Date.now() + 2_500 };
         return dto;
       })
@@ -920,6 +936,7 @@ export class HostDesktopServiceController {
 
   private programSync: Promise<HostLifecycleOperationReceipt | undefined> | undefined;
   private programWarning: string | undefined;
+  private installFailureCode: string | undefined;
   private lastProgramSyncCompletedAt = 0;
   private autoInstalling = false;
 
@@ -1030,13 +1047,23 @@ export class HostDesktopServiceController {
     if (!source) return;
     const runner = this.options.runManagedProgram ?? runManagedProgram;
     let reopenCodex = false;
+    let checkIncompleteInstall = false;
     const task = (async () => {
+      if (action.action === 'install') this.refreshDetectedHostStateDir();
       const snap = await this.inspectRawAsync(true);
+      checkIncompleteInstall =
+        action.action === 'sync' &&
+        snap.platform === 'win32' &&
+        snap.installed &&
+        !snap.running &&
+        snap.intent.desiredListening &&
+        !this.store.isHostAutoInstallSuppressed();
       if (action.action === 'sync' && !snap.installed) {
         if (this.options.localAdminEndpointOverride || this.store.isHostAutoInstallSuppressed()) {
           return;
         }
         this.autoInstalling = true;
+        this.installFailureCode = undefined;
         this.programWarning = undefined;
         this.invalidateInstallationCache();
         this.options.onStateChanged?.();
@@ -1073,14 +1100,25 @@ export class HostDesktopServiceController {
     try {
       receipt = await task;
       this.refreshDetectedHostStateDir();
+      this.installFailureCode = undefined;
       this.programWarning = reopenCodex
         ? 'Codex 桥接配置已更新，建议采集程序尚未就绪，请在当前任务结束后正常重开 Codex'
         : undefined;
     } catch (error) {
       this.programWarning = error instanceof Error ? error.message : 'Host 运行包同步失败';
+      if (this.autoInstalling || action.action === 'install' || checkIncompleteInstall) {
+        // Windows can publish current.json before the task starts. Re-read it so
+        // retry targets that same instance, even without restarting the manager.
+        this.refreshDetectedHostStateDir();
+        this.installFailureCode = hostInstallErrorCode(error);
+      }
       this.store.addDiagnostic({
         scope: 'lifecycle',
-        stage: this.autoInstalling ? 'auto-install' : 'program-sync',
+        stage: this.autoInstalling
+          ? 'auto-install'
+          : action.action === 'install'
+            ? 'applyInstall'
+            : 'program-sync',
         level: 'warn',
         message: this.programWarning,
       });
@@ -1091,9 +1129,7 @@ export class HostDesktopServiceController {
       }
       this.autoInstalling = false;
       this.programSync = undefined;
-      this.installSnapshotCache = null;
-      this.rawSnapshotCache = null;
-      this.localAdminHealthCache = null;
+      this.invalidateInstallationCache();
       this.options.onStateChanged?.();
     }
     if (
@@ -1233,18 +1269,8 @@ export class HostDesktopServiceController {
       const before = await this.inspectRawAsync(true);
       const managed = await this.synchronizeProgram({ ...options, action: 'install' });
       this.refreshDetectedHostStateDir();
-      const now = new Date().toISOString();
-      const receipt: HostLifecycleOperationReceipt = managed ?? {
-        version: 1,
-        operationId: `install-${Date.now()}`,
-        kind: 'install',
-        state: 'confirmed',
-        startedAt: now,
-        updatedAt: now,
-        finishedAt: now,
-        desiredListening: true,
-        loginAutostartPreference: options.loginAutostartPreference,
-      };
+      if (!managed) throw new Error('HOST_PROGRAM_NOT_CONFIRMED');
+      const receipt = managed;
       const installation = await this.waitForHostInstallationState(
         (snap) =>
           snap.installed &&

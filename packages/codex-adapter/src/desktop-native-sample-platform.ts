@@ -10,7 +10,7 @@ import {
   inspectWindowsInstallation,
   type WindowsDesktopIdentity,
 } from './desktop-platform.js';
-import { withWindowsProcessCreation } from './windows-process.js';
+import { windowsHostScriptArgs, withWindowsProcessCreation } from './windows-process.js';
 
 export interface NativeSuggestionProducerIdentity {
   pid: number;
@@ -145,9 +145,7 @@ export function resolveNativeSuggestionExecutable(configPath: string, configured
         'System32/WindowsPowerShell/v1.0/powershell.exe',
       ),
       [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
+        ...windowsHostScriptArgs,
         helper,
         '-ProducerPid',
         String(process.pid),
@@ -276,16 +274,7 @@ export function inspectNativeSuggestionProducer(
           process.env.SystemRoot ?? 'C:\\Windows',
           'System32/WindowsPowerShell/v1.0/powershell.exe',
         ),
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-File',
-          helper,
-          '-ProducerPid',
-          String(pid),
-          '-Config',
-          configPath,
-        ],
+        [...windowsHostScriptArgs, helper, '-ProducerPid', String(pid), '-Config', configPath],
         {
           encoding: 'utf8',
           timeout,

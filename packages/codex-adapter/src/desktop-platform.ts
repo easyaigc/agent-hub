@@ -32,7 +32,11 @@ import {
   parseWindowsPrivateFileIdentity,
   parseWindowsPrivateStateRejection,
 } from './desktop-private-state-native.js';
-import { withWindowsProcessCreation } from './windows-process.js';
+import {
+  isWindowsScriptBlocked,
+  windowsHostScriptArgs,
+  withWindowsProcessCreation,
+} from './windows-process.js';
 import type { TraceSnapshotItem, TraceSnapshotValue } from './desktop-trace-native.js';
 
 // Observed builds are a validation record, not an allowlist for starting the Host.
@@ -104,10 +108,11 @@ function windowsPowerShellSync(args: string[], active?: () => boolean, timeoutMs
     );
   } catch (cause) {
     const stderr = String((cause as { stderr?: unknown }).stderr ?? '');
-    const code =
-      stderr.match(
-        /^(WINDOWS_POWERSHELL_MODULE_UNAVAILABLE|WINDOWS_DESKTOP_NOT_RUNNING|WINDOWS_DESKTOP_PIPE_REJECTED|WRONG_DESKTOP_USER|WRONG_DESKTOP_SESSION|WINDOWS_CLI_REJECTED|UNSAFE_WINDOWS_PRIVATE_STATE)\s*$/m,
-      )?.[1] ?? 'WINDOWS_HELPER_FAILED';
+    const code = isWindowsScriptBlocked(stderr)
+      ? 'WINDOWS_SCRIPT_EXECUTION_BLOCKED'
+      : (stderr.match(
+          /^(WINDOWS_POWERSHELL_MODULE_UNAVAILABLE|WINDOWS_DESKTOP_NOT_RUNNING|WINDOWS_DESKTOP_PIPE_REJECTED|WRONG_DESKTOP_USER|WRONG_DESKTOP_SESSION|WINDOWS_CLI_REJECTED|UNSAFE_WINDOWS_PRIVATE_STATE)\s*$/m,
+        )?.[1] ?? 'WINDOWS_HELPER_FAILED');
     const ownerFrame = /^WINDOWS_PRIVATE_STATE_OWNER:(OWNER[12]:[^\r\n]{1,900})\r?$/m.exec(
       stderr,
     )?.[1];
@@ -151,9 +156,7 @@ function windowsPowerShellSync(args: string[], active?: () => boolean, timeoutMs
 export function inspectWindowsCli(path: string): { sha256: string } {
   const value = JSON.parse(
     windowsPowerShellSync([
-      '-NoProfile',
-      '-NonInteractive',
-      '-File',
+      ...windowsHostScriptArgs,
       windowsHelper('desktop-cli.ps1'),
       '-Path',
       path,
@@ -210,9 +213,7 @@ function windowsPrivateStateExecutable(
     // Parent timeout and owned compiler-job exit remain inside the original gate.
     const ready = windowsPowerShellSync(
       [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
+        ...windowsHostScriptArgs,
         windowsHelper('private-state.ps1'),
         '-Action',
         'prepare-native',
@@ -249,9 +250,7 @@ function windowsPrivateStateExecutable(
   observeStage?.('bootstrap-native');
   windowsPowerShellSync(
     [
-      '-NoProfile',
-      '-NonInteractive',
-      '-File',
+      ...windowsHostScriptArgs,
       windowsHelper('private-state.ps1'),
       '-Action',
       'bootstrap-native',
@@ -747,14 +746,7 @@ export function inspectWindowsPipe(timeoutMs?: number): WindowsDesktopIdentity {
   if (process.platform !== 'win32') throw new Error('Native Windows required');
   const value: WindowsDesktopIdentity = JSON.parse(
     windowsPowerShellSync(
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
-        windowsHelper('desktop-pipe.ps1'),
-        '-Action',
-        'inspect',
-      ],
+      [...windowsHostScriptArgs, windowsHelper('desktop-pipe.ps1'), '-Action', 'inspect'],
       undefined,
       timeoutMs,
     ),
@@ -790,9 +782,7 @@ export function inspectWindowsTraceInstance(): WindowsTraceInstance {
   if (traceBackend) return traceBackend.inspect();
   const value: WindowsTraceInstance = JSON.parse(
     windowsPowerShellSync([
-      '-NoProfile',
-      '-NonInteractive',
-      '-File',
+      ...windowsHostScriptArgs,
       windowsHelper('desktop-pipe.ps1'),
       '-Action',
       'trace',
@@ -1251,9 +1241,7 @@ export async function openWindowsDesktopPipe(
     return spawn(
       powershell(),
       [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
+        ...windowsHostScriptArgs,
         windowsHelper('desktop-pipe.ps1'),
         '-Action',
         'bridge',

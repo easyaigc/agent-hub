@@ -16,6 +16,7 @@ import type {
   UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
 import { groupComputerPeers } from '../shared/peer-groups.js';
+import { hostInstallationReady, hostInstallErrorCode } from '../shared/host-install.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
 import agentHubBrandIcon from './assets/agent-hub-icon.png';
 import { AgentInstallModal } from './components/AgentInstallModal.js';
@@ -24,6 +25,7 @@ import { AuthorizationPage } from './components/AuthorizationPage.js';
 import { CreateGrantModal } from './components/CreateGrantModal.js';
 import { DiscoveryPage } from './components/DiscoveryPage.js';
 import { HostDetailDrawer } from './components/HostDetailDrawer.js';
+import { HostInstallRecovery } from './components/HostInstallRecovery.js';
 import { LocalNetworkPermissionModal } from './components/LocalNetworkPermissionModal.js';
 import { LocalServicePage } from './components/LocalServicePage.js';
 import {
@@ -66,6 +68,9 @@ export function App() {
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
   const [contentScrolled, setContentScrolled] = useState(false);
   const [installation, setInstallation] = useState<LocalInstallationDto | null>(null);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const installPending = useRef(false);
+  const installationRead = useRef(0);
   const [networkSnapshot, setNetworkSnapshot] = useState<NetworkModeSnapshotDto | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [discovery, setDiscovery] = useState<DiscoverySessionDto>(INITIAL_DISCOVERY);
@@ -123,6 +128,7 @@ export function App() {
   );
 
   const refreshAll = useCallback(async () => {
+    const read = ++installationRead.current;
     const safe = <T,>(fn: () => Promise<T>): Promise<T> => {
       try {
         return fn();
@@ -149,7 +155,10 @@ export function App() {
       safe(() => window.hostDesktop.getCompanionStatus()),
       safe(() => window.hostDesktop.getNetworkModeSnapshot()),
     ]);
-    if (instRes.status === 'fulfilled') setInstallation(instRes.value);
+    if (instRes.status === 'fulfilled' && read === installationRead.current) {
+      setInstallation(instRes.value);
+      if (hostInstallationReady(instRes.value)) setInstallError(null);
+    }
     if (peersRes.status === 'fulfilled') {
       setDiscovery(peersRes.value.discovery);
       setPeers(peersRes.value.peers);
@@ -553,20 +562,26 @@ export function App() {
   };
 
   const handleInstallHost = async () => {
+    if (installPending.current) return;
+    installPending.current = true;
+    setInstallError(null);
     setBusyAction('install');
     try {
       const res = await window.hostDesktop.applyInstall({ loginAutostartPreference: true });
+      installationRead.current++;
       setInstallation(res.installation);
-      await refreshAll();
+      if (res.receipt.state !== 'confirmed' || !hostInstallationReady(res.installation)) {
+        setInstallError('HOST_PROGRAM_NOT_CONFIRMED');
+        return;
+      }
+      void refreshAll();
       void window.hostDesktop.discoverHosts({ durationMs: 4000 }).catch(() => {});
-      showToast(
-        res.installation.running
-          ? '本机 Host 已完成安装并开始监听'
-          : '已写入安装配置，正在等待后台服务就绪',
-      );
+      showToast('本机 Host 已完成安装并开始监听');
     } catch (err) {
-      showToast(formatUserVisibleError(err, '安装本机 Host 失败'), 'danger');
+      setInstallError(hostInstallErrorCode(err));
+      void refreshAll();
     } finally {
+      installPending.current = false;
       setBusyAction(null);
     }
   };
@@ -575,6 +590,7 @@ export function App() {
     setBusyAction('uninstall');
     try {
       const res = await window.hostDesktop.uninstallHost({ purgeState });
+      setInstallError(null);
       setInstallation(res.installation);
       await refreshAll();
       showToast(
@@ -846,6 +862,16 @@ export function App() {
     }
   };
 
+  const failureCode = installError ?? installation?.installFailureCode;
+  const installRecovery =
+    failureCode && busyAction !== 'install' && installation?.state !== 'configuring' ? (
+      <HostInstallRecovery
+        key={failureCode}
+        code={failureCode}
+        version={updateState?.currentVersion}
+        expanded={Boolean(installError)}
+      />
+    ) : null;
   const selectedPeer =
     peers.find((p) => p.id === selectedPeerId || p.target.hostId === selectedPeerId) ?? null;
   const savedPeers = peers.filter((p) => p.discoveryStatus === 'saved');
@@ -1108,7 +1134,7 @@ export function App() {
                   : (notice.recoveryKind ??
                     (notice.outcome === 'failed' ? 'retry-update' : 'interrupted-recovery'));
                 const title = isSucceeded
-                  ? `已完成升级（v${notice.fromVersion} → v${notice.targetVersion}）`
+                  ? `桌面管理器已升级（v${notice.fromVersion} → v${notice.targetVersion}）`
                   : effectiveKind === 'cleanup-pending'
                     ? `新版本 v${notice.targetVersion} 已启动，待完成收尾清理`
                     : effectiveKind === 'metadata-invalid'
@@ -1117,7 +1143,9 @@ export function App() {
                         ? '上次更新需要恢复'
                         : '上次更新未能完成';
                 const description = isSucceeded
-                  ? notice.message
+                  ? failureCode
+                    ? '本机 Host 安装未完成，请在本机 Host 卡片中重试安装。'
+                    : notice.message
                   : effectiveKind === 'cleanup-pending'
                     ? '旧版本备份或暂存文件清理未完成，清理完成前暂无法继续后续更新。点击右侧「立即清理」即可自动处理。'
                     : effectiveKind === 'metadata-invalid'
@@ -1329,6 +1357,7 @@ export function App() {
               })()}
             {tab === 'overview' && (
               <OverviewPage
+                installRecovery={installRecovery}
                 installation={installation}
                 networkSnapshot={networkSnapshot}
                 initialLoading={initialLoading}
@@ -1353,6 +1382,7 @@ export function App() {
 
             {tab === 'service' && (
               <LocalServicePage
+                installRecovery={installRecovery}
                 installation={installation}
                 networkSnapshot={networkSnapshot}
                 diagnostics={diagnostics}

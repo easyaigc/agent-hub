@@ -172,7 +172,7 @@ function Activation-Rollback {
     $enabled=[bool]$root.GetTask('CodexManage Host Agent').Enabled;$null=Activation-DesiredTask $enabled
     Activation-Create (Join-Path $operation 'rollback-attempt.json') @{operationId=$r.operationId;runtimeSha256=$r.runtimeSha256;originalTaskSnapshotSha256=$plan.taskSnapshotSha256}
     $roots=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -InputObject @((Join-Path $hub 'windows-native-v1\native-helpers')))))
-    $out=& (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -NoProfile -NonInteractive -File (Join-Path $plan.program 'scripts\windows-host-task.ps1') -Action stop -NodePath $plan.node -LauncherPath $plan.launcher -LauncherRootsBase64 $roots -WorkerPath $plan.worker -ConfigPath $plan.configuration -CommandBudgetMs 45000
+    $out=& (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File (Join-Path $plan.program 'scripts\windows-host-task.ps1') -Action stop -NodePath $plan.node -LauncherPath $plan.launcher -LauncherRootsBase64 $roots -WorkerPath $plan.worker -ConfigPath $plan.configuration -CommandBudgetMs 45000
     if($LASTEXITCODE -ne 0){throw 'HOST_ACTIVATION_ROLLBACK_STOP_UNCONFIRMED'}
     $null=Activation-DesiredTask $false
     $snapshotLease=Activation-Read (Join-Path $operation 'task.snapshot.json')

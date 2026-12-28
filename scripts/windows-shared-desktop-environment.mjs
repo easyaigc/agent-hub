@@ -33,17 +33,13 @@ const powerShellExe = () =>
   );
 
 function runPowerShell(command, timeout = 15_000) {
-  return execFileSync(
-    powerShellExe(),
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command],
-    {
-      encoding: 'utf8',
-      timeout,
-      maxBuffer: 64 * 1024,
-      windowsHide: true,
-      env: windowsPowerShellEnvironment(),
-    },
-  ).trim();
+  return execFileSync(powerShellExe(), ['-NoProfile', '-NonInteractive', '-Command', command], {
+    encoding: 'utf8',
+    timeout,
+    maxBuffer: 64 * 1024,
+    windowsHide: true,
+    env: windowsPowerShellEnvironment(),
+  }).trim();
 }
 
 function writePrivateAtomic(filePath, content) {

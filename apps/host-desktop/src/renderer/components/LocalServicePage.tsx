@@ -312,10 +312,12 @@ export function LocalServicePage({
               type="button"
               data-action="service-install-host"
               className="btn btn-sm btn-primary"
-              disabled={busyAction === 'install'}
+              disabled={installation.state === 'configuring' || busyAction === 'install'}
               onClick={onOpenInstall}
             >
-              {busyAction === 'install' ? '安装中...' : '安装本机 Host'}
+              {installation.state === 'configuring' || busyAction === 'install'
+                ? '初始化中...'
+                : '安装本机 Host'}
             </button>
           )}
         </div>

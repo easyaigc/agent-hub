@@ -80,7 +80,13 @@ export async function refreshWindowsHostConfigurationAsync(file) {
   const environment = configuration.environment;
   if (environment?.CODEX_RUNTIME_MODE !== 'desktop-runtime')
     throw failure('WINDOWS_HOST_CONFIG_INVALID');
-  if (!environment.CODEX_SHARED_SERVER_URL) return refreshWindowsHostConfiguration(file);
+  if (!environment.CODEX_SHARED_SERVER_URL) {
+    // Fresh standalone Windows Host installs may start before Codex desktop is installed.
+    if (typeof environment.CODEX_DESKTOP_WINDOWS_CONFIG !== 'string') {
+      return { configuration, changed: false };
+    }
+    return refreshWindowsHostConfiguration(file);
+  }
   let verified;
   try {
     verified = await verifyWindowsDesktopSharedService(

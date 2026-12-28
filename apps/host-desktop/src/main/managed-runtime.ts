@@ -11,6 +11,7 @@ import { managedProgramDigest, resolveNodeBinaryForHost } from '@codex-manage/se
 type ManagedAction =
   | { action: 'sync' }
   | { action: 'install'; loginAutostartPreference: boolean; hostName?: string }
+  | { action: 'set-lifecycle'; desiredListening: boolean; loginAutostartPreference: boolean }
   | { action: 'uninstall'; purgeState: boolean };
 
 export async function stageManagerProgram(source: string, version: string, root: string) {

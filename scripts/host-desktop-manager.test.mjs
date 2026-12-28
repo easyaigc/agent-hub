@@ -2020,3 +2020,84 @@ test('Local Codex verifyPeer awaits in-flight managed runtime reload and retries
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('reconcileInstalledProgram auto-installs uninstalled Host by default and respects manual uninstall suppression', async () => {
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const dir = makeTempPrivateDir('agent-hub-auto-install-');
+  try {
+    const store = new DesktopManagerStore(join(dir, 'store'), {
+      isAvailable: () => true,
+      encrypt: (v) => Buffer.from(v).toString('base64'),
+      decrypt: (v) => Buffer.from(v, 'base64').toString('utf8'),
+    });
+    const hostStateDir = join(dir, 'host-state');
+    mkdirSync(hostStateDir, { recursive: true, mode: 0o700 });
+    const actions = [];
+    let releaseInstall;
+    const installGate = new Promise((r) => {
+      releaseInstall = r;
+    });
+
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir,
+      homeDir: dir,
+      serviceLabel: 'com.codexmanage.test.auto-install',
+      loginAgentsDir: join(dir, 'LaunchAgents'),
+      windowsTaskName: 'AgentHubTestAutoInstallTask',
+      unifiedConfigDir: dir,
+      managedRuntimeSource: join(dir, 'runtime-src'),
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+      runManagedProgram: async (_source, _ver, _stateDir, _node, action) => {
+        actions.push(action);
+        if (action.action === 'install' && actions.length === 1) {
+          await installGate;
+        }
+        const now = new Date().toISOString();
+        return {
+          version: 1,
+          operationId: `op-${actions.length}`,
+          kind: action.action === 'uninstall' ? 'uninstall' : 'install',
+          state: 'confirmed',
+          startedAt: now,
+          updatedAt: now,
+          finishedAt: now,
+          desiredListening: action.action !== 'uninstall',
+          loginAutostartPreference: action.action !== 'uninstall',
+        };
+      },
+    });
+
+    const reconcilePromise = controller.reconcileInstalledProgram();
+    await new Promise((r) => setTimeout(r, 40));
+    // While auto-install is running on an uninstalled Host, UI receives 'configuring' state.
+    const duringInstall = await controller.inspectInstallation(true);
+    assert.equal(duringInstall.state, 'configuring');
+    releaseInstall();
+    await reconcilePromise;
+
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].action, 'install');
+    assert.equal(actions[0].loginAutostartPreference, true);
+
+    // After manual uninstall, auto-install must stay suppressed on subsequent launches.
+    await controller.uninstallHost({ purgeState: false });
+    assert.equal(store.isHostAutoInstallSuppressed(), true);
+    const countBefore = actions.length;
+    await controller.reconcileInstalledProgram();
+    assert.equal(actions.length, countBefore);
+
+    // Explicit reinstall clears the suppression flag.
+    store.setHostAutoInstallSuppressed(true);
+    const manualInstallController = new HostDesktopServiceController(store, {
+      hostStateDir,
+      unifiedConfigDir: dir,
+      localAdminEndpointOverride: join(dir, 'unused.sock'),
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+    });
+    await manualInstallController.applyInstall({ loginAutostartPreference: true });
+    assert.equal(store.isHostAutoInstallSuppressed(), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

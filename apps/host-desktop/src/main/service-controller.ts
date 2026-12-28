@@ -122,6 +122,10 @@ export interface ServiceControllerOptions {
   localPostSyncRetryTimeoutMs?: number;
   serviceLabel?: string;
   loginAgentsDir?: string;
+  /** Optional isolated home directory override (used by tests / isolated Electron acceptance). */
+  homeDir?: string;
+  /** Optional isolated Windows Scheduled Task name override (used by tests / isolated Electron acceptance). */
+  windowsTaskName?: string;
   localAdminEndpointOverride?: string;
   allowLoopbackDiscovery?: boolean;
   /** True only in unpackaged dev/test builds; packaged production builds ignore env update overrides. */
@@ -178,6 +182,7 @@ function detectExistingHostStateDir(
   if (process.platform === 'win32') {
     const winStateDir = detectExistingWindowsHostStateDir();
     if (winStateDir) return winStateDir;
+    if (remembered && existsSync(join(remembered, 'runtime.json'))) return remembered;
   }
   if (process.platform === 'darwin' && remembered && existsSync(join(remembered, 'runtime.json')))
     return remembered;
@@ -351,9 +356,11 @@ function classifyUnifiedVerifyError(error: unknown): UnifiedPeerLiveState {
 }
 
 export class HostDesktopServiceController {
-  private readonly hostStateDir: string;
+  private hostStateDir: string;
   private readonly serviceLabel: string;
   private readonly loginAgentsDir: string;
+  private readonly homeDir: string | undefined;
+  private readonly windowsTaskName: string | undefined;
   private readonly discovery: LanDiscoveryController;
   private readonly peers: PeerConnectionManager;
   private readonly unifiedRegistry?: UnifiedPeerRegistry;
@@ -405,6 +412,11 @@ export class HostDesktopServiceController {
       options.loginAgentsDir ??
       (this.allowTestOverrides ? process.env.HOST_DESKTOP_LOGIN_AGENTS_DIR : undefined) ??
       join(homedir(), 'Library/LaunchAgents');
+    this.homeDir =
+      options.homeDir ?? (this.allowTestOverrides ? process.env.HOST_DESKTOP_HOME_DIR : undefined);
+    this.windowsTaskName =
+      options.windowsTaskName ??
+      (this.allowTestOverrides ? process.env.HOST_DESKTOP_WINDOWS_TASK_NAME : undefined);
     this.hostStateDir = resolve(
       options.hostStateDir ??
         (this.allowTestOverrides ? process.env.HOST_DESKTOP_STATE_DIR : undefined) ??
@@ -683,6 +695,8 @@ export class HostDesktopServiceController {
       stateDir: this.hostStateDir,
       serviceLabel: this.serviceLabel,
       loginAgentsDir: this.loginAgentsDir,
+      ...(this.homeDir ? { homeDir: this.homeDir } : {}),
+      ...(this.windowsTaskName ? { windowsTaskName: this.windowsTaskName } : {}),
     })
       .then((snap) => {
         const resolvedSnap = this.applyLocalAdminOverride(snap);
@@ -886,6 +900,7 @@ export class HostDesktopServiceController {
       }
       return toLocalInstallationDto({
         ...snap,
+        state: !snap.installed && this.autoInstalling ? 'configuring' : snap.state,
         warnings,
         readiness: enrichedReadiness,
       });
@@ -906,6 +921,18 @@ export class HostDesktopServiceController {
   private programSync: Promise<HostLifecycleOperationReceipt | undefined> | undefined;
   private programWarning: string | undefined;
   private lastProgramSyncCompletedAt = 0;
+  private autoInstalling = false;
+
+  private refreshDetectedHostStateDir(): void {
+    if (process.platform !== 'win32' || this.options.hostStateDir) return;
+    if (this.allowTestOverrides && process.env.HOST_DESKTOP_STATE_DIR) return;
+    const detected = detectExistingWindowsHostStateDir();
+    if (detected && resolve(detected) !== resolve(this.hostStateDir)) {
+      this.hostStateDir = resolve(detected);
+      this.store.rememberHostStateDir(this.hostStateDir);
+      this.invalidateInstallationCache();
+    }
+  }
 
   private isLocalCodexPeerRecord(
     peer: { agentId?: string; target?: { hostId?: string } } | undefined,
@@ -1005,8 +1032,37 @@ export class HostDesktopServiceController {
     let reopenCodex = false;
     const task = (async () => {
       const snap = await this.inspectRawAsync(true);
-      if (action.action === 'sync' && !snap.installed) return;
-      if (snap.hostId && process.platform === 'darwin')
+      if (action.action === 'sync' && !snap.installed) {
+        if (this.options.localAdminEndpointOverride || this.store.isHostAutoInstallSuppressed()) {
+          return;
+        }
+        this.autoInstalling = true;
+        this.programWarning = undefined;
+        this.invalidateInstallationCache();
+        this.options.onStateChanged?.();
+        const receipt = await runner(
+          source,
+          this.appVersion,
+          this.hostStateDir,
+          snap.nodePath,
+          { action: 'install', loginAutostartPreference: true },
+          () => {
+            reopenCodex = true;
+          },
+        );
+        this.refreshDetectedHostStateDir();
+        const after = await this.inspectRawAsync(true);
+        if (after.hostId) this.store.rememberHostStateDir(this.hostStateDir);
+        this.store.addDiagnostic({
+          scope: 'lifecycle',
+          stage: 'auto-install',
+          level: 'info',
+          message: '首次启动已自动初始化并启用本机 Host（默认登录自启）',
+          ...(receipt?.operationId ? { operationId: receipt.operationId } : {}),
+        });
+        return receipt;
+      }
+      if (snap.hostId && (process.platform === 'darwin' || process.platform === 'win32'))
         this.store.rememberHostStateDir(this.hostStateDir);
       return runner(source, this.appVersion, this.hostStateDir, snap.nodePath, action, () => {
         reopenCodex = true;
@@ -1016,6 +1072,7 @@ export class HostDesktopServiceController {
     let receipt: HostLifecycleOperationReceipt | undefined;
     try {
       receipt = await task;
+      this.refreshDetectedHostStateDir();
       this.programWarning = reopenCodex
         ? 'Codex 桥接配置已更新，建议采集程序尚未就绪，请在当前任务结束后正常重开 Codex'
         : undefined;
@@ -1023,7 +1080,7 @@ export class HostDesktopServiceController {
       this.programWarning = error instanceof Error ? error.message : 'Host 运行包同步失败';
       this.store.addDiagnostic({
         scope: 'lifecycle',
-        stage: 'program-sync',
+        stage: this.autoInstalling ? 'auto-install' : 'program-sync',
         level: 'warn',
         message: this.programWarning,
       });
@@ -1032,6 +1089,7 @@ export class HostDesktopServiceController {
       if (action.action === 'sync' || action.action === 'install') {
         this.lastProgramSyncCompletedAt = Date.now();
       }
+      this.autoInstalling = false;
       this.programSync = undefined;
       this.installSnapshotCache = null;
       this.rawSnapshotCache = null;
@@ -1128,6 +1186,7 @@ export class HostDesktopServiceController {
     hostName?: string;
     loginAutostartPreference: boolean;
   }): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
+    this.store.setHostAutoInstallSuppressed(false);
     if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
       const managed = this.options.managedRuntimeSource
         ? await this.synchronizeProgram({ ...options, action: 'install' })
@@ -1152,6 +1211,7 @@ export class HostDesktopServiceController {
           snap.httpsEndpoints.length > 0,
         12_000,
       );
+      if (installation.hostId) this.store.rememberHostStateDir(this.hostStateDir);
       this.store.addDiagnostic({
         scope: 'lifecycle',
         stage: 'applyInstall',
@@ -1165,10 +1225,47 @@ export class HostDesktopServiceController {
       this.options.onStateChanged?.();
       return { installation, receipt };
     }
-    if (process.platform === 'win32' && this.options.managedRuntimeSource) {
-      const win = await this.inspectRawAsync(true);
-      if (!win.installed) throw new Error('请先通过 Windows 受保护安装流程完成 Host 注册');
-      await this.synchronizeProgram({ action: 'sync' });
+    if (
+      process.platform === 'win32' &&
+      this.options.managedRuntimeSource &&
+      !this.options.localAdminEndpointOverride
+    ) {
+      const before = await this.inspectRawAsync(true);
+      const managed = await this.synchronizeProgram({ ...options, action: 'install' });
+      this.refreshDetectedHostStateDir();
+      const now = new Date().toISOString();
+      const receipt: HostLifecycleOperationReceipt = managed ?? {
+        version: 1,
+        operationId: `install-${Date.now()}`,
+        kind: 'install',
+        state: 'confirmed',
+        startedAt: now,
+        updatedAt: now,
+        finishedAt: now,
+        desiredListening: true,
+        loginAutostartPreference: options.loginAutostartPreference,
+      };
+      const installation = await this.waitForHostInstallationState(
+        (snap) =>
+          snap.installed &&
+          snap.running &&
+          snap.localAdminAvailable &&
+          Boolean(snap.hostId) &&
+          Boolean(snap.discoveryFingerprint),
+        15_000,
+      );
+      if (installation.hostId) this.store.rememberHostStateDir(this.hostStateDir);
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: 'applyInstall',
+        level: installation.running ? 'info' : 'warn',
+        message: before.installed
+          ? `已接管本机 Host（登录自启=${options.loginAutostartPreference ? '开启' : '关闭'}，运行中=${installation.running ? '是' : '否'}）`
+          : `已完成全新本机 Windows Host 安装（登录自启=${options.loginAutostartPreference ? '开启' : '关闭'}，运行中=${installation.running ? '是' : '否'}）`,
+        operationId: receipt.operationId,
+      });
+      this.options.onStateChanged?.();
+      return { installation, receipt };
     }
     const intent = writeHostLifecycleIntent(this.hostStateDir, {
       desiredListening: true,
@@ -1214,6 +1311,7 @@ export class HostDesktopServiceController {
             purgeState: Boolean(options.purgeState),
             updatedBy: 'desktop-manager',
           });
+      this.store.setHostAutoInstallSuppressed(true);
       const installation = await this.waitForHostInstallationState(
         (snap) => !snap.installed && !snap.running,
         4_000,
@@ -1230,9 +1328,45 @@ export class HostDesktopServiceController {
       this.options.onStateChanged?.();
       return { installation, receipt };
     }
-    if (process.platform === 'win32' && this.options.managedRuntimeSource) {
-      throw new Error('请通过 Windows 受保护服务卸载流程移除 Host，管理器已保留当前服务和绑定');
+    if (
+      process.platform === 'win32' &&
+      this.options.managedRuntimeSource &&
+      !this.options.localAdminEndpointOverride
+    ) {
+      const managed = await this.synchronizeProgram({
+        action: 'uninstall',
+        purgeState: Boolean(options.purgeState),
+      });
+      this.store.setHostAutoInstallSuppressed(true);
+      const now = new Date().toISOString();
+      const receipt: HostLifecycleOperationReceipt = managed ?? {
+        version: 1,
+        operationId: `uninstall-${Date.now()}`,
+        kind: 'uninstall',
+        state: 'confirmed',
+        startedAt: now,
+        updatedAt: now,
+        finishedAt: now,
+        desiredListening: false,
+        loginAutostartPreference: false,
+      };
+      const installation = await this.waitForHostInstallationState(
+        (snap) => !snap.installed && !snap.running,
+        5_000,
+      );
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: 'uninstall',
+        level: 'info',
+        message: options.purgeState
+          ? '已彻底卸载本机 Windows Host 并清除运行状态目录'
+          : '已卸载本机 Windows Host 服务（保留原 Host 身份、证书与配对数据）',
+        operationId: receipt.operationId,
+      });
+      this.options.onStateChanged?.();
+      return { installation, receipt };
     }
+    this.store.setHostAutoInstallSuppressed(true);
     const now = new Date().toISOString();
     const receipt: HostLifecycleOperationReceipt = {
       version: 1,
@@ -1274,6 +1408,44 @@ export class HostDesktopServiceController {
         stage: enabled ? 'start' : 'stop',
         level: 'info',
         message: enabled ? '已启动本机 Host 监听' : '已停止本机 Host 监听（保留配置与授权）',
+        operationId: receipt.operationId,
+      });
+      this.options.onStateChanged?.();
+      return { installation, receipt };
+    }
+    if (
+      process.platform === 'win32' &&
+      this.options.managedRuntimeSource &&
+      !this.options.localAdminEndpointOverride
+    ) {
+      const managed = await this.synchronizeProgram({
+        action: 'set-lifecycle',
+        desiredListening: enabled,
+        loginAutostartPreference: loginPref,
+      });
+      const now = new Date().toISOString();
+      const receipt: HostLifecycleOperationReceipt = managed ?? {
+        version: 1,
+        operationId: `op-${Date.now()}`,
+        kind: enabled ? 'start' : 'stop',
+        state: 'confirmed',
+        startedAt: now,
+        updatedAt: now,
+        finishedAt: now,
+        desiredListening: enabled,
+        loginAutostartPreference: loginPref,
+      };
+      const installation = await this.waitForHostInstallationState(
+        (snap) => (enabled ? snap.running && snap.localAdminAvailable : !snap.running),
+        enabled ? 12_000 : 5_000,
+      );
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: enabled ? 'start' : 'stop',
+        level: 'info',
+        message: enabled
+          ? '已启动本机 Windows Host 监听'
+          : '已停止本机 Windows Host 监听（保留配置与授权）',
         operationId: receipt.operationId,
       });
       this.options.onStateChanged?.();
@@ -1329,6 +1501,40 @@ export class HostDesktopServiceController {
         stage: 'setAutostart',
         level: 'info',
         message: `登录自启偏好已切换为 ${enabled ? '开启' : '关闭'}`,
+        operationId: receipt.operationId,
+      });
+      this.invalidateInstallationCache();
+      this.options.onStateChanged?.();
+      return { installation: await this.inspectInstallation(true), receipt };
+    }
+    if (
+      process.platform === 'win32' &&
+      this.options.managedRuntimeSource &&
+      !this.options.localAdminEndpointOverride
+    ) {
+      if (this.programSync) throw new Error('Host 正在同步运行程序，请稍后再试');
+      const managed = await this.synchronizeProgram({
+        action: 'set-lifecycle',
+        desiredListening,
+        loginAutostartPreference: enabled,
+      });
+      const now = new Date().toISOString();
+      const receipt: HostLifecycleOperationReceipt = managed ?? {
+        version: 1,
+        operationId: `autostart-${Date.now()}`,
+        kind: 'setAutostart',
+        state: 'confirmed',
+        startedAt: now,
+        updatedAt: now,
+        finishedAt: now,
+        desiredListening,
+        loginAutostartPreference: enabled,
+      };
+      this.store.addDiagnostic({
+        scope: 'lifecycle',
+        stage: 'setAutostart',
+        level: 'info',
+        message: `Windows 登录自启偏好已切换为 ${enabled ? '开启' : '关闭'}`,
         operationId: receipt.operationId,
       });
       this.invalidateInstallationCache();

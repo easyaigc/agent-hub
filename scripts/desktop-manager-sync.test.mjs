@@ -552,3 +552,207 @@ test('extractSyncErrorCode preserves structured error codes and child stderr cod
   );
   assert.equal(extractSyncErrorCode(new Error('something unexpected')), 'HOST_MANAGER_SYNC_FAILED');
 });
+
+test('Windows fresh install publishes verified runtime into protected programs dir and delegates activation', async (t) => {
+  const f = fixture(t);
+  const runtimeSha = '3'.repeat(64);
+  const stagedSource = join(f.home, '.local/share/agent-hub/manager-runtimes', '4'.repeat(64));
+  const sampleRel = 'apps/host-agent/dist/runtime-entry.js';
+  f.put(join(stagedSource, sampleRel), 'export const ok = true;\n');
+  f.put(
+    join(stagedSource, 'runtime-manifest.json'),
+    JSON.stringify({ format: 'windows-host-regular-runtime-v1', files: { [sampleRel]: {} } }),
+  );
+
+  const bootstrapCalls = [];
+  const delegatedCalls = [];
+  const receipt = await windowsSync(
+    {
+      stateDir: join(f.home, '.local/share/agent-hub/host-runtime'),
+      action: 'install',
+      loginAutostartPreference: true,
+      hostName: 'Test Win PC',
+      windowsRuntimeSha256: runtimeSha,
+    },
+    stagedSource,
+    { installed: false, running: false, hostId: null, intent: { desiredListening: false } },
+    {
+      home: f.home,
+      verifyRuntime: (_dir, sha) => {
+        assert.equal(sha, runtimeSha);
+        return { files: { [sampleRel]: { bytes: 24, sha256: '0'.repeat(64) } } };
+      },
+      readRoute: () => undefined,
+      bootstrapDirs: (src, instanceId) => {
+        bootstrapCalls.push({ src, instanceId });
+        mkdirSync(join(f.home, '.config/agent-hub/windows-host-v1/programs'), { recursive: true });
+        mkdirSync(join(f.home, '.config/agent-hub/windows-host-v1/instances', instanceId), {
+          recursive: true,
+        });
+        return { ok: true };
+      },
+      runProtectedSelf: (programDir, payload) => {
+        delegatedCalls.push({ programDir, payload });
+        return {
+          version: 1,
+          operationId: 'win-install-1',
+          kind: 'install',
+          state: 'confirmed',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          desiredListening: true,
+          loginAutostartPreference: true,
+        };
+      },
+    },
+  );
+
+  const expectedProgram = join(f.home, '.config/agent-hub/windows-host-v1/programs', runtimeSha);
+  assert.equal(receipt.kind, 'install');
+  assert.equal(bootstrapCalls.length, 1);
+  assert.equal(bootstrapCalls[0].src, stagedSource);
+  assert.match(bootstrapCalls[0].instanceId, /^[a-f0-9-]{36}$/);
+  assert.equal(readFileSync(join(expectedProgram, sampleRel), 'utf8'), 'export const ok = true;\n');
+  assert.equal(delegatedCalls.length, 1);
+  assert.equal(delegatedCalls[0].programDir, expectedProgram);
+  assert.equal(delegatedCalls[0].payload.action, 'windows-bootstrap-activate');
+  assert.equal(delegatedCalls[0].payload.hostId, bootstrapCalls[0].instanceId);
+  assert.equal(delegatedCalls[0].payload.loginAutostartPreference, true);
+  assert.equal(delegatedCalls[0].payload.hostName, 'Test Win PC');
+
+  // Reinstall with preserved instance state reuses existing hostId & stateDir.
+  const preservedHostId = bootstrapCalls[0].instanceId;
+  const preservedStateDir = join(
+    f.home,
+    '.config/agent-hub/windows-host-v1/instances',
+    preservedHostId,
+  );
+  f.put(join(preservedStateDir, 'runtime.json'), { hostId: preservedHostId });
+  delegatedCalls.length = 0;
+  await windowsSync(
+    {
+      stateDir: join(f.home, '.local/share/agent-hub/host-runtime'),
+      action: 'install',
+      loginAutostartPreference: true,
+      windowsRuntimeSha256: runtimeSha,
+    },
+    stagedSource,
+    { installed: false, running: false, hostId: null, intent: { desiredListening: false } },
+    {
+      home: f.home,
+      verifyRuntime: () => ({ files: { [sampleRel]: { bytes: 24, sha256: '0'.repeat(64) } } }),
+      readRoute: () => undefined,
+      bootstrapDirs: () => ({ ok: true }),
+      runProtectedSelf: (programDir, payload) => {
+        delegatedCalls.push({ programDir, payload });
+        return { version: 1, operationId: 'win-reinstall-1', kind: 'install', state: 'confirmed' };
+      },
+    },
+  );
+  assert.equal(delegatedCalls[0].payload.hostId, preservedHostId);
+  assert.equal(delegatedCalls[0].payload.stateDir, preservedStateDir);
+});
+
+test('Windows set-lifecycle and uninstall actions delegate to protected current.program', async (t) => {
+  const f = fixture(t);
+  const runtimeSha = '5'.repeat(64);
+  const anchor = join(f.home, '.config/agent-hub/windows-host-v1');
+  const currentProgram = join(anchor, 'programs', runtimeSha);
+  const stagedSource = join(f.home, '.local/share/agent-hub/manager-runtimes', '6'.repeat(64));
+  const pointer = join(anchor, 'current.json');
+  const configPath = join(anchor, 'instances', f.hostId, 'windows-host.json');
+  const pointerContent = JSON.stringify({
+    format: 'windows-host-regular-installation-v1',
+    hostId: f.hostId,
+    state: f.stateDir,
+    configuration: configPath,
+    runtimeSha256: runtimeSha,
+    program: currentProgram,
+  });
+  f.put(pointer, pointerContent);
+  const pointerSha = createHash('sha256').update(pointerContent).digest('hex');
+
+  const delegated = [];
+  const deps = {
+    home: f.home,
+    verifyRuntime: () => ({ files: {} }),
+    readRoute: () => ({
+      pointer,
+      route: {
+        hostId: f.hostId,
+        program: currentProgram,
+        runtimeSha256: runtimeSha,
+        pointerSha256: pointerSha,
+      },
+    }),
+    runProtectedSelf: (programDir, payload) => {
+      delegated.push({ programDir, payload });
+      return { version: 1, operationId: 'op-1', kind: 'stop', state: 'confirmed' };
+    },
+  };
+
+  await windowsSync(
+    {
+      stateDir: f.stateDir,
+      action: 'set-lifecycle',
+      desiredListening: false,
+      loginAutostartPreference: false,
+      windowsRuntimeSha256: runtimeSha,
+    },
+    stagedSource,
+    { hostId: f.hostId, running: true, intent: { desiredListening: true } },
+    deps,
+  );
+  await windowsSync(
+    {
+      stateDir: f.stateDir,
+      action: 'uninstall',
+      purgeState: false,
+      windowsRuntimeSha256: runtimeSha,
+    },
+    stagedSource,
+    { hostId: f.hostId, running: false, intent: { desiredListening: false } },
+    deps,
+  );
+
+  assert.deepEqual(delegated, [
+    {
+      programDir: currentProgram,
+      payload: {
+        action: 'windows-lifecycle-apply',
+        desiredListening: false,
+        loginAutostartPreference: false,
+      },
+    },
+    {
+      programDir: currentProgram,
+      payload: {
+        action: 'windows-uninstall-apply',
+        purgeState: false,
+      },
+    },
+  ]);
+});
+
+test('pure Node.js X.509 self-signed host TLS generator produces valid cert usable by Node HTTPS', async () => {
+  const { X509Certificate } = await import('node:crypto');
+  const { createServer } = await import('node:https');
+  const { generateSelfSignedHostTlsPem } =
+    await import('../apps/host-agent/dist/host-identity-tls.js');
+  const { certPem, keyPem } = generateSelfSignedHostTlsPem('Agent Hub Private Host', 3650);
+  const x509 = new X509Certificate(certPem);
+  assert.match(x509.subject, /CN=Agent Hub Private Host/);
+  assert.equal(x509.issuer, x509.subject);
+  assert.equal(x509.ca, false);
+  // Confirm Node TLS server accepts the generated cert + key without OpenSSL CLI.
+  const server = createServer({ cert: certPem, key: keyPem }, (_req, res) => {
+    res.writeHead(200);
+    res.end('ok');
+  });
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(0, '127.0.0.1', () => resolveListen());
+  });
+  await new Promise((resolveClose) => server.close(resolveClose));
+});

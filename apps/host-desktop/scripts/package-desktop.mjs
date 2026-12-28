@@ -18,6 +18,29 @@ function readArgValue(prefix) {
   return hit ? hit.slice(prefix.length) : null;
 }
 
+function runPnpm(args, options) {
+  const npmExecPath = process.env.npm_execpath;
+  if (npmExecPath && /\.(?:[cm]?js)$/i.test(npmExecPath) && existsSync(npmExecPath)) {
+    return execFileSync(process.execPath, [npmExecPath, ...args], options);
+  }
+  if (process.platform === 'win32') {
+    return execFileSync('pnpm.cmd', args, { ...options, shell: true });
+  }
+  return execFileSync('pnpm', args, options);
+}
+
+function runElectronForge(appRootDir, args, options) {
+  const forgeJs = join(appRootDir, 'node_modules/@electron-forge/cli/dist/electron-forge.js');
+  if (existsSync(forgeJs)) {
+    return execFileSync(process.execPath, [forgeJs, ...args], options);
+  }
+  if (process.platform === 'win32') {
+    const forgeCmd = join(appRootDir, 'node_modules/.bin/electron-forge.cmd');
+    return execFileSync(forgeCmd, args, { ...options, shell: true });
+  }
+  return execFileSync(join(appRootDir, 'node_modules/.bin/electron-forge'), args, options);
+}
+
 const appRoot = resolve(import.meta.dirname, '..');
 const repoRoot = resolve(appRoot, '../..');
 const outDir = join(appRoot, 'out');
@@ -58,8 +81,7 @@ try {
 
   // 2. Stage clean production bundle in temp dir outside pnpm workspace
   mkdirSync(outDir, { recursive: true });
-  execFileSync(
-    'pnpm',
+  runPnpm(
     [
       '--filter',
       '@codex-manage/host-desktop',
@@ -100,9 +122,6 @@ try {
   stagedPkg.productName = rootPkg.productName;
   writeFileSync(join(stageDir, 'package.json'), JSON.stringify(stagedPkg, null, 2) + '\n');
 
-  // Link Forge & Electron binary paths from workspace node_modules
-  const forgeBin = join(appRoot, 'node_modules/.bin/electron-forge');
-
   // Pre-sign native Swift helper before Forge bundles it into Resources
   if (process.platform === 'darwin' && targetPlatform === 'darwin' && signingIdentity) {
     const stagedHelper = join(stageDir, 'dist/native/nw-bonjour-browser');
@@ -125,7 +144,7 @@ try {
   }
 
   const forgeArgs = [mode, `--platform=${targetPlatform}`, `--arch=${targetArch}`];
-  execFileSync(forgeBin, forgeArgs, {
+  runElectronForge(appRoot, forgeArgs, {
     cwd: stageDir,
     stdio: 'inherit',
     env: {
@@ -133,6 +152,8 @@ try {
       NODE_PATH: join(appRoot, 'node_modules'),
       npm_config_node_linker: 'hoisted',
       pnpm_config_node_linker: 'hoisted',
+      npm_config_user_agent:
+        process.env.npm_config_user_agent || `pnpm/11.19.0 npm/? node/${process.version}`,
     },
   });
 

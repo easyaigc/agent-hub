@@ -1411,10 +1411,15 @@ if (!squirrelEvent.handled) {
       });
 
       if (!acceptanceCaptureDir && !prereleaseE2eConfig) {
-        // Reconcile after a normal launch, including the first launch after an updater swap.
-        void controller.reconcileInstalledProgram().catch(() => {
-          /* Reported in Local Service. */
-        });
+        // Reconcile or auto-install local Host on normal launch (including after updater swaps).
+        void controller
+          .reconcileInstalledProgram()
+          .then(() => {
+            void updateTrayMenu(controller).catch(() => {});
+          })
+          .catch(() => {
+            /* Reported in Overview & Local Service. */
+          });
         controller.startBackgroundUpdateChecks();
         const onResume = () => controller.resumeBackgroundUpdateChecks();
         powerMonitor.on('resume', onResume);

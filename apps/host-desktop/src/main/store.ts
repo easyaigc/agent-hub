@@ -56,6 +56,7 @@ export interface StoredPeerRecord {
 
 export interface DesktopManagerPersistedState {
   hostStateDir?: string;
+  hostAutoInstallSuppressed?: boolean;
   version: 1;
   peers: Record<string, StoredPeerRecord>;
   inboundAliases: Record<string, string>;
@@ -142,6 +143,7 @@ export class DesktopManagerStore {
     return {
       version: 1,
       ...(typeof parsed.hostStateDir === 'string' ? { hostStateDir: parsed.hostStateDir } : {}),
+      ...(parsed.hostAutoInstallSuppressed === true ? { hostAutoInstallSuppressed: true } : {}),
       peers: parsed.peers,
       inboundAliases: parsed.inboundAliases ?? {},
       lastInboundSnapshot: parsed.lastInboundSnapshot ?? { checkedAt: null, bindings: [] },
@@ -200,6 +202,21 @@ export class DesktopManagerStore {
   rememberHostStateDir(directory: string) {
     if (this.state.hostStateDir === directory) return;
     this.state.hostStateDir = directory;
+    this.persist();
+  }
+
+  isHostAutoInstallSuppressed(): boolean {
+    return this.state.hostAutoInstallSuppressed === true;
+  }
+
+  setHostAutoInstallSuppressed(suppressed: boolean): void {
+    const next = suppressed ? true : undefined;
+    if (this.state.hostAutoInstallSuppressed === next) return;
+    if (next) {
+      this.state.hostAutoInstallSuppressed = true;
+    } else {
+      delete this.state.hostAutoInstallSuppressed;
+    }
     this.persist();
   }
 

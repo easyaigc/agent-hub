@@ -9,7 +9,6 @@ import type {
   DiscoverySessionDto,
   InboundBindingsSnapshotDto,
   InstallableAgentId,
-  InstallPlanDto,
   LocalInstallationDto,
   NetworkModeSnapshotDto,
   PairHostInput,
@@ -95,7 +94,6 @@ export function App() {
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [selectedPeerFocus, setSelectedPeerFocus] = useState<PeerAgentKind>('codex');
   const [pairingPeer, setPairingPeer] = useState<PeerComputerDto | null>(null);
-  const [installPlan, setInstallPlan] = useState<InstallPlanDto | null>(null);
   const [agentInstallStates, setAgentInstallStates] = useState<Record<
     InstallableAgentId,
     AgentInstallStateDto
@@ -554,17 +552,11 @@ export function App() {
     await window.hostDesktop.copyTextToClipboard(text);
   };
 
-  const handleOpenInstall = async () => {
-    const plan = await window.hostDesktop.planInstall();
-    setInstallPlan(plan);
-  };
-
-  const handleApplyInstall = async (loginAutostartPreference: boolean) => {
+  const handleInstallHost = async () => {
     setBusyAction('install');
     try {
-      const res = await window.hostDesktop.applyInstall({ loginAutostartPreference });
+      const res = await window.hostDesktop.applyInstall({ loginAutostartPreference: true });
       setInstallation(res.installation);
-      setInstallPlan(null);
       await refreshAll();
       void window.hostDesktop.discoverHosts({ durationMs: 4000 }).catch(() => {});
       showToast(
@@ -1350,7 +1342,7 @@ export function App() {
                 onToggleListening={(enabled) => void handleToggleListening(enabled)}
                 onSelectPeer={handleSelectPeer}
                 onPeerAction={handlePeerAction}
-                onOpenInstall={() => void handleOpenInstall()}
+                onOpenInstall={() => void handleInstallHost()}
                 onOpenCreateGrant={() => setShowCreateGrantModal(true)}
                 onOpenAgentInstall={handleOpenAgentInstall}
                 onOpenAgentSetup={handleOpenAgentSetup}
@@ -1368,7 +1360,7 @@ export function App() {
                 onToggleListening={(enabled) => void handleToggleListening(enabled)}
                 onToggleAutostart={(enabled) => void handleToggleAutostart(enabled)}
                 onUpdateNetworkMode={handleUpdateNetworkMode}
-                onOpenInstall={() => void handleOpenInstall()}
+                onOpenInstall={() => void handleInstallHost()}
                 onUninstallHost={(purgeState) => void handleUninstallHost(purgeState)}
                 onOpenEasyWork={() => void handleOpenEasyWork()}
                 onOpenAntigravity={() => handleOpenAntigravity()}
@@ -1508,49 +1500,10 @@ export function App() {
           onOpenInstalledAgentApp={(id) => handleOpenInstalledAgentApp(id)}
           onOpenAgentInstall={handleOpenAgentInstall}
           onSyncCompanion={() => handleSyncCompanion()}
-          onOpenInstallHost={() => void handleOpenInstall()}
+          onOpenInstallHost={() => void handleInstallHost()}
           onRefreshAll={() => refreshAll()}
           onClose={() => setSetupModalAgent(null)}
         />
-      )}
-
-      {installPlan && (
-        <div className="modal-backdrop" onClick={() => setInstallPlan(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()} role="dialog">
-            <div className="modal-scroll">
-              <h2 className="modal-title">
-                {installPlan.action === 'takeover' ? '接管已有本机 Host' : '首次安装本机 Host'}
-              </h2>
-              <p className="modal-desc">{installPlan.summary}</p>
-              <ul style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: 12 }}>
-                {installPlan.steps.map((s) => (
-                  <li key={s} style={{ marginBottom: 4 }}>
-                    {s}
-                  </li>
-                ))}
-              </ul>
-              <div className="modal-footer">
-                <button type="button" className="btn" onClick={() => setInstallPlan(null)}>
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void handleApplyInstall(false)}
-                >
-                  仅当前会话启用
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleApplyInstall(true)}
-                >
-                  启用并登录自启
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

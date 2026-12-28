@@ -1,11 +1,12 @@
 param(
-    [ValidateSet('start', 'stop', 'status', 'restart')][string]$Action,
+    [ValidateSet('start', 'stop', 'status', 'restart', 'uninstall')][string]$Action,
     [Parameter(Mandatory)][string]$NodePath,
     [Parameter(Mandatory)][string]$LauncherPath,
     [Parameter(Mandatory)][string]$WorkerPath,
     [Parameter(Mandatory)][string]$ConfigPath,
     [string]$LauncherRootsBase64 = '',
-    [ValidateRange(1000, 45000)][int]$CommandBudgetMs = 45000
+    [ValidateRange(1000, 45000)][int]$CommandBudgetMs = 45000,
+    [ValidateSet('true', 'false')][string]$LoginAutostart = 'true'
 )
 $ErrorActionPreference = 'Stop'
 $commandClock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -289,28 +290,40 @@ try {
         if (-not (Test-CurrentUserId $task.Principal.UserId $sid)) { throw 'WRONG_TASK_OWNER' }
     }
     Assert-HostCommandBudget
-    if ($Action -eq 'stop' -or $Action -eq 'restart') { Stop-HostProcessTree $task $sid }
+    if ($Action -eq 'stop' -or $Action -eq 'restart' -or $Action -eq 'uninstall') { Stop-HostProcessTree $task $sid }
+    if ($Action -eq 'uninstall' -and $null -ne $task) {
+        Assert-HostCommandBudget
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+    }
     if ($Action -eq 'start' -or $Action -eq 'restart') {
         Assert-HostCommandBudget
-        $loginTrigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
-        # RestartOnFailure is not an outer supervisor liveness guarantee (e.g.
-        # 0xC000013A). Re-enter the SAME task every minute; IgnoreNew below
-        # preserves a running instance. No Duration/EndBoundary means no expiry.
-        $recoveryTrigger = New-ScheduledTaskTrigger -Once -At ([datetime]::Now.AddMinutes(1)) -RepetitionInterval ([TimeSpan]::FromMinutes(1))
-        $recoveryTrigger.Repetition.StopAtDurationEnd = $false
-        $triggers = @($loginTrigger, $recoveryTrigger)
-        # Task Scheduler defaults to7 (BelowNormal), inherited by Node and its
-        # native helpers. This interactive user service needs ordinary scheduling
-        # for bounded IPC;4 is Normal, with the same limited user token.
-        $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1)) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+        $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
         $jobAction = New-ScheduledTaskAction -Execute $LauncherPath -Argument $launcherArguments -WorkingDirectory (Split-Path -Parent $WorkerPath)
-        if ($null -eq $task) {
-            $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
-            $null = Register-ScheduledTask -TaskName $taskName -Action $jobAction -Principal $principal -Trigger $triggers -Settings $settings
+        if ($LoginAutostart -eq 'true') {
+            $loginTrigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
+            # RestartOnFailure is not an outer supervisor liveness guarantee (e.g.
+            # 0xC000013A). Re-enter the SAME task every minute; IgnoreNew below
+            # preserves a running instance. No Duration/EndBoundary means no expiry.
+            $recoveryTrigger = New-ScheduledTaskTrigger -Once -At ([datetime]::Now.AddMinutes(1)) -RepetitionInterval ([TimeSpan]::FromMinutes(1))
+            $recoveryTrigger.Repetition.StopAtDurationEnd = $false
+            $triggers = @($loginTrigger, $recoveryTrigger)
+            # Task Scheduler defaults to 7 (BelowNormal), inherited by Node and its
+            # native helpers. This interactive user service needs ordinary scheduling
+            # for bounded IPC; 4 is Normal, with the same limited user token.
+            $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1)) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+            if ($null -eq $task) {
+                $null = Register-ScheduledTask -TaskName $taskName -Action $jobAction -Principal $principal -Trigger $triggers -Settings $settings
+            } else {
+                # Updating the action preserves a running legacy Node; restart
+                # applies the launcher immediately. Owner and private paths stay.
+                $null = Set-ScheduledTask -TaskName $taskName -Action $jobAction -Trigger $triggers -Settings $settings
+            }
         } else {
-            # Updating the action preserves a running legacy Node; restart
-            # applies the launcher immediately. Owner and private paths stay.
-            $null = Set-ScheduledTask -TaskName $taskName -Action $jobAction -Trigger $triggers -Settings $settings
+            # Session-only mode: remove logon/periodic triggers and StartWhenAvailable
+            # while keeping the inner worker supervisor active for the current session.
+            $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+            $definition = New-ScheduledTask -Action $jobAction -Principal $principal -Settings $settings
+            $null = Register-ScheduledTask -TaskName $taskName -InputObject $definition -Force
         }
         Assert-HostCommandBudget
         $null = Enable-ScheduledTask -TaskName $taskName

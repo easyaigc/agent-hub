@@ -110,7 +110,10 @@ export function OverviewPage({
     ? 'pending'
     : installation.running
       ? 'connected'
-      : installation.state === 'needs_attention' || installation.state === 'starting'
+      : installation.state === 'needs_attention' ||
+          installation.state === 'starting' ||
+          installation.state === 'configuring' ||
+          busyAction === 'install'
         ? 'pending'
         : 'offline';
   const codexInstalled = Boolean(installation?.readiness.codexDesktop.ready);
@@ -165,10 +168,14 @@ export function OverviewPage({
                         ? 'dot-success'
                         : installation?.state === 'needs_attention'
                           ? 'dot-danger'
-                          : 'dot-neutral'
+                          : installation?.state === 'configuring' ||
+                              installation?.state === 'starting' ||
+                              busyAction === 'install'
+                            ? 'dot-warn'
+                            : 'dot-neutral'
                     }`}
                   />
-                  {pill.label}
+                  {busyAction === 'install' && !installation?.installed ? '初始化中' : pill.label}
                 </span>
               </div>
               <div className="card-subtitle" style={{ marginTop: 4 }}>
@@ -184,14 +191,27 @@ export function OverviewPage({
                               ? '已停止（自启暂挂）'
                               : '登录自启已关闭'
                       }`
-                    : '尚未接管或安装本机 Host，点击右侧引导完成初始化。'}
+                    : installation.state === 'configuring' || busyAction === 'install'
+                      ? '正在自动初始化本机 Host 服务...'
+                      : installation.warnings.length > 0
+                        ? installation.warnings[installation.warnings.length - 1]
+                        : '本机 Host 尚未安装，点击右侧即可自动初始化并启动。'}
               </div>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
             {!localReady ? null : !installation.installed ? (
-              <button type="button" className="btn btn-primary" onClick={onOpenInstall}>
-                安装 / 接管本机 Host
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={installation.state === 'configuring' || busyAction === 'install'}
+                onClick={onOpenInstall}
+              >
+                {installation.state === 'configuring' || busyAction === 'install'
+                  ? '初始化中...'
+                  : installation.warnings.length > 0
+                    ? '重试安装 Host'
+                    : '安装本机 Host'}
               </button>
             ) : (
               <>

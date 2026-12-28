@@ -8,10 +8,11 @@ import {
   readdirSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,6 +26,7 @@ import {
   installMacOsHostRuntime,
   uninstallMacOsHostLifecycle,
   writeAtomicPrivateFile,
+  writeHostLifecycleIntent,
 } from '../packages/service-runtime/dist/index.js';
 
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
@@ -241,11 +243,12 @@ async function hostMatches(snap, program) {
   if (!snap.localAdminEndpoint) return false;
   try {
     const health = await new HostLocalAdminClient(snap.localAdminEndpoint).health();
-    return (
-      health.hostId === snap.hostId &&
-      health.runtimeDirectory === hostDist(program) &&
-      (!snap.pid || health.pid === snap.pid)
-    );
+    const expectedDir = hostDist(program);
+    const dirMatches =
+      process.platform === 'win32'
+        ? resolve(health.runtimeDirectory).toLowerCase() === resolve(expectedDir).toLowerCase()
+        : health.runtimeDirectory === expectedDir;
+    return health.hostId === snap.hostId && dirMatches && (!snap.pid || health.pid === snap.pid);
   } catch {
     return false;
   }
@@ -516,6 +519,540 @@ function defaultRunProtectedUpgrade(programDir, args) {
   return JSON.parse(lines.at(-1));
 }
 
+const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+function windowsSystemPowerShell() {
+  return join(
+    process.env.SystemRoot ?? 'C:\\Windows',
+    'System32/WindowsPowerShell/v1.0/powershell.exe',
+  );
+}
+
+function defaultBootstrapProtectedDirs(source, instanceId) {
+  const script = join(source, 'scripts/windows-host-bootstrap-dirs.ps1');
+  if (!existsSync(script)) throw new Error('WINDOWS_BOOTSTRAP_SCRIPT_MISSING');
+  const args = ['-NoProfile', '-NonInteractive', '-File', script];
+  if (instanceId) args.push('-InstanceId', instanceId);
+  const output = execFileSync(windowsSystemPowerShell(), args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 45_000,
+    maxBuffer: 16384,
+  }).trim();
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) throw new Error('WINDOWS_BOOTSTRAP_NO_OUTPUT');
+  return JSON.parse(lines.at(-1));
+}
+
+function defaultRunProtectedSelf(programDir, payload) {
+  const node = join(programDir, 'bin/node.exe');
+  const script = join(programDir, 'scripts/desktop-manager-sync.mjs');
+  if (!existsSync(node) || !existsSync(script)) throw new Error('WINDOWS_PROTECTED_SYNC_MISSING');
+  const output = execFileSync(node, [script], {
+    cwd: programDir,
+    input: JSON.stringify(payload),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 180_000,
+    maxBuffer: 1024 * 1024,
+    env: {
+      ...process.env,
+      NODE_OPTIONS: '',
+      NODE_PATH: '',
+      CODEX_MANAGE_WINDOWS_NATIVE_STORAGE: 'profile-v1',
+    },
+  });
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) throw new Error('WINDOWS_PROTECTED_SYNC_NO_OUTPUT');
+  const parsed = JSON.parse(lines.at(-1));
+  if (!parsed.ok) throw new Error(parsed.code ?? 'HOST_MANAGER_SYNC_FAILED');
+  return parsed.receipt;
+}
+
+function detectReusableWindowsInstance(home, preferredStateDir) {
+  const tryRuntimeFile = (dir) => {
+    const rtPath = join(dir, 'runtime.json');
+    if (!existsSync(rtPath)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(rtPath, 'utf8'));
+      if (typeof parsed?.hostId === 'string' && UUID_RE.test(parsed.hostId)) {
+        return { hostId: parsed.hostId, stateDir: dir };
+      }
+    } catch {
+      /* Ignore unreadable runtime.json. */
+    }
+    return null;
+  };
+  if (preferredStateDir) {
+    const found = tryRuntimeFile(preferredStateDir);
+    if (found) return found;
+  }
+  const instancesDir = join(home, '.config/agent-hub/windows-host-v1/instances');
+  if (existsSync(instancesDir)) {
+    try {
+      for (const entry of readdirSync(instancesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !UUID_RE.test(entry.name)) continue;
+        const dir = join(instancesDir, entry.name);
+        const found = tryRuntimeFile(dir);
+        if (found && found.hostId === entry.name) return found;
+      }
+    } catch {
+      /* Ignore unreadable instances dir. */
+    }
+  }
+  return null;
+}
+
+function publishProtectedWindowsProgram(source, manifest, targetProgram, verifyFn) {
+  if (existsSync(targetProgram)) {
+    verifyFn(targetProgram, manifest.expectedSha);
+    return;
+  }
+  const programsDir = dirname(targetProgram);
+  const stageDir = join(programsDir, `.stage-${randomUUID()}`);
+  mkdirSync(stageDir, { recursive: true });
+  try {
+    const names = [...Object.keys(manifest.files), 'runtime-manifest.json'];
+    for (const name of names) {
+      const srcPath = join(source, ...name.split('/'));
+      const dstPath = join(stageDir, ...name.split('/'));
+      mkdirSync(dirname(dstPath), { recursive: true });
+      writeFileSync(dstPath, readFileSync(srcPath), { flag: 'wx' });
+    }
+    verifyFn(stageDir, manifest.expectedSha);
+    renameSync(stageDir, targetProgram);
+  } catch (error) {
+    try {
+      rmSync(stageDir, { recursive: true, force: true });
+    } catch {
+      /* Best-effort cleanup of incomplete staging directory. */
+    }
+    throw error;
+  }
+}
+
+async function runWindowsHostTaskFromProtectedProgram(
+  programDir,
+  configPath,
+  action,
+  loginAutostart,
+) {
+  const { windowsHostLauncherConfiguration, windowsPowerShellEnvironment } = await import(
+    pathToFileURL(join(programDir, 'packages/codex-adapter/dist/desktop-platform.js')).href
+  );
+  const { withWindowsProcessCreation } = await import(
+    pathToFileURL(join(programDir, 'packages/codex-adapter/dist/windows-process.js')).href
+  );
+  const launcher = windowsHostLauncherConfiguration();
+  const commandBudgetMs = ['stop', 'restart', 'uninstall'].includes(action) ? 45_000 : 25_000;
+  const output = withWindowsProcessCreation(commandBudgetMs + 15_000, (timeout) =>
+    execFileSync(
+      windowsSystemPowerShell(),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-File',
+        join(programDir, 'scripts/windows-host-task.ps1'),
+        '-Action',
+        action,
+        '-NodePath',
+        join(programDir, 'bin/node.exe'),
+        '-LauncherPath',
+        launcher.executable,
+        '-LauncherRootsBase64',
+        Buffer.from(JSON.stringify(launcher.roots)).toString('base64'),
+        '-WorkerPath',
+        join(programDir, 'scripts/windows-desktop-worker.mjs'),
+        '-ConfigPath',
+        configPath,
+        '-CommandBudgetMs',
+        String(commandBudgetMs),
+        '-LoginAutostart',
+        loginAutostart ? 'true' : 'false',
+      ],
+      {
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout,
+        windowsHide: true,
+        env: windowsPowerShellEnvironment(),
+      },
+    ),
+  );
+  return JSON.parse(output.trim());
+}
+
+export async function windowsBootstrapActivate(
+  options,
+  program,
+  { home = homedir(), confirm = verifyStarted, syncAntigravity = synchronizeAntigravity } = {},
+) {
+  const { protectedHostProgram } = await import('./windows-host-regular-layout.mjs');
+  if (!protectedHostProgram(program, home)) throw new Error('UNSAFE_HOST_BOOTSTRAP_SOURCE');
+  const { verifyManagerRuntime } = await import('./windows-host-regular-runtime.mjs');
+  verifyManagerRuntime(program, options.windowsRuntimeSha256);
+
+  const platformMod = await import(
+    pathToFileURL(join(program, 'packages/codex-adapter/dist/desktop-platform.js')).href
+  );
+  const {
+    makePrivateDirectorySync,
+    protectWindowsStateDirectory,
+    protectWindowsStateFile,
+    writePrivateFileSync,
+    inspectWindowsInstallation,
+    closeWindowsPrivateStateBackend,
+  } = platformMod;
+
+  const anchor = join(home, '.config/agent-hub/windows-host-v1');
+  const hostId = options.hostId;
+  if (!UUID_RE.test(hostId ?? '')) throw new Error('HOST_INSTALL_ID_INVALID');
+  const instanceDir = join(anchor, 'instances', hostId);
+  const stateDir = options.stateDir ? resolve(options.stateDir) : instanceDir;
+  const configPath = join(instanceDir, 'windows-host.json');
+  const pointerPath = join(anchor, 'current.json');
+  const loginAutostartPreference = options.loginAutostartPreference !== false;
+  const startedAt = new Date().toISOString();
+
+  try {
+    makePrivateDirectorySync(instanceDir);
+    protectWindowsStateDirectory(instanceDir);
+    if (resolve(stateDir).toLowerCase() !== resolve(instanceDir).toLowerCase()) {
+      makePrivateDirectorySync(stateDir);
+      protectWindowsStateDirectory(stateDir);
+    }
+
+    const runtimeJsonPath = join(stateDir, 'runtime.json');
+    if (!existsSync(runtimeJsonPath)) {
+      writePrivateFileSync(
+        runtimeJsonPath,
+        JSON.stringify(
+          {
+            hostId,
+            projects: [],
+            threads: [],
+            attachments: [],
+            receipts: [],
+            creations: {},
+          },
+          null,
+          2,
+        ) + '\n',
+        { mode: 0o600 },
+      );
+      protectWindowsStateFile(runtimeJsonPath);
+    } else {
+      const existingRuntime = JSON.parse(readFileSync(runtimeJsonPath, 'utf8'));
+      if (existingRuntime?.hostId !== hostId) throw new Error('HOST_ID_UNCONFIRMED');
+    }
+
+    let previousConfig = {};
+    let previousEnv = {};
+    if (existsSync(configPath)) {
+      try {
+        previousConfig = JSON.parse(readFileSync(configPath, 'utf8'));
+        previousEnv = previousConfig.environment ?? {};
+      } catch {
+        previousConfig = {};
+        previousEnv = {};
+      }
+    }
+
+    const environment = {
+      ...previousEnv,
+      CODEX_RUNTIME_MODE: 'desktop-runtime',
+      CODEX_MANAGE_WINDOWS_NATIVE_STORAGE: 'profile-v1',
+      CODEX_DESKTOP_SUGGESTION_OBSERVER: '0',
+      CODEX_DESKTOP_TRACE_RETENTION: '0',
+      HOST_AGENT_STATE_DIR: stateDir,
+      HOST_AGENT_ROOT: previousEnv.HOST_AGENT_ROOT || home,
+      HOST_AGENT_NAME: options.hostName?.trim() || previousEnv.HOST_AGENT_NAME || hostname(),
+      HOST_AGENT_PORT: previousEnv.HOST_AGENT_PORT || '8794',
+    };
+    delete environment.CODEX_DESKTOP_NATIVE_SUGGESTIONS_CONFIG;
+
+    // Best-effort Codex desktop discovery: if Codex is already installed, wire it up;
+    // on clean Windows machines without Codex, allow standalone Host to boot cleanly.
+    if (!environment.CODEX_SHARED_SERVER_URL && !environment.CODEX_DESKTOP_WINDOWS_CONFIG) {
+      try {
+        const inspected = inspectWindowsInstallation(environment.CODEX_EXECUTABLE);
+        const desktopConfigPath = join(stateDir, 'windows-desktop.json');
+        writePrivateFileSync(
+          desktopConfigPath,
+          JSON.stringify(
+            {
+              executable: inspected.identity.executable,
+              archive: inspected.archivePath,
+              desktopVersion: inspected.archive.version,
+              validationOnly: false,
+            },
+            null,
+            2,
+          ) + '\n',
+          { mode: 0o600 },
+        );
+        protectWindowsStateFile(desktopConfigPath);
+        environment.CODEX_DESKTOP_WINDOWS_CONFIG = desktopConfigPath;
+        environment.CODEX_EXECUTABLE = inspected.executable;
+        environment.CODEX_DESKTOP_VERSION = inspected.archive.version;
+      } catch {
+        /* Codex desktop not installed yet; standalone Host remains fully operational. */
+      }
+    }
+
+    if (!environment.HOST_ANTIGRAVITY_BINDING_FILE) {
+      const agyCandidates = [
+        join(home, '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json'),
+        join(home, '.config/agent-hub/antigravity-machine-v2.json'),
+      ];
+      const existingAgy = agyCandidates.find((p) => existsSync(p));
+      if (existingAgy) environment.HOST_ANTIGRAVITY_BINDING_FILE = existingAgy;
+    }
+
+    writePrivateFileSync(
+      configPath,
+      JSON.stringify({ ...previousConfig, environment }, null, 2) + '\n',
+      { mode: 0o600 },
+    );
+    protectWindowsStateFile(configPath);
+
+    const pointerDoc = {
+      format: 'windows-host-regular-installation-v1',
+      hostId,
+      runtimeSha256: options.windowsRuntimeSha256,
+      program,
+      state: stateDir,
+      configuration: configPath,
+    };
+    writePrivateFileSync(pointerPath, JSON.stringify(pointerDoc, null, 2) + '\n', {
+      mode: 0o600,
+    });
+    protectWindowsStateFile(pointerPath);
+
+    const { readRegularServiceRoute } = await import('./windows-host-regular-installed.mjs');
+    const verifiedRoute = readRegularServiceRoute(program);
+    if (!verifiedRoute || verifiedRoute.route.hostId !== hostId)
+      throw new Error('HOST_REGISTRATION_CONFLICT');
+
+    writeHostLifecycleIntent(stateDir, {
+      desiredListening: true,
+      loginAutostartPreference,
+      updatedBy: 'desktop-manager',
+    });
+
+    await runWindowsHostTaskFromProtectedProgram(
+      program,
+      configPath,
+      'start',
+      loginAutostartPreference,
+    );
+
+    const binding =
+      environment.HOST_ANTIGRAVITY_BINDING_FILE ??
+      join(home, '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json');
+    try {
+      syncAntigravity({
+        program,
+        node: join(program, 'bin/node.exe'),
+        binding,
+        hostId,
+      });
+    } catch {
+      /* Antigravity binding is optional on clean installs. */
+    }
+
+    await confirm(stateDir, program, hostId);
+    const finishedAt = new Date().toISOString();
+    return {
+      version: 1,
+      operationId: `install-${Date.now()}`,
+      kind: 'install',
+      state: 'confirmed',
+      startedAt,
+      updatedAt: finishedAt,
+      finishedAt,
+      desiredListening: true,
+      loginAutostartPreference,
+    };
+  } finally {
+    closeWindowsPrivateStateBackend();
+  }
+}
+
+export async function windowsLifecycleApply(
+  options,
+  program,
+  { home = homedir(), confirm = verifyStarted } = {},
+) {
+  const { protectedHostProgram } = await import('./windows-host-regular-layout.mjs');
+  if (!protectedHostProgram(program, home)) throw new Error('UNSAFE_HOST_BOOTSTRAP_SOURCE');
+  const { readRegularServiceRoute } = await import('./windows-host-regular-installed.mjs');
+  const installation = readRegularServiceRoute(program);
+  if (!installation) throw new Error('WINDOWS_PROTECTED_INSTALL_REQUIRED');
+  const info = JSON.parse(readFileSync(installation.pointer, 'utf8'));
+  const desiredListening = Boolean(options.desiredListening);
+  const loginAutostartPreference = Boolean(options.loginAutostartPreference);
+  const startedAt = new Date().toISOString();
+  const { closeWindowsPrivateStateBackend } = await import(
+    pathToFileURL(join(program, 'packages/codex-adapter/dist/desktop-platform.js')).href
+  );
+
+  try {
+    writeHostLifecycleIntent(info.state, {
+      desiredListening,
+      loginAutostartPreference,
+      updatedBy: 'desktop-manager',
+    });
+    if (desiredListening) {
+      await runWindowsHostTaskFromProtectedProgram(
+        info.program,
+        info.configuration,
+        'start',
+        loginAutostartPreference,
+      );
+      await confirm(info.state, info.program, info.hostId);
+    } else {
+      await runWindowsHostTaskFromProtectedProgram(
+        info.program,
+        info.configuration,
+        'stop',
+        loginAutostartPreference,
+      );
+    }
+    const finishedAt = new Date().toISOString();
+    return {
+      version: 1,
+      operationId: `lifecycle-${Date.now()}`,
+      kind: desiredListening ? 'start' : 'stop',
+      state: 'confirmed',
+      startedAt,
+      updatedAt: finishedAt,
+      finishedAt,
+      desiredListening,
+      loginAutostartPreference,
+    };
+  } finally {
+    closeWindowsPrivateStateBackend();
+  }
+}
+
+export async function windowsUninstallApply(
+  options,
+  program,
+  { home = homedir(), syncAntigravity = synchronizeAntigravity } = {},
+) {
+  const { protectedHostProgram } = await import('./windows-host-regular-layout.mjs');
+  if (!protectedHostProgram(program, home)) throw new Error('UNSAFE_HOST_BOOTSTRAP_SOURCE');
+  const { readRegularServiceRoute } = await import('./windows-host-regular-installed.mjs');
+  const installation = readRegularServiceRoute(program);
+  if (!installation) throw new Error('WINDOWS_PROTECTED_INSTALL_REQUIRED');
+  const info = JSON.parse(readFileSync(installation.pointer, 'utf8'));
+  const purgeState = Boolean(options.purgeState);
+  const startedAt = new Date().toISOString();
+  const { closeWindowsPrivateStateBackend } = await import(
+    pathToFileURL(join(program, 'packages/codex-adapter/dist/desktop-platform.js')).href
+  );
+
+  try {
+    await runWindowsHostTaskFromProtectedProgram(
+      info.program,
+      info.configuration,
+      'uninstall',
+      false,
+    );
+    try {
+      const cfg = existsSync(info.configuration) ? readJson(info.configuration) : null;
+      const binding =
+        cfg?.environment?.HOST_ANTIGRAVITY_BINDING_FILE ??
+        join(home, '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json');
+      syncAntigravity({
+        program: info.program,
+        node: join(info.program, 'bin/node.exe'),
+        binding,
+        hostId: info.hostId,
+        uninstall: true,
+      });
+    } catch {
+      /* Antigravity sidecar cleanup is best-effort during uninstall. */
+    }
+    if (existsSync(installation.pointer)) {
+      unlinkSync(installation.pointer);
+    }
+    if (purgeState) {
+      if (info.state && existsSync(info.state)) {
+        rmSync(info.state, { recursive: true, force: true });
+      }
+      const instanceDir = dirname(info.configuration);
+      if (existsSync(instanceDir)) {
+        rmSync(instanceDir, { recursive: true, force: true });
+      }
+    } else if (info.state && existsSync(info.state)) {
+      writeHostLifecycleIntent(info.state, {
+        desiredListening: false,
+        loginAutostartPreference: false,
+        updatedBy: 'desktop-manager',
+      });
+    }
+    const finishedAt = new Date().toISOString();
+    return {
+      version: 1,
+      operationId: `uninstall-${Date.now()}`,
+      kind: 'uninstall',
+      state: 'confirmed',
+      startedAt,
+      updatedAt: finishedAt,
+      finishedAt,
+      desiredListening: false,
+      loginAutostartPreference: false,
+    };
+  } finally {
+    closeWindowsPrivateStateBackend();
+  }
+}
+
+export async function windowsFreshInstall(
+  options,
+  source,
+  {
+    verifyRuntime,
+    bootstrapDirs = defaultBootstrapProtectedDirs,
+    runProtectedSelf = defaultRunProtectedSelf,
+    home = homedir(),
+  } = {},
+) {
+  const verify =
+    verifyRuntime ?? (await import('./windows-host-regular-runtime.mjs')).verifyManagerRuntime;
+  const manifest = verify(source, options.windowsRuntimeSha256);
+  const reusable = detectReusableWindowsInstance(home, options.stateDir);
+  const hostId = reusable?.hostId ?? randomUUID();
+  const anchor = join(home, '.config/agent-hub/windows-host-v1');
+  const stateDir = reusable?.stateDir ?? join(anchor, 'instances', hostId);
+  const targetProgram = join(anchor, 'programs', options.windowsRuntimeSha256);
+
+  bootstrapDirs(source, hostId);
+  publishProtectedWindowsProgram(
+    source,
+    { ...manifest, expectedSha: options.windowsRuntimeSha256 },
+    targetProgram,
+    verify,
+  );
+
+  return runProtectedSelf(targetProgram, {
+    action: 'windows-bootstrap-activate',
+    hostId,
+    stateDir,
+    hostName: options.hostName,
+    loginAutostartPreference: options.loginAutostartPreference !== false,
+    windowsRuntimeSha256: options.windowsRuntimeSha256,
+  });
+}
+
 export async function windowsSync(
   options,
   source,
@@ -526,6 +1063,8 @@ export async function windowsSync(
     queryLauncherPath,
     hashFile = digest,
     runProtectedUpgrade = defaultRunProtectedUpgrade,
+    bootstrapDirs = defaultBootstrapProtectedDirs,
+    runProtectedSelf = defaultRunProtectedSelf,
     loadSharedDesktopEnvironment,
     syncAntigravity = synchronizeAntigravity,
     confirm = verifyStarted,
@@ -537,6 +1076,20 @@ export async function windowsSync(
   verify(source, options.windowsRuntimeSha256);
   const readRouteFn =
     readRoute ?? (await import('./windows-host-regular-installed.mjs')).readRegularServiceRoute;
+
+  const existingInstallation = readRouteFn(source);
+  if (!existingInstallation) {
+    if (options.action === 'install') {
+      return windowsFreshInstall(options, source, {
+        verifyRuntime: verify,
+        bootstrapDirs,
+        runProtectedSelf,
+        home,
+      });
+    }
+    throw new Error('WINDOWS_PROTECTED_INSTALL_REQUIRED');
+  }
+
   const readCurrent = () => {
     const installation = readRouteFn(source);
     if (!installation) throw new Error('WINDOWS_PROTECTED_INSTALL_REQUIRED');
@@ -553,18 +1106,44 @@ export async function windowsSync(
     return info;
   };
   const current = readCurrent();
+
+  if (options.action === 'set-lifecycle') {
+    return runProtectedSelf(current.program, {
+      action: 'windows-lifecycle-apply',
+      desiredListening: Boolean(options.desiredListening),
+      loginAutostartPreference: Boolean(options.loginAutostartPreference),
+    });
+  }
+  if (options.action === 'uninstall') {
+    return runProtectedSelf(current.program, {
+      action: 'windows-uninstall-apply',
+      purgeState: Boolean(options.purgeState),
+    });
+  }
+
   if (
     current.format !== 'windows-host-regular-installation-v1' ||
     current.hostId !== snap.hostId ||
-    resolve(current.state) !== resolve(options.stateDir)
+    resolve(current.state).toLowerCase() !== resolve(options.stateDir).toLowerCase()
   )
     throw new Error('HOST_REGISTRATION_CONFLICT');
   if (current.runtimeSha256 !== options.windowsRuntimeSha256) {
-    if (!snap.running || !snap.intent.desiredListening) throw new Error('WINDOWS_HOST_STOPPED');
+    if (!snap.running || !snap.intent.desiredListening) {
+      if (options.action === 'install') {
+        // Bring stopped protected Host online first or publish fresh runtime cleanly.
+        await runProtectedSelf(current.program, {
+          action: 'windows-lifecycle-apply',
+          desiredListening: true,
+          loginAutostartPreference: options.loginAutostartPreference !== false,
+        });
+      } else {
+        throw new Error('WINDOWS_HOST_STOPPED');
+      }
+    }
     const launcherPath = queryLauncherPath
       ? queryLauncherPath()
       : execFileSync(
-          join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+          windowsSystemPowerShell(),
           [
             '-NoProfile',
             '-NonInteractive',
@@ -595,14 +1174,19 @@ export async function windowsSync(
     throw new Error('HOST_PROGRAM_NOT_CONFIRMED');
   // Load windows-shared-desktop-environment from active.program (inside
   // ~/.config/agent-hub/) so assertPrivateFile satisfies profile-v1 bootstrap.
-  const shared = loadSharedDesktopEnvironment
-    ? await loadSharedDesktopEnvironment(active.program)
-    : await (
-        await import(
-          pathToFileURL(join(active.program, 'scripts/windows-shared-desktop-environment.mjs')).href
-        )
-      ).windowsSharedDesktopEnvironment();
-  shared.retargetProgram(active.program);
+  try {
+    const shared = loadSharedDesktopEnvironment
+      ? await loadSharedDesktopEnvironment(active.program)
+      : await (
+          await import(
+            pathToFileURL(join(active.program, 'scripts/windows-shared-desktop-environment.mjs'))
+              .href
+          )
+        ).windowsSharedDesktopEnvironment();
+    shared.retargetProgram(active.program);
+  } catch {
+    /* Standalone Windows Host without shared desktop environment still syncs cleanly. */
+  }
   const binding =
     readJson(active.configuration).environment.HOST_ANTIGRAVITY_BINDING_FILE ??
     join(home, '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json');
@@ -612,6 +1196,13 @@ export async function windowsSync(
     binding,
     hostId: active.hostId,
   });
+  if (options.action === 'install') {
+    return runProtectedSelf(active.program, {
+      action: 'windows-lifecycle-apply',
+      desiredListening: true,
+      loginAutostartPreference: options.loginAutostartPreference !== false,
+    });
+  }
   if (snap.running) await confirm(options.stateDir, active.program, snap.hostId);
 }
 
@@ -619,19 +1210,30 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const program = realpathSync(join(import.meta.dirname, '..'));
   try {
     const options = JSON.parse(readFileSync(0, 'utf8'));
-    const snap = inspectHostInstallation({ stateDir: options.stateDir });
-    if (!['sync', 'install', 'uninstall'].includes(options.action))
-      throw new Error('INVALID_ACTION');
-    let reopenCodex = false;
-    const receipt =
-      process.platform === 'win32'
-        ? await windowsSync(options, program, snap)
-        : await macSync(options, program, snap, {
-            reportShared: (status) => {
-              reopenCodex = status.normalDesktopReopenRequired === true;
-            },
-          });
-    console.log(JSON.stringify({ ok: true, receipt, reopenCodex }));
+    if (process.platform === 'win32' && options.action === 'windows-bootstrap-activate') {
+      const receipt = await windowsBootstrapActivate(options, program);
+      console.log(JSON.stringify({ ok: true, receipt, reopenCodex: false }));
+    } else if (process.platform === 'win32' && options.action === 'windows-lifecycle-apply') {
+      const receipt = await windowsLifecycleApply(options, program);
+      console.log(JSON.stringify({ ok: true, receipt, reopenCodex: false }));
+    } else if (process.platform === 'win32' && options.action === 'windows-uninstall-apply') {
+      const receipt = await windowsUninstallApply(options, program);
+      console.log(JSON.stringify({ ok: true, receipt, reopenCodex: false }));
+    } else {
+      const snap = inspectHostInstallation({ stateDir: options.stateDir });
+      if (!['sync', 'install', 'set-lifecycle', 'uninstall'].includes(options.action))
+        throw new Error('INVALID_ACTION');
+      let reopenCodex = false;
+      const receipt =
+        process.platform === 'win32'
+          ? await windowsSync(options, program, snap)
+          : await macSync(options, program, snap, {
+              reportShared: (status) => {
+                reopenCodex = status.normalDesktopReopenRequired === true;
+              },
+            });
+      console.log(JSON.stringify({ ok: true, receipt, reopenCodex }));
+    }
   } catch (error) {
     const code = extractSyncErrorCode(error);
     console.log(JSON.stringify({ ok: false, code }));

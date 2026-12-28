@@ -5224,3 +5224,211 @@ test('in-app update recovery resolves cleanup-pending (win32), dead init lock, a
   );
   ctrl.stopBackgroundUpdateChecks();
 });
+
+test('Windows updater hardening: silent cleanup backoff, PE preflight, persistent/Squirrel UTF-16LE logs, target-volume preflight, and top-level drive path normalization', async (t) => {
+  const {
+    DESKTOP_UPDATE_DIAGNOSTIC_LOG_FILENAME,
+    HostDesktopUpdater,
+    collectDesktopUpdateDiagnosticLogs,
+    inspectWindowsPeExecutable,
+    readDiagnosticLogTailLines,
+  } = await import('../apps/host-desktop/dist/main/updater.js');
+  const { DESKTOP_UPDATE_TRANSACTION_FILENAME, normalizeAbsoluteSafePath } =
+    await import('../packages/service-runtime/dist/release-manifest.js');
+
+  const workDir = mkdtempSync(join(tmpdir(), 'agent-hub-win-hardening-'));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  // 1. Windows drive path normalization (including top-level drive install dirs like D:\AgentHub, rejecting bare roots)
+  assert.equal(normalizeAbsoluteSafePath('D:\\AgentHub'), 'd:/AgentHub');
+  assert.equal(
+    normalizeAbsoluteSafePath('C:\\Users\\ASUS\\AppData\\Local\\AgentHubHostManager\\'),
+    'c:/Users/ASUS/AppData/Local/AgentHubHostManager',
+  );
+  assert.equal(normalizeAbsoluteSafePath('C:\\'), null);
+  assert.equal(normalizeAbsoluteSafePath('D:/'), null);
+  assert.equal(normalizeAbsoluteSafePath('C:\\AgentHub\\..\\Windows'), null);
+  assert.equal(normalizeAbsoluteSafePath('C:\\foo:bar'), null);
+
+  // 2. Windows PE executable header preflight
+  const validPe = join(workDir, 'valid-setup.exe');
+  const badPe = join(workDir, 'corrupted-setup.exe');
+  const tinyPe = join(workDir, 'tiny-setup.exe');
+  writeFileSync(validPe, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(128, 0)]));
+  writeFileSync(badPe, Buffer.from('not-a-pe-executable-' + 'x'.repeat(80)));
+  writeFileSync(tinyPe, Buffer.from('MZshort'));
+  assert.equal(inspectWindowsPeExecutable(validPe).ok, true);
+  assert.equal(inspectWindowsPeExecutable(badPe).reason, 'invalid-pe-header');
+  assert.equal(inspectWindowsPeExecutable(tinyPe).reason, 'empty-or-truncated');
+  assert.equal(inspectWindowsPeExecutable(join(workDir, 'absent.exe')).reason, 'missing');
+
+  // 3. Silent Windows post-update cleanup backoff retries transient Setup.exe handle locks without flashing error banner
+  const backoffStateDir = join(workDir, 'win-backoff-state');
+  const backoffUpdatesDir = join(backoffStateDir, 'desktop-updates');
+  const backoffCacheDir = join(backoffUpdatesDir, 'cache');
+  mkdirSync(backoffCacheDir, { recursive: true });
+  const stagedExe = join(backoffCacheDir, 'Agent-Hub-Host-Manager-0.1.29-win32-x64-Setup.exe');
+  writeFileSync(stagedExe, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(128, 1)]));
+  const backoffTxPath = join(backoffUpdatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+  writeFileSync(
+    backoffTxPath,
+    JSON.stringify({
+      version: 1,
+      transactionId: 'tx-win-backoff-1',
+      stage: 'installer-launch-requested',
+      fromVersion: '0.1.28',
+      targetVersion: '0.1.29',
+      assetFilename: 'Agent-Hub-Host-Manager-0.1.29-win32-x64-Setup.exe',
+      assetSha256: 'b'.repeat(64),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }),
+  );
+  const backoffUpdater = new HostDesktopUpdater({
+    currentVersion: '0.1.29',
+    channel: 'stable',
+    stateDir: backoffStateDir,
+    platform: 'win32',
+    arch: 'x64',
+    deferReconciliation: true,
+    cleanupRetryDelaysMs: [40, 80, 120],
+  });
+  t.after(() => backoffUpdater.stopBackgroundChecks());
+
+  chmodSync(backoffCacheDir, 0o500);
+  try {
+    const initialNotice = backoffUpdater.confirmAppReadyForReconciliation();
+    assert.equal(initialNotice?.recoveryKind, 'cleanup-pending');
+    // Banner is deferred during transient retry window so user isn't flashed a false alarm
+    assert.equal(backoffUpdater.getState().reconciledNotice, undefined);
+    // Simulate Setup.exe releasing its file handle after 25ms
+    await new Promise((r) => setTimeout(r, 25));
+    chmodSync(backoffCacheDir, 0o700);
+    // Wait for backoff retry to finish cleaning up automatically
+    const deadline = Date.now() + 1_000;
+    while (
+      backoffUpdater.getState().reconciledNotice?.outcome !== 'succeeded' &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(backoffUpdater.getState().reconciledNotice?.outcome, 'succeeded');
+    assert.equal(
+      existsSync(stagedExe),
+      false,
+      'background cleanup retry must delete staged Setup.exe',
+    );
+    assert.ok(JSON.parse(readFileSync(backoffTxPath, 'utf8')).noticeAcknowledgedAt);
+  } finally {
+    chmodSync(backoffCacheDir, 0o700);
+  }
+
+  // 4. Persistent diagnostic log + Windows UTF-16LE SquirrelSetup.log collection & recovery prompt inclusion
+  const mainDiagLogPath = join(backoffUpdatesDir, DESKTOP_UPDATE_DIAGNOSTIC_LOG_FILENAME);
+  assert.equal(
+    existsSync(mainDiagLogPath),
+    true,
+    'persistent update-diagnostics.log must be written',
+  );
+  const fakeLocalAppData = join(workDir, 'fake-localappdata');
+  const squirrelDir = join(fakeLocalAppData, 'AgentHubHostManager');
+  mkdirSync(squirrelDir, { recursive: true });
+  const squirrelLog = join(squirrelDir, 'SquirrelSetup.log');
+  const utf16Content = Buffer.concat([
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from(
+      '2026-12-28 12:00:01> Program: Starting Squirrel Updater\r\n' +
+        '2026-12-28 12:00:02> ERROR: Failed to extract package due to file lock\r\n',
+      'utf16le',
+    ),
+  ]);
+  writeFileSync(squirrelLog, utf16Content);
+  const squirrelTail = readDiagnosticLogTailLines(squirrelLog, 5);
+  assert.ok(squirrelTail);
+  assert.match(squirrelTail.keyErrorLine ?? '', /ERROR: Failed to extract package/);
+  const collected = collectDesktopUpdateDiagnosticLogs(backoffUpdatesDir, {
+    platform: 'win32',
+    windowsLocalAppDataDir: fakeLocalAppData,
+  });
+  assert.equal(collected.length, 2);
+
+  const promptUpdater = new HostDesktopUpdater({
+    currentVersion: '0.1.29',
+    channel: 'stable',
+    stateDir: backoffStateDir,
+    platform: 'win32',
+    arch: 'x64',
+    deferReconciliation: true,
+    windowsLocalAppDataDir: fakeLocalAppData,
+  });
+  const promptText = promptUpdater.buildRecoveryAgentPrompt({
+    reasonCode: 'CLEANUP_FAILED',
+    lastErrorMessage: '暂存安装包仍被占用',
+  });
+  assert.match(promptText, /最近更新诊断日志（已脱敏）/);
+  assert.match(promptText, /Windows Squirrel 安装日志/);
+  assert.match(promptText, /ERROR: Failed to extract package/);
+
+  // 5. Windows LOCALAPPDATA target-volume disk space preflight blocks download before half-written Squirrel install
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const anchor = {
+    keyId: 'test-win-hardening-key',
+    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+  };
+  const winManifestStateDir = join(workDir, 'win-disk-preflight-state');
+  const winPayload = {
+    version: 1,
+    tag: 'v0.1.30',
+    channel: 'stable',
+    sequence: 100,
+    minSecurityVersion: '0.1.1',
+    appVersion: '0.1.30',
+    publishedAt: new Date(Date.now() - 10_000).toISOString(),
+    expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    frozenInputs: {
+      mainCommit: 'a'.repeat(40),
+      pnpmLockSha256: 'b'.repeat(64),
+      taskHubBundleSha256: 'c'.repeat(64),
+      hostConnectZipSha256: 'd'.repeat(64),
+    },
+    compatibility: { minHostProtocolVersion: '0.1', supportedOs: ['win32-x64'] },
+    releaseNotes: 'test',
+    assets: [
+      {
+        id: 'win32-x64-setup',
+        platform: 'win32',
+        arch: 'x64',
+        kind: 'setup-exe',
+        filename: 'Agent-Hub-Host-Manager-0.1.30-win32-x64-Setup.exe',
+        url: 'https://qiniucloud.51easyai.com/agent-hub/host-desktop/releases/v0.1.30/Agent-Hub-Host-Manager-0.1.30-win32-x64-Setup.exe',
+        sizeBytes: 200 * 1024 * 1024,
+        sha256: 'e'.repeat(64),
+      },
+    ],
+  };
+  const signedWinManifest = {
+    keyId: anchor.keyId,
+    algorithm: 'ed25519',
+    payload: winPayload,
+    signatureBase64: sign(null, canonicalReleaseManifestBytes(winPayload), privateKey).toString(
+      'base64',
+    ),
+  };
+  const diskUpdater = new HostDesktopUpdater({
+    currentVersion: '0.1.29',
+    channel: 'stable',
+    stateDir: winManifestStateDir,
+    platform: 'win32',
+    arch: 'x64',
+    trustAnchors: [anchor],
+    allowedHostnames: ['qiniucloud.51easyai.com'],
+    windowsLocalAppDataDir: fakeLocalAppData,
+    loadManifestOverride: async () => signedWinManifest,
+    getAvailableDiskBytes: (dirPath) =>
+      dirPath === fakeLocalAppData ? 20 * 1024 * 1024 : 5 * 1024 * 1024 * 1024,
+  });
+  await diskUpdater.checkForUpdates();
+  const dlState = await diskUpdater.downloadUpdate();
+  assert.equal(dlState.status, 'error');
+  assert.equal(dlState.errorCode, 'INSUFFICIENT_TARGET_DISK_SPACE');
+});

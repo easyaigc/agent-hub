@@ -152,6 +152,18 @@ export function ensurePrivateDirectory(dirPath: string): void {
   }
 }
 
+const WINDOWS_ATOMIC_RENAME_RETRY_DELAYS_MS = [30, 60, 120, 240, 480] as const;
+
+function isTransientWindowsFileLockError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+function sleepSyncBriefMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 export function writeAtomicPrivateFile(filePath: string, content: string | Buffer): void {
   const dir = dirname(filePath);
   ensurePrivateDirectory(dir);
@@ -169,7 +181,23 @@ export function writeAtomicPrivateFile(filePath: string, content: string | Buffe
   }
   try {
     if (process.platform !== 'win32') chmodSync(tmp, 0o600);
-    renameSync(tmp, filePath);
+    // On Windows, AV scanners or search indexers may transiently lock the target/temp file during rename.
+    // Apply bounded exponential backoff retries (<1s total) before surfacing the error.
+    let attempt = 0;
+    for (;;) {
+      try {
+        renameSync(tmp, filePath);
+        break;
+      } catch (renameErr) {
+        const delayMs =
+          process.platform === 'win32' ? WINDOWS_ATOMIC_RENAME_RETRY_DELAYS_MS[attempt] : undefined;
+        if (delayMs === undefined || !isTransientWindowsFileLockError(renameErr)) {
+          throw renameErr;
+        }
+        attempt += 1;
+        sleepSyncBriefMs(delayMs);
+      }
+    }
   } catch (error) {
     try {
       unlinkSync(tmp);

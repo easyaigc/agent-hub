@@ -52,19 +52,35 @@ export function isSafeTransactionId(value: unknown): value is string {
 }
 
 /**
- * Lexically normalizes an absolute POSIX/macOS path without dereferencing symlinks.
- * Returns null if empty, non-absolute, contains NUL/CR/LF, or contains any `..` segment.
+ * Lexically normalizes an absolute POSIX/macOS path or Windows drive path (including top-level
+ * drive install dirs such as `D:\AgentHub`, while rejecting bare drive roots like `D:\`) without
+ * dereferencing symlinks. Returns null if empty, non-absolute, contains NUL/CR/LF, or `..`.
  */
 export function normalizeAbsoluteSafePath(value: unknown): string | null {
   if (typeof value !== 'string' || value.length === 0) return null;
   if (value.includes('\0') || value.includes('\r') || value.includes('\n')) return null;
-  if (!value.startsWith('/')) return null;
-  if (/(?:^|\/)\.\.(?:\/|$)/.test(value)) return null;
-  let norm = value.replace(/\/+/g, '/').replace(/\/\.(?:\/|$)/g, '/');
-  if (norm.length > 1) {
-    norm = norm.replace(/\/+$/, '');
+  if (value.startsWith('/')) {
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(value)) return null;
+    let norm = value.replace(/\/+/g, '/').replace(/\/\.(?:\/|$)/g, '/');
+    if (norm.length > 1) {
+      norm = norm.replace(/\/+$/, '');
+    }
+    return norm.length > 0 ? norm : null;
   }
-  return norm.length > 0 ? norm : null;
+  if (/^[A-Za-z]:[\\/]/.test(value)) {
+    const drive = value[0]!.toLowerCase();
+    const restRaw = value.slice(2).replaceAll('\\', '/');
+    if (restRaw.includes(':')) return null;
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(restRaw)) return null;
+    let rest = restRaw.replace(/\/+/g, '/').replace(/\/\.(?:\/|$)/g, '/');
+    if (rest.length > 1) {
+      rest = rest.replace(/\/+$/, '');
+    }
+    // Reject bare drive root (`c:/`) so drive roots can never be treated as an app directory.
+    if (!rest || rest === '/') return null;
+    return `${drive}:${rest}`;
+  }
+  return null;
 }
 
 export interface PersistedDesktopUpdateTransactionLike {
@@ -1880,8 +1896,10 @@ function reconcileDesktopUpdateTransactionUnderMutex(
     effectivePlatform === 'darwin'
       ? Boolean(
           normExpectedTarget &&
+          normExpectedTarget.startsWith('/') &&
           normExpectedTarget.endsWith('.app') &&
           normRunningTarget &&
+          normRunningTarget.startsWith('/') &&
           normRunningTarget.endsWith('.app') &&
           normExpectedTarget === normRunningTarget,
         )

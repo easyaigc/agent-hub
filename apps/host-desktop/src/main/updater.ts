@@ -2,14 +2,18 @@ import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   accessSync,
+  appendFileSync,
   chmodSync,
+  closeSync,
   constants as fsConstants,
   createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -62,8 +66,143 @@ import {
 } from './release-trust-config.js';
 
 export const EXPECTED_MACOS_BUNDLE_ID = 'com.bcai.agenthub.hostmanager';
+export const DESKTOP_UPDATE_DIAGNOSTIC_LOG_FILENAME = 'update-diagnostics.log';
 const MAX_MANIFEST_BYTES = 128 * 1024;
 const MAX_REDIRECTS = 3;
+const MAX_DIAGNOSTIC_LOG_BYTES = 256 * 1024;
+const DIAGNOSTIC_TAIL_BYTES = 64 * 1024;
+const DEFAULT_CLEANUP_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
+const DEFAULT_WIN_INSTALLER_EARLY_EXIT_OBSERVE_MS = 600;
+const DIAGNOSTIC_KEY_ERROR_RE =
+  /\b(?:ERROR|WARN|FAILED|FATAL|TIMEOUT|EXCEPTION|ROLLBACK|CLEANUP_FAILED|WIN_INSTALLER_)\b|失败|异常|未完成|超时|拒绝/i;
+
+export interface WindowsPeInspectionResult {
+  ok: boolean;
+  reason?:
+    'missing' | 'not-a-regular-file' | 'empty-or-truncated' | 'invalid-pe-header' | 'unreadable';
+  sizeBytes?: number;
+}
+
+/**
+ * Lightweight Windows PE executable preflight check before invoking Setup.exe:
+ * rejects missing, symlinked, truncated, or AV-emptied files lacking the `MZ` magic header.
+ */
+export function inspectWindowsPeExecutable(filePath: string): WindowsPeInspectionResult {
+  if (!existsSync(filePath)) return { ok: false, reason: 'missing' };
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(filePath);
+    if (!lst.isFile() || lst.isSymbolicLink()) return { ok: false, reason: 'not-a-regular-file' };
+    if (lst.size < 64) return { ok: false, reason: 'empty-or-truncated', sizeBytes: lst.size };
+    fd = openSync(filePath, 'r');
+    const header = Buffer.alloc(2);
+    const bytesRead = readSync(fd, header, 0, 2, 0);
+    if (bytesRead < 2 || header[0] !== 0x4d || header[1] !== 0x5a) {
+      return { ok: false, reason: 'invalid-pe-header', sizeBytes: lst.size };
+    }
+    return { ok: true, sizeBytes: lst.size };
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* Ignore close error. */
+      }
+    }
+  }
+}
+
+export interface DiagnosticLogTailSummary {
+  label: string;
+  path: string;
+  recentLines: string[];
+  keyErrorLine?: string;
+}
+
+/**
+ * Safely reads the tail (up to 64 KiB) of a UTF-8 or Windows UTF-16LE BOM log file
+ * and returns redacted recent lines plus the most recent error/warning line.
+ */
+export function readDiagnosticLogTailLines(
+  filePath: string,
+  maxLines = 10,
+): { recentLines: string[]; keyErrorLine?: string } | null {
+  if (!existsSync(filePath)) return null;
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(filePath);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size === 0) return null;
+    fd = openSync(filePath, 'r');
+    const totalBytes = lst.size;
+    const headerLen = Math.min(2, totalBytes);
+    const header = Buffer.alloc(headerLen);
+    if (headerLen > 0) readSync(fd, header, 0, headerLen, 0);
+    const isUtf16Le = headerLen >= 2 && header[0] === 0xff && header[1] === 0xfe;
+    let offset = Math.max(0, totalBytes - DIAGNOSTIC_TAIL_BYTES);
+    if (isUtf16Le && offset < 2) offset = Math.min(2, totalBytes);
+    if (isUtf16Le && offset % 2 === 1 && offset + 1 <= totalBytes) offset += 1;
+    const length = Math.max(0, totalBytes - offset);
+    if (length === 0) return null;
+    const buf = Buffer.alloc(length);
+    const readCount = readSync(fd, buf, 0, length, offset);
+    const slice = buf.subarray(0, readCount);
+    const rawText = (isUtf16Le ? slice.toString('utf16le') : slice.toString('utf8')).replace(
+      /^\uFEFF/,
+      '',
+    );
+    const lines = rawText
+      .split(/\r?\n/)
+      .map((line) => redactDiagnosticText(line.trim()))
+      .filter((line) => line.length > 0);
+    if (lines.length === 0) return null;
+    const recentLines = lines.slice(-maxLines);
+    const keyErrorLine =
+      [...lines].reverse().find((line) => DIAGNOSTIC_KEY_ERROR_RE.test(line)) ?? recentLines.at(-1);
+    return { recentLines, ...(keyErrorLine ? { keyErrorLine } : {}) };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* Ignore close error. */
+      }
+    }
+  }
+}
+
+export function collectDesktopUpdateDiagnosticLogs(
+  updatesDir: string,
+  options: { platform?: NodeJS.Platform; windowsLocalAppDataDir?: string } = {},
+): DiagnosticLogTailSummary[] {
+  const platform = options.platform ?? process.platform;
+  const results: DiagnosticLogTailSummary[] = [];
+  const mainLog = join(updatesDir, DESKTOP_UPDATE_DIAGNOSTIC_LOG_FILENAME);
+  const mainTail = readDiagnosticLogTailLines(mainLog, 8);
+  if (mainTail) {
+    results.push({ label: '桌面更新阶段日志', path: mainLog, ...mainTail });
+  }
+  if (platform === 'win32') {
+    const localAppData = options.windowsLocalAppDataDir ?? process.env.LOCALAPPDATA ?? '';
+    if (localAppData) {
+      const squirrelCandidates = [
+        join(localAppData, 'AgentHubHostManager', 'SquirrelSetup.log'),
+        join(localAppData, 'SquirrelTemp', 'SquirrelSetup.log'),
+      ];
+      for (const candidate of squirrelCandidates) {
+        const tail = readDiagnosticLogTailLines(candidate, 8);
+        if (tail) {
+          results.push({ label: 'Windows Squirrel 安装日志', path: candidate, ...tail });
+          break;
+        }
+      }
+    }
+  }
+  return results;
+}
 
 export interface DesktopUpdateTransactionRecord {
   version: 1;
@@ -242,6 +381,12 @@ export interface HostDesktopUpdaterOptions {
   loadManifestOverride?: () => Promise<SignedHostReleaseManifest>;
   /** Optional hook to quit Electron cleanly right after confirming the detached updater handoff started. */
   requestAppQuit?: () => void;
+  /** Override bounded backoff delays (ms) for auto-retrying transient Windows post-update cleanup locks. */
+  cleanupRetryDelaysMs?: readonly number[];
+  /** Override early-exit observation window (ms) after spawning Windows Setup.exe (default 600ms). */
+  windowsInstallerEarlyExitObserveMs?: number;
+  /** Override LOCALAPPDATA path for Windows target-volume disk preflight & Squirrel log diagnostics. */
+  windowsLocalAppDataDir?: string;
 }
 
 function sha256File(filePath: string): string {
@@ -310,6 +455,8 @@ const NON_TRUST_LOCAL_ERROR_CODES = new Set([
   'SWAP_IN_PROGRESS',
   'INSTALL_LAUNCH_FAILED',
   'WIN_SPAWN_FAILED',
+  'WIN_INSTALLER_CORRUPTED',
+  'WIN_INSTALLER_EARLY_EXIT',
 ]);
 
 /**
@@ -1609,6 +1756,9 @@ export class HostDesktopUpdater {
   private reconcileTrackedTxId: string | null = null;
   private reconcileDeadlineMs: number | null = null;
   private reconcileReadySentTxId: string | null = null;
+  private cleanupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private cleanupRetryAttempt = 0;
+  private readonly diagnosticLogPath: string;
 
   constructor(private readonly options: HostDesktopUpdaterOptions) {
     this.platform = options.platform ?? process.platform;
@@ -1630,6 +1780,7 @@ export class HostDesktopUpdater {
       }
     }
     this.transactionPath = join(this.updatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+    this.diagnosticLogPath = join(this.updatesDir, DESKTOP_UPDATE_DIAGNOSTIC_LOG_FILENAME);
     this.allowedHosts = new Set(options.allowedHostnames ?? [...PRODUCTION_ALLOWED_RELEASE_HOSTS]);
     this.requireSignedBundle = options.requireSignedBundle ?? false;
     this.localMinSequence = options.minAcceptedSequence ?? 1;
@@ -1661,9 +1812,74 @@ export class HostDesktopUpdater {
   confirmAppReadyForReconciliation(): DesktopUpdateTransactionNoticeDto | undefined {
     const notice = this.reconcilePendingTransaction();
     if (notice) {
+      if (
+        this.platform === 'win32' &&
+        notice.recoveryKind === 'cleanup-pending' &&
+        notice.reasonCode === 'CLEANUP_FAILED'
+      ) {
+        // On Windows, Squirrel Setup.exe or AV scanners often hold the staged .exe briefly
+        // right after launching the new version. Retry cleanup silently in the background before
+        // surfacing a persistent warning banner.
+        if (this.scheduleCleanupPendingRetry(notice)) {
+          return notice;
+        }
+      }
       this.emit({ reconciledNotice: notice });
     }
     return notice;
+  }
+
+  private cancelCleanupRetryTimer(): void {
+    if (this.cleanupRetryTimer) {
+      clearTimeout(this.cleanupRetryTimer);
+      this.cleanupRetryTimer = null;
+    }
+    this.cleanupRetryAttempt = 0;
+  }
+
+  private scheduleCleanupPendingRetry(lastNotice: DesktopUpdateTransactionNoticeDto): boolean {
+    const delays = this.options.cleanupRetryDelaysMs ?? DEFAULT_CLEANUP_RETRY_DELAYS_MS;
+    const delayMs = delays[this.cleanupRetryAttempt];
+    if (delayMs === undefined) {
+      this.cleanupRetryAttempt = 0;
+      return false;
+    }
+    if (this.cleanupRetryTimer) return true;
+    const attemptNo = this.cleanupRetryAttempt + 1;
+    this.cleanupRetryAttempt = attemptNo;
+    this.log(
+      'info',
+      'reconcile',
+      `检测到暂存安装包短时占用，将在 ${delayMs}ms 后自动重试清理（第 ${attemptNo}/${delays.length} 次）`,
+    );
+    this.cleanupRetryTimer = setTimeout(() => {
+      this.cleanupRetryTimer = null;
+      const nextNotice = this.reconcilePendingTransaction();
+      if (!nextNotice) {
+        this.cleanupRetryAttempt = 0;
+        if (this.state.reconciledNotice?.recoveryKind === 'cleanup-pending') {
+          delete this.state.reconciledNotice;
+          this.emit({});
+        }
+        return;
+      }
+      if (
+        nextNotice.recoveryKind === 'cleanup-pending' &&
+        nextNotice.reasonCode === 'CLEANUP_FAILED'
+      ) {
+        if (!this.scheduleCleanupPendingRetry(nextNotice)) {
+          this.log('warn', 'reconcile', `自动重试清理暂存更新文件仍未成功：${nextNotice.message}`);
+          this.emit({ reconciledNotice: nextNotice });
+        }
+        return;
+      }
+      this.cleanupRetryAttempt = 0;
+      this.emit({ reconciledNotice: nextNotice });
+    }, delayMs);
+    this.cleanupRetryTimer.unref();
+    // Ensure lastNotice is kept referenced for clarity; emitted only after retries exhaust.
+    void lastNotice;
+    return true;
   }
 
   getUpdatesDir(): string {
@@ -1782,11 +1998,29 @@ export class HostDesktopUpdater {
       '4. 处理完成后，请简明告诉我根因、已执行的操作，以及我回到「Agent Hub Host 桌面管理器」后应点击的下一步操作。',
     );
 
+    const diagLogs = collectDesktopUpdateDiagnosticLogs(this.updatesDir, {
+      platform: this.platform,
+      ...(this.options.windowsLocalAppDataDir
+        ? { windowsLocalAppDataDir: this.options.windowsLocalAppDataDir }
+        : {}),
+    });
+    const diagLogLines: string[] = [];
+    for (const src of diagLogs) {
+      diagLogLines.push(`- ${src.label}（${src.path}）：`);
+      if (src.keyErrorLine) {
+        diagLogLines.push(`  关键错误行：${src.keyErrorLine}`);
+      }
+      for (const line of src.recentLines.slice(-5)) {
+        diagLogLines.push(`  ${line}`);
+      }
+    }
+
     return [
       '请帮我排查并解决本机「Agent Hub Host 桌面管理器」无法一键完成的更新异常：',
       '',
       '【环境与现场信息】',
       ...envLines,
+      ...(diagLogLines.length > 0 ? ['', '【最近更新诊断日志（已脱敏）】', ...diagLogLines] : []),
       '',
       '【请按以下步骤安全处理】',
       ...stepLines,
@@ -1982,12 +2216,28 @@ export class HostDesktopUpdater {
   }
 
   private log(level: 'info' | 'warn' | 'error', stage: string, message: string): void {
+    const redacted = redactDiagnosticText(message);
     this.options.onDiagnostic?.({
       scope: 'desktop-updater',
       stage,
       level,
-      message: redactDiagnosticText(message),
+      message: redacted,
     });
+    try {
+      ensurePrivateDirectory(this.updatesDir);
+      if (
+        existsSync(this.diagnosticLogPath) &&
+        statSync(this.diagnosticLogPath).size >= MAX_DIAGNOSTIC_LOG_BYTES
+      ) {
+        const prevLogPath = `${this.diagnosticLogPath}.prev`;
+        rmSync(prevLogPath, { force: true });
+        renameSync(this.diagnosticLogPath, prevLogPath);
+      }
+      const line = `${new Date().toISOString()} [${level.toUpperCase()}] [v${this.options.currentVersion}] [${stage}] ${redacted}\n`;
+      appendFileSync(this.diagnosticLogPath, line, { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      /* Persistent diagnostic log writes must never block update flow. */
+    }
   }
 
   private inspectEnvironment(): InstallEnvironmentPreflight {
@@ -2225,6 +2475,7 @@ export class HostDesktopUpdater {
       };
     }
     this.recoveryInProgress = true;
+    this.cancelCleanupRetryTimer();
     try {
       const clearSwapBlockedError = (): Partial<DesktopUpdateStateDto> => {
         if (this.state.errorCode !== 'SWAP_IN_PROGRESS') return {};
@@ -3283,6 +3534,32 @@ export class HostDesktopUpdater {
       }
     }
 
+    if (this.platform === 'win32') {
+      const localAppDataDir = this.options.windowsLocalAppDataDir ?? process.env.LOCALAPPDATA;
+      if (localAppDataDir) {
+        const requiredTargetBytes = Math.max(Math.ceil(asset.sizeBytes * 2.5), 100 * 1024 * 1024);
+        try {
+          const targetFree = getFreeBytes(localAppDataDir);
+          if (targetFree < requiredTargetBytes) {
+            const neededMb = Math.ceil(requiredTargetBytes / (1024 * 1024));
+            return this.emit({
+              status: 'error',
+              errorCode: 'INSUFFICIENT_TARGET_DISK_SPACE',
+              errorKind: 'environment',
+              errorMessage: `Windows 应用安装目录所在磁盘可用空间不足（至少需要 ${neededMb} MB），请清理空间后重试。`,
+              manualFallbackUrl: (this.manualFallbackAsset ?? asset).url,
+            });
+          }
+        } catch {
+          this.log(
+            'warn',
+            'preflight',
+            '无法读取 Windows 应用安装目标卷剩余空间，将继续由安装流程校验',
+          );
+        }
+      }
+    }
+
     if (!isSafeAssetArchiveFilename(asset.filename)) {
       return this.emit({
         status: 'error',
@@ -3626,13 +3903,24 @@ export class HostDesktopUpdater {
         statSync(pinnedStagedFilePath).size !== pinnedAsset.sizeBytes ||
         sha256File(pinnedStagedFilePath) !== pinnedAsset.sha256.toLowerCase()
       ) {
+        try {
+          rmSync(pinnedStagedFilePath, { force: true });
+        } catch {
+          /* Best-effort cleanup of corrupted staged file. */
+        }
+        this.stagedFilePath = null;
+        this.log(
+          'warn',
+          'install',
+          `暂存更新包缺失或校验不一致，已清理损坏缓存以便重新下载（${pinnedAsset.filename}）`,
+        );
         const state = this.emit({
           status: 'error',
           installReady: false,
           stagedFileVerified: false,
           errorCode: 'STAGED_FILE_MODIFIED',
           errorKind: 'integrity',
-          errorMessage: '暂存的更新包已缺失或内容发生变化，请重新下载校验。',
+          errorMessage: '暂存的更新包已缺失或内容发生变化，已自动清理缓存，请重新下载校验。',
           ...(fallbackUrl ? { manualFallbackUrl: fallbackUrl } : {}),
         });
         return { accepted: false, state };
@@ -3750,6 +4038,19 @@ export class HostDesktopUpdater {
       const err = error as Error & { code?: string };
       const code = err.code ?? 'INSTALL_LAUNCH_FAILED';
       const trustFailure = isTrustFailureCode(code);
+      if (
+        code === 'WIN_INSTALLER_CORRUPTED' ||
+        code === 'AUTHENTICODE_INVALID' ||
+        code === 'INVALID_ARCHIVE'
+      ) {
+        try {
+          rmSync(pinnedStagedFilePath, { force: true });
+        } catch {
+          /* Best-effort cleanup of corrupted installer cache. */
+        }
+        this.stagedFilePath = null;
+      }
+      this.log('warn', 'install', `启动更新安装失败（${code}）：${err.message || '未知错误'}`);
       if (txWritten) {
         try {
           writeAtomicPrivateFile(
@@ -3786,22 +4087,72 @@ export class HostDesktopUpdater {
   }
 
   private async launchWindowsInstallerConfirmed(setupExePath: string): Promise<void> {
+    const peCheck = inspectWindowsPeExecutable(setupExePath);
+    if (!peCheck.ok) {
+      throw Object.assign(
+        new Error(
+          `Windows 更新安装器文件不完整或已损坏（${peCheck.reason ?? 'unknown'}），请重新下载更新`,
+        ),
+        { code: 'WIN_INSTALLER_CORRUPTED' },
+      );
+    }
+    const observeMs = Math.max(
+      0,
+      this.options.windowsInstallerEarlyExitObserveMs ??
+        DEFAULT_WIN_INSTALLER_EARLY_EXIT_OBSERVE_MS,
+    );
     await new Promise<void>((resolveSpawn, rejectSpawn) => {
+      let settled = false;
+      let observeTimer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (observeTimer) {
+          clearTimeout(observeTimer);
+          observeTimer = null;
+        }
+        if (err) rejectSpawn(err);
+        else resolveSpawn();
+      };
       const child = spawn(setupExePath, [], {
         detached: true,
         stdio: 'ignore',
         windowsHide: false,
       });
       child.once('error', (err) => {
-        rejectSpawn(
+        finish(
           Object.assign(new Error(`无法启动 Windows 更新安装器：${err.message}`), {
             code: (err as NodeJS.ErrnoException).code ?? 'WIN_SPAWN_FAILED',
           }),
         );
       });
+      child.once('exit', (code, signal) => {
+        if (settled) return;
+        if (code === 0) {
+          finish();
+          return;
+        }
+        const detail = signal ? `信号 ${signal}` : `退出码 ${code ?? 'unknown'}`;
+        finish(
+          Object.assign(
+            new Error(
+              `Windows 更新安装器启动后立即异常退出（${detail}），可能是安全软件拦截或权限不足，原版本保持不变`,
+            ),
+            { code: 'WIN_INSTALLER_EARLY_EXIT' },
+          ),
+        );
+      });
       child.once('spawn', () => {
-        child.unref();
-        resolveSpawn();
+        if (observeMs === 0) {
+          child.unref();
+          finish();
+          return;
+        }
+        observeTimer = setTimeout(() => {
+          child.unref();
+          finish();
+        }, observeMs);
+        observeTimer.unref();
       });
     });
   }
@@ -3934,5 +4285,6 @@ export class HostDesktopUpdater {
       clearTimeout(this.reconcileFollowUpTimer);
       this.reconcileFollowUpTimer = null;
     }
+    this.cancelCleanupRetryTimer();
   }
 }

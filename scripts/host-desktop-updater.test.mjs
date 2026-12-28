@@ -12,6 +12,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
@@ -5431,4 +5432,200 @@ test('Windows updater hardening: silent cleanup backoff, PE preflight, persisten
   const dlState = await diskUpdater.downloadUpdate();
   assert.equal(dlState.status, 'error');
   assert.equal(dlState.errorCode, 'INSUFFICIENT_TARGET_DISK_SPACE');
+});
+
+test('Updater Round-2 hardening: strict path overlap, real write/rename/delete probe, Windows env preflight, CWD detachment, and safe TTL GC', async (t) => {
+  const {
+    HostDesktopUpdater,
+    buildMacOsSwapHelperScript,
+    buildStandaloneMacOsRecoveryScript,
+    classifyWindowsOsErrorHint,
+    inspectWindowsInstallEnvironment,
+    pathsOverlapStrict,
+    probeDirectoryWriteRenameDelete,
+  } = await import('../apps/host-desktop/dist/main/updater.js');
+
+  const workDir = mkdtempSync(join(tmpdir(), 'agent-hub-updater-r2-'));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  // 1. Segment-boundary path overlap guard (must never falsely match shared string prefixes)
+  assert.equal(pathsOverlapStrict('D:\\AgentHub', 'D:\\AgentHub'), true);
+  assert.equal(pathsOverlapStrict('D:\\AgentHub', 'd:/agenthub/desktop-updates'), true);
+  assert.equal(
+    pathsOverlapStrict(
+      'C:\\Users\\A\\AppData\\Local\\AgentHubHostManager\\sub',
+      'C:\\Users\\A\\AppData\\Local\\AgentHubHostManager',
+    ),
+    true,
+  );
+  assert.equal(pathsOverlapStrict('D:\\AgentHub', 'D:\\AgentHub资料'), false);
+  assert.equal(pathsOverlapStrict('/Users/a/app', '/Users/a/app-backup'), false);
+  assert.equal(pathsOverlapStrict('/Users/a/app', '/Users/a/app/sub'), true);
+
+  // 2. Real create -> rename -> delete write probe & OS error classification
+  const writableDir = join(workDir, 'writable-dir');
+  mkdirSync(writableDir, { recursive: true });
+  assert.deepEqual(probeDirectoryWriteRenameDelete(writableDir), { ok: true });
+  assert.equal(readdirSync(writableDir).length, 0, 'probe must leave zero temporary files behind');
+
+  const readOnlyDir = join(workDir, 'readonly-dir');
+  mkdirSync(readOnlyDir, { recursive: true });
+  chmodSync(readOnlyDir, 0o500);
+  try {
+    const roProbe = probeDirectoryWriteRenameDelete(readOnlyDir);
+    assert.equal(roProbe.ok, false);
+    assert.equal(roProbe.phase, 'create');
+    assert.ok(roProbe.code === 'EACCES' || roProbe.code === 'EPERM');
+    assert.match(classifyWindowsOsErrorHint(roProbe.code), /权限不足/);
+  } finally {
+    chmodSync(readOnlyDir, 0o700);
+  }
+  const missingProbe = probeDirectoryWriteRenameDelete(join(workDir, 'does-not-exist'));
+  assert.equal(missingProbe.ok, false);
+  assert.equal(missingProbe.code, 'ENOENT');
+
+  // 3. Windows install environment preflight: blocks overlapping updatesDir and non-writable Squirrel target
+  const localAppData = join(workDir, 'localappdata');
+  const squirrelRoot = join(localAppData, 'AgentHubHostManager');
+  mkdirSync(squirrelRoot, { recursive: true });
+  const overlapPreflight = inspectWindowsInstallEnvironment(
+    join(squirrelRoot, 'desktop-updates'),
+    'win32',
+    { windowsLocalAppDataDir: localAppData },
+  );
+  assert.equal(overlapPreflight.canInstallInPlace, false);
+  assert.equal(overlapPreflight.code, 'WINDOWS_UPDATE_DIR_OVERLAP');
+
+  const separateUpdatesDir = join(workDir, 'separate-state', 'desktop-updates');
+  mkdirSync(separateUpdatesDir, { recursive: true });
+  assert.equal(
+    inspectWindowsInstallEnvironment(separateUpdatesDir, 'win32', {
+      windowsLocalAppDataDir: localAppData,
+    }).canInstallInPlace,
+    true,
+  );
+  chmodSync(squirrelRoot, 0o500);
+  try {
+    const unwritablePreflight = inspectWindowsInstallEnvironment(separateUpdatesDir, 'win32', {
+      windowsLocalAppDataDir: localAppData,
+    });
+    assert.equal(unwritablePreflight.canInstallInPlace, false);
+    assert.equal(unwritablePreflight.code, 'WINDOWS_DIR_NOT_WRITABLE');
+  } finally {
+    chmodSync(squirrelRoot, 0o700);
+  }
+
+  // 4. macOS detached swap & recovery scripts explicitly detach CWD to avoid self-locking app bundle
+  assert.match(buildMacOsSwapHelperScript(), /^cd \/$/m);
+  assert.match(
+    buildStandaloneMacOsRecoveryScript(),
+    /^cd "\$UPDATES_DIR" 2>\/dev\/null \|\| cd \/$/m,
+  );
+
+  // 5. Safe fail-closed TTL GC for expired cached installers and old archived-records-* directories
+  const gcStateDir = join(workDir, 'gc-state');
+  const gcUpdater = new HostDesktopUpdater({
+    currentVersion: '0.1.29',
+    channel: 'stable',
+    stateDir: gcStateDir,
+    platform: 'win32',
+    arch: 'x64',
+    deferReconciliation: true,
+  });
+  t.after(() => gcUpdater.stopBackgroundChecks());
+  const gcUpdatesDir = gcUpdater.getUpdatesDir();
+  const gcCacheDir = join(gcUpdatesDir, DESKTOP_UPDATE_CACHE_DIRNAME);
+  const gcTxPath = join(gcUpdatesDir, DESKTOP_UPDATE_TRANSACTION_FILENAME);
+  const gcLockPath = `${gcTxPath}${SWAP_LOCK_FILENAME_SUFFIX}`;
+
+  const oldExe = join(gcCacheDir, 'Agent-Hub-Host-Manager-0.1.25-win32-x64-Setup.exe');
+  const oldPart = join(gcCacheDir, 'stale-download.exe.part');
+  const freshExe = join(gcCacheDir, 'Agent-Hub-Host-Manager-0.1.29-win32-x64-Setup.exe');
+  const protectedTxExe = join(gcCacheDir, 'Agent-Hub-Host-Manager-0.1.28-win32-x64-Setup.exe');
+  const unrelatedNote = join(gcCacheDir, 'keep-note.txt');
+  for (const p of [oldExe, oldPart, freshExe, protectedTxExe, unrelatedNote]) {
+    writeFileSync(p, 'placeholder');
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const twoDaysAgo = nowSec - 48 * 3600;
+  const tenDaysAgo = nowSec - 10 * 24 * 3600;
+  utimesSync(oldExe, twoDaysAgo, twoDaysAgo);
+  utimesSync(oldPart, twoDaysAgo, twoDaysAgo);
+  utimesSync(protectedTxExe, twoDaysAgo, twoDaysAgo);
+  utimesSync(unrelatedNote, twoDaysAgo, twoDaysAgo);
+
+  // Create 5 old archived-records-* dirs: GC should keep the 3 newest and delete the 2 oldest (>7d)
+  const archiveNames = [
+    'archived-records-1',
+    'archived-records-2',
+    'archived-records-3',
+    'archived-records-4',
+    'archived-records-5',
+  ];
+  for (let i = 0; i < archiveNames.length; i += 1) {
+    const dirPath = join(gcUpdatesDir, archiveNames[i]);
+    mkdirSync(dirPath, { recursive: true });
+    writeFileSync(join(dirPath, 'record.json'), '{}');
+    const tSec = tenDaysAgo + i * 60;
+    utimesSync(dirPath, tSec, tSec);
+  }
+
+  // Guard A: skips completely when swap-lock.json exists
+  writeFileSync(
+    gcLockPath,
+    JSON.stringify({ pid: process.pid, lockToken: 'tok', transactionId: 'tx-gc-1' }),
+  );
+  const lockedGc = gcUpdater.runSafeUpdateArtifactGc();
+  assert.equal(lockedGc.skippedReason, 'swap-lock-present');
+  assert.equal(existsSync(oldExe), true);
+  rmSync(gcLockPath, { force: true });
+
+  // Guard B: skips completely when pending unacknowledged transaction exists
+  writeFileSync(
+    gcTxPath,
+    JSON.stringify({
+      version: 1,
+      transactionId: 'tx-gc-pending',
+      stage: 'installer-launch-requested',
+      fromVersion: '0.1.28',
+      targetVersion: '0.1.29',
+      assetFilename: 'Agent-Hub-Host-Manager-0.1.28-win32-x64-Setup.exe',
+      assetSha256: 'c'.repeat(64),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }),
+  );
+  const pendingGc = gcUpdater.runSafeUpdateArtifactGc();
+  assert.equal(pendingGc.skippedReason, 'transaction-pending');
+  assert.equal(existsSync(oldExe), true);
+
+  // Transition to acknowledged succeeded tx: GC cleans expired cache & >keepRecent old archives, while protecting tx asset, fresh cache, and unrelated files
+  writeFileSync(
+    gcTxPath,
+    JSON.stringify({
+      version: 1,
+      transactionId: 'tx-gc-done',
+      stage: 'succeeded',
+      fromVersion: '0.1.28',
+      targetVersion: '0.1.29',
+      assetFilename: 'Agent-Hub-Host-Manager-0.1.28-win32-x64-Setup.exe',
+      assetSha256: 'c'.repeat(64),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      noticeAcknowledgedAt: new Date().toISOString(),
+    }),
+  );
+  const cleanGc = gcUpdater.runSafeUpdateArtifactGc();
+  assert.equal(cleanGc.skippedReason, undefined);
+  assert.deepEqual(cleanGc.deletedCacheFiles.sort(), [
+    'Agent-Hub-Host-Manager-0.1.25-win32-x64-Setup.exe',
+    'stale-download.exe.part',
+  ]);
+  assert.deepEqual(cleanGc.deletedArchiveDirs.sort(), ['archived-records-1', 'archived-records-2']);
+  assert.equal(existsSync(freshExe), true, 'fresh cache file within TTL must be preserved');
+  assert.equal(existsSync(protectedTxExe), true, 'current transaction asset must be preserved');
+  assert.equal(existsSync(unrelatedNote), true, 'unrelated non-installer file must be preserved');
+  assert.equal(existsSync(join(gcUpdatesDir, 'archived-records-3')), true);
+  assert.equal(existsSync(join(gcUpdatesDir, 'archived-records-4')), true);
+  assert.equal(existsSync(join(gcUpdatesDir, 'archived-records-5')), true);
 });

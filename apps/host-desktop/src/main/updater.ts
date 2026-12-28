@@ -20,6 +20,7 @@ import {
   statfsSync,
   statSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -73,8 +74,93 @@ const MAX_DIAGNOSTIC_LOG_BYTES = 256 * 1024;
 const DIAGNOSTIC_TAIL_BYTES = 64 * 1024;
 const DEFAULT_CLEANUP_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
 const DEFAULT_WIN_INSTALLER_EARLY_EXIT_OBSERVE_MS = 600;
+const DEFAULT_GC_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_GC_ARCHIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_GC_KEEP_RECENT_ARCHIVES = 3;
 const DIAGNOSTIC_KEY_ERROR_RE =
   /\b(?:ERROR|WARN|FAILED|FATAL|TIMEOUT|EXCEPTION|ROLLBACK|CLEANUP_FAILED|WIN_INSTALLER_)\b|失败|异常|未完成|超时|拒绝/i;
+
+export function classifyWindowsOsErrorHint(code?: string): string {
+  switch (code) {
+    case 'EACCES':
+    case 'EPERM':
+      return '目录或文件权限不足，或被安全软件实时防护拦截';
+    case 'EBUSY':
+    case 'ETXTBSY':
+      return '目标文件正被旧进程或安全软件占用';
+    case 'ENOSPC':
+      return '目标磁盘可用空间不足';
+    case 'ENAMETOOLONG':
+      return '目标路径长度超过系统限制';
+    case 'ENOENT':
+      return '安装程序文件或目标目录不存在（可能已被清理或隔离）';
+    default:
+      return '';
+  }
+}
+
+/**
+ * Segment-boundary path overlap check (never raw substring match):
+ * returns true if pathA equals pathB or either is a descendant of the other.
+ */
+export function pathsOverlapStrict(pathA: string, pathB: string, caseInsensitive = false): boolean {
+  const normalize = (raw: string): string => {
+    let p = raw.trim().replaceAll('\\', '/').replace(/\/+/g, '/');
+    if (p.length > 1 && !/^[a-zA-Z]:\/$/.test(p)) {
+      p = p.replace(/\/+$/, '');
+    }
+    return p;
+  };
+  let a = normalize(pathA);
+  let b = normalize(pathB);
+  if (!a || !b) return false;
+  if (caseInsensitive || /^[a-zA-Z]:/.test(a) || /^[a-zA-Z]:/.test(b)) {
+    a = a.toLowerCase();
+    b = b.toLowerCase();
+  }
+  if (a === b) return true;
+  const aPrefix = a.endsWith('/') ? a : `${a}/`;
+  const bPrefix = b.endsWith('/') ? b : `${b}/`;
+  return a.startsWith(bPrefix) || b.startsWith(aPrefix);
+}
+
+export interface DirectoryWriteProbeResult {
+  ok: boolean;
+  code?: string;
+  phase?: 'create' | 'rename' | 'delete';
+}
+
+/**
+ * Performs a real create -> rename -> delete probe inside `dirPath` to verify that ACLs,
+ * read-only policies, and AV rename hooks will not break atomic replacement or Squirrel install.
+ */
+export function probeDirectoryWriteRenameDelete(dirPath: string): DirectoryWriteProbeResult {
+  const token = `${process.pid}-${randomUUID().slice(0, 8)}`;
+  const tmpPath = join(dirPath, `.agent-hub-write-probe-${token}.tmp`);
+  const renPath = join(dirPath, `.agent-hub-write-probe-${token}.ren`);
+  let phase: 'create' | 'rename' | 'delete' = 'create';
+  try {
+    writeFileSync(tmpPath, 'ok', { flag: 'wx', mode: 0o600 });
+    phase = 'rename';
+    renameSync(tmpPath, renPath);
+    phase = 'delete';
+    unlinkSync(renPath);
+    return { ok: true };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'EIO';
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      /* Best-effort cleanup. */
+    }
+    try {
+      rmSync(renPath, { force: true });
+    } catch {
+      /* Best-effort cleanup. */
+    }
+    return { ok: false, code, phase };
+  }
+}
 
 export interface WindowsPeInspectionResult {
   ok: boolean;
@@ -227,6 +313,8 @@ export interface InstallEnvironmentPreflight {
     | 'MACOS_READ_ONLY_VOLUME'
     | 'MACOS_DIR_NOT_WRITABLE'
     | 'MACOS_APP_PATH_MISSING'
+    | 'WINDOWS_DIR_NOT_WRITABLE'
+    | 'WINDOWS_UPDATE_DIR_OVERLAP'
     | 'UNSUPPORTED_ASSET_KIND';
   reason?: string;
 }
@@ -318,6 +406,54 @@ export function inspectMacOsInstallEnvironment(
       code: 'MACOS_DIR_NOT_WRITABLE',
       reason:
         '当前应用所在目录缺少写入权限，请使用受信发布页提供的手动安装包覆盖安装或移至当前用户可写目录。',
+    };
+  }
+  return { canInstallInPlace: true };
+}
+
+export function inspectWindowsInstallEnvironment(
+  updatesDir: string,
+  platform: NodeJS.Platform = process.platform,
+  options: {
+    windowsLocalAppDataDir?: string;
+    checkDirWritable?: (dirPath: string) => boolean;
+    probeDir?: (dirPath: string) => DirectoryWriteProbeResult;
+  } = {},
+): InstallEnvironmentPreflight {
+  if (platform !== 'win32') {
+    return { canInstallInPlace: true };
+  }
+  const localAppData =
+    options.windowsLocalAppDataDir ??
+    (process.platform === 'win32' ? (process.env.LOCALAPPDATA ?? '') : '');
+  if (!localAppData) {
+    return { canInstallInPlace: true };
+  }
+  const squirrelRoot = join(localAppData, 'AgentHubHostManager');
+  if (pathsOverlapStrict(updatesDir, squirrelRoot, true)) {
+    return {
+      canInstallInPlace: false,
+      code: 'WINDOWS_UPDATE_DIR_OVERLAP',
+      reason:
+        '更新暂存目录与 Windows 应用安装目录存在重叠，为避免升级过程自锁或误删文件，请改为通过受信发布页手动安装。',
+    };
+  }
+  const probeTarget = existsSync(squirrelRoot) ? squirrelRoot : localAppData;
+  if (options.checkDirWritable && !options.checkDirWritable(probeTarget)) {
+    return {
+      canInstallInPlace: false,
+      code: 'WINDOWS_DIR_NOT_WRITABLE',
+      reason:
+        'Windows 应用安装目录缺少写入权限，请检查目录权限或安全软件拦截后改用受信发布页手动安装。',
+    };
+  }
+  const probe = (options.probeDir ?? probeDirectoryWriteRenameDelete)(probeTarget);
+  if (!probe.ok) {
+    const hint = classifyWindowsOsErrorHint(probe.code);
+    return {
+      canInstallInPlace: false,
+      code: 'WINDOWS_DIR_NOT_WRITABLE',
+      reason: `Windows 应用安装目录不可写或无法原子改名（${probe.phase ?? 'probe'}/${probe.code ?? 'EIO'}${hint ? `：${hint}` : ''}），请检查目录权限或安全软件拦截后改用受信发布页手动安装。`,
     };
   }
   return { canInstallInPlace: true };
@@ -436,6 +572,8 @@ const NON_TRUST_LOCAL_ERROR_CODES = new Set([
   'MACOS_READ_ONLY_VOLUME',
   'MACOS_DIR_NOT_WRITABLE',
   'MACOS_APP_PATH_MISSING',
+  'WINDOWS_DIR_NOT_WRITABLE',
+  'WINDOWS_UPDATE_DIR_OVERLAP',
   'UNSUPPORTED_ASSET_KIND',
   'ASSET_INTEGRITY_MISMATCH',
   'ASSET_SIZE_EXCEEDED',
@@ -766,6 +904,7 @@ set -eu
 umask 077
 # Derive updatesDir from this script's own directory at runtime (ZERO interpolated paths in shell source!).
 UPDATES_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$UPDATES_DIR" 2>/dev/null || cd /
 CACHE_DIR="\${UPDATES_DIR}/${DESKTOP_UPDATE_CACHE_DIRNAME}"
 TX_PATH="\${UPDATES_DIR}/${DESKTOP_UPDATE_TRANSACTION_FILENAME}"
 LOCK_FILE="\${TX_PATH}${SWAP_LOCK_FILENAME_SUFFIX}"
@@ -1416,6 +1555,7 @@ export function buildMacOsSwapHelperScript(): string {
   return `#!/bin/sh
 set -eu
 umask 077
+cd /
 PID="$1"
 TARGET="$2"
 NEW_APP="$3"
@@ -1825,8 +1965,146 @@ export class HostDesktopUpdater {
         }
       }
       this.emit({ reconciledNotice: notice });
+      if (notice.outcome === 'succeeded') {
+        this.runSafeUpdateArtifactGc();
+      }
+    } else {
+      this.runSafeUpdateArtifactGc();
     }
     return notice;
+  }
+
+  /**
+   * Safe fail-closed TTL garbage collection for expired cached installers and old archived
+   * record directories. Only runs when no install/download/recovery is active and no swap lock,
+   * incomplete commit marker, or pending/invalid transaction exists.
+   */
+  runSafeUpdateArtifactGc(gcOptions?: {
+    nowMs?: number;
+    cacheTtlMs?: number;
+    archiveTtlMs?: number;
+    keepRecentArchives?: number;
+  }): {
+    skippedReason?: string;
+    deletedCacheFiles: string[];
+    deletedArchiveDirs: string[];
+  } {
+    const deletedCacheFiles: string[] = [];
+    const deletedArchiveDirs: string[] = [];
+    if (
+      this.installInProgress ||
+      this.recoveryInProgress ||
+      this.activeDownloadPromise ||
+      this.state.status === 'downloading' ||
+      this.state.status === 'verifying' ||
+      this.state.status === 'installing' ||
+      this.state.status === 'canceling'
+    ) {
+      return { skippedReason: 'operation-active', deletedCacheFiles, deletedArchiveDirs };
+    }
+    if (existsSync(`${this.transactionPath}${SWAP_LOCK_FILENAME_SUFFIX}`)) {
+      return { skippedReason: 'swap-lock-present', deletedCacheFiles, deletedArchiveDirs };
+    }
+    if (existsSync(`${this.transactionPath}.commit-incomplete`)) {
+      return { skippedReason: 'commit-incomplete', deletedCacheFiles, deletedArchiveDirs };
+    }
+
+    const protectedNames = new Set<string>();
+    if (this.stagedFilePath) protectedNames.add(basename(this.stagedFilePath));
+    if (this.selectedAsset?.filename) protectedNames.add(this.selectedAsset.filename);
+
+    if (existsSync(this.transactionPath)) {
+      let tx: Partial<DesktopUpdateTransactionRecord>;
+      try {
+        tx = JSON.parse(
+          readFileSync(this.transactionPath, 'utf8'),
+        ) as Partial<DesktopUpdateTransactionRecord>;
+      } catch {
+        return { skippedReason: 'transaction-invalid', deletedCacheFiles, deletedArchiveDirs };
+      }
+      const checked = validatePersistedTransactionRecord(tx);
+      if (!checked.ok) {
+        return { skippedReason: 'transaction-invalid', deletedCacheFiles, deletedArchiveDirs };
+      }
+      if (
+        tx.stage === 'installer-launch-requested' ||
+        tx.stage === 'outcome-unknown' ||
+        (tx.stage === 'succeeded' && !tx.noticeAcknowledgedAt)
+      ) {
+        return { skippedReason: 'transaction-pending', deletedCacheFiles, deletedArchiveDirs };
+      }
+      if (typeof tx.assetFilename === 'string' && tx.assetFilename) {
+        protectedNames.add(tx.assetFilename);
+      }
+    }
+
+    const nowMs = gcOptions?.nowMs ?? Date.now();
+    const cacheTtlMs = gcOptions?.cacheTtlMs ?? DEFAULT_GC_CACHE_TTL_MS;
+    const archiveTtlMs = gcOptions?.archiveTtlMs ?? DEFAULT_GC_ARCHIVE_TTL_MS;
+    const keepRecentArchives = Math.max(
+      0,
+      gcOptions?.keepRecentArchives ?? DEFAULT_GC_KEEP_RECENT_ARCHIVES,
+    );
+
+    if (existsSync(this.cacheDir)) {
+      try {
+        for (const entry of readdirSync(this.cacheDir)) {
+          if (protectedNames.has(entry)) continue;
+          if (!/\.(?:part|zip|exe|dmg)$/i.test(entry)) continue;
+          const entryPath = join(this.cacheDir, entry);
+          try {
+            const st = lstatSync(entryPath);
+            if (!st.isFile() || st.isSymbolicLink()) continue;
+            if (nowMs - st.mtimeMs >= cacheTtlMs) {
+              rmSync(entryPath, { force: true });
+              deletedCacheFiles.push(entry);
+            }
+          } catch {
+            /* Best-effort cache GC only. */
+          }
+        }
+      } catch {
+        /* Best-effort cache GC only. */
+      }
+    }
+
+    if (existsSync(this.updatesDir)) {
+      try {
+        const archiveEntries: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+        for (const entry of readdirSync(this.updatesDir)) {
+          if (!entry.startsWith('archived-records-')) continue;
+          const fullPath = join(this.updatesDir, entry);
+          try {
+            const st = lstatSync(fullPath);
+            if (!st.isDirectory() || st.isSymbolicLink()) continue;
+            archiveEntries.push({ name: entry, fullPath, mtimeMs: st.mtimeMs });
+          } catch {
+            /* Skip unreadable entry. */
+          }
+        }
+        archiveEntries.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+        for (const candidate of archiveEntries.slice(keepRecentArchives)) {
+          if (nowMs - candidate.mtimeMs < archiveTtlMs) continue;
+          try {
+            rmSync(candidate.fullPath, { recursive: true, force: true });
+            deletedArchiveDirs.push(candidate.name);
+          } catch {
+            /* Best-effort archive GC only. */
+          }
+        }
+      } catch {
+        /* Best-effort archive GC only. */
+      }
+    }
+
+    if (deletedCacheFiles.length > 0 || deletedArchiveDirs.length > 0) {
+      this.log(
+        'info',
+        'gc',
+        `已自动清理过期更新缓存 ${deletedCacheFiles.length} 个、旧归档目录 ${deletedArchiveDirs.length} 个`,
+      );
+    }
+    return { deletedCacheFiles, deletedArchiveDirs };
   }
 
   private cancelCleanupRetryTimer(): void {
@@ -1861,6 +2139,7 @@ export class HostDesktopUpdater {
           delete this.state.reconciledNotice;
           this.emit({});
         }
+        this.runSafeUpdateArtifactGc();
         return;
       }
       if (
@@ -1875,6 +2154,9 @@ export class HostDesktopUpdater {
       }
       this.cleanupRetryAttempt = 0;
       this.emit({ reconciledNotice: nextNotice });
+      if (nextNotice.outcome === 'succeeded') {
+        this.runSafeUpdateArtifactGc();
+      }
     }, delayMs);
     this.cleanupRetryTimer.unref();
     // Ensure lastNotice is kept referenced for clarity; emitted only after retries exhaust.
@@ -2241,6 +2523,16 @@ export class HostDesktopUpdater {
   }
 
   private inspectEnvironment(): InstallEnvironmentPreflight {
+    if (this.platform === 'win32') {
+      return inspectWindowsInstallEnvironment(this.updatesDir, this.platform, {
+        ...(this.options.windowsLocalAppDataDir
+          ? { windowsLocalAppDataDir: this.options.windowsLocalAppDataDir }
+          : {}),
+        ...(this.options.checkDirWritable
+          ? { checkDirWritable: this.options.checkDirWritable }
+          : {}),
+      });
+    }
     return inspectMacOsInstallEnvironment(this.options.appBundlePath, this.platform, {
       ...(this.options.checkDirWritable ? { checkDirWritable: this.options.checkDirWritable } : {}),
       ...(this.options.checkReadOnlyMount
@@ -2550,7 +2842,7 @@ export class HostDesktopUpdater {
               recoveryScriptPath,
               selfRollback.targetAppPath,
             ],
-            { detached: true, stdio: 'ignore' },
+            { cwd: this.updatesDir, detached: true, stdio: 'ignore' },
           );
           child.unref();
           this.log('info', 'recover', '已启动独立恢复助手，准备退出当前窗口以恢复上一版本应用');
@@ -4024,13 +4316,13 @@ export class HostDesktopUpdater {
         );
         // Final expiry check right after Authenticode verification before launching Setup.exe
         this.assertCandidateNotExpired();
-        await this.launchWindowsInstallerConfirmed(pinnedStagedFilePath);
+        await this.launchWindowsInstallerConfirmed(pinnedStagedFilePath, tx.transactionId);
         releaseInstallLock();
       }
       this.log(
         'info',
         'install',
-        `已确认更新安装进程启动，准备退出桌面窗口升级至 v${targetVersion}（独立 Host 保持运行）`,
+        `[tx=${tx.transactionId.slice(0, 8)}] 已确认更新安装进程启动，准备退出桌面窗口升级至 v${targetVersion}（独立 Host 保持运行）`,
       );
       this.options.requestAppQuit?.();
       return { accepted: true, state: this.getState() };
@@ -4050,7 +4342,11 @@ export class HostDesktopUpdater {
         }
         this.stagedFilePath = null;
       }
-      this.log('warn', 'install', `启动更新安装失败（${code}）：${err.message || '未知错误'}`);
+      this.log(
+        'warn',
+        'install',
+        `[tx=${tx.transactionId.slice(0, 8)}] 启动更新安装失败（${code}）：${err.message || '未知错误'}`,
+      );
       if (txWritten) {
         try {
           writeAtomicPrivateFile(
@@ -4086,12 +4382,16 @@ export class HostDesktopUpdater {
     }
   }
 
-  private async launchWindowsInstallerConfirmed(setupExePath: string): Promise<void> {
+  private async launchWindowsInstallerConfirmed(
+    setupExePath: string,
+    transactionId?: string,
+  ): Promise<void> {
+    const txTag = transactionId ? `[tx=${transactionId.slice(0, 8)}] ` : '';
     const peCheck = inspectWindowsPeExecutable(setupExePath);
     if (!peCheck.ok) {
       throw Object.assign(
         new Error(
-          `Windows 更新安装器文件不完整或已损坏（${peCheck.reason ?? 'unknown'}），请重新下载更新`,
+          `${txTag}Windows 更新安装器文件不完整或已损坏（${peCheck.reason ?? 'unknown'}），请重新下载更新`,
         ),
         { code: 'WIN_INSTALLER_CORRUPTED' },
       );
@@ -4115,15 +4415,23 @@ export class HostDesktopUpdater {
         else resolveSpawn();
       };
       const child = spawn(setupExePath, [], {
+        cwd: this.updatesDir,
         detached: true,
         stdio: 'ignore',
         windowsHide: false,
       });
       child.once('error', (err) => {
+        const errCode = (err as NodeJS.ErrnoException).code ?? 'WIN_SPAWN_FAILED';
+        const hint = classifyWindowsOsErrorHint(errCode);
         finish(
-          Object.assign(new Error(`无法启动 Windows 更新安装器：${err.message}`), {
-            code: (err as NodeJS.ErrnoException).code ?? 'WIN_SPAWN_FAILED',
-          }),
+          Object.assign(
+            new Error(
+              `${txTag}无法启动 Windows 更新安装器（${errCode}${hint ? `：${hint}` : ''}）：${err.message}`,
+            ),
+            {
+              code: errCode,
+            },
+          ),
         );
       });
       child.once('exit', (code, signal) => {
@@ -4136,7 +4444,7 @@ export class HostDesktopUpdater {
         finish(
           Object.assign(
             new Error(
-              `Windows 更新安装器启动后立即异常退出（${detail}），可能是安全软件拦截或权限不足，原版本保持不变`,
+              `${txTag}Windows 更新安装器启动后立即异常退出（${detail}），可能是安全软件拦截或权限不足，原版本保持不变`,
             ),
             { code: 'WIN_INSTALLER_EARLY_EXIT' },
           ),
@@ -4229,7 +4537,7 @@ export class HostDesktopUpdater {
             targetVersion,
             zipPath,
           ],
-          { detached: true, stdio: 'ignore' },
+          { cwd: this.updatesDir, detached: true, stdio: 'ignore' },
         );
         child.once('error', (err) => rejectSpawn(err));
         child.once('spawn', () => {

@@ -339,6 +339,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     }
     private var providers=registry(reader,commandProvider)
     internal var computerFiles by mutableStateOf<NativeComputerFileModel?>(null);private set
+    internal fun hostDeviceToken(hostId: String): String = storage?.token(hostId).orEmpty()
     private fun computerFileReadingClient(): MobileClient? {
         val client=selectedClient
         val target=client.agentConnection?.target?:client.scope?:client.codexDirect?.target?:return null

@@ -4,7 +4,9 @@ import { createConnection } from 'node:net';
 import { dirname } from 'node:path';
 import {
   HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES,
+  HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES,
   HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+  type CreateScheduledTaskInput,
   type HostAccessGrantAgent,
   type HostAccessGrantCreatedResult,
   type HostAccessGrantSummary,
@@ -18,6 +20,13 @@ import {
   type HostLocalAdminUnknownReceipt,
   type RelayRuntimeConfigSummary,
   type RelayRuntimeStatus,
+  type ReportScheduledTaskRunInput,
+  type ScheduledTaskRecord,
+  type ScheduledTaskRunRecord,
+  type ScheduledTasksCalendarResult,
+  type ScheduledTasksListResult,
+  type ScheduledTaskTriggerSource,
+  type UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
 import type { UpdateNetworkConfigInput } from './network-config.js';
 
@@ -91,7 +100,7 @@ export async function sendHostLocalAdminRequest(
     socket.on('connect', () => socket.write(payload));
     socket.on('data', (chunk) => {
       buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length > HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES) {
+      if (buffer.length > HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES) {
         finish(new Error('本机管理响应超出大小限制'));
         return;
       }
@@ -431,5 +440,212 @@ export class HostLocalAdminClient {
       config: RelayRuntimeConfigSummary;
       status: RelayRuntimeStatus;
     };
+  }
+
+  async listScheduledTasks(target: HostLocalAdminMachineTarget): Promise<ScheduledTasksListResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listScheduledTasks',
+        target,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as ScheduledTasksListResult;
+  }
+
+  async getScheduledTask(
+    target: HostLocalAdminMachineTarget,
+    scheduleId: string,
+  ): Promise<ScheduledTaskRecord> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getScheduledTask',
+        target,
+        scheduleId,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as ScheduledTaskRecord;
+  }
+
+  async createScheduledTask(
+    target: HostLocalAdminMachineTarget,
+    input: CreateScheduledTaskInput,
+  ): Promise<ScheduledTaskRecord> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'createScheduledTask',
+        target,
+        input,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as ScheduledTaskRecord;
+  }
+
+  async updateScheduledTask(
+    target: HostLocalAdminMachineTarget,
+    scheduleId: string,
+    patch: UpdateScheduledTaskInput,
+  ): Promise<ScheduledTaskRecord> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'updateScheduledTask',
+        target,
+        scheduleId,
+        patch,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as ScheduledTaskRecord;
+  }
+
+  async deleteScheduledTask(
+    target: HostLocalAdminMachineTarget,
+    scheduleId: string,
+  ): Promise<{ deleted: boolean; scheduleId: string }> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'deleteScheduledTask',
+        target,
+        scheduleId,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as { deleted: boolean; scheduleId: string };
+  }
+
+  async setScheduledTaskEnabled(
+    target: HostLocalAdminMachineTarget,
+    scheduleId: string,
+    enabled: boolean,
+  ): Promise<ScheduledTaskRecord> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'setScheduledTaskEnabled',
+        target,
+        scheduleId,
+        enabled,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as ScheduledTaskRecord;
+  }
+
+  async runScheduledTask(
+    target: HostLocalAdminMachineTarget,
+    scheduleId: string,
+    options: { clientOperationId?: string; triggerSource?: ScheduledTaskTriggerSource } = {},
+  ): Promise<ScheduledTaskRunRecord> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'runScheduledTask',
+        target,
+        scheduleId,
+        ...(options.clientOperationId ? { clientOperationId: options.clientOperationId } : {}),
+        ...(options.triggerSource ? { triggerSource: options.triggerSource } : {}),
+      },
+      Math.max(this.timeoutMs, 20_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as ScheduledTaskRunRecord;
+  }
+
+  async listScheduledTaskRuns(
+    target: HostLocalAdminMachineTarget,
+    scheduleId: string,
+    limit = 20,
+  ): Promise<{ scheduleId: string; runs: readonly ScheduledTaskRunRecord[] }> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listScheduledTaskRuns',
+        target,
+        scheduleId,
+        limit,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as { scheduleId: string; runs: readonly ScheduledTaskRunRecord[] };
+  }
+
+  async reportScheduledTaskRun(
+    target: HostLocalAdminMachineTarget,
+    report: ReportScheduledTaskRunInput,
+  ): Promise<ScheduledTaskRunRecord> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'reportScheduledTaskRun',
+        target,
+        report,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as ScheduledTaskRunRecord;
+  }
+
+  async getScheduledTaskCalendar(
+    target: HostLocalAdminMachineTarget,
+    params: { range: 'day' | 'week' | 'month'; date?: string; includePaused?: boolean },
+  ): Promise<ScheduledTasksCalendarResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getScheduledTaskCalendar',
+        target,
+        range: params.range,
+        ...(params.date ? { date: params.date } : {}),
+        ...(params.includePaused !== undefined ? { includePaused: params.includePaused } : {}),
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as ScheduledTasksCalendarResult;
   }
 }

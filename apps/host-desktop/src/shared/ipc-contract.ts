@@ -1,4 +1,5 @@
 import type {
+  CreateScheduledTaskInput,
   HostAccessGrantAgent,
   HostAccessGrantCreatedResult,
   HostAccessGrantSummary,
@@ -13,6 +14,13 @@ import type {
   NetworkMode,
   RelayRuntimeConfigSummary,
   RelayRuntimeStatus,
+  ReportScheduledTaskRunInput,
+  ScheduledTaskAgent,
+  ScheduledTaskCalendarBlock,
+  ScheduledTaskRecord,
+  ScheduledTaskRunRecord,
+  ScheduledTaskTriggerSource,
+  UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
 
 export const IPC_CHANNELS = {
@@ -83,6 +91,15 @@ export const IPC_CHANNELS = {
   exportRelayInviteUri: 'hostDesktop:exportRelayInviteUri',
   parseRelayInviteUri: 'hostDesktop:parseRelayInviteUri',
   testRelayConnection: 'hostDesktop:testRelayConnection',
+  listScheduledTasks: 'hostDesktop:listScheduledTasks',
+  getScheduledTaskCalendar: 'hostDesktop:getScheduledTaskCalendar',
+  createScheduledTask: 'hostDesktop:createScheduledTask',
+  updateScheduledTask: 'hostDesktop:updateScheduledTask',
+  deleteScheduledTask: 'hostDesktop:deleteScheduledTask',
+  setScheduledTaskEnabled: 'hostDesktop:setScheduledTaskEnabled',
+  runScheduledTask: 'hostDesktop:runScheduledTask',
+  listScheduledTaskRuns: 'hostDesktop:listScheduledTaskRuns',
+  reportScheduledTaskRun: 'hostDesktop:reportScheduledTaskRun',
   onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
@@ -606,6 +623,95 @@ export interface CompanionInstallResultDto {
   updatedSkills: readonly ('codex' | 'antigravity' | 'claude' | 'agents')[];
 }
 
+export interface ScheduledTaskHostSummaryDto {
+  /** 'local' for this computer's Host, or unified peerId for a paired remote Host. */
+  hostKey: string;
+  hostId: string;
+  hostName: string;
+  isLocal: boolean;
+  supported: boolean;
+  reachable: boolean;
+  error?: string;
+}
+
+export interface DesktopScheduledTaskDto {
+  hostKey: string;
+  hostId: string;
+  hostName: string;
+  isLocal: boolean;
+  task: ScheduledTaskRecord;
+}
+
+export interface DesktopScheduledTaskCalendarBlockDto {
+  hostKey: string;
+  hostId: string;
+  hostName: string;
+  isLocal: boolean;
+  block: ScheduledTaskCalendarBlock;
+}
+
+export interface DesktopScheduledTasksSnapshotDto {
+  checkedAt: string;
+  hosts: readonly ScheduledTaskHostSummaryDto[];
+  tasks: readonly DesktopScheduledTaskDto[];
+}
+
+export interface DesktopScheduledTaskCalendarSnapshotDto {
+  checkedAt: string;
+  range: 'day' | 'week' | 'month';
+  from: string;
+  to: string;
+  hosts: readonly ScheduledTaskHostSummaryDto[];
+  blocks: readonly DesktopScheduledTaskCalendarBlockDto[];
+}
+
+export interface DesktopScheduledTaskCreateRequestDto {
+  hostKey: string;
+  input: CreateScheduledTaskInput;
+}
+
+export interface DesktopScheduledTaskUpdateRequestDto {
+  hostKey: string;
+  scheduleId: string;
+  input: UpdateScheduledTaskInput;
+}
+
+export interface DesktopScheduledTaskTargetRequestDto {
+  hostKey: string;
+  scheduleId: string;
+}
+
+export interface DesktopScheduledTaskToggleRequestDto {
+  hostKey: string;
+  scheduleId: string;
+  enabled: boolean;
+}
+
+export interface DesktopScheduledTaskRunRequestDto {
+  hostKey: string;
+  scheduleId: string;
+  clientOperationId?: string;
+  triggerSource?: ScheduledTaskTriggerSource;
+}
+
+export interface DesktopScheduledTaskRunsRequestDto {
+  hostKey: string;
+  scheduleId: string;
+  limit?: number;
+}
+
+export interface DesktopScheduledTaskReportRequestDto {
+  hostKey: string;
+  report: ReportScheduledTaskRunInput;
+}
+
+export interface DesktopScheduledTaskCalendarQueryDto {
+  hostKey?: string;
+  range: 'day' | 'week' | 'month';
+  date?: string;
+  includePaused?: boolean;
+}
+
 export interface HostDesktopApi {
   readonly platform: string;
   openWindowsTitlebarMenu: (menu: WindowsTitlebarMenu, x: number, y: number) => Promise<void>;
@@ -733,6 +839,33 @@ export interface HostDesktopApi {
   testRelayConnection: (
     input?: RelayConnectionTestInputDto,
   ) => Promise<RelayConnectionTestResultDto>;
+  listScheduledTasks: (options?: {
+    hostKey?: string;
+    agent?: ScheduledTaskAgent;
+    enabled?: boolean;
+  }) => Promise<DesktopScheduledTasksSnapshotDto>;
+  getScheduledTaskCalendar: (
+    query: DesktopScheduledTaskCalendarQueryDto,
+  ) => Promise<DesktopScheduledTaskCalendarSnapshotDto>;
+  createScheduledTask: (
+    req: DesktopScheduledTaskCreateRequestDto,
+  ) => Promise<DesktopScheduledTaskDto>;
+  updateScheduledTask: (
+    req: DesktopScheduledTaskUpdateRequestDto,
+  ) => Promise<DesktopScheduledTaskDto>;
+  deleteScheduledTask: (
+    req: DesktopScheduledTaskTargetRequestDto,
+  ) => Promise<{ deleted: boolean; scheduleId: string }>;
+  setScheduledTaskEnabled: (
+    req: DesktopScheduledTaskToggleRequestDto,
+  ) => Promise<DesktopScheduledTaskDto>;
+  runScheduledTask: (req: DesktopScheduledTaskRunRequestDto) => Promise<ScheduledTaskRunRecord>;
+  listScheduledTaskRuns: (
+    req: DesktopScheduledTaskRunsRequestDto,
+  ) => Promise<{ scheduleId: string; runs: readonly ScheduledTaskRunRecord[] }>;
+  reportScheduledTaskRun: (
+    req: DesktopScheduledTaskReportRequestDto,
+  ) => Promise<ScheduledTaskRunRecord>;
   onAgentInstallStateChanged: (listener: (state: AgentInstallStateDto) => void) => () => void;
   onStateChanged: (listener: () => void) => () => void;
 }

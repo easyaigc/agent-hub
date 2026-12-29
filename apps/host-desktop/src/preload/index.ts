@@ -97,6 +97,16 @@ const api: HostDesktopApi = {
   parseRelayInviteUri: (inviteUri) =>
     ipcRenderer.invoke(IPC_CHANNELS.parseRelayInviteUri, inviteUri),
   testRelayConnection: (input) => ipcRenderer.invoke(IPC_CHANNELS.testRelayConnection, input),
+  listScheduledTasks: (options) => ipcRenderer.invoke(IPC_CHANNELS.listScheduledTasks, options),
+  getScheduledTaskCalendar: (query) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getScheduledTaskCalendar, query),
+  createScheduledTask: (req) => ipcRenderer.invoke(IPC_CHANNELS.createScheduledTask, req),
+  updateScheduledTask: (req) => ipcRenderer.invoke(IPC_CHANNELS.updateScheduledTask, req),
+  deleteScheduledTask: (req) => ipcRenderer.invoke(IPC_CHANNELS.deleteScheduledTask, req),
+  setScheduledTaskEnabled: (req) => ipcRenderer.invoke(IPC_CHANNELS.setScheduledTaskEnabled, req),
+  runScheduledTask: (req) => ipcRenderer.invoke(IPC_CHANNELS.runScheduledTask, req),
+  listScheduledTaskRuns: (req) => ipcRenderer.invoke(IPC_CHANNELS.listScheduledTaskRuns, req),
+  reportScheduledTaskRun: (req) => ipcRenderer.invoke(IPC_CHANNELS.reportScheduledTaskRun, req),
   onAgentInstallStateChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
       listener(state);

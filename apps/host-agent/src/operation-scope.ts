@@ -63,6 +63,7 @@ const HOST_SHARED_CAPABILITIES = new Set([
   'notifications',
   'commands:target-bound:v1',
   'voice:target-bound:v1',
+  'scheduled-tasks:v1',
 ]);
 
 export function isAntigravityRoutePath(pathname: string): boolean {
@@ -78,7 +79,9 @@ export function classifyRuntimeRoute(method: string, pathname: string): RouteSco
   if (method === 'GET' && HOST_DISCOVERY_GET_PATHS.has(pathname)) return 'host-discovery';
   if (
     TARGET_SHARED_EXACT_PATHS.has(pathname) ||
-    pathname.startsWith('/v1/notifications/recovery-v2/')
+    pathname.startsWith('/v1/notifications/recovery-v2/') ||
+    pathname === '/v1/scheduled-tasks' ||
+    pathname.startsWith('/v1/scheduled-tasks/')
   ) {
     return 'target-shared';
   }

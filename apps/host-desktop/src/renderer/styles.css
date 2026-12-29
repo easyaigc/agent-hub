@@ -1952,3 +1952,1254 @@ body,
   background: rgba(0, 113, 227, 0.1);
   color: var(--accent);
 }
+
+/* ==========================================================================
+   Scheduled Tasks — macOS Calendar Dual-View (Calendar + Full List)
+   ========================================================================== */
+
+.main-surface-fullbleed {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.sched-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary, #1d1d1f);
+  font-size: 12px;
+}
+
+.sched-toolbar {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle, #e5e5ea);
+  background: rgba(248, 248, 250, 0.9);
+  flex-shrink: 0;
+}
+
+.sched-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sched-toolbar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.sched-circle-btn {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border-default, #d2d2d7);
+  background: #fff;
+  color: var(--text-primary, #1d1d1f);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.sched-circle-btn:hover {
+  background: #f2f2f7;
+}
+.sched-circle-btn.has-alert {
+  border-color: #d97706;
+  color: #b45309;
+  background: #fffbeb;
+}
+.sched-alert-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #dc2626;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sched-host-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-default, #d2d2d7);
+  background: #fff;
+  font-size: 12px;
+  color: var(--text-primary, #1d1d1f);
+  max-width: 180px;
+}
+
+.sched-view-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: #e8e8ed;
+  border: 1px solid rgba(0, 0, 0, 0.05);
+}
+
+.sched-view-pill-btn {
+  border: none;
+  background: transparent;
+  padding: 4px 13px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary, #6e6e73);
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.sched-view-pill-btn.active {
+  background: #ffffff;
+  color: var(--text-primary, #1d1d1f);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+.sched-search-input {
+  height: 28px;
+  width: 165px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-default, #d2d2d7);
+  background: #fff;
+  font-size: 12px;
+}
+
+.sched-filter-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border-subtle, #e5e5ea);
+  background: #fafafa;
+  flex-shrink: 0;
+  gap: 12px;
+}
+
+.sched-filter-checks {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sched-agent-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-primary, #1d1d1f);
+  cursor: pointer;
+  user-select: none;
+}
+
+.sched-check-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.sched-paused-toggle {
+  color: var(--text-secondary, #6e6e73);
+  margin-left: 4px;
+}
+
+.sched-filter-hint {
+  font-size: 11px;
+  color: var(--text-secondary, #6e6e73);
+  white-space: nowrap;
+}
+
+.sched-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* Day View Split */
+.sched-day-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 318px;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.sched-day-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--border-subtle, #e5e5ea);
+}
+
+.sched-day-header,
+.sched-week-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px 10px;
+  border-bottom: 1px solid var(--border-subtle, #ececef);
+  flex-shrink: 0;
+}
+
+.sched-day-title {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.sched-day-sub {
+  font-size: 12px;
+  color: var(--text-secondary, #6e6e73);
+  margin-top: 2px;
+}
+
+.sched-day-nav,
+.sched-mini-cal-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sched-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default, #d2d2d7);
+  background: #fff;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  color: var(--text-primary, #1d1d1f);
+}
+.sched-icon-btn:hover {
+  background: #f2f2f7;
+}
+
+.sched-today-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default, #d2d2d7);
+  background: #fff;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.sched-today-btn:hover {
+  background: #f2f2f7;
+}
+
+.sched-highfreq-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border-subtle, #e5e5ea);
+  background: #fbfbfd;
+  flex-shrink: 0;
+  min-height: 34px;
+}
+
+.sched-highfreq-label {
+  font-size: 11px;
+  color: var(--text-secondary, #6e6e73);
+  width: 42px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.sched-highfreq-items {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.sched-highfreq-empty {
+  font-size: 11px;
+  color: #9e9ea6;
+}
+
+.sched-highfreq-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-left: 3px solid #5856d6;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  color: var(--text-primary, #1d1d1f);
+}
+.sched-highfreq-pill.is-paused {
+  opacity: 0.6;
+  border-style: dashed;
+}
+.sched-highfreq-pill.active {
+  outline: 1.5px solid var(--accent, #0071e3);
+}
+
+/* Timeline Grid */
+.sched-timeline-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  position: relative;
+}
+
+.sched-timeline-canvas {
+  position: relative;
+  width: 100%;
+}
+
+.sched-hour-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: flex-start;
+  cursor: pointer;
+}
+.sched-hour-row:hover {
+  background: rgba(0, 113, 227, 0.025);
+}
+
+.sched-hour-label {
+  width: 54px;
+  padding-right: 8px;
+  text-align: right;
+  font-size: 11px;
+  color: #8e8e93;
+  transform: translateY(-6px);
+  flex-shrink: 0;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.sched-hour-line {
+  flex: 1;
+  border-top: 1px solid #ececef;
+  height: 100%;
+}
+
+.sched-now-line {
+  position: absolute;
+  left: 50px;
+  right: 0;
+  z-index: 6;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  transform: translateY(-50%);
+}
+.sched-now-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ff3b30;
+  flex-shrink: 0;
+}
+.sched-now-bar {
+  flex: 1;
+  height: 1.5px;
+  background: #ff3b30;
+}
+
+.sched-events-layer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 56px;
+  right: 12px;
+  pointer-events: none;
+}
+
+/* Crisp Rectangular Duration Card (4px radius, 3.5px left bar) */
+.sched-event-card,
+.sched-draft-block {
+  position: absolute;
+  pointer-events: auto;
+  border-radius: 4px;
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  border-left: 3.5px solid #5856d6;
+  background: #f5f6fb;
+  padding: 3px 7px;
+  text-align: left;
+  overflow: hidden;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 2px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  transition:
+    box-shadow 0.12s ease,
+    transform 0.12s ease;
+  z-index: 3;
+}
+.sched-event-card:hover {
+  z-index: 7;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.12);
+}
+.sched-event-card.is-selected {
+  z-index: 8;
+  box-shadow: 0 0 0 1.5px var(--accent, #0071e3);
+}
+.sched-event-card.is-paused {
+  opacity: 0.65;
+  border-style: dashed;
+  background: #f6f6f8;
+}
+.sched-event-card.is-attention {
+  background: #fff7ed;
+  border-color: rgba(217, 119, 6, 0.4);
+}
+.sched-draft-block {
+  left: 58px;
+  right: 14px;
+  background: #e8f2fe;
+  border: 1px dashed rgba(0, 113, 227, 0.7);
+  border-left: 3.5px solid #0071e3;
+  z-index: 9;
+  pointer-events: none;
+}
+
+.sched-card-line1 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  line-height: 1.25;
+}
+.sched-card-time {
+  font-size: 11px;
+  font-weight: 600;
+  color: #4b5563;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.sched-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1d1d1f;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+  min-width: 0;
+}
+.sched-card-agent-mini {
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.sched-card-line2,
+.sched-card-line3 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #55555e;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sched-card-line4 {
+  font-size: 11px;
+  color: #6e6e73;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.3;
+}
+
+.sched-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+
+.sched-status-mini {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.sched-status-mini.tone-running {
+  background: rgba(37, 99, 235, 0.14);
+  color: #1d4ed8;
+}
+.sched-status-mini.tone-success {
+  background: rgba(22, 163, 74, 0.14);
+  color: #15803d;
+}
+.sched-status-mini.tone-warn {
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
+}
+.sched-status-mini.tone-danger {
+  background: rgba(220, 38, 38, 0.14);
+  color: #b91c1c;
+}
+.sched-status-mini.tone-neutral {
+  background: rgba(107, 114, 128, 0.12);
+  color: #4b5563;
+}
+
+.sched-overflow-chip {
+  position: absolute;
+  right: 2px;
+  z-index: 9;
+  pointer-events: auto;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid #d1d5db;
+  background: #ffffff;
+  color: #1d1d1f;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+.sched-overflow-chip:hover {
+  background: #eff6ff;
+  border-color: #2563eb;
+}
+
+/* Week View */
+.sched-week-wrap,
+.sched-month-wrap,
+.sched-list-wrap {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.sched-week-header-row {
+  display: grid;
+  grid-template-columns: 54px repeat(7, minmax(0, 1fr));
+  border-bottom: 1px solid #e5e5ea;
+  background: #fafafa;
+  flex-shrink: 0;
+}
+.sched-week-day-head {
+  border: none;
+  border-left: 1px solid #ececef;
+  background: transparent;
+  padding: 6px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+  font-size: 11px;
+  color: #6e6e73;
+}
+.sched-week-day-head.is-weekend {
+  background: rgba(0, 0, 0, 0.02);
+}
+.sched-week-day-head strong {
+  font-size: 14px;
+  color: #1d1d1f;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+}
+.sched-today-circle {
+  background: #ff3b30 !important;
+  color: #ffffff !important;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sched-week-grid {
+  display: grid;
+  grid-template-columns: 54px repeat(7, minmax(0, 1fr));
+  position: relative;
+}
+.sched-week-time-col {
+  position: relative;
+  border-right: 1px solid #ececef;
+}
+.sched-week-hour-tick {
+  position: absolute;
+  right: 6px;
+  font-size: 10px;
+  color: #8e8e93;
+  transform: translateY(-6px);
+}
+.sched-week-col {
+  position: relative;
+  border-right: 1px solid #ececef;
+}
+.sched-week-col.is-weekend {
+  background: rgba(0, 0, 0, 0.015);
+}
+.sched-week-cell {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px solid #f0f0f4;
+  cursor: pointer;
+}
+.sched-week-cell:hover {
+  background: rgba(0, 113, 227, 0.03);
+}
+
+/* Month View */
+.sched-month-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  border-bottom: 1px solid #e5e5ea;
+  background: #fafafa;
+  flex-shrink: 0;
+}
+.sched-month-weekdays > div {
+  text-align: right;
+  padding: 6px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #6e6e73;
+}
+.sched-month-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-rows: repeat(6, minmax(0, 1fr));
+}
+.sched-month-cell {
+  border-right: 1px solid #ececef;
+  border-bottom: 1px solid #ececef;
+  padding: 4px 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow: hidden;
+  cursor: pointer;
+}
+.sched-month-cell.is-weekend {
+  background: #fafafa;
+}
+.sched-month-cell.is-out {
+  opacity: 0.45;
+}
+.sched-month-day-num {
+  display: flex;
+  justify-content: flex-end;
+  font-size: 11px;
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.sched-month-strips {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+}
+.sched-month-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  border: none;
+  border-left: 3px solid #5856d6;
+  border-radius: 3px;
+  background: #f2f4fa;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.sched-month-strip.is-paused {
+  opacity: 0.55;
+}
+.sched-strip-time {
+  color: #6e6e73;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.sched-strip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #1d1d1f;
+  font-weight: 500;
+}
+.sched-month-more {
+  font-size: 10px;
+  color: #6e6e73;
+  padding-left: 4px;
+}
+
+/* Right Inspector & Mini Calendar */
+.sched-inspector {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #f8f8fa;
+  overflow: hidden;
+}
+.sched-mini-cal {
+  padding: 10px 12px;
+  border-bottom: 1px solid #e5e5ea;
+  background: #f4f4f7;
+  flex-shrink: 0;
+}
+.sched-mini-cal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.sched-mini-cal-month {
+  font-size: 12px;
+  font-weight: 600;
+}
+.sched-mini-weekdays,
+.sched-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  text-align: center;
+}
+.sched-mini-weekdays span {
+  font-size: 10px;
+  color: #8e8e93;
+  padding-bottom: 4px;
+}
+.sched-mini-day {
+  position: relative;
+  border: none;
+  background: transparent;
+  height: 24px;
+  border-radius: 50%;
+  font-size: 11px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #1d1d1f;
+}
+.sched-mini-day.is-out {
+  color: #b0b0b8;
+}
+.sched-mini-day.is-selected {
+  background: #1d1d1f;
+  color: #ffffff;
+}
+.sched-mini-day.is-today {
+  background: #ff3b30;
+  color: #ffffff;
+}
+.sched-mini-dot {
+  position: absolute;
+  bottom: 1px;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: #0071e3;
+}
+.sched-mini-day.is-selected .sched-mini-dot,
+.sched-mini-day.is-today .sched-mini-dot {
+  background: #ffffff;
+}
+
+.sched-inspector-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 10px 12px 14px;
+}
+.sched-inspector-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.sched-inspector-tabs {
+  display: inline-flex;
+  gap: 4px;
+  background: #e6e6eb;
+  padding: 2px;
+  border-radius: 7px;
+}
+.sched-inspector-heading {
+  font-size: 13px;
+  font-weight: 700;
+  padding: 3px 8px;
+}
+.sched-subtab {
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  cursor: pointer;
+  color: #6e6e73;
+}
+.sched-subtab.active {
+  background: #ffffff;
+  color: #1d1d1f;
+  font-weight: 600;
+}
+
+.sched-slot-switcher {
+  margin-bottom: 10px;
+  padding: 8px;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid #e5e5ea;
+}
+.sched-slot-switcher-label {
+  font-size: 11px;
+  color: #6e6e73;
+  margin-bottom: 5px;
+}
+.sched-slot-pills {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sched-slot-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border: 1px solid #e5e5ea;
+  border-left: 3px solid #5856d6;
+  border-radius: 4px;
+  background: #fafafa;
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+.sched-slot-pill.active {
+  background: #eef4ff;
+  border-color: #93c5fd;
+  font-weight: 600;
+}
+
+.sched-inspector-empty {
+  padding: 20px 8px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.sched-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.sched-empty-desc {
+  font-size: 12px;
+  color: #6e6e73;
+  line-height: 1.45;
+}
+.sched-host-warn-box {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  font-size: 11px;
+  color: #92400e;
+  text-align: left;
+  width: 100%;
+}
+
+.sched-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.sched-task-meta-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #e5e5ea;
+}
+.sched-inline-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sched-meta-chip {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #ececef;
+  color: #4b5563;
+}
+.sched-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sched-field label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #55555e;
+}
+.sched-field input[type='text'],
+.sched-field input[type='number'],
+.sched-field input[type='datetime-local'],
+.sched-field select,
+.sched-field textarea {
+  border: 1px solid #d2d2d7;
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: #ffffff;
+  font-size: 12px;
+  color: #1d1d1f;
+  font-family: inherit;
+}
+.sched-field textarea {
+  resize: vertical;
+  min-height: 74px;
+}
+.sched-field-grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.sched-segmented-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+.sched-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 4px;
+  border: 1px solid #d2d2d7;
+  border-radius: 6px;
+  background: #ffffff;
+  font-size: 11px;
+  cursor: pointer;
+}
+.sched-seg-btn.active {
+  background: #eef4ff;
+  border-color: #0071e3;
+  color: #0071e3;
+  font-weight: 600;
+}
+.sched-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.sched-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sched-chip-btn {
+  border: 1px solid #d2d2d7;
+  background: #ffffff;
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.sched-chip-btn:hover {
+  background: #f2f2f7;
+}
+.sched-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sched-form-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+/* Run History */
+.sched-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sched-run-row {
+  background: #ffffff;
+  border: 1px solid #e5e5ea;
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sched-run-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.sched-run-time {
+  font-size: 11px;
+  color: #55555e;
+  font-variant-numeric: tabular-nums;
+}
+.sched-run-dur {
+  font-size: 11px;
+  font-weight: 600;
+  color: #1d1d1f;
+}
+.sched-run-meta {
+  display: flex;
+  gap: 6px;
+  font-size: 11px;
+  color: #8e8e93;
+}
+.sched-run-summary {
+  font-size: 11px;
+  color: #3a3a3c;
+  line-height: 1.4;
+}
+.sched-run-summary.is-error {
+  color: #b91c1c;
+}
+.sched-run-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.sched-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.sched-status-pill.tone-running {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+.sched-status-pill.tone-success {
+  background: rgba(22, 163, 74, 0.13);
+  color: #15803d;
+}
+.sched-status-pill.tone-warn {
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
+}
+.sched-status-pill.tone-danger {
+  background: rgba(220, 38, 38, 0.14);
+  color: #b91c1c;
+}
+.sched-status-pill.tone-neutral {
+  background: #ececef;
+  color: #4b5563;
+}
+
+/* Full List View */
+.sched-list-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #e5e5ea;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.sched-filter-pill {
+  border: 1px solid #d2d2d7;
+  background: #ffffff;
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  cursor: pointer;
+  color: #55555e;
+}
+.sched-filter-pill.active {
+  background: #1d1d1f;
+  border-color: #1d1d1f;
+  color: #ffffff;
+}
+.sched-list-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px;
+  text-align: center;
+}
+.sched-list-table-wrap {
+  flex: 1;
+  overflow: auto;
+}
+.sched-list-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.sched-list-table th {
+  position: sticky;
+  top: 0;
+  background: #f8f8fa;
+  text-align: left;
+  padding: 8px 12px;
+  border-bottom: 1px solid #e5e5ea;
+  font-size: 11px;
+  color: #6e6e73;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sched-list-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid #f0f0f4;
+  vertical-align: top;
+}
+.sched-list-table tbody tr {
+  cursor: pointer;
+}
+.sched-list-table tbody tr:hover {
+  background: #f6f8fc;
+}
+.sched-list-table tbody tr.is-paused {
+  opacity: 0.65;
+}
+.sched-list-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sched-list-prompt {
+  font-size: 11px;
+  color: #6e6e73;
+  margin-top: 3px;
+  max-width: 340px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sched-list-sub {
+  font-size: 11px;
+  color: #8e8e93;
+}
+.sched-row-actions {
+  display: inline-flex;
+  gap: 5px;
+}
+
+/* Slide-over Drawer */
+.sched-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.22);
+  z-index: 40;
+  display: flex;
+  justify-content: flex-end;
+}
+.sched-drawer-panel {
+  width: 360px;
+  max-width: 92vw;
+  height: 100%;
+  background: #f8f8fa;
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+}
+
+/* Floating Hover Popover */
+.sched-hover-popover {
+  position: fixed;
+  z-index: 60;
+  width: 270px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sched-popover-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.sched-popover-meta {
+  display: flex;
+  gap: 5px;
+  font-size: 11px;
+  color: #6e6e73;
+}
+.sched-popover-time {
+  font-size: 11px;
+  font-weight: 600;
+  color: #1d1d1f;
+}
+.sched-popover-desc {
+  font-size: 11px;
+  color: #4b5563;
+  line-height: 1.4;
+}

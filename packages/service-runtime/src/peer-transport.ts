@@ -24,9 +24,17 @@ import {
   parseNetworkMode,
   stripRelayMachineTarget,
   UPLOAD_CHUNK_BYTES,
+  type CreateScheduledTaskInput,
   type NetworkMode,
   type RelayTransportKind,
+  type ReportScheduledTaskRunInput,
   type RuntimeTarget,
+  type ScheduledTaskRecord,
+  type ScheduledTaskRunRecord,
+  type ScheduledTasksCalendarResult,
+  type ScheduledTasksListResult,
+  type ScheduledTaskTriggerSource,
+  type UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
 import { SharedNetworkConfigStore } from './network-config.js';
@@ -4171,4 +4179,173 @@ export async function transferPeerFile(
     completedResult.endpointUsed,
     completedResult.receipt,
   );
+}
+
+async function requestPeerScheduledTasksJson<T>(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    path: string;
+    method: 'GET' | 'POST';
+    body?: unknown;
+    timeoutMs?: number;
+  },
+): Promise<T> {
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const sep = options.path.includes('?') ? '&' : '?';
+  const fullPath = `${options.path}${sep}hostId=${encodeURIComponent(peer.target.hostId)}`;
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: fullPath,
+    method: options.method,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    timeoutMs: options.timeoutMs ?? 15_000,
+  });
+  let parsed: unknown;
+  try {
+    parsed = result.bodyText ? JSON.parse(result.bodyText) : null;
+  } catch {
+    parsed = null;
+  }
+  if (result.statusCode < 200 || result.statusCode >= 300) {
+    const errObj = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+    const message =
+      typeof errObj.error === 'string'
+        ? errObj.error
+        : typeof errObj.message === 'string'
+          ? errObj.message
+          : `HTTP ${result.statusCode}`;
+    const code = typeof errObj.code === 'string' ? errObj.code : `HTTP_${result.statusCode}`;
+    throw Object.assign(new Error(message), { code, statusCode: result.statusCode });
+  }
+  return parsed as T;
+}
+
+export async function fetchPeerScheduledTasks(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+): Promise<ScheduledTasksListResult> {
+  return await requestPeerScheduledTasksJson<ScheduledTasksListResult>(registry, selector, {
+    path: '/v1/scheduled-tasks',
+    method: 'GET',
+  });
+}
+
+export async function fetchPeerScheduledTaskCalendar(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  params: { range: 'day' | 'week' | 'month'; date?: string; includePaused?: boolean },
+): Promise<ScheduledTasksCalendarResult> {
+  const qs = new URLSearchParams({ range: params.range });
+  if (params.date) qs.set('date', params.date);
+  if (params.includePaused === false) qs.set('includePaused', '0');
+  return await requestPeerScheduledTasksJson<ScheduledTasksCalendarResult>(registry, selector, {
+    path: `/v1/scheduled-tasks/calendar?${qs.toString()}`,
+    method: 'GET',
+  });
+}
+
+export async function getPeerScheduledTask(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  scheduleId: string,
+): Promise<ScheduledTaskRecord> {
+  return await requestPeerScheduledTasksJson<ScheduledTaskRecord>(registry, selector, {
+    path: `/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}`,
+    method: 'GET',
+  });
+}
+
+export async function createPeerScheduledTask(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  input: CreateScheduledTaskInput,
+): Promise<ScheduledTaskRecord> {
+  return await requestPeerScheduledTasksJson<ScheduledTaskRecord>(registry, selector, {
+    path: '/v1/scheduled-tasks',
+    method: 'POST',
+    body: input,
+  });
+}
+
+export async function updatePeerScheduledTask(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  scheduleId: string,
+  patch: UpdateScheduledTaskInput,
+): Promise<ScheduledTaskRecord> {
+  return await requestPeerScheduledTasksJson<ScheduledTaskRecord>(registry, selector, {
+    path: `/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}/update`,
+    method: 'POST',
+    body: patch,
+  });
+}
+
+export async function deletePeerScheduledTask(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  scheduleId: string,
+): Promise<{ deleted: boolean; scheduleId: string }> {
+  return await requestPeerScheduledTasksJson<{ deleted: boolean; scheduleId: string }>(
+    registry,
+    selector,
+    {
+      path: `/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}/delete`,
+      method: 'POST',
+      body: {},
+    },
+  );
+}
+
+export async function setPeerScheduledTaskEnabled(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  scheduleId: string,
+  enabled: boolean,
+): Promise<ScheduledTaskRecord> {
+  return await requestPeerScheduledTasksJson<ScheduledTaskRecord>(registry, selector, {
+    path: `/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}/${enabled ? 'enable' : 'disable'}`,
+    method: 'POST',
+    body: {},
+  });
+}
+
+export async function runPeerScheduledTask(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  scheduleId: string,
+  options: { clientOperationId?: string; triggerSource?: ScheduledTaskTriggerSource } = {},
+): Promise<ScheduledTaskRunRecord> {
+  return await requestPeerScheduledTasksJson<ScheduledTaskRunRecord>(registry, selector, {
+    path: `/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}/run`,
+    method: 'POST',
+    body: options,
+    timeoutMs: 25_000,
+  });
+}
+
+export async function fetchPeerScheduledTaskRuns(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  scheduleId: string,
+  limit = 20,
+): Promise<{ scheduleId: string; runs: readonly ScheduledTaskRunRecord[] }> {
+  return await requestPeerScheduledTasksJson<{
+    scheduleId: string;
+    runs: readonly ScheduledTaskRunRecord[];
+  }>(registry, selector, {
+    path: `/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}/runs?limit=${encodeURIComponent(String(limit))}`,
+    method: 'GET',
+  });
+}
+
+export async function reportPeerScheduledTaskRun(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  report: ReportScheduledTaskRunInput,
+): Promise<ScheduledTaskRunRecord> {
+  return await requestPeerScheduledTasksJson<ScheduledTaskRunRecord>(registry, selector, {
+    path: `/v1/scheduled-tasks/runs/${encodeURIComponent(report.runId)}/report`,
+    method: 'POST',
+    body: report,
+  });
 }

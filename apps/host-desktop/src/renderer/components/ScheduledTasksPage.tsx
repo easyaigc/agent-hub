@@ -1,0 +1,2188 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  CreateScheduledTaskInput,
+  ScheduledTaskAgent,
+  ScheduledTaskBusyPolicy,
+  ScheduledTaskCompletionMode,
+  ScheduledTaskDurationSource,
+  ScheduledTaskMissedPolicy,
+  ScheduledTaskRunRecord,
+  ScheduledTaskRunStatus,
+  ScheduledTaskSessionMode,
+  UpdateScheduledTaskInput,
+} from '@codex-manage/protocol';
+import type {
+  DesktopScheduledTaskCalendarBlockDto,
+  DesktopScheduledTaskDto,
+  ScheduledTaskHostSummaryDto,
+} from '../../shared/ipc-contract.js';
+import { formatUserVisibleError } from '../../shared/redaction.js';
+
+type CalendarMode = 'day' | 'week' | 'month' | 'list';
+type ListStatusFilter = 'all' | 'enabled' | 'active' | 'paused' | 'attention';
+type InspectorTab = 'config' | 'history';
+
+interface ScheduledTasksPageProps {
+  onToast: (text: string, tone?: 'success' | 'danger' | 'neutral') => void;
+  onTaskCountChange?: (count: number) => void;
+}
+
+interface PositionedCalendarCard {
+  entry: DesktopScheduledTaskCalendarBlockDto;
+  startMinute: number;
+  endMinute: number;
+  topPx: number;
+  heightPx: number;
+  col: number;
+  totalCols: number;
+  hiddenByOverflow: boolean;
+  overflowGroupKey: string;
+}
+
+interface OverflowChip {
+  key: string;
+  startMinute: number;
+  topPx: number;
+  hiddenCount: number;
+  entries: DesktopScheduledTaskCalendarBlockDto[];
+}
+
+interface TaskFormState {
+  hostKey: string;
+  name: string;
+  agent: ScheduledTaskAgent;
+  scheduleKind: 'cron' | 'interval' | 'once';
+  cron: string;
+  intervalMinutes: number;
+  onceLocal: string;
+  timezone: string;
+  sessionMode: ScheduledTaskSessionMode;
+  threadId: string;
+  projectId: string;
+  model: string;
+  effort: string;
+  completionMode: ScheduledTaskCompletionMode;
+  idleWarnMinutes: number;
+  timeoutMinutes: number;
+  onMissed: ScheduledTaskMissedPolicy;
+  onBusy: ScheduledTaskBusyPolicy;
+  prompt: string;
+}
+
+const DAY_HOUR_HEIGHT = 60;
+const WEEK_HOUR_HEIGHT = 54;
+const MIN_CARD_PX = 26;
+const HOURS = Array.from({ length: 24 }, (_, i) => i);
+const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const AGENT_META: Record<
+  ScheduledTaskAgent,
+  { label: string; short: string; color: string; softBg: string; border: string }
+> = {
+  antigravity: {
+    label: 'Antigravity',
+    short: 'AGY',
+    color: '#5856d6',
+    softBg: 'rgba(88, 86, 214, 0.11)',
+    border: 'rgba(88, 86, 214, 0.28)',
+  },
+  codex: {
+    label: 'Codex',
+    short: 'CDX',
+    color: '#0071e3',
+    softBg: 'rgba(0, 113, 227, 0.11)',
+    border: 'rgba(0, 113, 227, 0.28)',
+  },
+  easywork: {
+    label: 'EasyWork',
+    short: 'EW',
+    color: '#1b8a4b',
+    softBg: 'rgba(27, 138, 75, 0.11)',
+    border: 'rgba(27, 138, 75, 0.28)',
+  },
+};
+
+function startOfDayLocal(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
+}
+
+function addDays(date: Date, delta: number): Date {
+  const next = new Date(date);
+  next.setDate(next.getDate() + delta);
+  return next;
+}
+
+function startOfWeekSun(date: Date): Date {
+  const d = startOfDayLocal(date);
+  return addDays(d, -d.getDay());
+}
+
+function isSameLocalDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function localDayKey(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function formatTimeHHMM(date: Date): string {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function formatDateTimeShort(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return `${d.getMonth() + 1}/${d.getDate()} ${formatTimeHHMM(d)}`;
+}
+
+function formatDurationMs(ms?: number | null): string {
+  if (!ms || ms <= 0) return '—';
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.round(ms / 60_000);
+  if (totalMin < 60) return `${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `${h}h${m}m` : `${h}h`;
+}
+
+function statusLabelAndTone(status: ScheduledTaskRunStatus | 'scheduled' | 'paused'): {
+  label: string;
+  tone: 'neutral' | 'running' | 'success' | 'warn' | 'danger';
+} {
+  switch (status) {
+    case 'running':
+      return { label: '执行中', tone: 'running' };
+    case 'waiting':
+      return { label: '等待回执', tone: 'running' };
+    case 'queued':
+      return { label: '排队中', tone: 'running' };
+    case 'succeeded':
+      return { label: '已完成', tone: 'success' };
+    case 'idle_unreported':
+      return { label: '静默未汇报', tone: 'warn' };
+    case 'timed_out':
+      return { label: '已超时', tone: 'danger' };
+    case 'failed':
+      return { label: '失败', tone: 'danger' };
+    case 'cancelled':
+      return { label: '已取消', tone: 'neutral' };
+    case 'skipped':
+      return { label: '已跳过', tone: 'neutral' };
+    case 'paused':
+      return { label: '已暂停', tone: 'neutral' };
+    case 'scheduled':
+    default:
+      return { label: '计划触发', tone: 'neutral' };
+  }
+}
+
+function durationSourceTag(source: ScheduledTaskDurationSource): string {
+  switch (source) {
+    case 'measured':
+      return '实测耗时';
+    case 'live':
+      return '实时增长';
+    case 'historical_avg':
+      return '历史均值';
+    case 'default_slot':
+    default:
+      return '默认槽位';
+  }
+}
+
+function isAttentionStatus(status?: ScheduledTaskRunStatus | 'scheduled' | 'paused'): boolean {
+  return status === 'failed' || status === 'idle_unreported' || status === 'timed_out';
+}
+
+function isActiveStatus(status?: ScheduledTaskRunStatus | 'scheduled' | 'paused'): boolean {
+  return status === 'running' || status === 'waiting' || status === 'queued';
+}
+
+function toDatetimeLocalValue(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function makeDefaultForm(hostKey: string, initialDate?: Date, initialHour?: number): TaskFormState {
+  const base = initialDate ? new Date(initialDate) : new Date();
+  const hr = typeof initialHour === 'number' ? initialHour : Math.min(23, base.getHours() + 1);
+  base.setHours(hr, 0, 0, 0);
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  return {
+    hostKey,
+    name: '',
+    agent: 'antigravity',
+    scheduleKind: 'cron',
+    cron: `0 ${hr} * * *`,
+    intervalMinutes: 30,
+    onceLocal: toDatetimeLocalValue(base),
+    timezone: tz,
+    sessionMode: 'new-archive',
+    threadId: '',
+    projectId: '',
+    model: '',
+    effort: '',
+    completionMode: 'auto',
+    idleWarnMinutes: 15,
+    timeoutMinutes: 60,
+    onMissed: 'skip',
+    onBusy: 'queue',
+    prompt: '',
+  };
+}
+
+function taskToForm(entry: DesktopScheduledTaskDto): TaskFormState {
+  const { task } = entry;
+  const tz =
+    task.schedule.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  const baseDate = task.schedule.onceAt ? new Date(task.schedule.onceAt) : new Date();
+  const scheduleKind: 'cron' | 'interval' | 'once' =
+    task.schedule.kind === 'interval'
+      ? 'interval'
+      : task.schedule.kind === 'once'
+        ? 'once'
+        : 'cron';
+  return {
+    hostKey: entry.hostKey,
+    name: task.name,
+    agent: task.agent,
+    scheduleKind,
+    cron: task.schedule.cron || '0 9 * * *',
+    intervalMinutes: task.schedule.intervalMinutes ?? 30,
+    onceLocal: toDatetimeLocalValue(Number.isNaN(baseDate.getTime()) ? new Date() : baseDate),
+    timezone: tz,
+    sessionMode: task.sessionMode,
+    threadId: task.threadId ?? '',
+    projectId: task.projectId ?? '',
+    model: task.model ?? '',
+    effort: task.effort ?? '',
+    completionMode: task.completionMode,
+    idleWarnMinutes: task.idleWarnMinutes,
+    timeoutMinutes: task.timeoutMinutes,
+    onMissed: task.onMissed,
+    onBusy: task.onBusy,
+    prompt: task.prompt,
+  };
+}
+
+function buildScheduleFromForm(form: TaskFormState): CreateScheduledTaskInput['schedule'] {
+  const timezone = form.timezone.trim() || undefined;
+  if (form.scheduleKind === 'cron') {
+    return {
+      kind: 'cron',
+      cron: form.cron.trim(),
+      ...(timezone ? { timezone } : {}),
+    };
+  }
+  if (form.scheduleKind === 'interval') {
+    return {
+      kind: 'interval',
+      intervalMinutes: Math.max(5, Math.round(Number(form.intervalMinutes) || 30)),
+      ...(timezone ? { timezone } : {}),
+    };
+  }
+  const d = new Date(form.onceLocal);
+  if (Number.isNaN(d.getTime())) {
+    throw new Error('请选择有效的单次触发时间');
+  }
+  return {
+    kind: 'once',
+    onceAt: d.toISOString(),
+    ...(timezone ? { timezone } : {}),
+  };
+}
+
+function layoutDayCards(
+  entries: DesktopScheduledTaskCalendarBlockDto[],
+  dayDate: Date,
+  hourHeight: number,
+  maxVisibleCols: number,
+): { cards: PositionedCalendarCard[]; overflowChips: OverflowChip[] } {
+  const dayStartMs = startOfDayLocal(dayDate).getTime();
+  const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
+
+  interface RawItem {
+    entry: DesktopScheduledTaskCalendarBlockDto;
+    startMinute: number;
+    endMinute: number;
+    topPx: number;
+    heightPx: number;
+    visualEndMinute: number;
+  }
+
+  const raw: RawItem[] = [];
+  for (const entry of entries) {
+    const sMs = Date.parse(entry.block.startAt);
+    const eMs = Date.parse(entry.block.endAt);
+    if (!Number.isFinite(sMs) || !Number.isFinite(eMs)) continue;
+    if (eMs <= dayStartMs || sMs >= dayEndMs) continue;
+    const clampedStart = Math.max(dayStartMs, sMs);
+    const clampedEnd = Math.min(dayEndMs, Math.max(clampedStart + 60_000, eMs));
+    const startMinute = (clampedStart - dayStartMs) / 60_000;
+    const endMinute = (clampedEnd - dayStartMs) / 60_000;
+    const topPx = (startMinute / 60) * hourHeight;
+    const naturalHeight = ((endMinute - startMinute) / 60) * hourHeight;
+    const heightPx = Math.max(MIN_CARD_PX, naturalHeight);
+    const visualEndMinute = startMinute + (heightPx / hourHeight) * 60;
+    raw.push({ entry, startMinute, endMinute, topPx, heightPx, visualEndMinute });
+  }
+
+  raw.sort((a, b) => a.startMinute - b.startMinute || b.heightPx - a.heightPx);
+
+  const clusters: RawItem[][] = [];
+  let currentCluster: RawItem[] = [];
+  let clusterEnd = -1;
+  for (const item of raw) {
+    if (currentCluster.length === 0 || item.startMinute < clusterEnd) {
+      currentCluster.push(item);
+      clusterEnd = Math.max(clusterEnd, item.visualEndMinute);
+    } else {
+      clusters.push(currentCluster);
+      currentCluster = [item];
+      clusterEnd = item.visualEndMinute;
+    }
+  }
+  if (currentCluster.length > 0) clusters.push(currentCluster);
+
+  const cards: PositionedCalendarCard[] = [];
+  const overflowChips: OverflowChip[] = [];
+
+  for (let cIdx = 0; cIdx < clusters.length; cIdx++) {
+    const cluster = clusters[cIdx]!;
+    const colEnds: number[] = [];
+    const assigned: Array<{ item: RawItem; col: number }> = [];
+    for (const item of cluster) {
+      let placed = -1;
+      for (let i = 0; i < colEnds.length; i++) {
+        if (colEnds[i]! <= item.startMinute + 0.5) {
+          placed = i;
+          break;
+        }
+      }
+      if (placed === -1) {
+        placed = colEnds.length;
+        colEnds.push(item.visualEndMinute);
+      } else {
+        colEnds[placed] = item.visualEndMinute;
+      }
+      assigned.push({ item, col: placed });
+    }
+    const rawCols = colEnds.length;
+    const hasOverflow = rawCols > maxVisibleCols;
+    const visibleCols = hasOverflow ? maxVisibleCols : rawCols;
+    const groupKey = `${localDayKey(dayDate)}-cluster-${cIdx}`;
+
+    const hiddenEntries: DesktopScheduledTaskCalendarBlockDto[] = [];
+    for (const { item, col } of assigned) {
+      const hidden = hasOverflow && col >= maxVisibleCols;
+      if (hidden) hiddenEntries.push(item.entry);
+      cards.push({
+        entry: item.entry,
+        startMinute: item.startMinute,
+        endMinute: item.endMinute,
+        topPx: item.topPx,
+        heightPx: item.heightPx,
+        col: hidden ? maxVisibleCols - 1 : col,
+        totalCols: visibleCols,
+        hiddenByOverflow: hidden,
+        overflowGroupKey: groupKey,
+      });
+    }
+
+    if (hiddenEntries.length > 0) {
+      const first = cluster[0]!;
+      overflowChips.push({
+        key: groupKey,
+        startMinute: first.startMinute,
+        topPx: first.topPx,
+        hiddenCount: hiddenEntries.length,
+        entries: cluster.map((x) => x.entry),
+      });
+    }
+  }
+
+  return { cards, overflowChips };
+}
+
+function buildMiniMonthCells(anchor: Date): Array<{ date: Date; inMonth: boolean }> {
+  const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+  const start = addDays(first, -first.getDay());
+  return Array.from({ length: 42 }, (_, idx) => {
+    const d = addDays(start, idx);
+    return { date: d, inMonth: d.getMonth() === anchor.getMonth() };
+  });
+}
+
+function buildCliSnippet(entry: DesktopScheduledTaskDto): string {
+  const peerFlag = entry.isLocal ? '' : ` --peer ${JSON.stringify(entry.hostName)}`;
+  return `agent-hub schedule run${peerFlag} --id ${entry.task.id}`;
+}
+
+export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTasksPageProps) {
+  const [mode, setMode] = useState<CalendarMode>('day');
+  const [selectedDate, setSelectedDate] = useState<Date>(() => startOfDayLocal(new Date()));
+  const [nowTick, setNowTick] = useState<Date>(() => new Date());
+  const [hostFilter, setHostFilter] = useState<string>('all');
+  const [agentFilters, setAgentFilters] = useState<Record<ScheduledTaskAgent, boolean>>({
+    antigravity: true,
+    codex: true,
+    easywork: true,
+  });
+  const [showPaused, setShowPaused] = useState<boolean>(true);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [listStatusFilter, setListStatusFilter] = useState<ListStatusFilter>('all');
+
+  const [hosts, setHosts] = useState<readonly ScheduledTaskHostSummaryDto[]>([]);
+  const [tasks, setTasks] = useState<readonly DesktopScheduledTaskDto[]>([]);
+  const [calendarBlocks, setCalendarBlocks] = useState<
+    readonly DesktopScheduledTaskCalendarBlockDto[]
+  >([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [saving, setSaving] = useState<boolean>(false);
+
+  const [selectedTaskRef, setSelectedTaskRef] = useState<{
+    hostKey: string;
+    scheduleId: string;
+  } | null>(null);
+  const [slotPeerBlocks, setSlotPeerBlocks] = useState<
+    readonly DesktopScheduledTaskCalendarBlockDto[]
+  >([]);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('config');
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [creating, setCreating] = useState<boolean>(false);
+  const [draftSlot, setDraftSlot] = useState<{ date: Date; hour: number } | null>(null);
+  const [form, setForm] = useState<TaskFormState>(() => makeDefaultForm('local'));
+  const [runs, setRuns] = useState<readonly ScheduledTaskRunRecord[]>([]);
+  const [runsLoading, setRunsLoading] = useState<boolean>(false);
+  const [hoveredCard, setHoveredCard] = useState<{
+    entry: DesktopScheduledTaskCalendarBlockDto;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const calendarRangeKind: 'day' | 'week' | 'month' =
+    mode === 'week' ? 'week' : mode === 'month' || mode === 'list' ? 'month' : 'day';
+
+  const refreshData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [tasksRes, calRes] = await Promise.all([
+        window.hostDesktop.listScheduledTasks({
+          ...(hostFilter !== 'all' ? { hostKey: hostFilter } : {}),
+        }),
+        window.hostDesktop.getScheduledTaskCalendar({
+          ...(hostFilter !== 'all' ? { hostKey: hostFilter } : {}),
+          range: calendarRangeKind,
+          date: localDayKey(selectedDate),
+          includePaused: showPaused,
+        }),
+      ]);
+      setHosts(tasksRes.hosts);
+      setTasks(tasksRes.tasks);
+      setCalendarBlocks(calRes.blocks);
+      onTaskCountChange?.(tasksRes.tasks.length);
+    } catch (err) {
+      onToast(formatUserVisibleError(err, '读取定时任务失败'), 'danger');
+    } finally {
+      setLoading(false);
+    }
+  }, [calendarRangeKind, hostFilter, onTaskCountChange, onToast, selectedDate, showPaused]);
+
+  useEffect(() => {
+    void refreshData();
+  }, [refreshData]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowTick(new Date());
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const selectedEntry = useMemo(() => {
+    if (!selectedTaskRef) return null;
+    return (
+      tasks.find(
+        (t) => t.hostKey === selectedTaskRef.hostKey && t.task.id === selectedTaskRef.scheduleId,
+      ) ?? null
+    );
+  }, [selectedTaskRef, tasks]);
+
+  useEffect(() => {
+    if (creating) return;
+    if (selectedEntry) {
+      setForm(taskToForm(selectedEntry));
+    }
+  }, [creating, selectedEntry]);
+
+  const refreshRuns = useCallback(async () => {
+    if (!selectedEntry) {
+      setRuns([]);
+      return;
+    }
+    setRunsLoading(true);
+    try {
+      const res = await window.hostDesktop.listScheduledTaskRuns({
+        hostKey: selectedEntry.hostKey,
+        scheduleId: selectedEntry.task.id,
+        limit: 30,
+      });
+      setRuns(res.runs);
+    } catch {
+      setRuns([]);
+    } finally {
+      setRunsLoading(false);
+    }
+  }, [selectedEntry]);
+
+  useEffect(() => {
+    if (selectedEntry && !creating) {
+      void refreshRuns();
+    }
+  }, [creating, refreshRuns, selectedEntry]);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const filteredTasks = useMemo(() => {
+    return tasks.filter((entry) => {
+      if (!agentFilters[entry.task.agent]) return false;
+      if (!showPaused && !entry.task.enabled) return false;
+      if (normalizedQuery) {
+        const hay =
+          `${entry.task.name} ${entry.task.prompt} ${entry.hostName} ${entry.task.agent}`.toLowerCase();
+        if (!hay.includes(normalizedQuery)) return false;
+      }
+      return true;
+    });
+  }, [agentFilters, normalizedQuery, showPaused, tasks]);
+
+  const filteredCalendarBlocks = useMemo(() => {
+    return calendarBlocks.filter((entry) => {
+      if (!agentFilters[entry.block.agent]) return false;
+      if (!showPaused && !entry.block.enabled) return false;
+      if (normalizedQuery) {
+        const hay =
+          `${entry.block.taskName} ${entry.block.scheduleSummary} ${entry.block.summary ?? ''} ${entry.hostName} ${entry.block.agent}`.toLowerCase();
+        if (!hay.includes(normalizedQuery)) return false;
+      }
+      return true;
+    });
+  }, [agentFilters, calendarBlocks, normalizedQuery, showPaused]);
+
+  const filteredHighFreq = useMemo(() => {
+    return filteredTasks.filter((entry) => entry.task.schedule.kind === 'interval');
+  }, [filteredTasks]);
+
+  const attentionCount = useMemo(
+    () => tasks.filter((t) => isAttentionStatus(t.task.lastRun?.status)).length,
+    [tasks],
+  );
+
+  const listFilteredTasks = useMemo(() => {
+    return filteredTasks.filter((entry) => {
+      switch (listStatusFilter) {
+        case 'enabled':
+          return entry.task.enabled;
+        case 'active':
+          return isActiveStatus(entry.task.lastRun?.status);
+        case 'paused':
+          return !entry.task.enabled;
+        case 'attention':
+          return isAttentionStatus(entry.task.lastRun?.status);
+        case 'all':
+        default:
+          return true;
+      }
+    });
+  }, [filteredTasks, listStatusFilter]);
+
+  const defaultCreateHostKey = useMemo(() => {
+    if (hostFilter !== 'all') return hostFilter;
+    const supported = hosts.find((h) => h.supported && h.reachable);
+    return supported?.hostKey ?? 'local';
+  }, [hostFilter, hosts]);
+
+  const openCreateMode = (date?: Date, hour?: number) => {
+    const targetDate = date ?? selectedDate;
+    const targetHour = typeof hour === 'number' ? hour : Math.min(23, new Date().getHours() + 1);
+    setCreating(true);
+    setSelectedTaskRef(null);
+    setSlotPeerBlocks([]);
+    setDraftSlot({ date: targetDate, hour: targetHour });
+    setForm(makeDefaultForm(defaultCreateHostKey, targetDate, targetHour));
+    setInspectorTab('config');
+    if (mode !== 'day') setDrawerOpen(true);
+  };
+
+  const openTaskInspector = (
+    hostKey: string,
+    scheduleId: string,
+    peersInSlot: readonly DesktopScheduledTaskCalendarBlockDto[] = [],
+  ) => {
+    setCreating(false);
+    setDraftSlot(null);
+    setSelectedTaskRef({ hostKey, scheduleId });
+    setSlotPeerBlocks(peersInSlot);
+    setInspectorTab('config');
+    if (mode !== 'day') setDrawerOpen(true);
+  };
+
+  const handleSaveForm = async () => {
+    if (!form.name.trim()) {
+      onToast('请填写定时任务名称', 'danger');
+      return;
+    }
+    if (!form.prompt.trim()) {
+      onToast('请填写发送给 Agent 的提示词', 'danger');
+      return;
+    }
+    setSaving(true);
+    try {
+      const schedule = buildScheduleFromForm(form);
+      if (creating) {
+        const input: CreateScheduledTaskInput = {
+          name: form.name.trim(),
+          agent: form.agent,
+          schedule,
+          prompt: form.prompt.trim(),
+          sessionMode: form.sessionMode,
+          ...(form.threadId.trim() ? { threadId: form.threadId.trim() } : {}),
+          ...(form.projectId.trim() ? { projectId: form.projectId.trim() } : {}),
+          ...(form.model.trim() ? { model: form.model.trim() } : {}),
+          ...(form.effort.trim() ? { effort: form.effort.trim() } : {}),
+          completionMode: form.completionMode,
+          idleWarnMinutes: Math.max(1, Number(form.idleWarnMinutes) || 15),
+          timeoutMinutes: Math.max(1, Number(form.timeoutMinutes) || 60),
+          onMissed: form.onMissed,
+          onBusy: form.onBusy,
+        };
+        const created = await window.hostDesktop.createScheduledTask({
+          hostKey: form.hostKey,
+          input,
+        });
+        setCreating(false);
+        setDraftSlot(null);
+        setSelectedTaskRef({ hostKey: created.hostKey, scheduleId: created.task.id });
+        onToast(`已创建定时任务「${created.task.name}」`);
+      } else if (selectedEntry) {
+        const input: UpdateScheduledTaskInput = {
+          name: form.name.trim(),
+          agent: form.agent,
+          schedule,
+          prompt: form.prompt.trim(),
+          sessionMode: form.sessionMode,
+          threadId: form.threadId.trim() ? form.threadId.trim() : null,
+          projectId: form.projectId.trim() ? form.projectId.trim() : null,
+          model: form.model.trim() ? form.model.trim() : null,
+          effort: form.effort.trim() ? form.effort.trim() : null,
+          completionMode: form.completionMode,
+          idleWarnMinutes: Math.max(1, Number(form.idleWarnMinutes) || 15),
+          timeoutMinutes: Math.max(1, Number(form.timeoutMinutes) || 60),
+          onMissed: form.onMissed,
+          onBusy: form.onBusy,
+        };
+        await window.hostDesktop.updateScheduledTask({
+          hostKey: selectedEntry.hostKey,
+          scheduleId: selectedEntry.task.id,
+          input,
+        });
+        onToast(`已保存定时任务「${form.name.trim()}」`);
+      }
+      await refreshData();
+    } catch (err) {
+      onToast(formatUserVisibleError(err, '保存定时任务失败'), 'danger');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleEnabled = async (entry: DesktopScheduledTaskDto, enabled: boolean) => {
+    try {
+      await window.hostDesktop.setScheduledTaskEnabled({
+        hostKey: entry.hostKey,
+        scheduleId: entry.task.id,
+        enabled,
+      });
+      onToast(enabled ? `已启用「${entry.task.name}」` : `已暂停「${entry.task.name}」`);
+      await refreshData();
+    } catch (err) {
+      onToast(formatUserVisibleError(err, '切换状态失败'), 'danger');
+    }
+  };
+
+  const handleRunNow = async (entry: DesktopScheduledTaskDto) => {
+    try {
+      const run = await window.hostDesktop.runScheduledTask({
+        hostKey: entry.hostKey,
+        scheduleId: entry.task.id,
+        triggerSource: 'manual',
+      });
+      onToast(
+        run.status === 'failed'
+          ? `触发失败：${run.errorMessage ?? '未知错误'}`
+          : `已立即派发「${entry.task.name}」`,
+        run.status === 'failed' ? 'danger' : 'success',
+      );
+      await refreshData();
+      if (selectedEntry?.task.id === entry.task.id) {
+        await refreshRuns();
+      }
+    } catch (err) {
+      onToast(formatUserVisibleError(err, '触发执行失败'), 'danger');
+    }
+  };
+
+  const handleDeleteTask = async (entry: DesktopScheduledTaskDto) => {
+    try {
+      await window.hostDesktop.deleteScheduledTask({
+        hostKey: entry.hostKey,
+        scheduleId: entry.task.id,
+      });
+      if (selectedTaskRef?.scheduleId === entry.task.id) {
+        setSelectedTaskRef(null);
+        setDrawerOpen(false);
+      }
+      onToast(`已删除定时任务「${entry.task.name}」`);
+      await refreshData();
+    } catch (err) {
+      onToast(formatUserVisibleError(err, '删除失败'), 'danger');
+    }
+  };
+
+  const handleManualReport = async (
+    entry: DesktopScheduledTaskDto,
+    run: ScheduledTaskRunRecord,
+    status: 'succeeded' | 'failed' | 'cancelled',
+  ) => {
+    try {
+      await window.hostDesktop.reportScheduledTaskRun({
+        hostKey: entry.hostKey,
+        report: {
+          runId: run.runId,
+          status,
+          summary:
+            status === 'succeeded'
+              ? '已由用户在桌面管理器确认完成'
+              : status === 'cancelled'
+                ? '已由用户在桌面管理器取消'
+                : '已由用户在桌面管理器标记失败',
+          reportedByAgent: false,
+        },
+      });
+      onToast('已更新运行收口状态');
+      await refreshData();
+      await refreshRuns();
+    } catch (err) {
+      onToast(formatUserVisibleError(err, '更新收口状态失败'), 'danger');
+    }
+  };
+
+  const handleCopyCli = async (entry: DesktopScheduledTaskDto) => {
+    try {
+      await window.hostDesktop.copyTextToClipboard(buildCliSnippet(entry));
+      onToast('已复制 CLI 命令');
+    } catch {
+      onToast('复制失败', 'danger');
+    }
+  };
+
+  const navigatePeriod = (delta: number) => {
+    if (mode === 'day') {
+      setSelectedDate((d) => addDays(d, delta));
+    } else if (mode === 'week') {
+      setSelectedDate((d) => addDays(d, delta * 7));
+    } else {
+      setSelectedDate((d) => new Date(d.getFullYear(), d.getMonth() + delta, 1));
+    }
+  };
+
+  const dayLayout = useMemo(
+    () => layoutDayCards(filteredCalendarBlocks, selectedDate, DAY_HOUR_HEIGHT, 3),
+    [filteredCalendarBlocks, selectedDate],
+  );
+
+  const weekDays = useMemo(() => {
+    const start = startOfWeekSun(selectedDate);
+    return Array.from({ length: 7 }, (_, i) => addDays(start, i));
+  }, [selectedDate]);
+
+  const weekLayouts = useMemo(
+    () =>
+      weekDays.map((day) => ({
+        day,
+        ...layoutDayCards(filteredCalendarBlocks, day, WEEK_HOUR_HEIGHT, 2),
+      })),
+    [filteredCalendarBlocks, weekDays],
+  );
+
+  const monthCells = useMemo(() => buildMiniMonthCells(selectedDate), [selectedDate]);
+  const blocksByDayKey = useMemo(() => {
+    const map = new Map<string, DesktopScheduledTaskCalendarBlockDto[]>();
+    for (const entry of filteredCalendarBlocks) {
+      const d = new Date(entry.block.startAt);
+      if (Number.isNaN(d.getTime())) continue;
+      const key = localDayKey(d);
+      const list = map.get(key) ?? [];
+      list.push(entry);
+      map.set(key, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => Date.parse(a.block.startAt) - Date.parse(b.block.startAt));
+    }
+    return map;
+  }, [filteredCalendarBlocks]);
+
+  const nowMinutes = nowTick.getHours() * 60 + nowTick.getMinutes();
+
+  const renderCardInner = (card: PositionedCalendarCard) => {
+    const { block, hostName, isLocal } = card.entry;
+    const meta = AGENT_META[block.agent];
+    const startStr = formatTimeHHMM(new Date(block.startAt));
+    const endStr = formatTimeHHMM(new Date(block.endAt));
+    const durStr = formatDurationMs(block.durationMs);
+    const st = statusLabelAndTone(block.status);
+    const h = card.heightPx;
+
+    if (h < 32) {
+      return (
+        <div className="sched-card-line1">
+          <span className="sched-card-time">{startStr}</span>
+          <span className="sched-card-title">{block.taskName}</span>
+          {isActiveStatus(block.status) && <span className="sched-live-dot" />}
+          <span className="sched-card-agent-mini" style={{ color: meta.color }}>
+            {meta.short}
+          </span>
+        </div>
+      );
+    }
+    if (h < 58) {
+      return (
+        <>
+          <div className="sched-card-line1">
+            <span className="sched-card-title">{block.taskName}</span>
+            <span className="sched-card-agent-mini" style={{ color: meta.color }}>
+              {meta.short}
+            </span>
+          </div>
+          <div className="sched-card-line2">
+            <span>
+              {startStr}–{endStr} · {durStr}
+            </span>
+            <span className={`sched-status-mini tone-${st.tone}`}>{st.label}</span>
+          </div>
+        </>
+      );
+    }
+    if (h < 86) {
+      return (
+        <>
+          <div className="sched-card-line1">
+            <span className="sched-card-title">{block.taskName}</span>
+            <span className={`sched-status-mini tone-${st.tone}`}>{st.label}</span>
+          </div>
+          <div className="sched-card-line2">
+            <span>
+              {startStr}–{endStr} · {durStr} ({durationSourceTag(block.durationSource)})
+            </span>
+          </div>
+          <div className="sched-card-line3">
+            <span>{meta.label}</span>
+            <span>·</span>
+            <span>{isLocal ? '本机' : hostName}</span>
+            <span>·</span>
+            <span>{block.completionMode === 'explicit' ? '显式收口' : '混合收口'}</span>
+          </div>
+        </>
+      );
+    }
+    return (
+      <>
+        <div className="sched-card-line1">
+          <span className="sched-card-title">{block.taskName}</span>
+          <span className={`sched-status-mini tone-${st.tone}`}>{st.label}</span>
+        </div>
+        <div className="sched-card-line2">
+          <span>
+            {startStr}–{endStr} · {durStr} ({durationSourceTag(block.durationSource)})
+          </span>
+        </div>
+        <div className="sched-card-line3">
+          <span>{meta.label}</span>
+          <span>·</span>
+          <span>{isLocal ? '本机' : hostName}</span>
+          <span>·</span>
+          <span>{block.completionMode === 'explicit' ? '显式收口' : '混合收口'}</span>
+        </div>
+        <div className="sched-card-line4">
+          {block.errorMessage || block.summary || block.scheduleSummary}
+        </div>
+      </>
+    );
+  };
+
+  const renderInspectorPanel = (isDrawer: boolean) => {
+    const activeEntry = creating ? null : selectedEntry;
+    const unsupportedHosts = hosts.filter((h) => !h.supported || !h.reachable);
+
+    return (
+      <div className={`sched-inspector${isDrawer ? ' is-drawer' : ''}`}>
+        {!isDrawer && (
+          <div className="sched-mini-cal">
+            <div className="sched-mini-cal-header">
+              <span className="sched-mini-cal-month">
+                {selectedDate.getFullYear()}年{selectedDate.getMonth() + 1}月
+              </span>
+              <div className="sched-mini-cal-nav">
+                <button
+                  type="button"
+                  className="sched-icon-btn"
+                  title="上一天"
+                  onClick={() => navigatePeriod(-1)}
+                >
+                  ‹
+                </button>
+                <button
+                  type="button"
+                  className="sched-today-btn"
+                  onClick={() => setSelectedDate(startOfDayLocal(new Date()))}
+                >
+                  今天
+                </button>
+                <button
+                  type="button"
+                  className="sched-icon-btn"
+                  title="下一天"
+                  onClick={() => navigatePeriod(1)}
+                >
+                  ›
+                </button>
+              </div>
+            </div>
+            <div className="sched-mini-weekdays">
+              {['日', '一', '二', '三', '四', '五', '六'].map((w) => (
+                <span key={w}>{w}</span>
+              ))}
+            </div>
+            <div className="sched-mini-grid">
+              {monthCells.map((cell) => {
+                const isToday = isSameLocalDay(cell.date, nowTick);
+                const isSelected = isSameLocalDay(cell.date, selectedDate);
+                const hasItems = (blocksByDayKey.get(localDayKey(cell.date))?.length ?? 0) > 0;
+                return (
+                  <button
+                    key={cell.date.toISOString()}
+                    type="button"
+                    className={`sched-mini-day${cell.inMonth ? '' : ' is-out'}${isToday ? ' is-today' : ''}${isSelected ? ' is-selected' : ''}`}
+                    onClick={() => setSelectedDate(startOfDayLocal(cell.date))}
+                  >
+                    <span>{cell.date.getDate()}</span>
+                    {hasItems && <i className="sched-mini-dot" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="sched-inspector-body">
+          <div className="sched-inspector-top">
+            <div className="sched-inspector-tabs">
+              {creating ? (
+                <span className="sched-inspector-heading">新建定时任务</span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className={`sched-subtab${inspectorTab === 'config' ? ' active' : ''}`}
+                    onClick={() => setInspectorTab('config')}
+                  >
+                    任务配置
+                  </button>
+                  <button
+                    type="button"
+                    className={`sched-subtab${inspectorTab === 'history' ? ' active' : ''}`}
+                    onClick={() => setInspectorTab('history')}
+                  >
+                    执行历史 ({runs.length})
+                  </button>
+                </>
+              )}
+            </div>
+            {isDrawer && (
+              <button
+                type="button"
+                className="sched-icon-btn"
+                title="关闭"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  setCreating(false);
+                  setDraftSlot(null);
+                }}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+
+          {!creating && slotPeerBlocks.length > 1 && (
+            <div className="sched-slot-switcher">
+              <div className="sched-slot-switcher-label">
+                同时间段任务 ({slotPeerBlocks.length})
+              </div>
+              <div className="sched-slot-pills">
+                {slotPeerBlocks.map((peer) => {
+                  const active =
+                    selectedTaskRef?.scheduleId === peer.block.scheduleId &&
+                    selectedTaskRef?.hostKey === peer.hostKey;
+                  const meta = AGENT_META[peer.block.agent];
+                  return (
+                    <button
+                      key={peer.block.blockId}
+                      type="button"
+                      className={`sched-slot-pill${active ? ' active' : ''}`}
+                      style={{ borderLeftColor: meta.color }}
+                      onClick={() =>
+                        setSelectedTaskRef({
+                          hostKey: peer.hostKey,
+                          scheduleId: peer.block.scheduleId,
+                        })
+                      }
+                    >
+                      <span>{formatTimeHHMM(new Date(peer.block.startAt))}</span>
+                      <span>{peer.block.taskName}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {!creating && !activeEntry ? (
+            <div className="sched-inspector-empty">
+              <div className="sched-empty-title">选择一个任务或点击空白时间格</div>
+              <div className="sched-empty-desc">
+                点击左侧任意定时任务块查看配置与历史实测耗时，或直接点击空白时间格快速创建后台定时任务。
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => openCreateMode(selectedDate)}
+              >
+                + 新建定时任务
+              </button>
+              {unsupportedHosts.length > 0 && (
+                <div className="sched-host-warn-box">
+                  {unsupportedHosts.map((h) => (
+                    <div key={h.hostKey}>
+                      <strong>{h.hostName}</strong>：{h.error || '暂不支持定时任务'}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : creating || inspectorTab === 'config' ? (
+            <div className="sched-form">
+              {activeEntry && (
+                <div className="sched-task-meta-bar">
+                  <label className="sched-inline-switch">
+                    <input
+                      type="checkbox"
+                      checked={activeEntry.task.enabled}
+                      onChange={(e) => void handleToggleEnabled(activeEntry, e.target.checked)}
+                    />
+                    <span>{activeEntry.task.enabled ? '已启用' : '已暂停'}</span>
+                  </label>
+                  <span className="sched-meta-chip">
+                    均值耗时 {formatDurationMs(activeEntry.task.averageDurationMs)}
+                  </span>
+                  <span className="sched-meta-chip">
+                    下次 {formatDateTimeShort(activeEntry.task.nextRunAt)}
+                  </span>
+                </div>
+              )}
+
+              <div className="sched-field">
+                <label>执行电脑（Host）</label>
+                <select
+                  value={form.hostKey}
+                  disabled={!creating}
+                  onChange={(e) => setForm((prev) => ({ ...prev, hostKey: e.target.value }))}
+                >
+                  {hosts.length === 0 ? (
+                    <option value="local">本机 Host</option>
+                  ) : (
+                    hosts.map((h) => (
+                      <option key={h.hostKey} value={h.hostKey} disabled={!h.supported}>
+                        {h.isLocal ? `${h.hostName}（本机）` : h.hostName}
+                        {!h.supported ? '（版本较旧）' : !h.reachable ? '（离线）' : ''}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <div className="sched-field">
+                <label>任务名称</label>
+                <input
+                  type="text"
+                  placeholder="例如：每日早报汇总 / 巡检构建"
+                  value={form.name}
+                  onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
+                />
+              </div>
+
+              <div className="sched-field">
+                <label>执行 Agent</label>
+                <div className="sched-segmented-3">
+                  {(['antigravity', 'codex', 'easywork'] as const).map((ak) => (
+                    <button
+                      key={ak}
+                      type="button"
+                      className={`sched-seg-btn${form.agent === ak ? ' active' : ''}`}
+                      style={
+                        form.agent === ak
+                          ? { borderColor: AGENT_META[ak].color, color: AGENT_META[ak].color }
+                          : undefined
+                      }
+                      onClick={() => setForm((prev) => ({ ...prev, agent: ak }))}
+                    >
+                      <span
+                        className="sched-dot"
+                        style={{ backgroundColor: AGENT_META[ak].color }}
+                      />
+                      {AGENT_META[ak].label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="sched-field">
+                <label>触发周期（无需设置持续时长，按实测耗时自动推算）</label>
+                <div className="sched-segmented-3">
+                  {(
+                    [
+                      ['cron', 'Cron 计划'],
+                      ['interval', '固定间隔'],
+                      ['once', '单次执行'],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`sched-seg-btn${form.scheduleKind === k ? ' active' : ''}`}
+                      onClick={() => setForm((prev) => ({ ...prev, scheduleKind: k }))}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {form.scheduleKind === 'cron' && (
+                  <>
+                    <input
+                      type="text"
+                      className="mono"
+                      placeholder="分 时 日 月 周，例如 0 9 * * 1-5"
+                      value={form.cron}
+                      onChange={(e) => setForm((prev) => ({ ...prev, cron: e.target.value }))}
+                    />
+                    <div className="sched-preset-row">
+                      {(
+                        [
+                          ['每天 09:00', '0 9 * * *'],
+                          ['工作日 09:30', '30 9 * * 1-5'],
+                          ['每周五 18:00', '0 18 * * 5'],
+                        ] as const
+                      ).map(([label, expr]) => (
+                        <button
+                          key={expr}
+                          type="button"
+                          className="sched-chip-btn"
+                          onClick={() => setForm((prev) => ({ ...prev, cron: expr }))}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {form.scheduleKind === 'interval' && (
+                  <div className="sched-inline-row">
+                    <span>每隔</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={10080}
+                      style={{ width: 84 }}
+                      value={form.intervalMinutes}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          intervalMinutes: Math.max(5, Number(e.target.value) || 5),
+                        }))
+                      }
+                    />
+                    <span>分钟执行一次</span>
+                  </div>
+                )}
+
+                {form.scheduleKind === 'once' && (
+                  <input
+                    type="datetime-local"
+                    value={form.onceLocal}
+                    onChange={(e) => setForm((prev) => ({ ...prev, onceLocal: e.target.value }))}
+                  />
+                )}
+              </div>
+
+              <div className="sched-field-grid2">
+                <div className="sched-field">
+                  <label>会话策略</label>
+                  <select
+                    value={form.sessionMode}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        sessionMode: e.target.value as ScheduledTaskSessionMode,
+                      }))
+                    }
+                  >
+                    <option value="new-archive">每次新建并完结归档</option>
+                    <option value="new-keep">每次新建并保留</option>
+                    <option value="reuse">复用指定会话</option>
+                  </select>
+                </div>
+
+                <div className="sched-field">
+                  <label>任务收口模式</label>
+                  <select
+                    value={form.completionMode}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        completionMode: e.target.value as ScheduledTaskCompletionMode,
+                      }))
+                    }
+                  >
+                    <option value="auto">混合自动（推荐）</option>
+                    <option value="explicit">显式回执（长/跨机任务）</option>
+                  </select>
+                </div>
+              </div>
+
+              {form.sessionMode === 'reuse' && (
+                <div className="sched-field">
+                  <label>目标会话 ID（threadId / conversationId）</label>
+                  <input
+                    type="text"
+                    className="mono"
+                    placeholder="填写已有会话 ID"
+                    value={form.threadId}
+                    onChange={(e) => setForm((prev) => ({ ...prev, threadId: e.target.value }))}
+                  />
+                </div>
+              )}
+
+              <div className="sched-field-grid2">
+                <div className="sched-field">
+                  <label>静默未汇报提醒（分）</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={form.idleWarnMinutes}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        idleWarnMinutes: Math.max(1, Number(e.target.value) || 15),
+                      }))
+                    }
+                  />
+                </div>
+                <div className="sched-field">
+                  <label>最大超时封顶（分）</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={form.timeoutMinutes}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        timeoutMinutes: Math.max(1, Number(e.target.value) || 60),
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="sched-field">
+                <label>
+                  提示词内容（支持 {'{date}'} {'{time}'} {'{hostName}'}）
+                </label>
+                <textarea
+                  rows={4}
+                  placeholder="到点后 Host 后台自动发送给目标 Agent（免手动点击启动）..."
+                  value={form.prompt}
+                  onChange={(e) => setForm((prev) => ({ ...prev, prompt: e.target.value }))}
+                />
+              </div>
+
+              <div className="sched-form-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={saving}
+                  onClick={() => void handleSaveForm()}
+                >
+                  {saving ? '保存中...' : creating ? '创建任务' : '保存更改'}
+                </button>
+                {creating ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setCreating(false);
+                      setDraftSlot(null);
+                      if (isDrawer) setDrawerOpen(false);
+                    }}
+                  >
+                    取消
+                  </button>
+                ) : (
+                  activeEntry && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleRunNow(activeEntry)}
+                      >
+                        立即执行
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        title="复制 agent-hub CLI 命令"
+                        onClick={() => void handleCopyCli(activeEntry)}
+                      >
+                        CLI
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={() => void handleDeleteTask(activeEntry)}
+                      >
+                        删除
+                      </button>
+                    </>
+                  )
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="sched-history-list">
+              {runsLoading ? (
+                <div className="sched-empty-desc">加载执行记录中...</div>
+              ) : runs.length === 0 ? (
+                <div className="sched-empty-desc">
+                  尚无执行记录。点击「立即执行」可立即验证后台派发。
+                </div>
+              ) : (
+                runs.map((run) => {
+                  const st = statusLabelAndTone(run.status);
+                  const canManualClose =
+                    run.status === 'running' ||
+                    run.status === 'waiting' ||
+                    run.status === 'idle_unreported';
+                  const startRef = run.startedAt ?? run.scheduledAt;
+                  return (
+                    <div key={run.runId} className="sched-run-row">
+                      <div className="sched-run-top">
+                        <span className={`sched-status-pill tone-${st.tone}`}>{st.label}</span>
+                        <span className="sched-run-time">
+                          {formatDateTimeShort(startRef)}
+                          {run.finishedAt ? ` → ${formatTimeHHMM(new Date(run.finishedAt))}` : ''}
+                        </span>
+                        <span className="sched-run-dur">
+                          {run.durationMs
+                            ? formatDurationMs(run.durationMs)
+                            : canManualClose
+                              ? formatDurationMs(Date.now() - Date.parse(startRef))
+                              : '—'}
+                        </span>
+                      </div>
+                      <div className="sched-run-meta">
+                        <span>{run.triggerSource === 'manual' ? '手动触发' : '定时触发'}</span>
+                        <span>· {run.completionMode === 'explicit' ? '显式收口' : '混合收口'}</span>
+                        {run.reportedByAgent && <span>· Agent 已回报</span>}
+                      </div>
+                      {(run.summary || run.errorMessage) && (
+                        <div className={`sched-run-summary${run.errorMessage ? ' is-error' : ''}`}>
+                          {run.errorMessage || run.summary}
+                        </div>
+                      )}
+                      {canManualClose && activeEntry && (
+                        <div className="sched-run-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void handleManualReport(activeEntry, run, 'succeeded')}
+                          >
+                            标记已完成
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void handleManualReport(activeEntry, run, 'failed')}
+                          >
+                            标记失败
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="sched-root" data-testid="scheduled-tasks-page">
+      <div className="sched-toolbar">
+        <div className="sched-toolbar-left">
+          <button
+            type="button"
+            className="sched-circle-btn"
+            title="新建定时任务"
+            data-testid="sched-create-btn"
+            onClick={() => openCreateMode(selectedDate)}
+          >
+            +
+          </button>
+          <button
+            type="button"
+            className={`sched-circle-btn${attentionCount > 0 ? ' has-alert' : ''}`}
+            title={attentionCount > 0 ? `${attentionCount} 个异常或待确认任务` : '无异常任务'}
+            onClick={() => {
+              setMode('list');
+              setListStatusFilter(attentionCount > 0 ? 'attention' : 'all');
+            }}
+          >
+            !{attentionCount > 0 && <span className="sched-alert-count">{attentionCount}</span>}
+          </button>
+          <select
+            className="sched-host-select"
+            value={hostFilter}
+            aria-label="筛选电脑"
+            onChange={(e) => setHostFilter(e.target.value)}
+          >
+            <option value="all">全部电脑 ({hosts.length || 1})</option>
+            {hosts.map((h) => (
+              <option key={h.hostKey} value={h.hostKey}>
+                {h.isLocal ? `${h.hostName}（本机）` : h.hostName}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="sched-view-pill" role="tablist" aria-label="视图切换">
+          {(
+            [
+              ['day', '日'],
+              ['week', '周'],
+              ['month', '月'],
+              ['list', `列表 (${tasks.length})`],
+            ] as const
+          ).map(([v, label]) => (
+            <button
+              key={v}
+              type="button"
+              role="tab"
+              aria-selected={mode === v}
+              className={`sched-view-pill-btn${mode === v ? ' active' : ''}`}
+              onClick={() => setMode(v)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="sched-toolbar-right">
+          <input
+            type="search"
+            className="sched-search-input"
+            placeholder="搜索定时任务..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={loading}
+            onClick={() => void refreshData()}
+          >
+            {loading ? '刷新中' : '刷新'}
+          </button>
+        </div>
+      </div>
+
+      <div className="sched-filter-strip">
+        <div className="sched-filter-checks">
+          {(['antigravity', 'codex', 'easywork'] as const).map((ak) => {
+            const meta = AGENT_META[ak];
+            return (
+              <label key={ak} className="sched-agent-check">
+                <input
+                  type="checkbox"
+                  checked={agentFilters[ak]}
+                  onChange={(e) => setAgentFilters((prev) => ({ ...prev, [ak]: e.target.checked }))}
+                />
+                <span className="sched-check-swatch" style={{ backgroundColor: meta.color }} />
+                <span>{meta.label}</span>
+              </label>
+            );
+          })}
+          <label className="sched-agent-check sched-paused-toggle">
+            <input
+              type="checkbox"
+              checked={showPaused}
+              onChange={(e) => setShowPaused(e.target.checked)}
+            />
+            <span>显示已暂停</span>
+          </label>
+        </div>
+        <div className="sched-filter-hint">Host 后台守护执行 · 关窗不断 · 免手动点启动</div>
+      </div>
+
+      <div className="sched-workspace">
+        {mode === 'day' && (
+          <div className="sched-day-split">
+            <div className="sched-day-main">
+              <div className="sched-day-header">
+                <div>
+                  <div className="sched-day-title">
+                    {selectedDate.getFullYear()}年{selectedDate.getMonth() + 1}月
+                    {selectedDate.getDate()}日
+                  </div>
+                  <div className="sched-day-sub">
+                    {WEEKDAY_LABELS[selectedDate.getDay()]}
+                    {isSameLocalDay(selectedDate, nowTick) ? ' · 今天' : ''}
+                  </div>
+                </div>
+                <div className="sched-day-nav">
+                  <button
+                    type="button"
+                    className="sched-icon-btn"
+                    onClick={() => navigatePeriod(-1)}
+                  >
+                    ‹
+                  </button>
+                  <button
+                    type="button"
+                    className="sched-today-btn"
+                    onClick={() => setSelectedDate(startOfDayLocal(new Date()))}
+                  >
+                    今天
+                  </button>
+                  <button
+                    type="button"
+                    className="sched-icon-btn"
+                    onClick={() => navigatePeriod(1)}
+                  >
+                    ›
+                  </button>
+                </div>
+              </div>
+
+              <div className="sched-highfreq-strip">
+                <span className="sched-highfreq-label">高频</span>
+                <div className="sched-highfreq-items">
+                  {filteredHighFreq.length === 0 ? (
+                    <span className="sched-highfreq-empty">无间隔高频任务</span>
+                  ) : (
+                    filteredHighFreq.map((hf) => {
+                      const meta = AGENT_META[hf.task.agent];
+                      const active = selectedTaskRef?.scheduleId === hf.task.id;
+                      return (
+                        <button
+                          key={`${hf.hostKey}-${hf.task.id}`}
+                          type="button"
+                          className={`sched-highfreq-pill${active ? ' active' : ''}${hf.task.enabled ? '' : ' is-paused'}`}
+                          style={{
+                            borderLeftColor: meta.color,
+                            backgroundColor: meta.softBg,
+                          }}
+                          onClick={() => openTaskInspector(hf.hostKey, hf.task.id)}
+                        >
+                          <strong>{hf.task.name}</strong>
+                          <span>{hf.task.schedule.humanSummary}</span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="sched-timeline-scroll">
+                <div className="sched-timeline-canvas" style={{ height: 24 * DAY_HOUR_HEIGHT }}>
+                  {HOURS.map((hr) => (
+                    <div
+                      key={hr}
+                      className="sched-hour-row"
+                      style={{ top: hr * DAY_HOUR_HEIGHT, height: DAY_HOUR_HEIGHT }}
+                      onClick={() => openCreateMode(selectedDate, hr)}
+                    >
+                      <span className="sched-hour-label">{pad2(hr)}:00</span>
+                      <div className="sched-hour-line" />
+                    </div>
+                  ))}
+
+                  {isSameLocalDay(selectedDate, nowTick) && (
+                    <div
+                      className="sched-now-line"
+                      style={{ top: (nowMinutes / 60) * DAY_HOUR_HEIGHT }}
+                    >
+                      <span className="sched-now-dot" />
+                      <span className="sched-now-bar" />
+                    </div>
+                  )}
+
+                  {creating && draftSlot && isSameLocalDay(draftSlot.date, selectedDate) && (
+                    <div
+                      className="sched-draft-block"
+                      style={{
+                        top: draftSlot.hour * DAY_HOUR_HEIGHT + 1,
+                        height: Math.max(MIN_CARD_PX, (25 / 60) * DAY_HOUR_HEIGHT),
+                        borderLeftColor: AGENT_META[form.agent].color,
+                      }}
+                    >
+                      <div className="sched-card-line1">
+                        <span className="sched-card-time">{pad2(draftSlot.hour)}:00</span>
+                        <span className="sched-card-title">
+                          {form.name.trim() || '新建定时任务'}
+                        </span>
+                        <span className="sched-card-agent-mini">默认槽位</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="sched-events-layer">
+                    {dayLayout.cards
+                      .filter((c) => !c.hiddenByOverflow)
+                      .map((card) => {
+                        const { block, hostKey } = card.entry;
+                        const meta = AGENT_META[block.agent];
+                        const isSelected =
+                          !creating &&
+                          selectedTaskRef?.scheduleId === block.scheduleId &&
+                          selectedTaskRef?.hostKey === hostKey;
+                        const widthPct = 100 / card.totalCols;
+                        const leftPct = card.col * widthPct;
+                        const peerGroup =
+                          dayLayout.overflowChips.find((o) => o.key === card.overflowGroupKey)
+                            ?.entries ??
+                          dayLayout.cards
+                            .filter((x) => x.overflowGroupKey === card.overflowGroupKey)
+                            .map((x) => x.entry);
+                        const hasAttn = isAttentionStatus(block.status);
+                        return (
+                          <button
+                            key={block.blockId}
+                            type="button"
+                            className={`sched-event-card${isSelected ? ' is-selected' : ''}${block.enabled ? '' : ' is-paused'}${hasAttn ? ' is-attention' : ''}`}
+                            style={{
+                              top: card.topPx + 1,
+                              height: Math.max(MIN_CARD_PX, card.heightPx - 2),
+                              left: `calc(${leftPct}% + 2px)`,
+                              width: `calc(${widthPct}% - 4px)`,
+                              borderLeftColor: meta.color,
+                              backgroundColor: isSelected ? meta.softBg : undefined,
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openTaskInspector(hostKey, block.scheduleId, peerGroup);
+                            }}
+                            onMouseEnter={(e) =>
+                              setHoveredCard({
+                                entry: card.entry,
+                                x: e.clientX,
+                                y: e.clientY,
+                              })
+                            }
+                            onMouseMove={(e) =>
+                              setHoveredCard({
+                                entry: card.entry,
+                                x: e.clientX,
+                                y: e.clientY,
+                              })
+                            }
+                            onMouseLeave={() => setHoveredCard(null)}
+                          >
+                            {renderCardInner(card)}
+                          </button>
+                        );
+                      })}
+
+                    {dayLayout.overflowChips.map((chip) => (
+                      <button
+                        key={chip.key}
+                        type="button"
+                        className="sched-overflow-chip"
+                        style={{ top: chip.topPx + 2 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const first = chip.entries[0]!;
+                          openTaskInspector(first.hostKey, first.block.scheduleId, chip.entries);
+                        }}
+                      >
+                        +{chip.hiddenCount}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {renderInspectorPanel(false)}
+          </div>
+        )}
+
+        {mode === 'week' && (
+          <div className="sched-week-wrap">
+            <div className="sched-week-topbar">
+              <div className="sched-day-title">
+                {weekDays[0]!.getFullYear()}年{weekDays[0]!.getMonth() + 1}月
+                {weekDays[0]!.getDate()}日 – {weekDays[6]!.getMonth() + 1}月{weekDays[6]!.getDate()}
+                日
+              </div>
+              <div className="sched-day-nav">
+                <button type="button" className="sched-icon-btn" onClick={() => navigatePeriod(-1)}>
+                  ‹
+                </button>
+                <button
+                  type="button"
+                  className="sched-today-btn"
+                  onClick={() => setSelectedDate(startOfDayLocal(new Date()))}
+                >
+                  本周
+                </button>
+                <button type="button" className="sched-icon-btn" onClick={() => navigatePeriod(1)}>
+                  ›
+                </button>
+              </div>
+            </div>
+
+            <div className="sched-week-header-row">
+              <div className="sched-week-gutter" />
+              {weekDays.map((day) => {
+                const isToday = isSameLocalDay(day, nowTick);
+                const isWeekend = day.getDay() === 0 || day.getDay() === 6;
+                return (
+                  <button
+                    key={day.toISOString()}
+                    type="button"
+                    className={`sched-week-day-head${isToday ? ' is-today' : ''}${isWeekend ? ' is-weekend' : ''}`}
+                    onClick={() => {
+                      setSelectedDate(day);
+                      setMode('day');
+                    }}
+                  >
+                    <span>{WEEKDAY_LABELS[day.getDay()]}</span>
+                    <strong className={isToday ? 'sched-today-circle' : ''}>{day.getDate()}</strong>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="sched-timeline-scroll">
+              <div className="sched-week-grid" style={{ height: 24 * WEEK_HOUR_HEIGHT }}>
+                <div className="sched-week-time-col">
+                  {HOURS.map((hr) => (
+                    <div
+                      key={hr}
+                      className="sched-week-hour-tick"
+                      style={{ top: hr * WEEK_HOUR_HEIGHT }}
+                    >
+                      {pad2(hr)}:00
+                    </div>
+                  ))}
+                </div>
+                {weekLayouts.map(({ day, cards, overflowChips }) => {
+                  const isToday = isSameLocalDay(day, nowTick);
+                  const isWeekend = day.getDay() === 0 || day.getDay() === 6;
+                  return (
+                    <div
+                      key={day.toISOString()}
+                      className={`sched-week-col${isWeekend ? ' is-weekend' : ''}`}
+                    >
+                      {HOURS.map((hr) => (
+                        <div
+                          key={hr}
+                          className="sched-week-cell"
+                          style={{ top: hr * WEEK_HOUR_HEIGHT, height: WEEK_HOUR_HEIGHT }}
+                          onClick={() => openCreateMode(day, hr)}
+                        />
+                      ))}
+                      {isToday && (
+                        <div
+                          className="sched-now-line"
+                          style={{ top: (nowMinutes / 60) * WEEK_HOUR_HEIGHT, left: 0 }}
+                        >
+                          <span className="sched-now-dot" />
+                          <span className="sched-now-bar" />
+                        </div>
+                      )}
+                      {cards
+                        .filter((c) => !c.hiddenByOverflow)
+                        .map((card) => {
+                          const { block, hostKey } = card.entry;
+                          const meta = AGENT_META[block.agent];
+                          const widthPct = 100 / card.totalCols;
+                          const leftPct = card.col * widthPct;
+                          return (
+                            <button
+                              key={block.blockId}
+                              type="button"
+                              className={`sched-event-card${block.enabled ? '' : ' is-paused'}`}
+                              style={{
+                                top: card.topPx + 1,
+                                height: Math.max(MIN_CARD_PX, card.heightPx - 2),
+                                left: `calc(${leftPct}% + 1px)`,
+                                width: `calc(${widthPct}% - 2px)`,
+                                borderLeftColor: meta.color,
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openTaskInspector(hostKey, block.scheduleId);
+                              }}
+                              onMouseEnter={(e) =>
+                                setHoveredCard({
+                                  entry: card.entry,
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                })
+                              }
+                              onMouseLeave={() => setHoveredCard(null)}
+                            >
+                              {renderCardInner(card)}
+                            </button>
+                          );
+                        })}
+                      {overflowChips.map((chip) => (
+                        <button
+                          key={chip.key}
+                          type="button"
+                          className="sched-overflow-chip"
+                          style={{ top: chip.topPx + 2 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const first = chip.entries[0]!;
+                            openTaskInspector(first.hostKey, first.block.scheduleId, chip.entries);
+                          }}
+                        >
+                          +{chip.hiddenCount}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {mode === 'month' && (
+          <div className="sched-month-wrap">
+            <div className="sched-week-topbar">
+              <div className="sched-day-title">
+                {selectedDate.getFullYear()}年{selectedDate.getMonth() + 1}月
+              </div>
+              <div className="sched-day-nav">
+                <button type="button" className="sched-icon-btn" onClick={() => navigatePeriod(-1)}>
+                  ‹
+                </button>
+                <button
+                  type="button"
+                  className="sched-today-btn"
+                  onClick={() => setSelectedDate(startOfDayLocal(new Date()))}
+                >
+                  本月
+                </button>
+                <button type="button" className="sched-icon-btn" onClick={() => navigatePeriod(1)}>
+                  ›
+                </button>
+              </div>
+            </div>
+            <div className="sched-month-weekdays">
+              {WEEKDAY_LABELS.map((w) => (
+                <div key={w}>{w}</div>
+              ))}
+            </div>
+            <div className="sched-month-grid">
+              {monthCells.map((cell) => {
+                const key = localDayKey(cell.date);
+                const list = blocksByDayKey.get(key) ?? [];
+                const isToday = isSameLocalDay(cell.date, nowTick);
+                const isWeekend = cell.date.getDay() === 0 || cell.date.getDay() === 6;
+                return (
+                  <div
+                    key={key}
+                    className={`sched-month-cell${cell.inMonth ? '' : ' is-out'}${isWeekend ? ' is-weekend' : ''}`}
+                    onClick={() => {
+                      setSelectedDate(startOfDayLocal(cell.date));
+                      setMode('day');
+                    }}
+                  >
+                    <div className="sched-month-day-num">
+                      <span className={isToday ? 'sched-today-circle' : ''}>
+                        {cell.date.getDate()}
+                      </span>
+                    </div>
+                    <div className="sched-month-strips">
+                      {list.slice(0, 4).map((entry) => {
+                        const meta = AGENT_META[entry.block.agent];
+                        return (
+                          <button
+                            key={entry.block.blockId}
+                            type="button"
+                            className={`sched-month-strip${entry.block.enabled ? '' : ' is-paused'}`}
+                            style={{ borderLeftColor: meta.color }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openTaskInspector(entry.hostKey, entry.block.scheduleId, list);
+                            }}
+                            onMouseEnter={(e) =>
+                              setHoveredCard({ entry, x: e.clientX, y: e.clientY })
+                            }
+                            onMouseLeave={() => setHoveredCard(null)}
+                          >
+                            <span className="sched-strip-time">
+                              {formatTimeHHMM(new Date(entry.block.startAt))}
+                            </span>
+                            <span className="sched-strip-name">{entry.block.taskName}</span>
+                          </button>
+                        );
+                      })}
+                      {list.length > 4 && (
+                        <div className="sched-month-more">+{list.length - 4} 更多</div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {mode === 'list' && (
+          <div className="sched-list-wrap">
+            <div className="sched-list-filters">
+              {(
+                [
+                  ['all', `全部 (${filteredTasks.length})`],
+                  ['enabled', `已启用 (${filteredTasks.filter((t) => t.task.enabled).length})`],
+                  [
+                    'active',
+                    `执行中 (${filteredTasks.filter((t) => isActiveStatus(t.task.lastRun?.status)).length})`,
+                  ],
+                  ['paused', `已暂停 (${filteredTasks.filter((t) => !t.task.enabled).length})`],
+                  [
+                    'attention',
+                    `异常与待确认 (${filteredTasks.filter((t) => isAttentionStatus(t.task.lastRun?.status)).length})`,
+                  ],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`sched-filter-pill${listStatusFilter === k ? ' active' : ''}`}
+                  onClick={() => setListStatusFilter(k)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {listFilteredTasks.length === 0 ? (
+              <div className="sched-list-empty">
+                <div className="sched-empty-title">当前筛选下没有定时任务</div>
+                <div className="sched-empty-desc">
+                  点击左上角「+」新建由 Host 后台守护执行的定时任务，支持 Antigravity、Codex 和
+                  EasyWork。
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => openCreateMode(selectedDate)}
+                >
+                  + 新建定时任务
+                </button>
+              </div>
+            ) : (
+              <div className="sched-list-table-wrap">
+                <table className="sched-list-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 52 }}>启停</th>
+                      <th>任务名称 / 目标</th>
+                      <th>触发周期</th>
+                      <th>实测耗时</th>
+                      <th>下次触发</th>
+                      <th>最近状态与摘要</th>
+                      <th style={{ width: 150, textAlign: 'right' }}>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {listFilteredTasks.map((entry) => {
+                      const { task } = entry;
+                      const meta = AGENT_META[task.agent];
+                      const st = task.lastRun?.status
+                        ? statusLabelAndTone(task.lastRun.status)
+                        : task.enabled
+                          ? { label: '待首次触发', tone: 'neutral' as const }
+                          : { label: '已暂停', tone: 'neutral' as const };
+                      return (
+                        <tr
+                          key={`${entry.hostKey}-${task.id}`}
+                          className={task.enabled ? '' : 'is-paused'}
+                          onClick={() => openTaskInspector(entry.hostKey, task.id)}
+                        >
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              checked={task.enabled}
+                              aria-label={`切换 ${task.name}`}
+                              onChange={(e) => void handleToggleEnabled(entry, e.target.checked)}
+                            />
+                          </td>
+                          <td>
+                            <div className="sched-list-name-row">
+                              <span className="sched-dot" style={{ backgroundColor: meta.color }} />
+                              <strong>{task.name}</strong>
+                              <span className="sched-meta-chip">{meta.label}</span>
+                              <span className="sched-meta-chip">
+                                {entry.isLocal ? '本机' : entry.hostName}
+                              </span>
+                            </div>
+                            <div className="sched-list-prompt">{task.prompt}</div>
+                          </td>
+                          <td>
+                            <div>{task.schedule.humanSummary}</div>
+                            <div className="sched-list-sub">
+                              {task.completionMode === 'explicit' ? '显式收口' : '混合收口'}
+                            </div>
+                          </td>
+                          <td>
+                            <div>均值 {formatDurationMs(task.averageDurationMs)}</div>
+                            <div className="sched-list-sub">
+                              上次 {formatDurationMs(task.lastRun?.durationMs)}
+                            </div>
+                          </td>
+                          <td>{task.enabled ? formatDateTimeShort(task.nextRunAt) : '已暂停'}</td>
+                          <td>
+                            <span className={`sched-status-pill tone-${st.tone}`}>{st.label}</span>
+                            {(task.lastRun?.errorMessage || task.lastRun?.summary) && (
+                              <div className="sched-list-sub" style={{ marginTop: 3 }}>
+                                {task.lastRun?.errorMessage || task.lastRun?.summary}
+                              </div>
+                            )}
+                          </td>
+                          <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
+                            <div className="sched-row-actions">
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => void handleRunNow(entry)}
+                              >
+                                执行
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => openTaskInspector(entry.hostKey, task.id)}
+                              >
+                                编辑
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {mode !== 'day' && drawerOpen && (
+        <div
+          className="sched-drawer-backdrop"
+          onClick={() => {
+            setDrawerOpen(false);
+            setCreating(false);
+            setDraftSlot(null);
+          }}
+        >
+          <div className="sched-drawer-panel" onClick={(e) => e.stopPropagation()}>
+            {renderInspectorPanel(true)}
+          </div>
+        </div>
+      )}
+
+      {hoveredCard && (
+        <div
+          className="sched-hover-popover"
+          style={{
+            left: Math.min(window.innerWidth - 290, hoveredCard.x + 14),
+            top: Math.min(window.innerHeight - 170, hoveredCard.y + 14),
+          }}
+        >
+          <div className="sched-popover-title">
+            <span
+              className="sched-dot"
+              style={{ backgroundColor: AGENT_META[hoveredCard.entry.block.agent].color }}
+            />
+            <strong>{hoveredCard.entry.block.taskName}</strong>
+          </div>
+          <div className="sched-popover-meta">
+            <span>{AGENT_META[hoveredCard.entry.block.agent].label}</span>
+            <span>·</span>
+            <span>{hoveredCard.entry.isLocal ? '本机' : hoveredCard.entry.hostName}</span>
+            <span>·</span>
+            <span>{statusLabelAndTone(hoveredCard.entry.block.status).label}</span>
+          </div>
+          <div className="sched-popover-time">
+            {formatTimeHHMM(new Date(hoveredCard.entry.block.startAt))} –{' '}
+            {formatTimeHHMM(new Date(hoveredCard.entry.block.endAt))}（
+            {formatDurationMs(hoveredCard.entry.block.durationMs)} ·{' '}
+            {durationSourceTag(hoveredCard.entry.block.durationSource)}）
+          </div>
+          {(hoveredCard.entry.block.errorMessage ||
+            hoveredCard.entry.block.summary ||
+            hoveredCard.entry.block.scheduleSummary) && (
+            <div className="sched-popover-desc">
+              {hoveredCard.entry.block.errorMessage ||
+                hoveredCard.entry.block.summary ||
+                hoveredCard.entry.block.scheduleSummary}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

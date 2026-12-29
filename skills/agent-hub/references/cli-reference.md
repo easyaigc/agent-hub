@@ -204,7 +204,55 @@ agent-hub transfer resume --peer <peer> --operation-id <uuid>
 
 **顺序与读取约定**：仅在 `transfer send` / `transfer resume` 返回退出码 `0` 且 `status: "completed"` 后，再发送引用该文件的协作消息，并在正文中注明 `operationId`、`receipt.destinationPath`、`receipt.sizeBytes` 与 `receipt.sha256`（返回退出码 `2` 表示尚未完成，不得提前发协作消息）。对端文件落盘在 Host 固定接收目录（文件名自动追加 ` (<uuid>)` 防覆盖），可能位于项目根目录之外，对端 Agent 可直接只读读取该绝对路径并核对 `sha256`。
 
-## 6. 常见错误码
+## 6. 定时任务管理（本机 & 跨机）
+
+统一通过 `agent-hub schedule` 管理由 Host Agent 后台守护执行的定时任务（支持 Antigravity、Codex、EasyWork，关窗不断、免手动点启动）。省略 `--peer` 时通过本机 Local Admin IPC 操作本机 Host；指定 `--peer <peer>` 时通过已配对加密通道远程管理对端电脑上的定时任务。
+
+```bash
+# 列出全部定时任务（支持按 Agent、启用状态过滤）
+agent-hub schedule list [--peer <peer>] [--agent codex|antigravity|easywork] [--enabled true|false]
+
+# 按时间范围获取日历视图（已执行实测时长 + 运行中实时增长 + 未来均值/默认槽位预测）
+agent-hub schedule calendar [--peer <peer>] --from 2026-12-27T00:00:00+08:00 --to 2026-12-28T00:00:00+08:00 [--agent ...] [--include-paused]
+
+# 查看单个任务详情与最近运行摘要
+agent-hub schedule get [--peer <peer>] --id <scheduleId>
+
+# 创建定时任务（无需手填持续时长，由历史实测时长自动推算）
+agent-hub schedule create [--peer <peer>] \
+  --name "每日早报汇总" \
+  --agent antigravity \
+  --cron "0 9 * * 1-5" \
+  [--timezone Asia/Shanghai] \
+  [--session-mode new-archive|new|reuse] \
+  [--thread-id <已有会话ID>] \
+  [--project-id <项目ID>] [--model <模型ID>] [--effort <档位>] \
+  [--completion-mode auto|explicit] \
+  [--idle-warn-minutes 15] [--timeout-minutes 60] \
+  [--missed-policy skip|run-once] [--concurrency skip|allow] \
+  --prompt "汇总过去 24 小时关键进度并输出摘要"
+# 也可用 --every 30m / --every 2h（间隔）或 --at <ISO时间>（单次）替代 --cron，或用 --prompt-file <文件路径>
+
+# 修改、启停、立即执行、查看历史、删除
+agent-hub schedule update [--peer <peer>] --id <scheduleId> [--name ...] [--cron ...] [--completion-mode auto|explicit] [--prompt ...]
+agent-hub schedule enable [--peer <peer>] --id <scheduleId>
+agent-hub schedule disable [--peer <peer>] --id <scheduleId>
+agent-hub schedule run [--peer <peer>] --id <scheduleId> [--operation-id <uuid>]
+agent-hub schedule runs [--peer <peer>] --id <scheduleId> [--limit 20]
+agent-hub schedule delete [--peer <peer>] --id <scheduleId>
+
+# Agent / 人工上报运行状态（混合收口协议：auto / explicit）
+agent-hub schedule report [--peer <peer>] --run-id <runId> \
+  --status running|waiting|succeeded|failed|cancelled \
+  [--summary "已完成汇总并回传报告"] [--error "错误原因"]
+```
+
+**混合收口语义说明**：
+
+- `completionMode = auto`（默认）：普通单轮任务若 Agent 未上报 `waiting` 且无待审批项，上游运行轮空闲结束即自动封口 `finishedAt` 并按 `sessionMode` 归档；若 Agent 在跨机异步派发或后台等待前调用了 `schedule report --status waiting`，Host 会升级为显式等待态，不因单轮空闲提前关闭会话，直到 Agent 上报 `succeeded`/`failed`/`cancelled` 或到达 `timeoutMinutes`。
+- `completionMode = explicit`：严格等待 `agent-hub schedule report --status succeeded|failed|cancelled`（或人工在界面/CLI 标记完成）；若上游会话静默超过 `idleWarnMinutes`（默认 15 分钟）仍未上报，状态标为 `idle_unreported` 并在界面提醒。
+
+## 7. 常见错误码
 
 （仅部分认证／授权类错误码附带 `hint` 字段。）
 

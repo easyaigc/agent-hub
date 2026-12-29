@@ -2612,6 +2612,16 @@ struct RootView: View {
       if let client = store.client, !client.isDemo {
         Button {
           sidebarSearchFocused = false
+          store.sheet = .scheduledTasks
+        } label: {
+          Label(L10n.tr("定时任务"), systemImage: "calendar.badge.clock")
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }.padding(.horizontal, 9).accessibilityIdentifier("sidebar-scheduled-tasks")
+      }
+      if let client = store.client, !client.isDemo {
+        Button {
+          sidebarSearchFocused = false
           store.sheet = .fileTransfers
         } label: {
           Label(L10n.tr("文件互传"), systemImage: "arrow.up.arrow.down")
@@ -3050,6 +3060,8 @@ struct RootView: View {
     case .aiSharing: AISharingPermissionView(store: store)
     case .fileTransfers:
       if let client = store.fileTransferClient { FileTransfersView(client: client) }
+    case .scheduledTasks:
+      if let client = store.client, !client.isDemo { ScheduledTasksView(client: client) }
     }
   }
 }

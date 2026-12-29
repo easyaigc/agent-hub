@@ -41,6 +41,8 @@ export const PROTECTED_AUTHORITATIVE_STATE_FILES = new Set([
   'access-token',
   'host-manager-intent-v1.json',
   'relay-config-v1.json',
+  'scheduled-tasks-v1.json',
+  'scheduled-task-runs-v1.json',
   'direct-discovery/cert.pem',
   'direct-discovery/key.pem',
 ]);
@@ -547,6 +549,36 @@ export function detectExistingWindowsHostStateDir(homeDir = homedir()): string |
     }
   }
   return null;
+}
+
+export function resolveDefaultHostStateDir(
+  homeDir = homedir(),
+  serviceLabel = DEFAULT_MACOS_HOST_LABEL,
+): string {
+  if (process.env.HOST_AGENT_STATE_DIR?.trim()) {
+    return process.env.HOST_AGENT_STATE_DIR.trim();
+  }
+  if (process.platform === 'darwin') {
+    const loginPlist = join(homeDir, 'Library/LaunchAgents', `${serviceLabel}.plist`);
+    if (existsSync(loginPlist)) {
+      try {
+        const parsed = JSON.parse(
+          execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', loginPlist], {
+            encoding: 'utf8',
+          }),
+        ) as { EnvironmentVariables?: Record<string, string> };
+        const dir = parsed.EnvironmentVariables?.HOST_AGENT_STATE_DIR;
+        if (dir && existsSync(dir)) return dir;
+      } catch {
+        /* Fall back to default state path. */
+      }
+    }
+  }
+  if (process.platform === 'win32') {
+    const winStateDir = detectExistingWindowsHostStateDir(homeDir);
+    if (winStateDir) return winStateDir;
+  }
+  return join(homeDir, '.local/share/agent-hub/host-runtime');
 }
 
 export function parseWindowsSchtasksListOutput(out: string): {

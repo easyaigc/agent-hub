@@ -1,6 +1,12 @@
 import { startOptionalCpuProfile } from './cpu-profile-control.js';
 import { antigravityDesktop, deriveAntigravityTarget } from './antigravity/routes.js';
-import { BridgeError } from './antigravity/bridge.js';
+import {
+  accept as acceptAntigravityCommand,
+  acceptChatAction as acceptAntigravityChatAction,
+  BridgeError,
+  commands as listAntigravityCommands,
+  receipt as readAntigravityReceipt,
+} from './antigravity/bridge.js';
 import {
   ANTIGRAVITY_VOICE_PROVIDER_ID,
   AntigravityTranscription,
@@ -51,8 +57,20 @@ import { HostRelayConfigStore } from './relay-config.js';
 import { HostRelayConnector } from './relay-connector.js';
 import { PrivateConnections } from './private-connections.js';
 import { AccessGrantStore } from './access-grants.js';
-import { parseCodexPrivateConnectionClaim, type NetworkMode } from '@codex-manage/protocol';
-import { summarizeNetworkConfig } from '@codex-manage/service-runtime';
+import {
+  parseCodexPrivateConnectionClaim,
+  SCHEDULED_TASKS_CAPABILITY,
+  type NetworkMode,
+} from '@codex-manage/protocol';
+import {
+  createEasyWorkThread,
+  fetchEasyWorkHistory,
+  sendEasyWorkMessage,
+  setEasyWorkThreadArchived,
+  summarizeNetworkConfig,
+  UnifiedPeerRegistry,
+} from '@codex-manage/service-runtime';
+import { ScheduledTaskEngine, type ScheduledTaskDispatcher } from './scheduled-tasks.js';
 import {
   privateConnectionHostKeyAuthorized,
   privateConnectionManagementRoute,
@@ -716,9 +734,315 @@ export async function startRuntimeServer() {
         : []),
       ...(process.platform === 'darwin' && transport === 'direct' ? DEV_PREVIEW_CAPABILITIES : []),
       'commands:target-bound:v1',
+      SCHEDULED_TASKS_CAPABILITY,
       ...(projectGitAvailable ? [PROJECT_GIT_CAPABILITY, PROJECT_GIT_FILES_CAPABILITY] : []),
     ]),
   ];
+  const scheduledTaskDispatcher: ScheduledTaskDispatcher = {
+    async dispatch({ task, run, renderedPrompt }) {
+      if (task.agent === 'antigravity') {
+        if (!antigravity) {
+          return {
+            state: 'failed',
+            errorCode: 'ANTIGRAVITY_NOT_CONFIGURED',
+            errorMessage: '本机尚未配置 Antigravity Sidecar v2 绑定',
+          };
+        }
+        const reuse = task.sessionMode === 'reuse' && Boolean(task.threadId);
+        const accepted = acceptAntigravityCommand(antigravity.binding, {
+          operationId: run.operationId,
+          action: reuse ? 'send' : 'create',
+          targetKey: machineRuntimeTargetKey(antigravity.target),
+          ...(reuse && task.threadId ? { conversationId: task.threadId } : {}),
+          ...(!reuse ? { title: `[定时] ${task.name}` } : {}),
+          ...(task.projectId ? { projectId: task.projectId } : {}),
+          ...(task.model ? { model: task.model } : {}),
+          ...(task.effort ? { effort: task.effort } : {}),
+          asUser: true,
+          ...(reuse && task.onBusy === 'queue' ? { mode: 'queue' } : {}),
+          text: renderedPrompt,
+        });
+        const rec = accepted as unknown as Record<string, unknown>;
+        const stateStr = typeof rec.state === 'string' ? rec.state : 'accepted';
+        const convId =
+          typeof rec.conversationId === 'string'
+            ? rec.conversationId
+            : reuse
+              ? task.threadId
+              : null;
+        return {
+          state: stateStr === 'queued' ? 'queued' : stateStr === 'failed' ? 'failed' : 'running',
+          conversationId: convId,
+          threadId: convId,
+          sessionTitle: `[定时] ${task.name}`,
+        };
+      }
+
+      if (task.agent === 'codex') {
+        let targetThreadId = task.sessionMode === 'reuse' ? task.threadId : null;
+        if (!targetThreadId) {
+          const created = (await session.createThread(
+            task.projectId,
+            `${run.operationId}-create`,
+          )) as unknown as Record<string, unknown>;
+          const threadObj = created.thread as Record<string, unknown> | undefined;
+          targetThreadId =
+            (typeof created.threadId === 'string' ? created.threadId : null) ??
+            (typeof threadObj?.id === 'string' ? threadObj.id : null);
+          if (!targetThreadId) {
+            return {
+              state: 'failed',
+              errorCode: 'CODEX_THREAD_CREATE_FAILED',
+              errorMessage: 'Codex 新建定时会话失败',
+            };
+          }
+        }
+        const mode =
+          task.sessionMode === 'reuse' && task.onBusy === 'queue' ? 'queue' : 'next-turn';
+        const submitted = (await session.submit({
+          hostId: session.hostId,
+          threadId: targetThreadId,
+          clientMessageId: run.operationId,
+          text: renderedPrompt,
+          attachmentIds: [],
+          mode,
+          permissionMode: 'full-access',
+          ...(task.model ? { model: task.model } : {}),
+          ...(task.effort ? { effort: task.effort } : {}),
+        })) as unknown as Record<string, unknown>;
+        const subState =
+          typeof submitted.state === 'string'
+            ? submitted.state
+            : typeof submitted.status === 'string'
+              ? submitted.status
+              : 'running';
+        const turnId =
+          typeof submitted.turnId === 'string'
+            ? submitted.turnId
+            : typeof submitted.acceptedTurnId === 'string'
+              ? submitted.acceptedTurnId
+              : null;
+        return {
+          state: subState === 'queued' ? 'queued' : subState === 'failed' ? 'failed' : 'running',
+          threadId: targetThreadId,
+          turnId,
+          sessionTitle: `[定时] ${task.name}`,
+        };
+      }
+
+      // EasyWork via local paired EWDAP/1 peer
+      const registry = new UnifiedPeerRegistry();
+      const ewPeers = registry
+        .listPeers()
+        .filter((p) => p.agentId === 'easywork' && p.authorizationStatus === 'authorized');
+      const ewPeer =
+        ewPeers.find((p) =>
+          p.routes.some(
+            (r) => r.endpoint.includes('127.0.0.1') || r.endpoint.includes('localhost'),
+          ),
+        ) ?? ewPeers[0];
+      if (!ewPeer) {
+        return {
+          state: 'failed',
+          errorCode: 'EASYWORK_PEER_NOT_PAIRED',
+          errorMessage: '本机尚未配对 EasyWork，请先在 Host Manager 或 CLI 完成 EasyWork 配对',
+        };
+      }
+      const reuse = task.sessionMode === 'reuse' && Boolean(task.threadId);
+      if (reuse && task.threadId) {
+        const res = (await sendEasyWorkMessage(registry, ewPeer.id, {
+          threadId: task.threadId,
+          text: renderedPrompt,
+          operationId: run.operationId,
+          mode: task.onBusy === 'queue' ? 'queue' : 'auto',
+          permissionMode: 'allow_all',
+          ...(task.model ? { model: task.model } : {}),
+          ...(task.effort ? { effort: task.effort } : {}),
+        })) as unknown as Record<string, unknown>;
+        return {
+          state: res.state === 'queued' ? 'queued' : 'running',
+          threadId: task.threadId,
+          turnId: typeof res.turnId === 'string' ? res.turnId : null,
+          sessionTitle: `[定时] ${task.name}`,
+        };
+      }
+      const created = (await createEasyWorkThread(registry, ewPeer.id, {
+        ...(task.projectId ? { projectId: task.projectId } : {}),
+        text: renderedPrompt,
+        operationId: run.operationId,
+        permissionMode: 'allow_all',
+        ...(task.model ? { model: task.model } : {}),
+        ...(task.effort ? { effort: task.effort } : {}),
+      })) as unknown as Record<string, unknown>;
+      return {
+        state: 'running',
+        threadId: typeof created.threadId === 'string' ? created.threadId : null,
+        turnId: typeof created.turnId === 'string' ? created.turnId : null,
+        sessionTitle: `[定时] ${task.name}`,
+      };
+    },
+
+    async inspectRun({ task, run }) {
+      if (task.agent === 'antigravity' && antigravity) {
+        const cmd = listAntigravityCommands(antigravity.binding).find(
+          (c) => c.operationId === run.operationId,
+        );
+        if (!cmd) return null;
+        const rec = readAntigravityReceipt(antigravity.binding, cmd) as unknown as Record<
+          string,
+          unknown
+        >;
+        const completion = rec.completion as Record<string, unknown> | undefined;
+        const convId =
+          typeof rec.conversationId === 'string'
+            ? rec.conversationId
+            : (run.conversationId ?? null);
+        if (completion) {
+          const outcome = typeof completion.outcome === 'string' ? completion.outcome : 'completed';
+          const finishedAt =
+            typeof completion.finishedAt === 'string' ? completion.finishedAt : undefined;
+          const reply =
+            typeof completion.reply === 'string' ? completion.reply.trim().slice(0, 220) : null;
+          return {
+            phase:
+              outcome === 'failed' ? 'failed' : outcome === 'cancelled' ? 'cancelled' : 'completed',
+            ...(finishedAt ? { finishedAt } : {}),
+            conversationId: convId,
+            threadId: convId,
+            summary: reply || 'Antigravity 定时轮次已结束',
+          };
+        }
+        const st = typeof rec.state === 'string' ? rec.state : 'running';
+        return {
+          phase: st === 'queued' ? 'queued' : 'running',
+          conversationId: convId,
+          threadId: convId,
+        };
+      }
+
+      if (task.agent === 'codex' && run.threadId) {
+        try {
+          const hist = (await session.refreshHistory(run.threadId, undefined, true)) as unknown as {
+            runtime?: { state?: string; approvals?: unknown[]; turnId?: string | null };
+            messages?: Array<{ role?: string; text?: string; status?: string; updatedAt?: string }>;
+          };
+          const rtState = hist?.runtime?.state ?? 'unknown';
+          const hasApproval =
+            Array.isArray(hist?.runtime?.approvals) && hist.runtime!.approvals!.length > 0;
+          if (rtState === 'idle') {
+            const lastAssistant = [...(hist.messages ?? [])]
+              .reverse()
+              .find((m) => m.role === 'assistant');
+            return {
+              phase: 'completed',
+              hasPendingApproval: hasApproval,
+              ...(lastAssistant?.updatedAt ? { finishedAt: lastAssistant.updatedAt } : {}),
+              summary: lastAssistant?.text?.trim().slice(0, 220) || 'Codex 定时轮次已结束',
+            };
+          }
+          return {
+            phase: rtState === 'running' ? 'running' : 'unknown',
+            hasPendingApproval: hasApproval,
+            ...(hist?.runtime?.turnId ? { turnId: hist.runtime.turnId } : {}),
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      if (task.agent === 'easywork' && run.threadId) {
+        try {
+          const registry = new UnifiedPeerRegistry();
+          const ewPeers = registry
+            .listPeers()
+            .filter((p) => p.agentId === 'easywork' && p.authorizationStatus === 'authorized');
+          const ewPeer =
+            ewPeers.find((p) =>
+              p.routes.some(
+                (r) => r.endpoint.includes('127.0.0.1') || r.endpoint.includes('localhost'),
+              ),
+            ) ?? ewPeers[0];
+          if (!ewPeer) return null;
+          const hist = (await fetchEasyWorkHistory(registry, ewPeer.id, {
+            threadId: run.threadId,
+            limit: 5,
+          })) as unknown as {
+            runtime?: { state?: string; approvals?: unknown[] };
+            messages?: Array<{ role?: string; text?: string; updatedAt?: string }>;
+          };
+          const rtState = hist?.runtime?.state ?? 'unknown';
+          const hasApproval =
+            Array.isArray(hist?.runtime?.approvals) && hist.runtime!.approvals!.length > 0;
+          if (rtState === 'idle') {
+            const lastAssistant = [...(hist.messages ?? [])]
+              .reverse()
+              .find((m) => m.role === 'assistant');
+            return {
+              phase: 'completed',
+              hasPendingApproval: hasApproval,
+              ...(lastAssistant?.updatedAt ? { finishedAt: lastAssistant.updatedAt } : {}),
+              summary: lastAssistant?.text?.trim().slice(0, 220) || 'EasyWork 定时轮次已结束',
+            };
+          }
+          return {
+            phase: rtState === 'running' ? 'running' : 'unknown',
+            hasPendingApproval: hasApproval,
+          };
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    },
+
+    async archiveSession({ task, run }) {
+      if (task.agent === 'antigravity' && antigravity && run.conversationId) {
+        acceptAntigravityChatAction(antigravity.binding, {
+          clientOperationId: randomUUID(),
+          hostId: session.hostId,
+          target: antigravity.target,
+          targetKey: machineRuntimeTargetKey(antigravity.target),
+          threadId: run.conversationId,
+          action: 'archive',
+        });
+      } else if (task.agent === 'codex' && chatActions && run.threadId) {
+        await chatActions.submit(
+          parseChatActionRequest({
+            clientOperationId: randomUUID(),
+            hostId: session.hostId,
+            threadId: run.threadId,
+            action: 'archive',
+            target: session.readingTarget(),
+          }),
+        );
+      } else if (task.agent === 'easywork' && run.threadId) {
+        const registry = new UnifiedPeerRegistry();
+        const ewPeers = registry
+          .listPeers()
+          .filter((p) => p.agentId === 'easywork' && p.authorizationStatus === 'authorized');
+        const ewPeer =
+          ewPeers.find((p) =>
+            p.routes.some(
+              (r) => r.endpoint.includes('127.0.0.1') || r.endpoint.includes('localhost'),
+            ),
+          ) ?? ewPeers[0];
+        if (ewPeer) {
+          await setEasyWorkThreadArchived(registry, ewPeer.id, {
+            threadId: run.threadId,
+            archived: true,
+            operationId: randomUUID(),
+          });
+        }
+      }
+    },
+  };
+  const scheduledTasks = new ScheduledTaskEngine({
+    directory: join(directory, 'scheduled-tasks'),
+    hostId: session.hostId,
+    hostName: process.env.HOST_AGENT_NAME?.trim() || session.hostId,
+    dispatcher: scheduledTaskDispatcher,
+    autoStart: process.env.HOST_AGENT_SCHEDULER !== '0',
+  });
   let fencedSuggestionPending = false;
   let suggestionDiagnosticRequest = 0;
   const handler = async (
@@ -1144,6 +1468,8 @@ export async function startRuntimeServer() {
         url.pathname.startsWith('/v1/voice/') ||
         url.pathname === '/v1/file-transfers' ||
         url.pathname === '/v1/file-transfers/content' ||
+        url.pathname === '/v1/scheduled-tasks' ||
+        url.pathname.startsWith('/v1/scheduled-tasks/') ||
         url.pathname.startsWith('/v1/notifications/') ||
         url.pathname === '/v1/connection-routes' ||
         url.pathname === '/v1/discovery/peers' ||
@@ -1469,6 +1795,173 @@ export async function startRuntimeServer() {
           );
         } else throw new RuntimeError(405, '批量管理方法不支持');
         return;
+      }
+      if (
+        url.pathname === '/v1/scheduled-tasks' ||
+        url.pathname.startsWith('/v1/scheduled-tasks/')
+      ) {
+        const queryHostId = url.searchParams.get('hostId');
+        if (queryHostId && queryHostId !== session.hostId) {
+          throw new RuntimeError(403, '电脑身份不一致');
+        }
+        const readJsonBody = async (): Promise<Record<string, unknown>> => {
+          const rawBuf = await body(request, 64_000);
+          if (rawBuf.length === 0) return {};
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawBuf.toString('utf8'));
+          } catch {
+            throw new RuntimeError(400, '无效 JSON 请求体');
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new RuntimeError(400, '无效 JSON 请求体');
+          }
+          return parsed as Record<string, unknown>;
+        };
+        const subPath = url.pathname.slice('/v1/scheduled-tasks'.length);
+        if (subPath === '' || subPath === '/') {
+          if (request.method === 'GET') {
+            json(response, 200, scheduledTasks.listTasks());
+            return;
+          }
+          if (request.method === 'POST') {
+            const payload = await readJsonBody();
+            json(
+              response,
+              200,
+              scheduledTasks.createTask(
+                payload as unknown as Parameters<ScheduledTaskEngine['createTask']>[0],
+              ),
+            );
+            return;
+          }
+          throw new RuntimeError(405, '不支持的请求方法');
+        }
+        if (subPath === '/calendar') {
+          if (request.method !== 'GET') throw new RuntimeError(405, '不支持的请求方法');
+          const rangeParam = url.searchParams.get('range') ?? 'day';
+          if (rangeParam !== 'day' && rangeParam !== 'week' && rangeParam !== 'month') {
+            throw new RuntimeError(400, 'range 须为 day、week 或 month');
+          }
+          const dateParam = url.searchParams.get('date') ?? undefined;
+          const includePaused = url.searchParams.get('includePaused') !== '0';
+          json(
+            response,
+            200,
+            scheduledTasks.getCalendar({
+              range: rangeParam,
+              ...(dateParam ? { date: dateParam } : {}),
+              includePaused,
+            }),
+          );
+          return;
+        }
+        const reportMatch = /^\/runs\/([^/]+)\/report$/.exec(subPath);
+        if (reportMatch) {
+          if (request.method !== 'POST') throw new RuntimeError(405, '不支持的请求方法');
+          const payload = await readJsonBody();
+          const runId = decodeURIComponent(reportMatch[1]!);
+          json(
+            response,
+            200,
+            await scheduledTasks.reportRun({
+              ...(payload as unknown as Parameters<ScheduledTaskEngine['reportRun']>[0]),
+              runId,
+            }),
+          );
+          return;
+        }
+        const taskActionMatch = /^\/([^/]+)(?:\/(enable|disable|run|runs|update|delete))?$/.exec(
+          subPath,
+        );
+        if (taskActionMatch) {
+          const scheduleId = decodeURIComponent(taskActionMatch[1]!);
+          const action = taskActionMatch[2];
+          if (!action) {
+            if (request.method === 'GET') {
+              json(response, 200, scheduledTasks.getTask(scheduleId));
+              return;
+            }
+            if (request.method === 'PATCH' || request.method === 'PUT') {
+              const payload = await readJsonBody();
+              json(
+                response,
+                200,
+                scheduledTasks.updateTask(
+                  scheduleId,
+                  payload as Parameters<ScheduledTaskEngine['updateTask']>[1],
+                ),
+              );
+              return;
+            }
+            if (request.method === 'DELETE') {
+              json(response, 200, scheduledTasks.deleteTask(scheduleId));
+              return;
+            }
+            throw new RuntimeError(405, '不支持的请求方法');
+          }
+          if (action === 'update' && request.method === 'POST') {
+            const payload = await readJsonBody();
+            json(
+              response,
+              200,
+              scheduledTasks.updateTask(
+                scheduleId,
+                payload as Parameters<ScheduledTaskEngine['updateTask']>[1],
+              ),
+            );
+            return;
+          }
+          if (action === 'delete' && request.method === 'POST') {
+            json(response, 200, scheduledTasks.deleteTask(scheduleId));
+            return;
+          }
+          if (action === 'enable' && request.method === 'POST') {
+            json(response, 200, scheduledTasks.setTaskEnabled(scheduleId, true));
+            return;
+          }
+          if (action === 'disable' && request.method === 'POST') {
+            json(response, 200, scheduledTasks.setTaskEnabled(scheduleId, false));
+            return;
+          }
+          if (action === 'run' && request.method === 'POST') {
+            const payload = await readJsonBody();
+            const opId =
+              typeof payload.clientOperationId === 'string'
+                ? payload.clientOperationId
+                : typeof payload.operationId === 'string'
+                  ? payload.operationId
+                  : undefined;
+            const triggerSource =
+              typeof payload.triggerSource === 'string'
+                ? (payload.triggerSource as Parameters<
+                    ScheduledTaskEngine['runTaskNow']
+                  >[0]['triggerSource'])
+                : undefined;
+            json(
+              response,
+              200,
+              await scheduledTasks.runTaskNow({
+                scheduleId,
+                ...(opId ? { clientOperationId: opId } : {}),
+                ...(triggerSource ? { triggerSource } : {}),
+              }),
+            );
+            return;
+          }
+          if (action === 'runs' && request.method === 'GET') {
+            const limitParam = url.searchParams.get('limit');
+            const limit = limitParam ? Number(limitParam) : 20;
+            json(
+              response,
+              200,
+              scheduledTasks.listRuns(scheduleId, Number.isFinite(limit) ? limit : 20),
+            );
+            return;
+          }
+          throw new RuntimeError(405, '不支持的请求方法');
+        }
+        throw new RuntimeError(404, '未找到定时任务接口');
       }
       const upload =
         request.method === 'POST' &&
@@ -2628,6 +3121,7 @@ export async function startRuntimeServer() {
         connections: privateConnections,
         grants: accessGrants,
         relay: relayAdminController,
+        scheduledTasks,
         target: () => session.readingTarget(),
         endpoint: process.env.HOST_AGENT_LOCAL_ADMIN_ENDPOINT,
       });
@@ -2640,6 +3134,7 @@ export async function startRuntimeServer() {
   } catch (error) {
     relayConnector?.close();
     localAdmin?.close();
+    scheduledTasks.close();
     unsubscribePrivateRevocations();
     clearInterval(notificationTimer);
     projectGit.close();
@@ -2732,6 +3227,7 @@ export async function startRuntimeServer() {
       closeCpuProfile,
       () => relayConnector?.close(),
       () => localAdmin?.close(),
+      () => scheduledTasks.close(),
       () => privateConnections.close(),
       unsubscribePrivateRevocations,
       () => {

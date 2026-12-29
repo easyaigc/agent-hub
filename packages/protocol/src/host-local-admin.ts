@@ -7,10 +7,24 @@ import {
   type RelayRuntimeConfigSummary,
   type RelayRuntimeStatus,
 } from './relay-transport.js';
+import {
+  parseCreateScheduledTaskInput,
+  parseReportScheduledTaskRunInput,
+  parseUpdateScheduledTaskInput,
+  type CreateScheduledTaskInput,
+  type ReportScheduledTaskRunInput,
+  type ScheduledTaskRecord,
+  type ScheduledTaskRunRecord,
+  type ScheduledTasksCalendarResult,
+  type ScheduledTasksListResult,
+  type ScheduledTaskTriggerSource,
+  type UpdateScheduledTaskInput,
+} from './scheduled-tasks.js';
 
 /** Versioned local Host management IPC contract, distinct from mobile business routes. */
 export const HOST_LOCAL_ADMIN_PROTOCOL_VERSION = 1 as const;
 export const HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES = 65_536;
+export const HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES = 524_288;
 export const HOST_LIFECYCLE_INTENT_VERSION = 1 as const;
 
 export type HostLocalAdminMachineTarget = Pick<
@@ -189,6 +203,82 @@ export type HostLocalAdminRequest =
       requestId: string;
       operation: 'getRelayStatus';
       target: HostLocalAdminMachineTarget;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'listScheduledTasks';
+      target: HostLocalAdminMachineTarget;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'getScheduledTask';
+      target: HostLocalAdminMachineTarget;
+      scheduleId: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'createScheduledTask';
+      target: HostLocalAdminMachineTarget;
+      input: CreateScheduledTaskInput;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'updateScheduledTask';
+      target: HostLocalAdminMachineTarget;
+      scheduleId: string;
+      patch: UpdateScheduledTaskInput;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'deleteScheduledTask';
+      target: HostLocalAdminMachineTarget;
+      scheduleId: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'setScheduledTaskEnabled';
+      target: HostLocalAdminMachineTarget;
+      scheduleId: string;
+      enabled: boolean;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'runScheduledTask';
+      target: HostLocalAdminMachineTarget;
+      scheduleId: string;
+      clientOperationId?: string;
+      triggerSource?: ScheduledTaskTriggerSource;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'listScheduledTaskRuns';
+      target: HostLocalAdminMachineTarget;
+      scheduleId: string;
+      limit?: number;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'reportScheduledTaskRun';
+      target: HostLocalAdminMachineTarget;
+      report: ReportScheduledTaskRunInput;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'getScheduledTaskCalendar';
+      target: HostLocalAdminMachineTarget;
+      range: 'day' | 'week' | 'month';
+      date?: string;
+      includePaused?: boolean;
     };
 
 export type HostLocalAdminResponse =
@@ -220,7 +310,13 @@ export type HostLocalAdminResponse =
             config: RelayRuntimeConfigSummary;
             status: RelayRuntimeStatus;
           }
-        | RelayRuntimeStatus;
+        | RelayRuntimeStatus
+        | ScheduledTasksListResult
+        | ScheduledTaskRecord
+        | ScheduledTaskRunRecord
+        | ScheduledTasksCalendarResult
+        | { deleted: boolean; scheduleId: string }
+        | { scheduleId: string; runs: readonly ScheduledTaskRunRecord[] };
     }
   | {
       version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
@@ -654,6 +750,125 @@ export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminReques
       ...(raw.p2pEnabled !== undefined ? { p2pEnabled: raw.p2pEnabled } : {}),
       ...(raw.allowLoopbackHttp !== undefined ? { allowLoopbackHttp } : {}),
       ...(raw.allowPrivateHttps !== undefined ? { allowPrivateHttps } : {}),
+    };
+  }
+  if (operation === 'listScheduledTasks') {
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'listScheduledTasks',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+    };
+  }
+  if (operation === 'getScheduledTask' || operation === 'deleteScheduledTask') {
+    if (typeof raw.scheduleId !== 'string' || !raw.scheduleId.trim()) {
+      throw new Error('Invalid scheduleId');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation,
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      scheduleId: raw.scheduleId.trim(),
+    };
+  }
+  if (operation === 'createScheduledTask') {
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'createScheduledTask',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      input: parseCreateScheduledTaskInput(raw.input),
+    };
+  }
+  if (operation === 'updateScheduledTask') {
+    if (typeof raw.scheduleId !== 'string' || !raw.scheduleId.trim()) {
+      throw new Error('Invalid scheduleId');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'updateScheduledTask',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      scheduleId: raw.scheduleId.trim(),
+      patch: parseUpdateScheduledTaskInput(raw.patch),
+    };
+  }
+  if (operation === 'setScheduledTaskEnabled') {
+    if (typeof raw.scheduleId !== 'string' || !raw.scheduleId.trim()) {
+      throw new Error('Invalid scheduleId');
+    }
+    if (typeof raw.enabled !== 'boolean') {
+      throw new Error('Invalid enabled');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'setScheduledTaskEnabled',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      scheduleId: raw.scheduleId.trim(),
+      enabled: raw.enabled,
+    };
+  }
+  if (operation === 'runScheduledTask') {
+    if (typeof raw.scheduleId !== 'string' || !raw.scheduleId.trim()) {
+      throw new Error('Invalid scheduleId');
+    }
+    const triggerSource =
+      raw.triggerSource === undefined
+        ? undefined
+        : (raw.triggerSource as ScheduledTaskTriggerSource);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'runScheduledTask',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      scheduleId: raw.scheduleId.trim(),
+      ...(typeof raw.clientOperationId === 'string' && raw.clientOperationId.trim()
+        ? { clientOperationId: raw.clientOperationId.trim() }
+        : {}),
+      ...(triggerSource !== undefined ? { triggerSource } : {}),
+    };
+  }
+  if (operation === 'listScheduledTaskRuns') {
+    if (typeof raw.scheduleId !== 'string' || !raw.scheduleId.trim()) {
+      throw new Error('Invalid scheduleId');
+    }
+    const limit = raw.limit === undefined ? undefined : Number(raw.limit);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
+      throw new Error('Invalid limit');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'listScheduledTaskRuns',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      scheduleId: raw.scheduleId.trim(),
+      ...(limit !== undefined ? { limit } : {}),
+    };
+  }
+  if (operation === 'reportScheduledTaskRun') {
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'reportScheduledTaskRun',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      report: parseReportScheduledTaskRunInput(raw.report),
+    };
+  }
+  if (operation === 'getScheduledTaskCalendar') {
+    const range = raw.range;
+    if (range !== 'day' && range !== 'week' && range !== 'month') {
+      throw new Error('Invalid range');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'getScheduledTaskCalendar',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      range,
+      ...(typeof raw.date === 'string' && raw.date.trim() ? { date: raw.date.trim() } : {}),
+      ...(typeof raw.includePaused === 'boolean' ? { includePaused: raw.includePaused } : {}),
     };
   }
   throw new Error('Unsupported local admin operation');

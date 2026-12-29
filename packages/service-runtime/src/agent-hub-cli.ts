@@ -1,6 +1,19 @@
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { parseNetworkMode } from '@codex-manage/protocol';
+import {
+  parseIntervalStringToMinutes,
+  parseNetworkMode,
+  type CreateScheduledTaskInput,
+  type ReportScheduledTaskRunInput,
+  type ScheduledTaskAgent,
+  type ScheduledTaskBusyPolicy,
+  type ScheduledTaskCompletionMode,
+  type ScheduledTaskMissedPolicy,
+  type ScheduledTaskSessionMode,
+  type UpdateScheduledTaskInput,
+} from '@codex-manage/protocol';
+import { inspectHostInstallationAsync, resolveDefaultHostStateDir } from './host-lifecycle.js';
+import { HostLocalAdminClient } from './host-local-admin-client.js';
 import { SharedNetworkConfigStore, summarizeNetworkConfig } from './network-config.js';
 import { UnifiedPeerRegistry } from './peer-registry.js';
 import { discoverRelayRoomPeers } from './relay-client.js';
@@ -21,6 +34,8 @@ import {
 } from './easywork-client.js';
 import {
   createPeerCodexThread,
+  createPeerScheduledTask,
+  deletePeerScheduledTask,
   executePeerCodexQueuedMessage,
   fetchPeerAntigravityModels,
   fetchPeerAntigravityStatus,
@@ -29,17 +44,25 @@ import {
   fetchPeerCodexQueue,
   fetchPeerCodexReceipt,
   fetchPeerCodexWorkspace,
+  fetchPeerScheduledTaskCalendar,
+  fetchPeerScheduledTaskRuns,
+  fetchPeerScheduledTasks,
+  getPeerScheduledTask,
   listPeerAntigravityConversations,
   probeUnifiedPeer,
+  reportPeerScheduledTaskRun,
+  runPeerScheduledTask,
   sendPeerAntigravityMessage,
   sendPeerCodexMessage,
   setPeerAntigravityConversationArchived,
   setPeerCodexThreadArchived,
+  setPeerScheduledTaskEnabled,
   transferPeerFile,
+  updatePeerScheduledTask,
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.4.3';
+export const AGENT_HUB_CLI_VERSION = '0.4.4';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 const ANTIGRAVITY_DELIVERED_STATES = new Set([
@@ -174,6 +197,17 @@ const USAGE = [
   '  agent-hub transfer send --peer <name|alias|hostId> --file <path> [--operation-id <uuid>] [--media-type <mime>]',
   '  agent-hub transfer status --peer <name|alias|hostId> --operation-id <uuid>',
   '  agent-hub transfer resume --peer <name|alias|hostId> --operation-id <uuid>',
+  '  agent-hub schedule list [--peer <peer>] [--status all|enabled|running|waiting|paused|failed|idle_unreported] [--agent codex|antigravity|easywork]',
+  '  agent-hub schedule calendar [--peer <peer>] [--range day|week|month] [--date YYYY-MM-DD] [--include-paused]',
+  '  agent-hub schedule get --id <scheduleId> [--peer <peer>]',
+  '  agent-hub schedule create [--peer <peer>] --name <str> --agent codex|antigravity|easywork (--cron <expr> | --every <dur> | --at <iso> | --daily <HH:MM> | --weekdays <HH:MM>) (--text <str> | --text-file <path>) [--project-id <id>] [--session-mode new-archive|new-keep|reuse] [--thread-id <id> | --conversation-id <id>] [--model <id>] [--effort <level>] [--on-busy queue|new-session|skip] [--on-missed skip|run-once] [--completion-mode auto|explicit] [--idle-warn-minutes <n>] [--timeout-minutes <n>] [--disabled] [--operation-id <uuid>]',
+  '  agent-hub schedule update --id <scheduleId> [--peer <peer>] [--name <str>] [--cron <expr> | --every <dur> | --at <iso> | --daily <HH:MM> | --weekdays <HH:MM>] [--text <str> | --text-file <path>] [--completion-mode auto|explicit] [--disabled]',
+  '  agent-hub schedule enable --id <scheduleId> [--peer <peer>]',
+  '  agent-hub schedule disable --id <scheduleId> [--peer <peer>]',
+  '  agent-hub schedule run --id <scheduleId> [--peer <peer>] [--operation-id <uuid>]',
+  '  agent-hub schedule runs --id <scheduleId> [--peer <peer>] [--limit <n>]',
+  '  agent-hub schedule report --run-id <runId> --status running|waiting|succeeded|failed|cancelled [--summary <str>] [--error-code <code>] [--error-message <msg>] [--peer <peer>]',
+  '  agent-hub schedule delete --id <scheduleId> [--peer <peer>]',
 ].join('\n');
 
 export async function runAgentHubCli(
@@ -220,6 +254,8 @@ export async function runAgentHubCli(
         'as-system': { type: 'boolean', default: false },
         text: { type: 'string' },
         'text-file': { type: 'string' },
+        prompt: { type: 'string' },
+        'prompt-file': { type: 'string' },
         mode: { type: 'string' },
         'network-mode': { type: 'string' },
         'expected-turn-id': { type: 'string' },
@@ -232,6 +268,32 @@ export async function runAgentHubCli(
         wait: { type: 'boolean', default: false },
         'timeout-ms': { type: 'string' },
         'config-dir': { type: 'string' },
+        id: { type: 'string' },
+        'run-id': { type: 'string' },
+        name: { type: 'string' },
+        cron: { type: 'string' },
+        every: { type: 'string' },
+        at: { type: 'string' },
+        daily: { type: 'string' },
+        weekdays: { type: 'string' },
+        timezone: { type: 'string' },
+        range: { type: 'string' },
+        date: { type: 'string' },
+        status: { type: 'string' },
+        summary: { type: 'string' },
+        error: { type: 'string' },
+        'error-code': { type: 'string' },
+        'error-message': { type: 'string' },
+        enabled: { type: 'string' },
+        'session-mode': { type: 'string' },
+        'on-busy': { type: 'string' },
+        'on-missed': { type: 'string' },
+        'completion-mode': { type: 'string' },
+        'idle-warn-minutes': { type: 'string' },
+        'timeout-minutes': { type: 'string' },
+        'auto-archive-session': { type: 'boolean', default: false },
+        'include-paused': { type: 'boolean', default: true },
+        disabled: { type: 'boolean', default: false },
         help: { type: 'boolean', default: false },
       },
     });
@@ -911,6 +973,357 @@ export async function runAgentHubCli(
         {
           code: 'UNKNOWN_SUBCOMMAND',
         },
+      );
+    }
+
+    if (cmd === 'schedule') {
+      const resolveLocalAdmin = async () => {
+        const envEndpoint = process.env.HOST_AGENT_LOCAL_ADMIN_ENDPOINT?.trim();
+        let endpoint = envEndpoint;
+        if (!endpoint) {
+          const snap = await inspectHostInstallationAsync({
+            stateDir: resolveDefaultHostStateDir(),
+          });
+          endpoint = snap.localAdminEndpoint ?? undefined;
+        }
+        if (!endpoint) {
+          throw Object.assign(
+            new Error(
+              '本机 Host 未运行或未开放本机管理通道；请先启动本机 Host 或传入 --peer <节点> 跨机管理',
+            ),
+            { code: 'LOCAL_HOST_UNAVAILABLE' },
+          );
+        }
+        const client = new HostLocalAdminClient(endpoint, 15_000);
+        const health = await client.health();
+        return { client, target: health.target };
+      };
+
+      const buildScheduleFromFlags = (): CreateScheduledTaskInput['schedule'] | undefined => {
+        const tz = values.timezone;
+        if (values.cron) {
+          return { kind: 'cron', cron: values.cron, ...(tz ? { timezone: tz } : {}) };
+        }
+        if (values.every) {
+          return {
+            kind: 'interval',
+            intervalMinutes: parseIntervalStringToMinutes(values.every),
+            ...(tz ? { timezone: tz } : {}),
+          };
+        }
+        if (values.at) {
+          return { kind: 'once', onceAt: values.at, ...(tz ? { timezone: tz } : {}) };
+        }
+        if (values.daily) {
+          return { kind: 'daily', timeHHMM: values.daily, ...(tz ? { timezone: tz } : {}) };
+        }
+        if (values.weekdays) {
+          return { kind: 'weekdays', timeHHMM: values.weekdays, ...(tz ? { timezone: tz } : {}) };
+        }
+        return undefined;
+      };
+
+      if (sub === 'list') {
+        const res = peerSelector
+          ? await fetchPeerScheduledTasks(activeRegistry, peerSelector)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.listScheduledTasks(target);
+            })();
+        let filtered = [...res.tasks];
+        if (values.agent) {
+          filtered = filtered.filter((t) => t.agent === values.agent);
+        }
+        if (values.enabled === 'true' || values.enabled === 'false') {
+          const want = values.enabled === 'true';
+          filtered = filtered.filter((t) => t.enabled === want);
+        }
+        if (values.status && values.status !== 'all') {
+          filtered = filtered.filter((t) => {
+            if (values.status === 'enabled') return t.enabled;
+            if (values.status === 'paused') return !t.enabled;
+            return t.lastRun?.status === values.status;
+          });
+        }
+        printBoundedJson(
+          {
+            operation: 'schedule:list',
+            ...res,
+            tasks: filtered,
+          },
+          activeSecrets,
+          stdout,
+        );
+        return 0;
+      }
+
+      if (sub === 'calendar') {
+        const rangeRaw = values.range ?? 'day';
+        if (rangeRaw !== 'day' && rangeRaw !== 'week' && rangeRaw !== 'month') {
+          throw Object.assign(new Error('--range must be day, week, or month'), {
+            code: 'INVALID_RANGE',
+          });
+        }
+        const calParams = {
+          range: rangeRaw as 'day' | 'week' | 'month',
+          ...(values.date ? { date: values.date } : {}),
+          includePaused: values['include-paused'],
+        };
+        const res = peerSelector
+          ? await fetchPeerScheduledTaskCalendar(activeRegistry, peerSelector, calParams)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.getScheduledTaskCalendar(target, calParams);
+            })();
+        printBoundedJson({ operation: 'schedule:calendar', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'get') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id is required'), { code: 'SCHEDULE_ID_REQUIRED' });
+        }
+        const res = peerSelector
+          ? await getPeerScheduledTask(activeRegistry, peerSelector, values.id)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.getScheduledTask(target, values.id!);
+            })();
+        printBoundedJson({ operation: 'schedule:get', task: res }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'create') {
+        if (!values.name) {
+          throw Object.assign(new Error('--name is required'), { code: 'NAME_REQUIRED' });
+        }
+        const agent = values.agent as ScheduledTaskAgent | undefined;
+        if (!agent || !['codex', 'antigravity', 'easywork'].includes(agent)) {
+          throw Object.assign(new Error('--agent must be codex, antigravity, or easywork'), {
+            code: 'AGENT_REQUIRED',
+          });
+        }
+        const schedule = buildScheduleFromFlags();
+        if (!schedule) {
+          throw Object.assign(
+            new Error('Specify one of --cron, --every, --at, --daily, or --weekdays'),
+            { code: 'SCHEDULE_REQUIRED' },
+          );
+        }
+        const prompt = readMessageInput(
+          values.prompt ?? values.text,
+          values['prompt-file'] ?? values['text-file'],
+        );
+        const rawSessionMode = values['session-mode'] as ScheduledTaskSessionMode | undefined;
+        const sessionMode: ScheduledTaskSessionMode =
+          rawSessionMode ?? (values['auto-archive-session'] ? 'new-archive' : 'new-archive');
+        const threadId = values['thread-id'] ?? values['conversation-id'] ?? null;
+        const input: CreateScheduledTaskInput = {
+          ...(values['operation-id'] ? { clientOperationId: values['operation-id'] } : {}),
+          name: values.name,
+          agent,
+          projectId: values['project-id'] ?? null,
+          sessionMode,
+          threadId,
+          ...(values.model ? { model: values.model } : {}),
+          ...(values.effort ? { effort: values.effort } : {}),
+          schedule,
+          prompt,
+          ...(values['on-busy'] ? { onBusy: values['on-busy'] as ScheduledTaskBusyPolicy } : {}),
+          ...(values['on-missed']
+            ? { onMissed: values['on-missed'] as ScheduledTaskMissedPolicy }
+            : {}),
+          ...(values['completion-mode']
+            ? { completionMode: values['completion-mode'] as ScheduledTaskCompletionMode }
+            : {}),
+          ...(values['idle-warn-minutes']
+            ? { idleWarnMinutes: Number(values['idle-warn-minutes']) }
+            : {}),
+          ...(values['timeout-minutes']
+            ? { timeoutMinutes: Number(values['timeout-minutes']) }
+            : {}),
+          enabled: !values.disabled,
+        };
+        const created = peerSelector
+          ? await createPeerScheduledTask(activeRegistry, peerSelector, input)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.createScheduledTask(target, input);
+            })();
+        printBoundedJson(
+          {
+            operation: 'schedule:create',
+            autoDispatch: true,
+            requiresManualStart: false,
+            task: created,
+          },
+          activeSecrets,
+          stdout,
+        );
+        return 0;
+      }
+
+      if (sub === 'update') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id is required'), { code: 'SCHEDULE_ID_REQUIRED' });
+        }
+        const schedule = buildScheduleFromFlags();
+        const prompt =
+          values.prompt !== undefined ||
+          values['prompt-file'] !== undefined ||
+          values.text !== undefined ||
+          values['text-file'] !== undefined
+            ? readMessageInput(
+                values.prompt ?? values.text,
+                values['prompt-file'] ?? values['text-file'],
+              )
+            : undefined;
+        const patch: UpdateScheduledTaskInput = {
+          ...(values.name ? { name: values.name } : {}),
+          ...(values.agent ? { agent: values.agent as ScheduledTaskAgent } : {}),
+          ...(values['project-id'] !== undefined ? { projectId: values['project-id'] } : {}),
+          ...(values['session-mode']
+            ? { sessionMode: values['session-mode'] as ScheduledTaskSessionMode }
+            : {}),
+          ...(values['thread-id'] || values['conversation-id']
+            ? { threadId: values['thread-id'] ?? values['conversation-id'] ?? null }
+            : {}),
+          ...(schedule ? { schedule } : {}),
+          ...(prompt !== undefined ? { prompt } : {}),
+          ...(values['on-busy'] ? { onBusy: values['on-busy'] as ScheduledTaskBusyPolicy } : {}),
+          ...(values['on-missed']
+            ? { onMissed: values['on-missed'] as ScheduledTaskMissedPolicy }
+            : {}),
+          ...(values['completion-mode']
+            ? { completionMode: values['completion-mode'] as ScheduledTaskCompletionMode }
+            : {}),
+          ...(values['idle-warn-minutes']
+            ? { idleWarnMinutes: Number(values['idle-warn-minutes']) }
+            : {}),
+          ...(values['timeout-minutes']
+            ? { timeoutMinutes: Number(values['timeout-minutes']) }
+            : {}),
+          ...(values.disabled ? { enabled: false } : {}),
+        };
+        const updated = peerSelector
+          ? await updatePeerScheduledTask(activeRegistry, peerSelector, values.id, patch)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.updateScheduledTask(target, values.id!, patch);
+            })();
+        printBoundedJson({ operation: 'schedule:update', task: updated }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'enable' || sub === 'disable') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id is required'), { code: 'SCHEDULE_ID_REQUIRED' });
+        }
+        const enabled = sub === 'enable';
+        const updated = peerSelector
+          ? await setPeerScheduledTaskEnabled(activeRegistry, peerSelector, values.id, enabled)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.setScheduledTaskEnabled(target, values.id!, enabled);
+            })();
+        printBoundedJson({ operation: `schedule:${sub}`, task: updated }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'run') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id is required'), { code: 'SCHEDULE_ID_REQUIRED' });
+        }
+        const runOpts = {
+          ...(values['operation-id'] ? { clientOperationId: values['operation-id'] } : {}),
+          triggerSource: 'cli' as const,
+        };
+        const run = peerSelector
+          ? await runPeerScheduledTask(activeRegistry, peerSelector, values.id, runOpts)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.runScheduledTask(target, values.id!, runOpts);
+            })();
+        printBoundedJson(
+          {
+            operation: 'schedule:run',
+            deliveryConfirmed: run.status !== 'failed',
+            run,
+          },
+          activeSecrets,
+          stdout,
+        );
+        return run.status === 'failed' ? 1 : 0;
+      }
+
+      if (sub === 'runs') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id is required'), { code: 'SCHEDULE_ID_REQUIRED' });
+        }
+        const limit = values.limit ? Number(values.limit) : 20;
+        const res = peerSelector
+          ? await fetchPeerScheduledTaskRuns(activeRegistry, peerSelector, values.id, limit)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.listScheduledTaskRuns(target, values.id!, limit);
+            })();
+        printBoundedJson({ operation: 'schedule:runs', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'report') {
+        if (!values['run-id']) {
+          throw Object.assign(new Error('--run-id is required'), { code: 'RUN_ID_REQUIRED' });
+        }
+        const status = values.status as ReportScheduledTaskRunInput['status'] | undefined;
+        if (
+          !status ||
+          !['running', 'waiting', 'succeeded', 'failed', 'cancelled'].includes(status)
+        ) {
+          throw Object.assign(
+            new Error('--status must be running, waiting, succeeded, failed, or cancelled'),
+            { code: 'INVALID_STATUS' },
+          );
+        }
+        const report: ReportScheduledTaskRunInput = {
+          runId: values['run-id'],
+          status,
+          ...(values.summary !== undefined ? { summary: values.summary } : {}),
+          ...(values['error-code'] ? { errorCode: values['error-code'] } : {}),
+          ...((values['error-message'] ?? values.error)
+            ? { errorMessage: values['error-message'] ?? values.error }
+            : {}),
+          reportedByAgent: true,
+        };
+        const res = peerSelector
+          ? await reportPeerScheduledTaskRun(activeRegistry, peerSelector, report)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.reportScheduledTaskRun(target, report);
+            })();
+        printBoundedJson({ operation: 'schedule:report', run: res }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'delete') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id is required'), { code: 'SCHEDULE_ID_REQUIRED' });
+        }
+        const res = peerSelector
+          ? await deletePeerScheduledTask(activeRegistry, peerSelector, values.id)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.deleteScheduledTask(target, values.id!);
+            })();
+        printBoundedJson({ operation: 'schedule:delete', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+
+      throw Object.assign(
+        new Error(
+          'Expected schedule subcommand: list | calendar | get | create | update | enable | disable | run | runs | report | delete',
+        ),
+        { code: 'UNKNOWN_SUBCOMMAND' },
       );
     }
 

@@ -7,6 +7,7 @@ import {
   formatRelayInviteUri,
   machineRuntimeTargetKey,
   parseRelayInviteUri,
+  SCHEDULED_TASKS_CAPABILITY,
   type HostAccessGrantSummary,
   type HostLocalAdminBindingSummary,
   type HostLocalAdminMachineTarget,
@@ -14,15 +15,22 @@ import {
   type HostLocalAdminUnknownReceipt,
   type HostLifecycleOperationReceipt,
   type RelayHostPresence,
+  type ScheduledTaskAgent,
+  type ScheduledTaskRunRecord,
 } from '@codex-manage/protocol';
 import {
   applyMacOsHostLifecycle,
   compareSemver,
+  createPeerScheduledTask,
   DEFAULT_MACOS_HOST_LABEL,
+  deletePeerScheduledTask,
   deriveRelayRoomKeys,
   detectExistingWindowsHostStateDir,
   discoverRelayRoomPeers,
   fetchPeerAntigravityStatus,
+  fetchPeerScheduledTaskCalendar,
+  fetchPeerScheduledTaskRuns,
+  fetchPeerScheduledTasks,
   generateStrongRoomSecret,
   HostLocalAdminClient,
   inspectCompanionStatus,
@@ -33,12 +41,16 @@ import {
   listPeerAntigravityConversations,
   probeUnifiedPeer,
   readLifecycleOperation,
+  reportPeerScheduledTaskRun,
   resolveHostAutostartPlan,
+  runPeerScheduledTask,
   sendPeerAntigravityMessage,
+  setPeerScheduledTaskEnabled,
   SharedNetworkConfigStore,
   summarizeNetworkConfig,
   UnifiedPeerRegistry,
   uninstallMacOsHostLifecycle,
+  updatePeerScheduledTask,
   verifySignedReleaseManifest,
   writeHostLifecycleIntent,
   type HostInstallationSnapshot,
@@ -56,6 +68,18 @@ import type {
   CompanionInstallResultDto,
   CompanionStatusDto,
   CreateAccessGrantInputDto,
+  DesktopScheduledTaskCalendarBlockDto,
+  DesktopScheduledTaskCalendarQueryDto,
+  DesktopScheduledTaskCalendarSnapshotDto,
+  DesktopScheduledTaskCreateRequestDto,
+  DesktopScheduledTaskDto,
+  DesktopScheduledTaskReportRequestDto,
+  DesktopScheduledTaskRunRequestDto,
+  DesktopScheduledTaskRunsRequestDto,
+  DesktopScheduledTaskTargetRequestDto,
+  DesktopScheduledTaskToggleRequestDto,
+  DesktopScheduledTaskUpdateRequestDto,
+  DesktopScheduledTasksSnapshotDto,
   DesktopUpdateRecoveryResultDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
@@ -77,6 +101,7 @@ import type {
   RelayConnectionTestInputDto,
   RelayConnectionTestResultDto,
   RelayInviteUriResultDto,
+  ScheduledTaskHostSummaryDto,
   UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
 import { isWorkspaceUnavailable } from '../shared/peer-status.js';
@@ -3581,5 +3606,462 @@ export class HostDesktopServiceController {
       agentPrompt: guide.agentPrompt,
       steps: guide.steps,
     };
+  }
+
+  private async resolveScheduledTaskHosts(filterHostKey?: string): Promise<{
+    localInfo: {
+      hostId: string;
+      hostName: string;
+      endpoint: string | null;
+      running: boolean;
+    };
+    remotePeers: UnifiedPeerEntry[];
+  }> {
+    const snap = await this.inspectRawAsync();
+    const localHostId = snap.hostId ?? 'local';
+    const localHostName = snap.hostName ?? '本机 Host';
+    const allUnified = this.unifiedRegistry ? this.unifiedRegistry.listPeers() : [];
+    const seenHostIds = new Set<string>([localHostId]);
+    const remotePeers: UnifiedPeerEntry[] = [];
+    for (const p of allUnified) {
+      if (p.target.agentId !== 'codex') continue;
+      if (this.isLocalCodexPeerRecord(p) || seenHostIds.has(p.target.hostId)) continue;
+      seenHostIds.add(p.target.hostId);
+      if (
+        !filterHostKey ||
+        filterHostKey === 'all' ||
+        filterHostKey === p.id ||
+        filterHostKey === p.target.hostId
+      ) {
+        remotePeers.push(p);
+      }
+    }
+    return {
+      localInfo: {
+        hostId: localHostId,
+        hostName: localHostName,
+        endpoint: snap.localAdminEndpoint,
+        running: snap.running,
+      },
+      remotePeers,
+    };
+  }
+
+  async listScheduledTasks(options?: {
+    hostKey?: string;
+    agent?: ScheduledTaskAgent;
+    enabled?: boolean;
+  }): Promise<DesktopScheduledTasksSnapshotDto> {
+    const checkedAt = new Date().toISOString();
+    const filterHostKey =
+      options?.hostKey && options.hostKey !== 'all' ? options.hostKey : undefined;
+    const { localInfo, remotePeers } = await this.resolveScheduledTaskHosts(filterHostKey);
+    const hosts: ScheduledTaskHostSummaryDto[] = [];
+    const tasks: DesktopScheduledTaskDto[] = [];
+
+    const matchFilter = (t: { agent: ScheduledTaskAgent; enabled: boolean }): boolean => {
+      if (options?.agent && t.agent !== options.agent) return false;
+      if (typeof options?.enabled === 'boolean' && t.enabled !== options.enabled) return false;
+      return true;
+    };
+
+    const includeLocal =
+      !filterHostKey || filterHostKey === 'local' || filterHostKey === localInfo.hostId;
+    if (includeLocal) {
+      if (!localInfo.endpoint) {
+        hosts.push({
+          hostKey: 'local',
+          hostId: localInfo.hostId,
+          hostName: localInfo.hostName,
+          isLocal: true,
+          supported: false,
+          reachable: false,
+          error: localInfo.running ? '当前 Host 版本暂未开启定时任务管理' : '本机 Host 未运行',
+        });
+      } else {
+        try {
+          const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+          const supported = capabilities.includes(SCHEDULED_TASKS_CAPABILITY);
+          if (!supported) {
+            hosts.push({
+              hostKey: 'local',
+              hostId: target.hostId,
+              hostName: localInfo.hostName,
+              isLocal: true,
+              supported: false,
+              reachable: true,
+              error: '本机 Host 版本较旧，暂不支持定时任务',
+            });
+          } else {
+            const res = await client.listScheduledTasks(target);
+            hosts.push({
+              hostKey: 'local',
+              hostId: target.hostId,
+              hostName: localInfo.hostName,
+              isLocal: true,
+              supported: true,
+              reachable: true,
+            });
+            for (const task of res.tasks) {
+              if (!matchFilter(task)) continue;
+              tasks.push({
+                hostKey: 'local',
+                hostId: target.hostId,
+                hostName: localInfo.hostName,
+                isLocal: true,
+                task,
+              });
+            }
+          }
+        } catch (err) {
+          hosts.push({
+            hostKey: 'local',
+            hostId: localInfo.hostId,
+            hostName: localInfo.hostName,
+            isLocal: true,
+            supported: false,
+            reachable: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    if (this.unifiedRegistry && remotePeers.length > 0) {
+      const reg = this.unifiedRegistry;
+      const results = await Promise.allSettled(
+        remotePeers.map(async (peer) => {
+          const res = await fetchPeerScheduledTasks(reg, peer.id);
+          return { peer, res };
+        }),
+      );
+      for (let i = 0; i < results.length; i++) {
+        const peer = remotePeers[i]!;
+        const r = results[i]!;
+        if (r.status === 'fulfilled') {
+          hosts.push({
+            hostKey: peer.id,
+            hostId: peer.target.hostId,
+            hostName: peer.alias || peer.name,
+            isLocal: false,
+            supported: true,
+            reachable: true,
+          });
+          for (const task of r.value.res.tasks) {
+            if (!matchFilter(task)) continue;
+            tasks.push({
+              hostKey: peer.id,
+              hostId: peer.target.hostId,
+              hostName: peer.alias || peer.name,
+              isLocal: false,
+              task,
+            });
+          }
+        } else {
+          const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
+          const isUnsupported = msg.includes('404') || msg.includes('Not Found');
+          hosts.push({
+            hostKey: peer.id,
+            hostId: peer.target.hostId,
+            hostName: peer.alias || peer.name,
+            isLocal: false,
+            supported: !isUnsupported,
+            reachable: isUnsupported,
+            error: isUnsupported ? '对端 Host 版本较旧，暂不支持定时任务' : msg,
+          });
+        }
+      }
+    }
+
+    return { checkedAt, hosts, tasks };
+  }
+
+  async getScheduledTaskCalendar(
+    query: DesktopScheduledTaskCalendarQueryDto,
+  ): Promise<DesktopScheduledTaskCalendarSnapshotDto> {
+    const checkedAt = new Date().toISOString();
+    const filterHostKey = query.hostKey && query.hostKey !== 'all' ? query.hostKey : undefined;
+    const { localInfo, remotePeers } = await this.resolveScheduledTaskHosts(filterHostKey);
+    const hosts: ScheduledTaskHostSummaryDto[] = [];
+    const blocks: DesktopScheduledTaskCalendarBlockDto[] = [];
+    let rangeFrom = query.date ?? checkedAt;
+    let rangeTo = query.date ?? checkedAt;
+
+    const calParams = {
+      range: query.range,
+      ...(query.date ? { date: query.date } : {}),
+      ...(typeof query.includePaused === 'boolean' ? { includePaused: query.includePaused } : {}),
+    };
+
+    const includeLocal =
+      !filterHostKey || filterHostKey === 'local' || filterHostKey === localInfo.hostId;
+    if (includeLocal) {
+      if (!localInfo.endpoint) {
+        hosts.push({
+          hostKey: 'local',
+          hostId: localInfo.hostId,
+          hostName: localInfo.hostName,
+          isLocal: true,
+          supported: false,
+          reachable: false,
+          error: localInfo.running ? '当前 Host 版本暂未开启定时任务管理' : '本机 Host 未运行',
+        });
+      } else {
+        try {
+          const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+          if (!capabilities.includes(SCHEDULED_TASKS_CAPABILITY)) {
+            hosts.push({
+              hostKey: 'local',
+              hostId: target.hostId,
+              hostName: localInfo.hostName,
+              isLocal: true,
+              supported: false,
+              reachable: true,
+              error: '本机 Host 版本较旧，暂不支持定时任务',
+            });
+          } else {
+            const res = await client.getScheduledTaskCalendar(target, calParams);
+            rangeFrom = res.from;
+            rangeTo = res.to;
+            hosts.push({
+              hostKey: 'local',
+              hostId: target.hostId,
+              hostName: localInfo.hostName,
+              isLocal: true,
+              supported: true,
+              reachable: true,
+            });
+            for (const block of res.blocks) {
+              blocks.push({
+                hostKey: 'local',
+                hostId: target.hostId,
+                hostName: localInfo.hostName,
+                isLocal: true,
+                block,
+              });
+            }
+          }
+        } catch (err) {
+          hosts.push({
+            hostKey: 'local',
+            hostId: localInfo.hostId,
+            hostName: localInfo.hostName,
+            isLocal: true,
+            supported: false,
+            reachable: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    if (this.unifiedRegistry && remotePeers.length > 0) {
+      const reg = this.unifiedRegistry;
+      const results = await Promise.allSettled(
+        remotePeers.map(async (peer) => {
+          const res = await fetchPeerScheduledTaskCalendar(reg, peer.id, calParams);
+          return { peer, res };
+        }),
+      );
+      for (let i = 0; i < results.length; i++) {
+        const peer = remotePeers[i]!;
+        const r = results[i]!;
+        if (r.status === 'fulfilled') {
+          rangeFrom = r.value.res.from;
+          rangeTo = r.value.res.to;
+          hosts.push({
+            hostKey: peer.id,
+            hostId: peer.target.hostId,
+            hostName: peer.alias || peer.name,
+            isLocal: false,
+            supported: true,
+            reachable: true,
+          });
+          for (const block of r.value.res.blocks) {
+            blocks.push({
+              hostKey: peer.id,
+              hostId: peer.target.hostId,
+              hostName: peer.alias || peer.name,
+              isLocal: false,
+              block,
+            });
+          }
+        } else {
+          const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
+          const isUnsupported = msg.includes('404') || msg.includes('Not Found');
+          hosts.push({
+            hostKey: peer.id,
+            hostId: peer.target.hostId,
+            hostName: peer.alias || peer.name,
+            isLocal: false,
+            supported: !isUnsupported,
+            reachable: isUnsupported,
+            error: isUnsupported ? '对端 Host 版本较旧，暂不支持定时任务' : msg,
+          });
+        }
+      }
+    }
+
+    return {
+      checkedAt,
+      range: query.range,
+      from: rangeFrom,
+      to: rangeTo,
+      hosts,
+      blocks,
+    };
+  }
+
+  async createScheduledTask(
+    req: DesktopScheduledTaskCreateRequestDto,
+  ): Promise<DesktopScheduledTaskDto> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const task = await client.createScheduledTask(target, req.input);
+      this.options.onStateChanged?.();
+      return {
+        hostKey: 'local',
+        hostId: target.hostId,
+        hostName: snap.hostName ?? '本机 Host',
+        isLocal: true,
+        task,
+      };
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const task = await createPeerScheduledTask(reg, peer.id, req.input);
+    this.options.onStateChanged?.();
+    return {
+      hostKey: peer.id,
+      hostId: peer.target.hostId,
+      hostName: peer.alias || peer.name,
+      isLocal: false,
+      task,
+    };
+  }
+
+  async updateScheduledTask(
+    req: DesktopScheduledTaskUpdateRequestDto,
+  ): Promise<DesktopScheduledTaskDto> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const task = await client.updateScheduledTask(target, req.scheduleId, req.input);
+      this.options.onStateChanged?.();
+      return {
+        hostKey: 'local',
+        hostId: target.hostId,
+        hostName: snap.hostName ?? '本机 Host',
+        isLocal: true,
+        task,
+      };
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const task = await updatePeerScheduledTask(reg, peer.id, req.scheduleId, req.input);
+    this.options.onStateChanged?.();
+    return {
+      hostKey: peer.id,
+      hostId: peer.target.hostId,
+      hostName: peer.alias || peer.name,
+      isLocal: false,
+      task,
+    };
+  }
+
+  async deleteScheduledTask(
+    req: DesktopScheduledTaskTargetRequestDto,
+  ): Promise<{ deleted: boolean; scheduleId: string }> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const res = await client.deleteScheduledTask(target, req.scheduleId);
+      this.options.onStateChanged?.();
+      return { deleted: res.deleted, scheduleId: res.scheduleId };
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const res = await deletePeerScheduledTask(reg, peer.id, req.scheduleId);
+    this.options.onStateChanged?.();
+    return { deleted: res.deleted, scheduleId: res.scheduleId };
+  }
+
+  async setScheduledTaskEnabled(
+    req: DesktopScheduledTaskToggleRequestDto,
+  ): Promise<DesktopScheduledTaskDto> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const task = await client.setScheduledTaskEnabled(target, req.scheduleId, req.enabled);
+      this.options.onStateChanged?.();
+      return {
+        hostKey: 'local',
+        hostId: target.hostId,
+        hostName: snap.hostName ?? '本机 Host',
+        isLocal: true,
+        task,
+      };
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const task = await setPeerScheduledTaskEnabled(reg, peer.id, req.scheduleId, req.enabled);
+    this.options.onStateChanged?.();
+    return {
+      hostKey: peer.id,
+      hostId: peer.target.hostId,
+      hostName: peer.alias || peer.name,
+      isLocal: false,
+      task,
+    };
+  }
+
+  async runScheduledTask(req: DesktopScheduledTaskRunRequestDto): Promise<ScheduledTaskRunRecord> {
+    const snap = await this.inspectRawAsync();
+    const opts = {
+      ...(req.clientOperationId ? { clientOperationId: req.clientOperationId } : {}),
+      triggerSource: req.triggerSource ?? ('manual' as const),
+    };
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const run = await client.runScheduledTask(target, req.scheduleId, opts);
+      this.options.onStateChanged?.();
+      return run;
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const run = await runPeerScheduledTask(reg, peer.id, req.scheduleId, opts);
+    this.options.onStateChanged?.();
+    return run;
+  }
+
+  async listScheduledTaskRuns(
+    req: DesktopScheduledTaskRunsRequestDto,
+  ): Promise<{ scheduleId: string; runs: readonly ScheduledTaskRunRecord[] }> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      return await client.listScheduledTaskRuns(target, req.scheduleId, req.limit);
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    return await fetchPeerScheduledTaskRuns(reg, peer.id, req.scheduleId, req.limit);
+  }
+
+  async reportScheduledTaskRun(
+    req: DesktopScheduledTaskReportRequestDto,
+  ): Promise<ScheduledTaskRunRecord> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const run = await client.reportScheduledTaskRun(target, req.report);
+      this.options.onStateChanged?.();
+      return run;
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const run = await reportPeerScheduledTaskRun(reg, peer.id, req.report);
+    this.options.onStateChanged?.();
+    return run;
   }
 }

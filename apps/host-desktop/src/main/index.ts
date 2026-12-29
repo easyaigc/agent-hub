@@ -24,6 +24,14 @@ import {
   IPC_CHANNELS,
   WINDOWS_TITLEBAR_MENUS,
   type CreateAccessGrantInputDto,
+  type DesktopScheduledTaskCalendarQueryDto,
+  type DesktopScheduledTaskCreateRequestDto,
+  type DesktopScheduledTaskReportRequestDto,
+  type DesktopScheduledTaskRunRequestDto,
+  type DesktopScheduledTaskRunsRequestDto,
+  type DesktopScheduledTaskTargetRequestDto,
+  type DesktopScheduledTaskToggleRequestDto,
+  type DesktopScheduledTaskUpdateRequestDto,
   type DesktopUpdateStateDto,
   type LocalInstallationDto,
   type InstallableAgentId,
@@ -576,6 +584,38 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.testRelayConnection, (input?: RelayConnectionTestInputDto) =>
     controller.testRelayConnection(input),
   );
+  handle(
+    IPC_CHANNELS.listScheduledTasks,
+    (options?: {
+      hostKey?: string;
+      agent?: 'codex' | 'antigravity' | 'easywork';
+      enabled?: boolean;
+    }) => controller.listScheduledTasks(options),
+  );
+  handle(IPC_CHANNELS.getScheduledTaskCalendar, (query: DesktopScheduledTaskCalendarQueryDto) =>
+    controller.getScheduledTaskCalendar(query),
+  );
+  handle(IPC_CHANNELS.createScheduledTask, (req: DesktopScheduledTaskCreateRequestDto) =>
+    controller.createScheduledTask(req),
+  );
+  handle(IPC_CHANNELS.updateScheduledTask, (req: DesktopScheduledTaskUpdateRequestDto) =>
+    controller.updateScheduledTask(req),
+  );
+  handle(IPC_CHANNELS.deleteScheduledTask, (req: DesktopScheduledTaskTargetRequestDto) =>
+    controller.deleteScheduledTask(req),
+  );
+  handle(IPC_CHANNELS.setScheduledTaskEnabled, (req: DesktopScheduledTaskToggleRequestDto) =>
+    controller.setScheduledTaskEnabled(req),
+  );
+  handle(IPC_CHANNELS.runScheduledTask, (req: DesktopScheduledTaskRunRequestDto) =>
+    controller.runScheduledTask(req),
+  );
+  handle(IPC_CHANNELS.listScheduledTaskRuns, (req: DesktopScheduledTaskRunsRequestDto) =>
+    controller.listScheduledTaskRuns(req),
+  );
+  handle(IPC_CHANNELS.reportScheduledTaskRun, (req: DesktopScheduledTaskReportRequestDto) =>
+    controller.reportScheduledTaskRun(req),
+  );
 }
 
 function configureWindowsTitlebarMenu(controller: HostDesktopServiceController): void {
@@ -704,6 +744,93 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
     const img = await win.webContents.capturePage();
     writeFileSync(join(outDir, filename), img.toPNG());
   };
+
+  if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_SCHEDULES_ONLY === '1') {
+    win.setContentSize(1240, 800);
+    await wait(500);
+    await win.webContents.executeJavaScript(`(() => {
+      const btn = document.querySelector('[data-nav="schedules"]');
+      if (!btn) throw new Error('Missing schedules nav button');
+      btn.click();
+    })()`);
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      const ready = await win.webContents.executeJavaScript(
+        `document.querySelectorAll('.sched-event-card').length > 0`,
+      );
+      if (ready) break;
+      await wait(200);
+    }
+    // Scroll Day timeline to ~07:30 so morning + midday tasks are prominently framed
+    await win.webContents.executeJavaScript(`(() => {
+      const scroller = document.querySelector('.sched-timeline-scroll');
+      if (scroller) scroller.scrollTop = 440;
+    })()`);
+    await wait(350);
+    // Select first task card so Inspector displays live task config
+    await win.webContents.executeJavaScript(`(() => {
+      const card = document.querySelector('.sched-event-card');
+      if (card) card.click();
+    })()`);
+    await capture('desktop-01-day-view.png');
+
+    // Switch Inspector to Execution History tab
+    await win.webContents.executeJavaScript(`(() => {
+      const btn = [...document.querySelectorAll('.sched-subtab')].find((b) => b.textContent?.includes('执行历史'));
+      if (btn) btn.click();
+    })()`);
+    await wait(350);
+    await capture('desktop-02-day-history.png');
+
+    // Click '+' to show inline create form + live draft preview block
+    await win.webContents.executeJavaScript(`(() => {
+      const btn = document.querySelector('[data-testid="sched-create-btn"]');
+      if (btn) btn.click();
+    })()`);
+    await wait(300);
+    await capture('desktop-03-day-create-preview.png');
+
+    // Switch to Week View
+    await win.webContents.executeJavaScript(`(() => {
+      const btn = [...document.querySelectorAll('.sched-view-pill-btn')].find((b) => b.textContent?.trim() === '周');
+      if (btn) btn.click();
+    })()`);
+    await wait(450);
+    await win.webContents.executeJavaScript(`(() => {
+      const scroller = document.querySelector('.sched-timeline-scroll');
+      if (scroller) scroller.scrollTop = 400;
+    })()`);
+    await capture('desktop-04-week-view.png');
+
+    // Switch to Month View
+    await win.webContents.executeJavaScript(`(() => {
+      const btn = [...document.querySelectorAll('.sched-view-pill-btn')].find((b) => b.textContent?.trim() === '月');
+      if (btn) btn.click();
+    })()`);
+    await wait(450);
+    await capture('desktop-05-month-view.png');
+
+    // Switch to Full List View
+    await win.webContents.executeJavaScript(`(() => {
+      const btn = [...document.querySelectorAll('.sched-view-pill-btn')].find((b) => b.textContent?.includes('列表'));
+      if (btn) btn.click();
+    })()`);
+    await wait(450);
+    await capture('desktop-06-list-view.png');
+
+    const summary = await win.webContents.executeJavaScript(`(() => ({
+      url: location.href,
+      tableRows: document.querySelectorAll('.sched-list-table tbody tr').length,
+      title: document.querySelector('.page-title')?.textContent?.trim() ?? '',
+    }))()`);
+    writeFileSync(
+      join(outDir, 'desktop-schedules-acceptance.json'),
+      JSON.stringify({ ok: true, summary, capturedAt: new Date().toISOString() }, null, 2) + '\n',
+    );
+    isQuitting = true;
+    app.quit();
+    return;
+  }
 
   if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_PENDING_RECOVERY_ONLY === '1') {
     const deadline = Date.now() + 8_000;

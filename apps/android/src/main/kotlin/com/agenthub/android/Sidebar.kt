@@ -29,7 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun Sidebar(session: MobileSession,close: () -> Unit,clients: () -> Unit,newChat: () -> Unit,settings: () -> Unit,addProject: ()->Unit={},fileTransfers: ()->Unit={},active: Boolean=true) {
+@Composable internal fun Sidebar(session: MobileSession,close: () -> Unit,clients: () -> Unit,newChat: () -> Unit,settings: () -> Unit,addProject: ()->Unit={},fileTransfers: ()->Unit={},scheduledTasks: ()->Unit={},active: Boolean=true) {
     val colors=MaterialTheme.colorScheme
     var searchVisible by remember { mutableStateOf(false) }
     val display=session.sidebarDisplay
@@ -101,6 +101,10 @@ import kotlinx.coroutines.isActive
             LaunchedEffect(Unit) { if(active)searchFocus.requestFocus() }
         }
         TextButton(onClick=newChat,enabled=session.hasClient&&!session.restoring,modifier=Modifier.fillMaxWidth().testTag("sidebar-new")) { ProductIcon("new");Spacer(Modifier.width(8.dp));Text(productText("新聊天"),Modifier.weight(1f),color=colors.onSurface) }
+        if(!client.isDemo&&session.hasClient)TextButton(onClick=scheduledTasks,enabled=active,
+            modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("sidebar-scheduled-tasks")) {
+            ProductIcon("history");Spacer(Modifier.width(8.dp));Text(productText("定时任务"),Modifier.weight(1f),color=colors.onSurface)
+        }
         if(!client.isDemo)TextButton(onClick=fileTransfers,enabled=active&&session.canOpenComputerFiles,
             modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("sidebar-file-transfers")) {
             ProductIcon("file-transfer");Spacer(Modifier.width(8.dp));Text(productText("文件互传"),Modifier.weight(1f),color=colors.onSurface)

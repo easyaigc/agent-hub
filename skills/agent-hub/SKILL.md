@@ -57,6 +57,15 @@ Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 ow
 5. **跨机文件传输（大文件、补丁、长日志、二进制）**
    - 发送：`agent-hub transfer send --peer <peer> --file <本地路径>`（仅在退出码为 `0` 且 `status: "completed"` 后，再发送引用该文件的协作消息）
    - 查询 / 断点续传：`agent-hub transfer status` / `agent-hub transfer resume --peer <peer> --operation-id <uuid>`
+6. **定时任务管理与混合收口上报（本机或已配对远端 Host）**
+   - 省略 `--peer` 操作本机后台 Host 服务，传入 `--peer <peer>` 远程管理对端电脑上的定时任务：
+   - 列出全部任务 / 日历视图：`agent-hub schedule list [--peer <peer>] [--agent codex|antigravity|easywork] [--enabled true|false]`、`agent-hub schedule calendar [--peer <peer>] --from <ISO> --to <ISO>`
+   - 创建 / 修改 / 启停 / 删除：`agent-hub schedule create [--peer <peer>] --name "..." --agent antigravity|codex|easywork (--cron "0 9 * * *" | --every 30m | --at <ISO>) [--completion-mode auto|explicit] [--session-mode new-archive|new|reuse] --prompt "..."`、`schedule update`、`schedule enable/disable`、`schedule delete`
+   - 立即手动触发 / 查看执行历史：`agent-hub schedule run --id <scheduleId>`、`agent-hub schedule runs --id <scheduleId>`
+   - **定时任务混合收口上报（Agent 在定时任务会话中按需调用）**：
+     - 由定时任务触发的提示词顶部会附带 `[定时任务触发｜scheduleId｜runId｜收口模式]`。
+     - 当任务需要跨机异步等待、后台长任务等待或明确阶段汇报时，调用 `agent-hub schedule report --run-id <runId> --status waiting --summary "已派发对端/等待中"`（`auto` 模式下上报 `waiting` 后，Host 不会因当前轮空闲而提前封口或归档会话）。
+     - 当整件事真正做完、失败或需取消时，调用 `agent-hub schedule report --run-id <runId> --status succeeded|failed|cancelled --summary "简洁结果摘要"` 封口结束时间并触发 `new-archive` 收尾归档；在 `explicit` 显式收口模式下，Host 仅以该上报（或人工标记）作为完成依据，超时未报会标记 `idle_unreported` 或 `timed_out`。
 
 完整参数与返回格式见 [CLI 命令参考](references/cli-reference.md)。
 

@@ -4,9 +4,11 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname, join } from 'node:path';
 import {
   HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES,
+  HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES,
   HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
   machineRuntimeTargetKey,
   parseHostLocalAdminRequest,
+  SCHEDULED_TASKS_CAPABILITY,
   type HostLocalAdminHealthResult,
   type HostLocalAdminRequest,
   type HostLocalAdminResponse,
@@ -23,6 +25,7 @@ import {
 import { codexPrivateMachineTarget } from './private-connection-contract.js';
 import type { AccessGrantStore } from './access-grants.js';
 import type { PrivateConnections } from './private-connections.js';
+import type { ScheduledTaskEngine } from './scheduled-tasks.js';
 
 export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   'local-admin:v1',
@@ -30,6 +33,7 @@ export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   'private-connections:revoke:v1',
   'access-grants:v1',
   'relay-config:v1',
+  SCHEDULED_TASKS_CAPABILITY,
 ] as const;
 
 export function resolveHostLocalAdminEndpoint(directory: string, hostId: string): string {
@@ -102,6 +106,7 @@ export async function startHostLocalAdminServer(options: {
   connections: PrivateConnections;
   grants?: AccessGrantStore;
   relay?: HostLocalAdminRelayController;
+  scheduledTasks?: ScheduledTaskEngine;
   target: () => RuntimeTarget;
   endpoint?: string | undefined;
 }): Promise<HostLocalAdminServerHandle> {
@@ -148,6 +153,7 @@ export async function startHostLocalAdminServer(options: {
         const caps = HOST_LOCAL_ADMIN_CAPABILITIES.filter((c) => {
           if (c === 'access-grants:v1' && !options.grants) return false;
           if (c === 'relay-config:v1' && !options.relay) return false;
+          if (c === SCHEDULED_TASKS_CAPABILITY && !options.scheduledTasks) return false;
           return true;
         });
         const result: HostLocalAdminHealthResult = {
@@ -231,6 +237,108 @@ export async function startHostLocalAdminServer(options: {
             req.expiresAt,
             currentTarget,
           ),
+        };
+      }
+      if (
+        req.operation === 'listScheduledTasks' ||
+        req.operation === 'getScheduledTask' ||
+        req.operation === 'createScheduledTask' ||
+        req.operation === 'updateScheduledTask' ||
+        req.operation === 'deleteScheduledTask' ||
+        req.operation === 'setScheduledTaskEnabled' ||
+        req.operation === 'runScheduledTask' ||
+        req.operation === 'listScheduledTaskRuns' ||
+        req.operation === 'reportScheduledTaskRun' ||
+        req.operation === 'getScheduledTaskCalendar'
+      ) {
+        if (!options.scheduledTasks) {
+          throw new RuntimeError(501, '此 Host 未启用定时任务能力', 'SCHEDULED_TASKS_UNSUPPORTED');
+        }
+        if (req.operation === 'listScheduledTasks') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: options.scheduledTasks.listTasks(),
+          };
+        }
+        if (req.operation === 'getScheduledTask') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: options.scheduledTasks.getTask(req.scheduleId),
+          };
+        }
+        if (req.operation === 'createScheduledTask') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: options.scheduledTasks.createTask(req.input),
+          };
+        }
+        if (req.operation === 'updateScheduledTask') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: options.scheduledTasks.updateTask(req.scheduleId, req.patch),
+          };
+        }
+        if (req.operation === 'deleteScheduledTask') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: options.scheduledTasks.deleteTask(req.scheduleId),
+          };
+        }
+        if (req.operation === 'setScheduledTaskEnabled') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: options.scheduledTasks.setTaskEnabled(req.scheduleId, req.enabled),
+          };
+        }
+        if (req.operation === 'runScheduledTask') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: await options.scheduledTasks.runTaskNow({
+              scheduleId: req.scheduleId,
+              ...(req.clientOperationId ? { clientOperationId: req.clientOperationId } : {}),
+              ...(req.triggerSource ? { triggerSource: req.triggerSource } : {}),
+            }),
+          };
+        }
+        if (req.operation === 'listScheduledTaskRuns') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: options.scheduledTasks.listRuns(req.scheduleId, req.limit),
+          };
+        }
+        if (req.operation === 'reportScheduledTaskRun') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: await options.scheduledTasks.reportRun(req.report),
+          };
+        }
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: options.scheduledTasks.getCalendar({
+            range: req.range,
+            ...(req.date ? { date: req.date } : {}),
+            ...(req.includePaused !== undefined ? { includePaused: req.includePaused } : {}),
+          }),
         };
       }
       if (!options.grants) {
@@ -515,7 +623,7 @@ export async function callHostLocalAdmin(
     });
     socket.on('data', (chunk) => {
       buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length > HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES) {
+      if (buffer.length > HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES) {
         done(new Error('Local admin response exceeds size limit'));
         return;
       }

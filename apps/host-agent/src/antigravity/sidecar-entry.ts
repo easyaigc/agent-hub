@@ -79,6 +79,8 @@ if (binding.mode === 'machine-v2' && process.env.ANTIGRAVITY_DISABLE_AUTO_HOOK !
 
 async function callDesktopService<T>(
   method:
+    | 'ListBackgroundTasks'
+    | 'GetAllCascadeTrajectories'
     | 'GetCascadeTrajectorySteps'
     | 'HandleCascadeUserInteraction'
     | 'GetAvailableModels'
@@ -91,6 +93,8 @@ async function callDesktopService<T>(
 ): Promise<T | undefined> {
   if (!lsAddress || !csrfToken) return undefined;
   const service =
+    method === 'ListBackgroundTasks' ||
+    method === 'GetAllCascadeTrajectories' ||
     method === 'GetAvailableModels' ||
     method === 'GetCascadeTrajectorySteps' ||
     method === 'HandleCascadeUserInteraction'
@@ -309,6 +313,63 @@ async function resolveProjectMetadata(
   }
 }
 
+// Read the desktop task list once per tick, not once per conversation. Only
+// project counts for IDs already in the authorized directory. Task bodies,
+// commands and child IDs never enter the snapshot or the mobile protocol.
+let taskCounts: Map<string, number> | undefined;
+let pollingTasks = false;
+let lastTaskRead = 0;
+async function refreshBackgroundTasks() {
+  if (pollingTasks || binding.mode !== 'machine-v2') return;
+  pollingTasks = true;
+  try {
+    const response = await callDesktopService<{ tasks?: { conversationId?: string }[] }>(
+      'ListBackgroundTasks',
+      {},
+      3000,
+    );
+    // An empty protobuf list can be encoded as {}. A failed request is
+    // different: keep the last observation briefly, then stop claiming it.
+    if (
+      response &&
+      typeof response === 'object' &&
+      !Array.isArray(response) &&
+      (response.tasks === undefined || Array.isArray(response.tasks))
+    ) {
+      taskCounts = new Map();
+      for (const task of response.tasks ?? []) {
+        const id = task?.conversationId;
+        if (id && uuid(id)) taskCounts.set(id, (taskCounts.get(id) ?? 0) + 1);
+      }
+      lastTaskRead = Date.now();
+    } else if (Date.now() - lastTaskRead > 15000) {
+      taskCounts = undefined;
+    } else return;
+    if (snapshot.conversations.some((c) => c.backgroundTaskCount !== taskCounts?.get(c.id)))
+      publishDirectory(snapshot);
+  } finally {
+    pollingTasks = false;
+  }
+}
+
+type TrajectorySummary = {
+  status?: string;
+  lastModifiedTime?: string;
+  stepCount?: number;
+  interrupted?: boolean;
+  killed?: boolean;
+};
+
+// Historical activity comes from the last step of an idle trajectory. Editing
+// a title or pin can change the directory timestamp without executing a turn.
+async function readActivity() {
+  if (binding.mode !== 'machine-v2') return;
+  const response = await callDesktopService<{
+    trajectorySummaries?: Record<string, TrajectorySummary>;
+  }>('GetAllCascadeTrajectories', { excludeSubtrajectories: true }, 3000);
+  return response?.trajectorySummaries;
+}
+
 let snapshot = initialSnapshot;
 let lastConversationsPayload = '';
 let lastConversationsWrittenAt = 0;
@@ -368,8 +429,17 @@ function mergeState(
     (!latest.summary || latest.summary === current.summary)
   )
     return current;
+  const ended =
+    (current.runState === 'RUN_STATE_RUNNING' || current.runState === 'RUN_STATE_CANCELLING') &&
+    latest.runState === 'RUN_STATE_IDLE' &&
+    latest.updateTime &&
+    latest.updateTime !== current.updateTime &&
+    Number.isFinite(Date.parse(latest.updateTime));
+  const { lastActivityAt: previousActivity, ...metadata } = current;
+  const activity = ended ? latest.updateTime : (latest.lastActivityAt ?? previousActivity);
   return {
-    ...current,
+    ...metadata,
+    ...(latest.runState === 'RUN_STATE_IDLE' && activity ? { lastActivityAt: activity } : {}),
     runState: latest.runState,
     ...(latest.updateTime ? { updateTime: latest.updateTime } : {}),
     ...(latest.summary ? { summary: latest.summary } : {}),
@@ -381,6 +451,13 @@ function publishDirectory({
   projects,
   projectCompleteness,
 }: Omit<ConversationsSnapshot, 'updatedAt'>) {
+  conversations = conversations.map((entry) => {
+    const count = taskCounts?.get(entry.id);
+    if (entry.backgroundTaskCount === count) return entry;
+    const { backgroundTaskCount: _old, ...rest } = entry;
+    if (!count) return rest;
+    return { ...rest, backgroundTaskCount: count };
+  });
   conversations.sort((a, b) => {
     const ta = Date.parse(a.updateTime ?? a.createTime ?? '') || 0;
     const tb = Date.parse(b.updateTime ?? b.createTime ?? '') || 0;
@@ -404,6 +481,7 @@ function publishDirectory({
 
 async function syncConversations() {
   const before = new Map(snapshot.conversations.map((c) => [c.id, c]));
+  const activity = readActivity().catch(() => undefined);
   const collected = new Map<string, AntigravityConversationSummary>();
   let pageToken: string | undefined;
   const seenTokens = new Set<string>();
@@ -456,6 +534,24 @@ async function syncConversations() {
   }
 
   const projects = mergeProjectCatalogs(configCatalog.projects, convProjects);
+  const summaries = await activity;
+  for (const entry of collected.values()) {
+    if (entry.runState !== 'RUN_STATE_IDLE') continue;
+    const trajectory = summaries?.[entry.id];
+    const prior = before.get(entry.id);
+    if (
+      trajectory?.status === 'CASCADE_RUN_STATUS_IDLE' &&
+      !trajectory.interrupted &&
+      !trajectory.killed &&
+      (trajectory.stepCount ?? 0) > 0 &&
+      trajectory.lastModifiedTime &&
+      Number.isFinite(Date.parse(trajectory.lastModifiedTime))
+    ) {
+      entry.lastActivityAt = trajectory.lastModifiedTime;
+    } else if (!trajectory && prior?.lastActivityAt && prior.updateTime === entry.updateTime) {
+      entry.lastActivityAt = prior.lastActivityAt;
+    }
+  }
   // A status read can finish while a slow page or project lookup is in flight.
   for (const current of snapshot.conversations) {
     const listed = collected.get(current.id);
@@ -1044,6 +1140,7 @@ heartbeat();
 void refreshModels().catch(() => {});
 setInterval(() => void refreshModels().catch(() => {}), 60_000);
 refreshDirectory(true);
+if (hasConversationService) void refreshBackgroundTasks().catch(() => {});
 setInterval(heartbeat, 4000);
 if (interactions)
   setInterval(
@@ -1056,6 +1153,7 @@ if (interactions)
 if (hasConversationService) {
   setInterval(() => {
     refreshDirectory();
+    void refreshBackgroundTasks().catch(() => {});
     void updateStates().catch(() => {});
   }, statusIntervalMs);
 }

@@ -640,6 +640,8 @@ struct AntigravityDesktopConversation: Decodable, Identifiable {
   let projectId: String?
   let runState: String
   let waitingForApproval: Bool?
+  let backgroundTaskCount: Int?
+  let lastActivityAt: String?
   let archived: Bool?
   let pinned: Bool?
   let starred: Bool?

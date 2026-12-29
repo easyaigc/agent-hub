@@ -198,6 +198,9 @@ export interface AntigravityConversationSummary {
   summary?: string;
   projectId?: string;
   runState: 'RUN_STATE_IDLE' | 'RUN_STATE_RUNNING' | 'RUN_STATE_CANCELLING' | 'UNKNOWN';
+  /** Independent of the foreground run state and never a control target. */
+  backgroundTaskCount?: number;
+  lastActivityAt?: string;
   updateTime?: string;
   createTime?: string;
   archived?: boolean;
@@ -1229,6 +1232,8 @@ export interface AntigravityConversationHistory {
   plan?: AntigravityPlanStep[];
   receipts: AntigravityHistoryReceipt[];
   runState: AntigravityConversationSummary['runState'];
+  backgroundTaskCount?: number;
+  lastActivityAt?: string;
 }
 
 const DATA_URI_PATTERN = /data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}/gi;
@@ -1725,7 +1730,8 @@ export function transcriptSignature(binding: Binding, conversationId: string): s
     .join(',');
   const stopReq = readStopRequest(binding, conversationId);
   const stopSig = stopReq ? `${stopReq.turnId}:${stopReq.consumed ? '1' : '0'}` : '';
-  return `${fileSig}|${conv?.runState ?? 'UNKNOWN'}|${conv?.updateTime ?? ''}|${activeOps}|${stopSig}`;
+  const activity = [conv?.backgroundTaskCount, conv?.lastActivityAt].join(':');
+  return `${fileSig}|${conv?.runState ?? 'UNKNOWN'}|${conv?.updateTime ?? ''}|${activeOps}|${stopSig}|${activity}`;
 }
 
 const BG_TASK_LAUNCH_ID_REGEX =
@@ -2505,6 +2511,10 @@ export function readConversationHistory(
     ...(plan.length > 0 ? { plan } : {}),
     receipts,
     runState,
+    ...(conv?.backgroundTaskCount !== undefined
+      ? { backgroundTaskCount: conv.backgroundTaskCount }
+      : {}),
+    ...(conv?.lastActivityAt ? { lastActivityAt: conv.lastActivityAt } : {}),
   };
 }
 

@@ -120,7 +120,9 @@ class EasyWorkAgentClient(private val sessions: EasyWorkChannels): AgentReads,Ag
     private fun state(active: JSONObject?): String = when(active?.optString("status")) {
         null,"completed"->"idle";"running","queued","starting","pending"->"running";"paused","interrupted","cancelled","failed"->active.getString("status");else->"unknown"
     }
-    private fun conversation(client: MobileClient,v: JSONObject)=MobileThread(v.getString("id"),client.id,v.optional("title")?:v.optional("firstUserMessageText")?:"新对话",state(v.optJSONObject("activeRun")),v.optional("projectId"),unread=v.optBoolean("hasUnreadTurn"))
+    private fun conversation(client: MobileClient,v: JSONObject)=MobileThread(v.getString("id"),client.id,v.optional("title")?:v.optional("firstUserMessageText")?:"新对话",state(v.optJSONObject("activeRun")),v.optional("projectId"),unread=v.optBoolean("hasUnreadTurn"),
+        lastTurnStatus=v.optional("lastTurnStatus") ?: v.optJSONObject("latestRun")?.optional("status"),
+        lastTurnCompletedAt=v.optional("lastTurnCompletedAt") ?: v.optJSONObject("latestRun")?.let { it.optional("completedAt") ?: it.optional("finishedAt") })
     override suspend fun workspace(client: MobileClient,projectCursor: String?,threadCursor: String?): MobileWorkspace {
         val c=channel(client);val context=c.request("runtime/context")
         require(EasyWorkTarget.decode(context.getJSONObject("target"))==c.target)

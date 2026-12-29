@@ -103,6 +103,8 @@ data class AntigravityDesktopConversation(
     val updateTime: String? = null,
     val readState: JSONObject? = null,
     val waitingForApproval: Boolean = false,
+    val backgroundTaskCount: Int? = null,
+    val lastActivityAt: String? = null,
 ) {
     val displayTitle: String
         get() = title?.trim()?.takeIf { it.isNotEmpty() }
@@ -124,6 +126,8 @@ data class AntigravityDesktopConversation(
                 updateTime = value.optional("updateTime"),
                 readState = value.optJSONObject("readState"),
                 waitingForApproval = value.optBoolean("waitingForApproval", false),
+                backgroundTaskCount = MobileWorkspaceMetadata.count(value, "backgroundTaskCount"),
+                lastActivityAt = value.optional("lastActivityAt"),
             )
         }
     }
@@ -269,6 +273,8 @@ data class AntigravityDesktopHistorySnapshot(
     val runState: String,
     val readState: JSONObject?,
     val approvals: JSONArray? = null,
+    val backgroundTaskCount: Int? = null,
+    val lastActivityAt: String? = null,
 ) {
     companion object {
         fun decode(value: JSONObject, expectedHostId: String, expectedConversationId: String): AntigravityDesktopHistorySnapshot {
@@ -297,6 +303,8 @@ data class AntigravityDesktopHistorySnapshot(
                 plan = value.optJSONArray("plan"),
                 receipts = value.optJSONArray("receipts"),
                 approvals = value.optJSONArray("approvals"),
+                backgroundTaskCount = MobileWorkspaceMetadata.count(value, "backgroundTaskCount"),
+                lastActivityAt = value.optional("lastActivityAt"),
                 runState = value.optional("runState") ?: "RUN_STATE_IDLE",
                 readState = value.optJSONObject("readState"),
             )
@@ -593,6 +601,8 @@ class AntigravityAgentClient(
                         state = if (item.waitingForApproval && "approvals" in caps) "waiting-for-approval" else mapRunState(item.runState),
                         projectId = projectId,
                         archived = item.archived,
+                        backgroundTaskCount = item.backgroundTaskCount,
+                        lastActivityAt = item.lastActivityAt,
                     ),
                 )
             }
@@ -625,6 +635,8 @@ class AntigravityAgentClient(
                     .put("hostId", client.id)
                     .put("title", t.title)
                     .put("state", t.state)
+                    .put("backgroundTaskCount", t.backgroundTaskCount)
+                    .put("lastActivityAt", t.lastActivityAt)
                     .apply {
                         t.projectId?.let { put("projectId", it) }
                         t.archived?.let { put("archived", it) }
@@ -759,6 +771,8 @@ class AntigravityAgentClient(
                 windowKind = windowSpec.kind,
                 historyRevision = windowSpec.revision.takeIf { it != HistoryWindowPolicy.ABSENT_REVISION },
                 readState = remote.readState,
+                backgroundTaskCount = remote.backgroundTaskCount,
+                lastActivityAt = remote.lastActivityAt,
             )
             return HostReadCodec.history(wire.toString()).copy(
                 messages = normalizeMessages(remote.messages, running = remote.runState == "RUN_STATE_RUNNING"),
@@ -830,6 +844,8 @@ class AntigravityAgentClient(
         windowKind: String?,
         historyRevision: Long? = null,
         readState: JSONObject? = null,
+        backgroundTaskCount: Int? = null,
+        lastActivityAt: String? = null,
     ): JSONObject = JSONObject()
         .put("hostId", hostId)
         .put("threadId", threadId)
@@ -844,7 +860,7 @@ class AntigravityAgentClient(
                 put("historyWindow", JSONObject().put("version", 1).put("kind", windowKind))
                 put("historyRevision", historyRevision ?: 1L)
             }
-            if (readState != null) {
+            if (readState != null || backgroundTaskCount != null || lastActivityAt != null) {
                 put(
                     "thread",
                     JSONObject()
@@ -852,6 +868,8 @@ class AntigravityAgentClient(
                         .put("hostId", hostId)
                         .put("title", "")
                         .put("state", runtimeJson.optString("state", "idle"))
+                        .put("backgroundTaskCount", backgroundTaskCount)
+                        .put("lastActivityAt", lastActivityAt)
                         .put("readState", readState),
                 )
             }

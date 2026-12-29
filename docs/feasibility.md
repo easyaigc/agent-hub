@@ -369,6 +369,8 @@ Codex 已按用户确认的短时延迟同步要求接入原生持久队列：�
 
 ## Antigravity 原桌面
 
+本机 Antigravity 2.43.1 安装包的协议描述提供 `ListBackgroundTasks` 和 `GetAllCascadeTrajectories`。独立 Sidecar 与合成桌面服务已验证同一会话的多个后台任务、跨会话隔离、任务结束的事件刷新及空轨迹不显示时间。原桌面真实后台任务与其他版本的响应仍需联验。旧端不提供可用时间时不补造数值。
+
 macOS 上的 Antigravity 2.41.1 已用独立注册的 Sidecar 核实。原桌面等待提问时会话仍为运行中，`GetCascadeTrajectory` 和 `GetCascadeTrajectorySteps` 均可读取原等待项。选择原选项与拒绝单次命令权限分别经 `HandleCascadeUserInteraction` 提交，原步骤、对话记录和模型后续回复一致，最终恢复空闲。权限使用 `permission.allow` 和 `scope`，拒绝的布尔默认值可能在回读时省略。内部服务是否允许其他交互类型及其他桌面版本仍须分别核实。
 
 在 macOS 的 Antigravity 2.41.1 上，只读目录已核实 Gemini Carbon 提供 low、medium、high 三档。桌面 `agentapi` 使用具体模型 ID，单靠请求受理无法证明实际运行模型。版本、登录状态和可用模型因目标而异，需按目标目录选择，并核对同轮回执。

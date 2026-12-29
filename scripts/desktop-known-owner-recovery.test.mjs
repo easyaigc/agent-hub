@@ -433,6 +433,7 @@ for (const outcome of ['interrupted', 'completed', 'failed']) {
       const terminal = structuredClone(running);
       terminal.threadRuntimeStatus = { type: 'idle' };
       terminal.turns[0].status = outcome;
+      terminal.turns[0].completedAt = 1_700_000_000;
       // Match the real desktop's paged canonical history, including a tool
       // whose individual status has not received its own completion patch.
       terminal.turnHistory = {
@@ -493,6 +494,10 @@ for (const outcome of ['interrupted', 'completed', 'failed']) {
       const batch = await f.session.poll(0, '', new AbortController().signal, id);
       assert.equal(batch.events.at(-1).snapshot.runtime.turnId, null);
       assert.equal(batch.events.at(-1).snapshot.thread.lastTurnStatus, outcome);
+      assert.equal(
+        batch.events.at(-1).snapshot.thread.lastTurnCompletedAt,
+        outcome === 'completed' ? '2023-11-14T22:13:20.000Z' : undefined,
+      );
       assert(oldRevision > 2);
       const next = structuredClone(terminal);
       next.latestTurnStartMessageId = 'next-input';

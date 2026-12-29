@@ -4501,7 +4501,7 @@
     {
       "id": "F02",
       "group": "连接与 Agent",
-      "assertion": "顶部／侧栏切换客户端，名称、来源、在线与能力状态准确，恢复上次选择；进行中数量按准确Host活跃ID去重，离线/无快照/仅历史显示未知，归档不制造停止",
+      "assertion": "顶部／侧栏切换客户端，名称、来源、在线与能力状态准确，恢复上次选择；进行中数量按准确Host活跃ID去重，离线/无快照/仅历史显示未知，归档不制造停止；前台、待处理和后台任务按会话合计一次",
       "sourceAliases": [
         "UI",
         "State",
@@ -4567,7 +4567,7 @@
       ],
       "scenarios": ["S01"],
       "ui": ["UI01", "UI03"],
-      "revision": 64,
+      "revision": 65,
       "implementation": {
         "ios": "code-present",
         "android": "implemented"
@@ -5060,7 +5060,7 @@
     {
       "id": "F12",
       "group": "导航与项目",
-      "assertion": "工作区下拉刷新／分页／去重、服务返回排序；失败保留缓存／草稿，刷新不触发桌面导航；刷新期间可见位置与点击区域一致，菜单／折叠／选聊可操作",
+      "assertion": "工作区下拉刷新／分页／去重、服务返回排序；失败保留缓存／草稿，刷新不触发桌面导航；刷新期间可见位置与点击区域一致，菜单／折叠／选聊可操作；置顶、最近和项目会话区分前台与后台执行，已读且执行结束后按分钟、小时或天显示相对时间",
       "sourceAliases": [
         "UI",
         "State",
@@ -5085,7 +5085,7 @@
       ],
       "scenarios": ["S02", "S11"],
       "ui": ["UI02"],
-      "revision": 17,
+      "revision": 18,
       "implementation": {
         "ios": "code-present",
         "android": "implemented"
@@ -27725,6 +27725,51 @@
         "scripts/windows-host-regular-domain.mjs": "83c2fbcf90772e5a1868316c324880a6e168fdd0dbb6ed11ac9a1e97980245a3",
         "scripts/windows-startup-preflight.mjs": "e85d17e26270441de0ba8b325ad1ed03c6fe2e641129645fbbca67fcc16aac02",
         "scripts/windows-startup-preflight.test.mjs": "46295208d0d6cc45c345b264e63a2cf1233ebe3bbdbac93ed921cc3be871d86a"
+      }
+    },
+    {
+      "id": "mobile-thread-activity-20261228",
+      "baseCommit": "9235ef55dae66ae68c4aaea13264fc8e08ba428b",
+      "features": ["F02", "F12"],
+      "summary": "会话后台任务、运行计数与上次执行结束的相对时间。",
+      "files": {
+        "apps/android/src/androidTest/assets/localization-catalog.json": "75cc7350fca3a254243409795855af3402accfb54e3b93789f7f5b21ce8ac8dd",
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/MobileSidebarTest.kt": "e7ccb72fcdfd711d02efc68d7c84f02ce40121f46bc950accd5f734d32de9c90",
+        "apps/android/src/main/kotlin/com/agenthub/android/AntigravityAgentClient.kt": "c21e7151306bcc23cb0fb55ebbca446d933fc630f32d8ea85541c4edb6546638",
+        "apps/android/src/main/kotlin/com/agenthub/android/EasyWorkAgentClient.kt": "ff19d59bfbbd92e27edc8ff69037712ac30b9fa567b34b15c3ac0779fa606986",
+        "apps/android/src/main/kotlin/com/agenthub/android/ExecutionPanels.kt": "a2df59b2f988f528e2443b0a0b4447e73cc538dbe23f872f9f25b7c184a8baca",
+        "apps/android/src/main/kotlin/com/agenthub/android/HostReads.kt": "ed1729cb7b83eb59ee3622549c3f5a31dbd0deb836fa298c47a37e57107c78f5",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileSession.kt": "2db298eb1a9f928d7de0662d5f9c842b3d49dfe5a1ffbb419977791b8d40e587",
+        "apps/android/src/main/kotlin/com/agenthub/android/MobileWorkspaceMetadata.kt": "3ae6721ac710fb06b2e182f1c21467b8d76603689ec378227f38fd5bdaf52941",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeCodexFlow.kt": "7da23c297f303a2a32498cd95192be20d2d46d35373d1b8ae5970a4ba082384b",
+        "apps/android/src/main/kotlin/com/agenthub/android/Sidebar.kt": "f42519dbe01a782e920fc6fb78770f5f8e57e2913afebe9a4068dc7e15ffa17f",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "91e51cc38f61c2be3ac2a395b3a19ef7d3dbaea8439746488121b203fa5b7661",
+        "apps/android/src/main/res/values/product_strings.xml": "8c430b716eeb858b78ce9a999ce92fca079dfd341ed268ebe05bedccf9688604",
+        "apps/host-agent/src/antigravity/bridge.ts": "23186388d16ee9c05b1e45ea136d9fc181df8f6d6868dc15ea57d38bbd55d4ab",
+        "apps/host-agent/src/antigravity/routes.ts": "29030f4601e45fbeb1cfea4847b56d03f1623dba0839a490d5f1cc06cd6a4e39",
+        "apps/host-agent/src/antigravity/sidecar-entry.ts": "96af193679a460d1430766c37bdc229b6c4cfb5e8ed28ffa0167396d6f0c7a11",
+        "apps/ios/Resources/en.lproj/Localizable.strings": "bff5bda2cda166f259c7ead52898cc882c0d236f934a5cfd6b7cd7dcc41af65f",
+        "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "7cb88b6cd9d29b5b10bd0314fd20fd6f1ba84f2eef6e4d4c6615e75569656318",
+        "apps/ios/Sources/AntigravityAgentClient.swift": "fdb744d100432e6c67977c8341915db7aa9dd0fdfd7f15a5933206753fb96e6c",
+        "apps/ios/Sources/EasyWorkAgentClient.swift": "f3a4e607c0199ce66f2a2698f7893c4bcd2fbb0e050df268096bff047853cde3",
+        "apps/ios/Sources/HostService.swift": "dddb361d4e6fef6937cfe79a72927a373365e1f0073ccbb3f385ee55b0a16896",
+        "apps/ios/Sources/Models.swift": "806406a5c0d988b4aefd0aef5682170ab569dcf3a27322225e78739f2fafe54d",
+        "apps/ios/Sources/RootView.swift": "8cf2c24c03490093da89ee43f54595e1f1997fc5ef78e74c0d14268b95d5a7ce",
+        "apps/ios/Sources/SessionStore.swift": "b14da099e4d1e4cc78d7c496361d1a49e64332792a95e7b534cba552498d53f0",
+        "apps/ios/Sources/SharedMobileRules.swift": "0308abe09d519e1bc5cea9756d2f087b4ed380c4b08c1fbffe100fda492c15af",
+        "apps/ios/Tests/AntigravitySharedChatUITests.swift": "8bd91983c15b2a81b9de8c2f47143fc5bc6913f3b716d720d08d0bf840bce805",
+        "packages/codex-adapter/src/desktop-workspace-view.ts": "a0cc992ab96375e60adc4d4375e5d1632af855717d0753c00fb9f78b9b57624c",
+        "packages/codex-adapter/src/history-reader.ts": "8c906af8aaa235b6306e9eaa2610f433976dcf68186807a53dca9fe32335ae27",
+        "packages/codex-adapter/src/runtime-session.ts": "1015b9a8110744607483d6f8b9e25b36dced4842c807aa3e7bd1bd6072e7f9b6",
+        "packages/codex-adapter/src/runtime.ts": "f9f769cd734dd07981c7879eb9e0a06cc678a927ae4435090711ab10cbbdb2ed",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/ChatManagementRules.kt": "b1f3ec8627909b26825b4763c31ccc5b0b6e2529fb0045d6a97349290f17a6c2",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/WorkspaceSidebarRules.kt": "e43961b774602451c572c804b97c5616107eb4a5bef76ad5c45203911bbbb9fd",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/WorkspaceSidebarRulesTest.kt": "90a05308dcb52138b08819da1913ec427524e52e056162d722a99889dda6d143",
+        "packages/protocol/schemas/codex-mobile-http-v1.schema.json": "342d498c5df8fb602deaeb662b981284328a02e270f725763d5346e7ee9e36e9",
+        "scripts/antigravity-history-events.test.mjs": "8166eee4e6a40508cb6ce6fbe3c4ff154830c4771e230a30f8c9ea3656475e17",
+        "scripts/antigravity-shared-chat-ios-acceptance.mjs": "490b0a2f5f7821e4cb295887a7d38f2a5c19b5386b7cf449616b2107b8702e58",
+        "scripts/desktop-known-owner-recovery.test.mjs": "e8dd0ff408082c885c0e902527800ac350fb05be77a09339d9c40853d41c0e04",
+        "scripts/reply-timestamp-adapters.test.mjs": "af7fa955cf30a98c7f5d2613397194efcc594a1d972951927b44931207784965"
       }
     }
   ]

@@ -205,7 +205,7 @@ extension SharedMobileRules {
     workspaceAvailable: Bool, connectionMode: String?, conversations: [Conversation]) -> Int? {
     WorkspaceSidebarRules.shared.runningCount(hostId: hostId, online: online, demo: demo,
       workspaceAvailable: workspaceAvailable, connectionMode: connectionMode, conversations: conversations.map {
-        ConversationActivity(id: $0.id, hostId: $0.hostId, state: $0.state)
+        ConversationActivity(id: $0.id, hostId: $0.hostId, state: $0.displayState)
       })?.intValue
   }
   static func sidebarExpanded(preference: Bool, searching: Bool) -> Bool {

@@ -1685,6 +1685,7 @@ private var userRequestedWorkspaceGeneration: UUID?
         if result.pendingAsyncQuestionCount == nil { result.pendingAsyncQuestionCount = prior.pendingAsyncQuestionCount }
         if result.archiveUnavailableReason == nil { result.archiveUnavailableReason = prior.archiveUnavailableReason }
         if result.lastTurnStatus == nil { result.lastTurnStatus = prior.lastTurnStatus }
+        if result.readState == nil { result.readState = prior.readState }
       }
     }
     if result.archived == nil { result.archived = prior?.archived }
@@ -6749,13 +6750,16 @@ extension SessionStore {
   }
   func chatTaskStatus(_ thread: Conversation) -> String {
     let selected = thread.hostId == client?.id && thread.id == selectedThreadId
-    let state = selected ? runtime?.state ?? thread.state : thread.state
+    let state = WorkspaceSidebarRules.shared.displayState(
+      state: selected ? runtime?.state ?? thread.state : thread.state,
+      backgroundTaskCount: Int32(clamping: thread.backgroundTaskCount ?? 0))
     let status = SharedMobileRules.chatTaskStatus(state: state, lastTurnStatus: thread.lastTurnStatus,
       archived: thread.archived == true, online: client?.online == true,
       unconfirmed: selected && (loadedHistoryGeneration != historyGeneration || conversationSyncFailure != nil))
     let text: String
     switch status.code {
     case "running": text = L10n.tr("执行中")
+    case "background": text = L10n.tr("后台执行中")
     case "approval": text = L10n.tr("等待审批")
     case "failed": text = L10n.tr("执行失败")
     case "stopped": text = L10n.tr("已停止")

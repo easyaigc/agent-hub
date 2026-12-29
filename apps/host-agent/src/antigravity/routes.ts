@@ -1211,6 +1211,10 @@ export function antigravityDesktop(
                     turnInProgress: snap.turnInProgress,
                     ...(snap.activeTurnId ? { activeTurnId: snap.activeTurnId } : {}),
                     runState: snap.runState,
+                    ...(snap.backgroundTaskCount !== undefined
+                      ? { backgroundTaskCount: snap.backgroundTaskCount }
+                      : {}),
+                    ...(snap.lastActivityAt ? { lastActivityAt: snap.lastActivityAt } : {}),
                     ...(approvalOwner(binding)
                       ? { approvals: projected(binding, target, conversationId, snap.runState) }
                       : {}),

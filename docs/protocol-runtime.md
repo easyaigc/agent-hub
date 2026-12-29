@@ -1,5 +1,11 @@
 # 运行时 HTTP 协议 v1
 
+## 会话活动与时间
+
+- Codex 工作区和历史的会话摘要可带 ISO 8601 字段 `lastTurnCompletedAt`。只采纳最新成功轮次的完成时间，原桌面缺少轮次时间时可使用该轮最后一条助手消息的完成时间。仅有目录更新时间、创建时间或排序时间时留空。历史结果不授予实时控制。
+- Antigravity 机器模式的 `conversations`、`history`、`events` 增加可选的 `backgroundTaskCount` 和 `lastActivityAt`。Sidecar 每轮通过一次 `ListBackgroundTasks` 读取全机正在执行的后台任务，按 `conversationId` 计数。空列表清除标记，短时查询失败保留上次结果，超过 15 秒仍无法取得新结果则撤去标记。列表探测不改变 `runState`、`turnInProgress`、`activeTurnId`、排队条件或回执。旧端忽略扩展，固定会话继续原有流程。
+- Antigravity 的时间来源是有步骤的空闲轨迹摘要 `lastModifiedTime` 或观察到运行转空闲时的 `updateTime`。它近似表示最后活动，不保证精确到执行器终止时刻。缺证据时不使用目录刷新时间。手机仅在没有前台执行、后台任务、待处理或未读提示时展示时间。
+
 ## Antigravity 提问和权限决定
 
 机器模式在原有设备鉴权和 Antigravity 作用域下按 `antigravity:approvals:v1` 协商下列映射。Codex 仍使用原有 `/v1/approvals`，EasyWork 和固定会话请求保持原契约。

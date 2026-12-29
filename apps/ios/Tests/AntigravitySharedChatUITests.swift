@@ -237,12 +237,15 @@ final class AntigravitySharedChatUITests: XCTestCase {
     XCTAssertTrue(alphaTarget.waitForExistence(timeout: 15))
     let betaTarget = app.buttons["thread-\(convBeta)"].exists ? app.buttons["thread-\(convBeta)"] : app.buttons["recent-thread-\(convBeta)"]
     XCTAssertTrue(betaTarget.waitForExistence(timeout: 15))
+    XCTAssertTrue((alphaTarget.value as? String)?.contains("后台执行中") == true, "Expected background activity on the idle parent")
+    XCTAssertEqual(betaTarget.value as? String, "2d")
     screenshot(app, "02-antigravity-sidebar-list")
 
     alphaTarget.tap()
     XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Existing alpha prompt")).firstMatch.waitForExistence(timeout: 20))
     XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Existing alpha reply")).firstMatch.waitForExistence(timeout: 20))
     XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Existing alpha sys notice")).firstMatch.waitForExistence(timeout: 15))
+    XCTAssertTrue(app.descendants(matching: .any)["runtime-background"].waitForExistence(timeout: 10))
     screenshot(app, "03-antigravity-alpha-history")
 
     // 3a. Load earlier history pages (local window + intermediate remote page + oldest page)

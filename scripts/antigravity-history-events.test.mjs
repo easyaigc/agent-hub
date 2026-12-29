@@ -235,11 +235,28 @@ if (process.argv[2] === 'get-conversation-metadata') {
   );
   chmodSync(stubAgentApi, 0o755);
 
+  let tasks = [
+    { conversationId: convNewer, task: { title: 'private task body' } },
+    { conversationId: convNewer },
+    { conversationId: '66666666-0000-4000-8000-111111111111' },
+  ];
+  const lastModifiedTime = '2026-12-11T23:12:17Z';
   const lsServer = createHttpServer(async (req, res) => {
     for await (const _ of req) {
       /* drain */
     }
     res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url === '/exa.language_server_pb.LanguageServerService/ListBackgroundTasks')
+      return res.end(JSON.stringify(tasks.length ? { tasks } : {}));
+    if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories')
+      return res.end(
+        JSON.stringify({
+          trajectorySummaries: {
+            [convNewer]: { status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 4, lastModifiedTime },
+            [convOlder]: { status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 0, lastModifiedTime },
+          },
+        }),
+      );
     if (req.url?.endsWith('/ListConversations')) {
       res.end(
         JSON.stringify({
@@ -282,7 +299,11 @@ if (process.argv[2] === 'get-conversation-metadata') {
     await waitFor(() => {
       try {
         const snap = JSON.parse(readFileSync(join(bridgeDir, 'conversations.json'), 'utf8'));
-        return snap.conversations?.length === 2 && snap.projects?.length === 1;
+        return (
+          snap.conversations?.length === 2 &&
+          snap.projects?.length === 1 &&
+          snap.conversations[0]?.backgroundTaskCount === 2
+        );
       } catch {
         return false;
       }
@@ -293,6 +314,15 @@ if (process.argv[2] === 'get-conversation-metadata') {
     assert.equal(convSnap.conversations[1].id, convOlder);
     assert.equal(convSnap.projects[0].id, projectId);
     assert.equal(convSnap.projects[0].name, 'codex-manage');
+    assert.equal(convSnap.conversations[0].lastActivityAt, lastModifiedTime);
+    assert.equal(convSnap.conversations[1].lastActivityAt, undefined);
+    assert.equal(convSnap.conversations[1].backgroundTaskCount, undefined);
+    assert.doesNotMatch(JSON.stringify(convSnap), /private task body/);
+    const history = readConversationHistory(localBinding(bindingFile), convNewer);
+    assert.equal(history.backgroundTaskCount, 2);
+    assert.equal(history.runState, 'RUN_STATE_IDLE');
+    assert.equal(history.turnInProgress, false);
+    assert.equal(history.activeTurnId, undefined);
 
     const logsFile = join(
       dataRoot,
@@ -342,6 +372,19 @@ if (process.argv[2] === 'get-conversation-metadata') {
     assert.equal(updated.events[0].type, 'history.updated');
     assert.equal(updated.events[0].conversationId, convNewer);
     assert.notEqual(updated.cursor, initial.cursor);
+    assert.equal(updated.events[0].backgroundTaskCount, 2);
+    tasks = [];
+    const done = await router.respond(
+      { method: 'GET', headers: {} },
+      new URL(
+        `http://127.0.0.1/v1/antigravity/events?hostId=${hostId}&conversationId=${convNewer}&after=${encodeURIComponent(updated.cursor)}`,
+      ),
+      async () => Buffer.alloc(0),
+    );
+    assert.equal(done.events.length, 1, 'task-only changes wake the long poll');
+    assert.equal(done.events[0].backgroundTaskCount, undefined);
+    assert.equal(done.events[0].lastActivityAt, lastModifiedTime);
+    assert.equal(done.events[0].turnInProgress, false);
   } finally {
     router?.close();
     sidecarProc?.kill('SIGTERM');

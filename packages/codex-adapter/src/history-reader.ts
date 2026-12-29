@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { createJsonLineReader } from './json-lines.js';
 import { dirname, isAbsolute, normalize, sep } from 'node:path';
 import type { ClientType, WorkspaceSidebar } from '@codex-manage/protocol';
-import { renderItem, type RenderItem } from './runtime.js';
+import { renderItem, turnCompletedAt, type RenderItem } from './runtime.js';
 import { DesktopSidebar, desktopPinnedSection } from './desktop-sidebar.js';
 import { historyIdentity } from './desktop-history-identity.js';
 import { isDesktopHistoryCursor } from './desktop-history-cursor.js';
@@ -94,6 +94,16 @@ export interface ReadThread {
   archived?: boolean;
 }
 export type ReadMessage = Omit<RenderItem, 'paths'>;
+type LatestTurn = { id: string; status: string; completedAt?: string };
+
+function latestTurnEvidence(raw: unknown): LatestTurn | undefined {
+  if (raw == null) return;
+  const turn = object(raw);
+  if (typeof turn.id !== 'string' || typeof turn.status !== 'string') return;
+  const completedAt = turnCompletedAt(turn);
+  return { id: turn.id, status: turn.status, ...(completedAt ? { completedAt } : {}) };
+}
+
 export interface ReadTurnEvidence {
   id: string;
   status: string;
@@ -814,7 +824,7 @@ export class CodexHistoryReader {
     messages: ReadMessage[];
     nextCursor: string | null;
     turns: ReadTurnEvidence[];
-    latestTurn?: { id: string; status: string };
+    latestTurn?: LatestTurn;
     directory?: string;
     historyMode?: string;
   }> {
@@ -843,7 +853,7 @@ export class CodexHistoryReader {
       )
         throw new Error('Official history source changed');
     }
-    let latestTurn: { id: string; status: string } | undefined;
+    let latestTurn: LatestTurn | undefined;
     let items: unknown[],
       turns: ReadTurnEvidence[] = [],
       nextCursor: string | null = null;
@@ -902,9 +912,7 @@ export class CodexHistoryReader {
               itemsView: 'notLoaded',
             }),
           );
-          const last = object(array(page.data)[0] ?? {});
-          if (typeof last.id === 'string' && typeof last.status === 'string')
-            latestTurn = { id: last.id, status: last.status };
+          latestTurn = latestTurnEvidence(array(page.data)[0]);
         } catch {
           // Older readers may lack turn summaries. History remains readable;
           // without positive evidence its runtime status remains unknown.
@@ -924,8 +932,7 @@ export class CodexHistoryReader {
       }
       const rawTurns = array(object(result.thread).turns);
       turns = this.turnEvidence(rawTurns);
-      const last = turns.at(-1);
-      if (!pageCursor && last) latestTurn = { id: last.id, status: last.status };
+      if (!pageCursor) latestTurn = latestTurnEvidence(rawTurns.at(-1));
       items = rawTurns.flatMap((rawTurn) => {
         const turn = object(rawTurn);
         return array(turn.items).map((item) => ({

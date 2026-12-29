@@ -256,6 +256,7 @@ export class DesktopWorkspaceView {
         ...(chosen ? { projectId: current.projectId, projectIds: current.projectIds ?? [] } : {}),
         turnId: execution.turnId,
         lastTurnStatus: execution.lastTurnStatus,
+        lastTurnCompletedAt: execution.lastTurnCompletedAt,
         pendingAsyncQuestionCount: current?.pendingAsyncQuestionCount ?? 0,
         // Archival changes catalog membership, independently of the observed task outcome.
         state: archivedOutcome

@@ -522,6 +522,8 @@ class NativeCodexFlow(private val storage: NativeSessionStorage,private val read
 }
 
 internal fun encodeThread(t: MobileThread)=JSONObject().put("id",t.id).put("hostId",t.hostId).put("title",t.title).put("state",t.state).put("projectId",t.projectId ?: JSONObject.NULL).put("projectIds",JSONArray(t.projectIds)).put("hasUnreadTurn",t.unread).put("readState",t.readState?.json())
+    .put("lastTurnStatus",t.lastTurnStatus).put("lastTurnCompletedAt",t.lastTurnCompletedAt)
+    .put("lastActivityAt",t.lastActivityAt).put("backgroundTaskCount",t.backgroundTaskCount)
 internal fun encodeReceipt(r: DeliveryReceipt)=JSONObject().put("hostId",r.hostId).put("threadId",r.threadId).put("clientMessageId",r.operationId).put("state",r.state).put("turnId",r.turnId ?: JSONObject.NULL).put("error",r.error ?: JSONObject.NULL).put("supersededByTurnId",r.supersededByTurnId ?: JSONObject.NULL).put("text",r.text ?: JSONObject.NULL).put("attachmentIds",JSONArray(r.attachmentIds))
     .put("noticeContext",r.noticeContext ?: JSONObject.NULL).put("queueSource",r.queueSource ?: JSONObject.NULL)
     .put("queuePresent",r.queuePresent ?: JSONObject.NULL).put("canExecuteNow",r.canExecuteNow ?: JSONObject.NULL)

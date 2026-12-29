@@ -728,13 +728,15 @@ struct EasyWorkAgentClient: AgentClient {
   }
   private func conversation(_ client: Client, _ value: [String: Any]) -> Conversation {
     let active = value["activeRun"] as? [String: Any]
+    let latest = value["latestRun"] as? [String: Any]
     return Conversation(id: value["id"] as? String ?? "", hostId: client.id, projectId: value["projectId"] as? String,
       title: value["title"] as? String ?? value["firstUserMessageText"] as? String ?? L10n.tr("新对话"), state: runState(active),
       hasUnreadTurn: value["hasUnreadTurn"] as? Bool,
       archived: value["archived"] as? Bool ?? !(value["archivedAt"] == nil || value["archivedAt"] is NSNull),
       pendingAsyncQuestionCount: value["pendingAsyncQuestionCount"] as? Int,
       archiveUnavailableReason: value["archiveUnavailableReason"] as? String,
-      lastTurnStatus: value["lastTurnStatus"] as? String ?? (value["latestRun"] as? [String: Any])?["status"] as? String)
+      lastTurnStatus: value["lastTurnStatus"] as? String ?? latest?["status"] as? String,
+      lastTurnCompletedAt: value["lastTurnCompletedAt"] as? String ?? latest?["completedAt"] as? String ?? latest?["finishedAt"] as? String)
   }
   private func runState(_ active: [String: Any]?) -> String {
     guard let active else { return "idle" }

@@ -99,6 +99,10 @@ fun StorageIdentityNotice(session: MobileSession) {
     val request=session.creationWaitRequest
     Column(Modifier.fillMaxWidth().heightIn(max=maxHeight).verticalScroll(rememberScrollState()).testTag("execution-panels-scroll").padding(horizontal=16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
         session.transferStatus?.let { Row(Modifier.testTag("transfer-status")) { CircularProgressIndicator(Modifier.size(14.dp),strokeWidth=1.5.dp); Spacer(Modifier.width(8.dp)); Text(it,fontSize=12.sp) } }
+        if (!session.running && session.runtime?.state == "idle" && session.currentChat?.displayState == "background") {
+            Text(productText(if (session.selectedClient.online) "后台执行中" else "执行状态等待同步"),
+                Modifier.testTag("runtime-background"), fontSize=12.sp, color=MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         session.runtime?.plan?.takeIf { it.isNotEmpty() }?.let { RuntimePlanProgress(it,key) }
         if(!session.running)session.runtime?.proposedPlan?.let { ProposedPlanReview(session,it,reading) }
         val approvals=session.runtime?.approvals.orEmpty()

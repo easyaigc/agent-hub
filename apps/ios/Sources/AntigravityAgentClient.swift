@@ -155,7 +155,8 @@ struct AntigravityAgentClient: AgentClient {
           title: title,
           state: item.waitingForApproval == true && caps.contains("approvals") ? "waiting-for-approval" : Self.mapRunState(item.runState),
           readState: item.readState,
-          archived: item.archived))
+          archived: item.archived, lastActivityAt: item.lastActivityAt,
+          backgroundTaskCount: item.backgroundTaskCount))
       }
       let pinnedThreadIds = directory.sidebar?.pinned
         .filter { $0.kind == "thread" }
@@ -282,11 +283,10 @@ struct AntigravityAgentClient: AgentClient {
         generationSettings: remote.lastObservedModel.map {
           GenerationOptions(model: $0, effort: nil, permissionMode: nil)
         })
-      let projectedThread = remote.readState.map {
-        Conversation(
-          id: threadId, hostId: client.id, projectId: nil, title: "",
-          state: runtimeState, readState: $0)
-      }
+      let projectedThread = Conversation(
+        id: threadId, hostId: client.id, projectId: nil, title: "",
+        state: runtimeState, readState: remote.readState, lastActivityAt: remote.lastActivityAt,
+        backgroundTaskCount: remote.backgroundTaskCount)
       let windowSpec = HistoryWindowPolicy.shared.antigravityWindow(
         hasNextCursor: remote.nextCursor != nil,
         requestedCursor: cursor)
@@ -310,7 +310,7 @@ struct AntigravityAgentClient: AgentClient {
         historyWindow: historyWindow,
         synchronization: nil,
         historyRevision: historyRevision,
-        threadMetadataPartial: projectedThread != nil ? true : nil)
+        threadMetadataPartial: true)
     } catch HostServiceError.rejected(404, _) {
       // Backward-compatible fallback for Hosts without /v1/antigravity/history
       let snapshot = try await HostService.antigravitySnapshot(client)
@@ -1411,6 +1411,8 @@ struct AntigravityDesktopHistorySnapshot: Decodable {
   let plan: [PlanStep]?
   let receipts: [DeliveryReceipt]?
   let runState: String
+  let backgroundTaskCount: Int?
+  let lastActivityAt: String?
   let approvals: [Approval]?
   let readState: ThreadReadState?
 }

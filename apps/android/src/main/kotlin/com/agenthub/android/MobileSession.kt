@@ -439,6 +439,24 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
     internal val conversationSyncIssue: ConversationSyncIssue? get()=conversationSyncIssues[targetKey].takeUnless { selectedClient.isDemo || selectedThread.isEmpty() }
     private fun receivedConversationSnapshot(key: String,client: MobileClient,page: MobileHistory,proofIsFresh: Boolean=true) {
         receivePhoneReading(client,page,proofIsFresh)
+        // Only the current latest page may update display metadata. Keep the
+        // catalog's title, grouping, reading state and command target intact.
+        if (proofIsFresh && key == targetKey && page.historyWindowKind != "earlier" &&
+            page.threadId == selectedThread && page.scope != null && sameScope(page.scope, selectedClient.scope) &&
+            page.runtimePresent && page.state != "unknown") {
+            val prior = workspace
+            val row = currentChat
+            if (prior != null && row != null && sameScope(page.scope, prior.scope) &&
+                (page.summary != null || row.backgroundTaskCount != null)) {
+                val next = row.copy(state = page.state, lastTurnStatus = page.summary?.lastTurnStatus,
+                    lastTurnCompletedAt = page.summary?.lastTurnCompletedAt,
+                    backgroundTaskCount = page.summary?.backgroundTaskCount, lastActivityAt = page.summary?.lastActivityAt)
+                if (next != row) {
+                    val revised = prior.copy(threads = prior.threads.map { if (it.id == row.id) next else it })
+                    putWorkspace(clientKey, client, revised.copy(wire = encodeWorkspace(revised).toString()))
+                }
+            }
+        }
         if(proofIsFresh&&key==targetKey&&page.runtimePresent)suggestionNeedsFreshHistory=false
         val state=page.synchronization?.state
         val historyFresh=state in listOf("history","live-window") && page.synchronization?.checkedAt!=null
@@ -1557,8 +1575,8 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val selected=thread.hostId==selectedClient.id&&thread.id==selectedThread
         val state=if(selected)runtime?.state ?: thread.state else thread.state
         val unconfirmed=selected&&(loadedHistorySelections[targetKey]!=(selectionRevision to (revisions[selectedClient.id] ?: 0))||conversationSyncIssue!=null)
-        val status=ChatManagementRules.taskStatus(state,thread.lastTurnStatus,thread.archived==true,selectedClient.online,unconfirmed)
-        val text=when(status.code) { "running"->"执行中";"approval"->"等待审批";"failed"->"执行失败";"stopped"->"已停止";"completed"->"已完成";"idle"->"空闲";else->"状态未确认" }
+        val status=ChatManagementRules.taskStatus(WorkspaceSidebarRules.displayState(state,thread.backgroundTaskCount ?: 0),thread.lastTurnStatus,thread.archived==true,selectedClient.online,unconfirmed)
+        val text=when(status.code) { "running"->"执行中";"background"->"后台执行中";"approval"->"等待审批";"failed"->"执行失败";"stopped"->"已停止";"completed"->"已完成";"idle"->"空闲";else->"状态未确认" }
         return if(status.lastKnown)t.tr("上次状态：%@",t.tr(text)) else t.tr(text)
     }
     internal fun chatLifecycleStatus(thread: MobileThread,t: NativeL10n)=t.tr("%@ · 任务状态：%@",t.tr(if(thread.archived==true)"已归档" else "未归档"),chatTaskStatus(thread,t))
@@ -1665,7 +1683,7 @@ class MobileSession(private val storage: NativeSessionStorage? = null, reader: H
         val snapshot=workspaceFor(client, agentId)
         val conversations=if(client.isDemo && demo) DemoMobileData.threads else snapshot?.threads.orEmpty()
         return WorkspaceSidebarRules.runningCount(client.id,client.online,client.isDemo,snapshot!=null,snapshot?.mode,
-            conversations.map { ConversationActivity(it.id,it.hostId,it.state) })
+            conversations.map { ConversationActivity(it.id,it.hostId,it.displayState) })
     }
     fun unreadConversationCount(client: MobileClient, agentId: String = if (client.isAntigravityOnly) "antigravity" else "codex"): Int =
         if (client.isDemo && demo) DemoMobileData.threads.count { it.hostId == client.id && it.showsUnread }

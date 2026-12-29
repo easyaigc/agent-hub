@@ -53,6 +53,7 @@ import {
   list,
   string,
   renderItem,
+  turnCompletedAt,
   type RenderItem,
   type RuntimeOptions,
   type WireObject,
@@ -205,6 +206,7 @@ interface Project {
 interface Thread {
   archived?: boolean;
   lastTurnStatus?: string | undefined;
+  lastTurnCompletedAt?: string | undefined;
   id: string;
   codexId?: string;
   hostId: string;
@@ -1304,7 +1306,7 @@ export class RuntimeSession {
     projectId: string | null;
     title: string;
     projectIds?: string[];
-  }): Pick<Thread, 'state' | 'turnId' | 'lastTurnStatus'> {
+  }): Pick<Thread, 'state' | 'turnId' | 'lastTurnStatus' | 'lastTurnCompletedAt'> {
     if (!(this.runtime instanceof DesktopRuntime) || metadata.hostId !== this.hostId)
       throw new RuntimeError(403, '目录目标不一致');
     // The execution cache survives restarts; a new read-only connection's allowlist does not.
@@ -1320,7 +1322,12 @@ export class RuntimeSession {
       });
     }
     const thread = this.thread(metadata.id);
-    return { state: thread.state, turnId: thread.turnId, lastTurnStatus: thread.lastTurnStatus };
+    return {
+      state: thread.state,
+      turnId: thread.turnId,
+      lastTurnStatus: thread.lastTurnStatus,
+      lastTurnCompletedAt: thread.lastTurnCompletedAt,
+    };
   }
   async guardChatAction(threadId: string): Promise<void> {
     if (
@@ -2557,6 +2564,8 @@ export class RuntimeSession {
             ['inProgress', 'completed', 'failed', 'interrupted'].includes(latest.status)
               ? latest.status
               : undefined;
+          thread.lastTurnCompletedAt =
+            thread.lastTurnStatus === 'completed' ? latest?.completedAt : undefined;
           this.reconcileReadReceiptEvidence(thread, page.turns ?? []);
           void this.recoverAcceptedReceiptHistory(thread, runtime, target);
           if (
@@ -2911,6 +2920,7 @@ export class RuntimeSession {
         )
           ? status
           : undefined;
+        thread.lastTurnCompletedAt = turnCompletedAt(last);
         if (last) thread.notificationLastTurn = { id: string(last.id), outcome: status };
         thread.state = active ? 'running' : status === 'failed' ? 'failed' : 'idle';
       }
@@ -6315,6 +6325,7 @@ export class RuntimeSession {
       this.desktopSuggestionSources.delete(thread.id);
       thread.turnId = string(object(params.turn).id);
       thread.notificationLastTurn = { id: thread.turnId, outcome: 'inProgress' };
+      thread.lastTurnCompletedAt = undefined;
       if (this.mode === 'shared-runtime') thread.lastTurnStatus = 'inProgress';
       const taskSummary = notificationUserSummary(object(params.turn).items);
       this.notificationTasks.set(threadId, {
@@ -6329,6 +6340,7 @@ export class RuntimeSession {
     } else if (method === 'turn/completed') {
       const turn = object(params.turn);
       thread.notificationLastTurn = { id: string(turn.id), outcome: string(turn.status) };
+      thread.lastTurnCompletedAt = turnCompletedAt(turn);
       if (this.mode === 'shared-runtime') thread.lastTurnStatus = string(turn.status);
       const taskSummary = notificationUserSummary(turn.items);
       if (taskSummary)
@@ -6444,9 +6456,9 @@ export class RuntimeSession {
     thread.hasUnreadTurn =
       typeof state.hasUnreadTurn === 'boolean' ? state.hasUnreadTurn : undefined;
     const turns = desktopTurns(state);
-    const latestStatus = string(
-      turns.findLast((turn) => turn.turnId !== thread.desktopInitializationTurnId)?.status,
-    );
+    const latestTurn = turns.findLast((turn) => turn.turnId !== thread.desktopInitializationTurnId);
+    const latestStatus = string(latestTurn?.status);
+    thread.lastTurnCompletedAt = turnCompletedAt(latestTurn);
     thread.lastTurnStatus = ['inProgress', 'completed', 'failed', 'interrupted'].includes(
       latestStatus,
     )

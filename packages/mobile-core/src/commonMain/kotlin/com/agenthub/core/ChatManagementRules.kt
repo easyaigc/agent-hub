@@ -48,6 +48,7 @@ object ChatManagementRules {
     fun taskStatus(state: String,lastTurnStatus: String?,archived: Boolean,online: Boolean,unconfirmed: Boolean): ChatTaskStatus {
         val code=when(state) {
             "running"->"running"
+            "background"->"background"
             "waiting-for-approval"->"approval"
             "failed"->"failed"
             "interrupted","cancelled"->"stopped"

@@ -2041,3 +2041,4 @@
 "刚刚" = "Just now";
 "%@分钟前" = "%@m ago";
 "昨天 %@" = "Yesterday %@";
+"后台执行中" = "Running in background";

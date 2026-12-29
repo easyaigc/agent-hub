@@ -28,7 +28,9 @@ data class MobileThread(val id: String, val hostId: String, val title: String, v
     val projectId: String? = null, val projectIds: List<String> = emptyList(), val unread: Boolean = false,
     val archived: Boolean? = null, val lastTurnStatus: String? = null,
     val pendingAsyncQuestionCount: Int? = null, val archiveUnavailableReason: String? = null,
-    val readState: ThreadReadState? = null) {
+    val readState: ThreadReadState? = null, val lastTurnCompletedAt: String? = null,
+    val lastActivityAt: String? = null, val backgroundTaskCount: Int? = null) {
+    val displayState get() = com.agenthub.core.WorkspaceSidebarRules.displayState(state, backgroundTaskCount ?: 0)
     fun belongs(project: MobileProject) = hostId == project.hostId && (projectId == project.id || project.id in projectIds)
     val showsUnread get() = unread && state !in listOf("running", "waiting-for-approval")
 }
@@ -130,7 +132,7 @@ data class MobileHistory(val hostId: String, val threadId: String, val messages:
     val runtimePresent: Boolean = false, val runtime: MobileRuntime? = null, val epoch: String? = null, val cursor: Long? = null,
     val windowed: Boolean = false, val historyRevision: Long? = null,
     val historyWindowKind: String? = null, val synchronization: MobileHistorySynchronization? = null,
-    val readState: ThreadReadState? = null)
+    val readState: ThreadReadState? = null, val summary: MobileThread? = null)
 data class MobileHistorySynchronization(val state: String, val checkedAt: String? = null)
 
 /** Conversation-scoped history-window conflict; must not mark the Host offline. */
@@ -159,7 +161,8 @@ object HostReadCodec {
         it.getString("title"), it.getString("state"), it.optional("projectId"),
         it.optJSONArray("projectIds")?.strings().orEmpty(), it.optBoolean("hasUnreadTurn"),
         MobileWorkspaceMetadata.boolean(it,"archived"), MobileWorkspaceMetadata.text(it,"lastTurnStatus"),
-        MobileWorkspaceMetadata.count(it,"pendingAsyncQuestionCount"), MobileWorkspaceMetadata.text(it,"archiveUnavailableReason"),NativeThreadReadingWire.state(it))
+        MobileWorkspaceMetadata.count(it,"pendingAsyncQuestionCount"), MobileWorkspaceMetadata.text(it,"archiveUnavailableReason"),NativeThreadReadingWire.state(it),
+        it.optional("lastTurnCompletedAt"),it.optional("lastActivityAt"),MobileWorkspaceMetadata.count(it,"backgroundTaskCount"))
     fun message(it: JSONObject): MobileMessage = MobileMessage(it.getString("id"), it.getString("role"),
         NativeHistoryStrings.share(it.getString("text")), it.optional("status"), it.optional("kind"), it.optional("detail")?.let(NativeHistoryStrings::share),
         it.optional("runId"), it.optional("replyPhase"), it.optional("replyMessageId"),
@@ -206,7 +209,8 @@ object HostReadCodec {
         it.put("messages", JSONArray())
         return MobileHistory(host, thread, messages, it.optional("nextCursor"), scope,
             runtime?.optional("state") ?: "idle", runtime?.optional("turnId"), it.toString(), runtime != null,
-            runtime?.let { MobileRuntime.decode(it,host,thread) },it.optional("epoch"),if(it.has("cursor") && !it.isNull("cursor")) it.getLong("cursor") else null,windowed,revision,windowKind,synchronization,readingThread?.let(NativeThreadReadingWire::state))
+            runtime?.let { MobileRuntime.decode(it,host,thread) },it.optional("epoch"),if(it.has("cursor") && !it.isNull("cursor")) it.getLong("cursor") else null,windowed,revision,windowKind,synchronization,readingThread?.let(NativeThreadReadingWire::state),
+            readingThread?.takeIf { row -> row.has("state") && row.has("title") }?.let(HostReadCodec::thread))
     }
 }
 

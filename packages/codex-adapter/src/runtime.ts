@@ -292,13 +292,27 @@ export interface RenderItem {
 function isoTimestamp(value: unknown): string | undefined {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value < 1e11 ? value * 1000 : value;
-    return new Date(ms).toISOString();
+    return Number.isFinite(new Date(ms).getTime()) ? new Date(ms).toISOString() : undefined;
   }
   if (typeof value === 'string' && value.trim()) {
     const ms = Date.parse(value);
     if (Number.isFinite(ms)) return new Date(ms).toISOString();
   }
   return undefined;
+}
+
+/** Use terminal turn evidence only. Catalog updates also include edits to the thread. */
+export function turnCompletedAt(turn: WireObject | undefined): string | undefined {
+  if (turn?.status !== 'completed') return;
+  const terminal = isoTimestamp(turn.completedAtMs) ?? isoTimestamp(turn.completedAt);
+  if (terminal) return terminal;
+  // Canonical desktop snapshots can omit the turn clock but retain the final
+  // assistant item's completion. Never take a timestamp from another turn.
+  const final = list(turn.items)
+    .map(object)
+    .findLast((item) => item.type === 'agentMessage');
+  if (!final?.id) return;
+  return isoTimestamp(object(turn.agentMessageCompletedAtMsById)[string(final.id)]);
 }
 
 function itemCreatedAt(item: WireObject, kind: string): string | undefined {

@@ -2,8 +2,32 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import Ajv from 'ajv';
-import { renderItem } from '../packages/codex-adapter/dist/runtime.js';
+import { renderItem, turnCompletedAt } from '../packages/codex-adapter/dist/runtime.js';
 import { subagentHistoryMessages } from '../packages/codex-adapter/dist/subagents.js';
+
+test('sidebar timestamps require a successful turn and prefer the turn end to its final reply', () => {
+  const turn = {
+    status: 'completed',
+    items: [
+      { type: 'agentMessage', id: 'first' },
+      { type: 'agentMessage', id: 'last' },
+    ],
+    agentMessageCompletedAtMsById: { first: 1_766_640_000_000, last: 1_766_640_065_500 },
+  };
+  assert.equal(turnCompletedAt(turn), '2025-12-25T05:21:05.500Z');
+  assert.equal(
+    turnCompletedAt({ ...turn, completedAt: 1_766_640_120 }),
+    '2025-12-25T05:22:00.000Z',
+  );
+  for (const status of ['failed', 'interrupted', 'inProgress', 'unknown'])
+    assert.equal(turnCompletedAt({ ...turn, status }), undefined);
+  assert.equal(
+    turnCompletedAt({ ...turn, agentMessageCompletedAtMsById: { first: 1_766_640_000_000 } }),
+    undefined,
+  );
+  assert.equal(turnCompletedAt({ status: 'completed', completedAt: Number.MAX_VALUE }), undefined);
+  assert.equal(turnCompletedAt({ status: 'completed', updatedAt: 1_766_640_120 }), undefined);
+});
 
 test('Codex renderItem extracts normalized ISO createdAt from item timestamps', () => {
   const reply = renderItem({

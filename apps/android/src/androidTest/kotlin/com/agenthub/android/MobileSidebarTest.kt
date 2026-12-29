@@ -3,7 +3,9 @@ package com.agenthub.android
 import android.graphics.Bitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.platform.app.InstrumentationRegistry
@@ -31,10 +33,22 @@ class MobileSidebarTest {
         finally { ui.runOnIdle { session.leaveForeground() };fixtures.forEach { it.close() } }
     }
     private fun main(block: suspend ()->Unit)=runBlocking { withContext(Dispatchers.Main) { block() } }
-    private fun connect(host: String="sidebar-host-a",writable: Boolean=false): MobileClient {
+    private fun connect(host: String="sidebar-host-a",writable: Boolean=false,activity: Boolean=false): MobileClient {
         val target=TargetScope("codex",null,null,host,"workspace-$host","runtime-$host")
         fun thread(id: String,project: String="p1",archived: Boolean=false)=JSONObject().put("id",id).put("hostId",host).put("title",id.uppercase())
             .put("state","idle").put("projectId",project).put("archived",archived).put("lastTurnStatus","completed")
+            .apply {
+                if (activity) {
+                    val prior = java.time.Instant.now().minusSeconds(32*60+5).toString()
+                    put("lastTurnCompletedAt", prior)
+                    when (id) {
+                        "pinned" -> put("backgroundTaskCount", 2).put("hasUnreadTurn", true)
+                        "row-1" -> put("state", "running").put("backgroundTaskCount", 1)
+                        "row-5" -> put("state", "waiting-for-approval")
+                        "row-0" -> remove("lastTurnCompletedAt")
+                    }
+                }
+            }
         val catalog=JSONObject().put("hostId",host).put("name",host).put("connectionMode",if(writable) "managed-runtime" else "history-only")
             .put("capabilities",JSONArray(if(writable)listOf("threads:create","reply","commands:target-bound:v1")else emptyList<String>())).put("readTarget",CodexCommandCodec.target(target))
             .put("projects",JSONArray(listOf("p1","p2","p3").map { JSONObject().put("id",it).put("hostId",host).put("name","FOLDER $it").put("roots",JSONArray(listOf("/synthetic/shared-root"))) }))
@@ -67,6 +81,40 @@ class MobileSidebarTest {
         val folder=File(instrumentation.targetContext.filesDir,"acceptance/P3-sidebar/$run").apply { mkdirs() }
         val image=instrumentation.uiAutomation.takeScreenshot()
         try { File(folder,"$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG,100,it) } } finally { image.recycle() }
+    }
+    @Test fun backgroundAndElapsedAreDistinctAndNeverReplaceForegroundStatus() {
+        connect(activity=true);open()
+        ui.onNodeWithTag("background-pinned",useUnmergedTree=true).assertIsDisplayed()
+        ui.onNodeWithTag("unread-pinned",useUnmergedTree=true).assertIsDisplayed()
+        ui.onNodeWithTag("elapsed-row-6",useUnmergedTree=true).assertIsDisplayed().assertTextEquals("32m")
+        ui.onNodeWithTag("background-row-1",useUnmergedTree=true).assertDoesNotExist()
+        for (id in listOf("pinned","row-1","row-5","row-0"))
+            ui.onNodeWithTag("elapsed-$id",useUnmergedTree=true).assertDoesNotExist()
+        shot("activity")
+        fun labelBounds(tag: String): androidx.compose.ui.geometry.Rect {
+            val node = ui.onNodeWithTag(tag, useUnmergedTree=true)
+            val layouts = mutableListOf<TextLayoutResult>()
+            node.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { assertTrue(it(layouts)) }
+            val result = layouts.single()
+            // Compose can report the full available paragraph width for wrap-content text.
+            // Compare the rendered line and its final character with the visible label instead.
+            val visible = node.fetchSemanticsNode().boundsInRoot
+            assertEquals(tag, 1, result.lineCount)
+            assertFalse(tag, result.isLineEllipsized(0))
+            assertEquals(tag, result.layoutInput.text.length, result.getLineEnd(0, visibleEnd=true))
+            assertTrue("$tag should fit horizontally", result.getLineLeft(0) >= 0f &&
+                result.getLineRight(0) <= visible.width + 1f)
+            assertTrue("$tag should fit vertically", result.getLineBottom(0) <= visible.height + 1f)
+            return visible
+        }
+        val background = labelBounds("background-pinned")
+        val unread = ui.onNodeWithTag("unread-pinned", useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
+        val elapsed = labelBounds("elapsed-row-6")
+        assertTrue(background.right <= unread.left)
+        assertTrue(ui.onNodeWithText("ROW-6", useUnmergedTree=true).fetchSemanticsNode().boundsInRoot.right <= elapsed.left)
+        val cached = MobileSnapshotCodec.workspace(encodeWorkspace(requireNotNull(session.workspace)).toString())
+        assertEquals("background",cached.threads.single { it.id=="pinned" }.displayState)
+        assertNotNull(cached.threads.single { it.id=="row-6" }.lastTurnCompletedAt)
     }
     @Test fun desktopMixedOrderExcludesArchivedAndPinsFromRecentAndProjectRows() {
         connect();open()

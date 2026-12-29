@@ -1,5 +1,7 @@
 package com.agenthub.core
 
+import kotlin.time.Instant
+
 class ConversationActivity(val id: String,val hostId: String,val state: String)
 
 class SidebarThreadState(val id: String,val hostId: String,val projectId: String?,
@@ -14,12 +16,32 @@ class SidebarOrder(val pinned: List<SidebarPinnedItem>,val recentThreadIds: List
 
 /** Shared display projection only. IDs and ordering never authorize reading or execution. */
 object WorkspaceSidebarRules {
+    /** A background job belongs to an idle foreground turn. It never authorizes turn controls. */
+    fun displayState(state: String, backgroundTaskCount: Int): String =
+        if (state == "idle" && backgroundTaskCount > 0) "background" else state
+
+    /** ISO timestamps only. A sidebar refresh, pin, or rename is not a completed turn. */
+    fun elapsedLabel(state: String, lastTurnStatus: String?, timestamp: String?, nowMs: Long): String? {
+        if (timestamp == null || state !in listOf("idle", "completed", "unknown") ||
+            lastTurnStatus != null && lastTurnStatus != "completed" ||
+            state == "unknown" && lastTurnStatus != "completed") return null
+        val at = runCatching { Instant.parse(timestamp).toEpochMilliseconds() }.getOrNull() ?: return null
+        if (at <= 0 || at > nowMs) return null
+        val minutes = (nowMs - at) / 60_000
+        return when {
+            minutes < 1 -> "<1m"
+            minutes < 60 -> "${minutes}m"
+            minutes < 1440 -> "${minutes / 60}h"
+            else -> "${minutes / 1440}d"
+        }
+    }
+
     /** Snapshot-only display count. Unknown availability never manufactures a zero or authorizes control.
      * Lifecycle is deliberately independent: an archived task may still be running. */
     fun runningCount(hostId: String,online: Boolean,demo: Boolean,workspaceAvailable: Boolean,
         connectionMode: String?,conversations: List<ConversationActivity>): Int? {
         if(!online || !demo && (!workspaceAvailable || connectionMode=="history-only"))return null
-        return conversations.filter { it.hostId==hostId && it.state in listOf("running","waiting-for-approval") }
+        return conversations.filter { it.hostId==hostId && it.state in listOf("running","background","waiting-for-approval") }
             .map { it.id }.toSet().size
     }
 

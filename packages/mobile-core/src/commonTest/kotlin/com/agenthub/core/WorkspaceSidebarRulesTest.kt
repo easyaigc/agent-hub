@@ -5,6 +5,39 @@ import kotlin.test.*
 import kotlinx.serialization.json.*
 
 class WorkspaceSidebarRulesTest {
+    @Test fun backgroundJobsAreIndependentOfForegroundControlsAndCountOnce() {
+        val rules = WorkspaceSidebarRules
+        assertEquals("background",rules.displayState("idle",2))
+        for (state in listOf("running","waiting-for-approval","unknown","failed"))
+            assertEquals(state,rules.displayState(state,2))
+        assertEquals("idle",rules.displayState("idle",0))
+        val rows = listOf(ConversationActivity("a","h","background"),ConversationActivity("a","h","running"),
+            ConversationActivity("b","h","background"),ConversationActivity("c","other","background"))
+        assertEquals(2,rules.runningCount("h",true,false,true,"desktop-runtime",rows))
+        assertEquals("background",ChatManagementRules.taskStatus("background","completed",false,true,false).code)
+    }
+
+    @Test fun elapsedTimeUsesWholeUnitsAndNeverHidesALiveStatus() {
+        val stamp = "2026-12-10T08:00:00.000+08:00"
+        val start = kotlin.time.Instant.parse(stamp).toEpochMilliseconds()
+        fun label(seconds: Int, state: String = "idle", status: String? = null, time: String? = stamp) =
+            WorkspaceSidebarRules.elapsedLabel(state,status,time,start+seconds*1000L)
+        assertNull(label(-1))
+        assertNull(label(0,time="bad"))
+        assertNull(label(0,time=null))
+        assertEquals("<1m",label(59))
+        assertEquals("1m",label(60))
+        assertEquals("32m",label(32*60))
+        assertEquals("59m",label(3599))
+        assertEquals("1h",label(3600))
+        assertEquals("23h",label(86399))
+        assertEquals("1d",label(86400))
+        assertEquals("2d",label(172800,"unknown","completed"))
+        for (state in listOf("unknown","running","waiting-for-approval","background","failed"))
+            assertNull(label(60,state))
+        for (status in listOf("inProgress","failed","interrupted")) assertNull(label(60,status=status))
+    }
+
     @Test fun pendingProjectsRemainAccessibleWithoutBecomingCurrentDesktopFoldersOrPins() {
         val projects=listOf(SidebarProjectState("current","h"),SidebarProjectState("pending","h"),SidebarProjectState("foreign","other"))
         val source=SidebarSource(1,listOf(SidebarPinnedItem("project","pending")),emptyList(),listOf("pending","current"),

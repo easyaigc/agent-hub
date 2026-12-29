@@ -187,6 +187,13 @@ struct Conversation: Identifiable, Codable, Equatable {
   var pendingAsyncQuestionCount: Int? = nil
   var archiveUnavailableReason: String? = nil
   var lastTurnStatus: String? = nil
+  var lastTurnCompletedAt: String? = nil
+  var lastActivityAt: String? = nil
+  var backgroundTaskCount: Int? = nil
+
+  var displayState: String {
+    WorkspaceSidebarRules.shared.displayState(state: state, backgroundTaskCount: Int32(clamping: backgroundTaskCount ?? 0))
+  }
 
   var showsUnreadDot: Bool {
     hasUnreadTurn == true && !["running", "waiting-for-approval"].contains(state)

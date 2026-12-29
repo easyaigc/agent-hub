@@ -1582,6 +1582,7 @@ struct RootView: View {
   private var canFollowLatest: Bool { followsLatest && !nativeUserScrolling }
   @State private var nativeUserScrolling = false
   @State private var sidebarSearchVisible = false
+  @State private var sidebarNow = Date()
   @State private var sidebarRefreshRequest: UUID?
   @State private var expandedRecentClients: Set<String> = []
   @State private var expandedProjectLists: Set<String> = []
@@ -2803,6 +2804,13 @@ struct RootView: View {
         }
         #endif
       }
+      .task(id: store.drawerOpen && scenePhase == .active) {
+        guard store.drawerOpen && scenePhase == .active else { return }
+        while !Task.isCancelled {
+          sidebarNow = Date()
+          try? await Task.sleep(for: .seconds(30))
+        }
+      }
       .accessibilityAction(.escape, closeSidebar)
   }
 
@@ -2992,9 +3000,22 @@ struct RootView: View {
   }
   private func threadRow(_ thread: Conversation, idPrefix: String = "thread", project: Project? = nil) -> some View {
     let questionCount = store.pendingAsyncQuestionCount(for: thread)
-    let status = [thread.state == "running" ? L10n.tr("执行中") : thread.state == "waiting-for-approval" ? L10n.tr("等待审批") : nil,
+    let unread = questionCount == 0 && store.showsUnreadDot(thread)
+    let activity = thread.displayState
+    let elapsed = questionCount > 0 || unread ? nil : WorkspaceSidebarRules.shared.elapsedLabel(
+      state: activity, lastTurnStatus: thread.lastTurnStatus,
+      timestamp: thread.lastTurnCompletedAt ?? thread.lastActivityAt,
+      nowMs: Int64(sidebarNow.timeIntervalSince1970 * 1000))
+    let activityLabel: String?
+    switch activity {
+    case "running": activityLabel = L10n.tr("执行中")
+    case "background": activityLabel = L10n.tr("后台执行中")
+    case "waiting-for-approval": activityLabel = L10n.tr("等待审批")
+    default: activityLabel = elapsed
+    }
+    let status = [activityLabel,
       questionCount > 0 ? L10n.tr("\(questionCount) 个问题待回答") : nil,
-      questionCount == 0 && store.showsUnreadDot(thread) ? L10n.tr("未读") : nil].compactMap { $0 }.joined(separator: L10n.tr("，"))
+      unread ? L10n.tr("未读") : nil].compactMap { $0 }.joined(separator: L10n.tr("，"))
     return AssistedContentButton(native:store.usesNativeEasyWorkUI,
       identifier:"\(idPrefix)-\(thread.id)",label:thread.title,value:status,selected:thread.id==store.selectedThreadId) {
       HStack(spacing: 8) {
@@ -3006,12 +3027,18 @@ struct RootView: View {
           RunningTaskIndicator(isVisible: store.drawerOpen)
         } else if thread.state == "waiting-for-approval" {
           Image(systemName: "hand.raised.fill").foregroundStyle(Color.orange)
+        } else if activity == "background" {
+          Text(L10n.tr("后台执行中")).font(.caption).foregroundStyle(Color.blue)
+            .lineLimit(1).layoutPriority(1)
+        } else if let elapsed {
+          Text(verbatim: elapsed).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            .fixedSize(horizontal: true, vertical: false)
         }
         if questionCount > 0 {
           Image(systemName: "questionmark.bubble.fill").foregroundStyle(Color.orange)
             .accessibilityIdentifier("thread-async-question-\(thread.id)")
             .accessibilityLabel(L10n.tr("待回答问题"))
-        } else if store.showsUnreadDot(thread) {
+        } else if unread {
           Circle().fill(Color.blue).frame(width: 7, height: 7)
             .accessibilityHidden(true)
         }
@@ -4375,6 +4402,11 @@ struct RuntimePanel: View {
             .caption)
           Spacer()
         }.accessibilityIdentifier("runtime-progress")
+      }
+      if !store.isRunning, runtime.state == "idle", store.conversation?.displayState == "background" {
+        Label(store.client?.online == true ? L10n.tr("后台执行中") : L10n.tr("执行状态等待同步"), systemImage: "square.stack.3d.up")
+          .font(.caption).foregroundStyle(Palette.secondary)
+          .accessibilityIdentifier("runtime-background")
       }
       if !store.isRunning, store.pending == nil, store.receiptNotices.isEmpty,
         ["cancelled", "interrupted"].contains(runtime.state), let thread = store.conversation {

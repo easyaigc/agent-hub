@@ -8,11 +8,17 @@ import type { TrustAnchorKey } from '@codex-manage/service-runtime';
  * - Environment variable overrides (custom feed URL, local CA, alternate hosts, test trust anchors)
  *   are strictly disabled in packaged production builds (app.isPackaged === true).
  */
-export const PRODUCTION_RELEASE_FEED_URL =
-  'https://qiniucloud.51easyai.com/agent-hub/host-desktop/host-desktop-manifest-v1.json';
+export const PRODUCTION_RELEASE_BASE_URL =
+  'https://qiniucloud.51easyai.com/agent-hub/host-desktop/';
 
-export const PRODUCTION_RELEASE_TAG_BASE_URL =
-  'https://qiniucloud.51easyai.com/agent-hub/host-desktop/releases/';
+export const PRODUCTION_RELEASE_FEED_URL = `${PRODUCTION_RELEASE_BASE_URL}host-desktop-manifest-v1.json`;
+
+export const PRODUCTION_RELEASE_TAG_BASE_URL = `${PRODUCTION_RELEASE_BASE_URL}releases/`;
+
+export const PRODUCTION_LATEST_DOWNLOAD_URLS = {
+  'darwin-arm64': `${PRODUCTION_RELEASE_BASE_URL}macos-arm64/latest.dmg`,
+  'win32-x64': `${PRODUCTION_RELEASE_BASE_URL}windows-x64/latest.exe`,
+} as const;
 
 export const PRODUCTION_ALLOWED_RELEASE_HOSTS = ['qiniucloud.51easyai.com'] as const;
 

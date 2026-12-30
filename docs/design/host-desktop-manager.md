@@ -145,7 +145,15 @@ Main 对每条连接或操作保留目标、稳定 ID、阶段、请求 ID 与�
 1. 从同一 Gitea 主线提交构建 macOS Apple 芯片 DMG、macOS 自动更新 ZIP 及 Windows x64 Squirrel Setup.exe。保留 macOS Developer ID 签名、公证和 Windows Authenticode 的原生核验记录，并将签名后文件的身份、字节数和 SHA-256 写入同一签名清单。
 2. 先上传三个资产、签名清单和含双端安装包链接的版本发布页到 CDN 的 `releases/<tag>/`。在候选的源码检出中安装锁定依赖，运行 `pnpm --filter @codex-manage/service-runtime... build` 和 `node scripts/check-host-desktop-release.mjs <tag>`，用应用内置公钥验签，并流式核对三份公开文件的完整摘要。缺少任一资产或校验失败时保留当前稳定版。
 3. 候选通过后按现有发布流程提升稳定清单。运行 `node scripts/check-host-desktop-release.mjs <tag> --stable` 对账版本清单和公开稳定清单。任何公开 Release 条目都列出同版 macOS DMG 与 Windows Setup.exe 的正式下载链接。
-4. 更新 README 平台矩阵中的两个直链、版本和发布页。在 Gitea 合入 `main` 后，核对 GitHub `main` 已同步相同 README 和两个链接可下载。
+4. 参照 EasyWork 正式发布规范切换公开固定最新下载地址的 OSS 软链接：
+   - macOS（Apple 芯片）：`https://qiniucloud.51easyai.com/agent-hub/host-desktop/macos-arm64/latest.dmg`
+   - Windows（x64）：`https://qiniucloud.51easyai.com/agent-hub/host-desktop/windows-x64/latest.exe`
+   - 历史带版本号目录（`releases/<tag>/...`）与应用内自动更新（`host-desktop-manifest-v1.json`）保持不变。切换前先核对公开稳定清单、OSS 源站清单与安装包长度/ETag；仅允许向更高正式版本前进，不覆盖普通对象、不降级，并通过 `Cache-Control: no-cache, no-store, must-revalidate` 与带版本号的 `Content-Disposition` 保证用户每次下载均获得最新稳定版且浏览器保留带版本号的文件名。切换后自动回读 OSS 软链接并校验公开 CDN 的 206 Range、ETag、大小、缓存头与下载文件名。
+   - 常用命令（默认只读输出计划，`--apply` 执行切换，`--verify` 无凭据公开核验，单目标修复可加 `--target darwin-arm64|win32-x64`）：
+     - `pnpm release:host-desktop:latest -- --tag <tag>`
+     - `pnpm release:host-desktop:latest -- --tag <tag> --apply`
+     - `node scripts/check-host-desktop-release.mjs <tag> --stable --check-latest`
+5. 更新 README 平台矩阵中的当前版本号与版本发布页（下载链接保持固定最新地址）。在 Gitea 合入 `main` 后，核对 GitHub `main` 已同步相同 README 且固定最新链接可正常下载。
 
 ### 6.4 桌面端自动更新链路与安装包边界
 

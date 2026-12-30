@@ -54,12 +54,16 @@ async function openReleaseUrl(url, timeout) {
 }
 
 async function checkDesktopRelease(args) {
-  const [tag, mode] = args;
+  const [tag, ...flags] = args;
+  const isStable = flags.includes('--stable');
+  const checkLatest = flags.includes('--check-latest');
+  const unknownFlags = flags.filter((flag) => flag !== '--stable' && flag !== '--check-latest');
   assert(
     tag?.startsWith('v') &&
       isStrictSemver2(tag.slice(1)) &&
-      (args.length === 1 || (args.length === 2 && mode === '--stable')),
-    '用法 node scripts/check-host-desktop-release.mjs <tag> [--stable]',
+      unknownFlags.length === 0 &&
+      (!checkLatest || isStable),
+    '用法 node scripts/check-host-desktop-release.mjs <tag> [--stable] [--check-latest]',
   );
   const releaseUrl = new URL(`${encodeURIComponent(tag)}/`, PRODUCTION_RELEASE_TAG_BASE_URL);
   const manifestUrl = new URL('host-desktop-manifest-v1.json', releaseUrl);
@@ -71,7 +75,7 @@ async function checkDesktopRelease(args) {
     minAcceptedSequence: 1,
   });
   const assets = requiredDesktopReleaseAssets(payload, tag);
-  if (mode === '--stable') {
+  if (isStable) {
     const current = await (await openReleaseUrl(PRODUCTION_RELEASE_FEED_URL, 15_000)).text();
     assert(current === manifestBytes, '公开稳定清单与已签名版本清单不一致');
   }
@@ -124,7 +128,18 @@ async function checkDesktopRelease(args) {
       }
     }),
   );
-  console.log(JSON.stringify({ tag, sequence: payload.sequence, checked }, null, 2));
+  let latestLinks;
+  if (checkLatest) {
+    const { verifyAllPublicLatestLinks } = await import('./host-desktop-latest-downloads.mjs');
+    latestLinks = await verifyAllPublicLatestLinks(tag, payload);
+  }
+  console.log(
+    JSON.stringify(
+      { tag, sequence: payload.sequence, checked, ...(latestLinks ? { latestLinks } : {}) },
+      null,
+      2,
+    ),
+  );
 }
 
 if (import.meta.main) {

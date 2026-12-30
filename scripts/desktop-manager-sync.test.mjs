@@ -21,6 +21,7 @@ import {
   syncFailure,
   extractSyncErrorCode,
   macSync,
+  publishProtectedWindowsProgram,
   synchronizeAntigravity,
   windowsSync,
 } from './desktop-manager-sync.mjs';
@@ -398,7 +399,7 @@ test(
   },
 );
 
-test('Windows manager sync delegates prepare/apply to protected current.program and loads shared env from active.program', async (t) => {
+test('Windows manager sync publishes new protected program, reconciles interrupted locks, then runs prepare/apply from newProgram', async (t) => {
   const f = fixture(t);
   const oldSha = '1'.repeat(64);
   const newSha = '2'.repeat(64);
@@ -437,6 +438,7 @@ test('Windows manager sync delegates prepare/apply to protected current.program 
   let activeRouteSha = oldSha;
 
   const calls = [];
+  const published = [];
   let sharedLoadedFrom = null;
   let retargetedTo = null;
   let antigravityArgs = null;
@@ -451,6 +453,7 @@ test('Windows manager sync delegates prepare/apply to protected current.program 
       verifyRuntime: (src, expected) => {
         assert.equal(src, stagedSource);
         assert.equal(expected, newSha);
+        return { files: {}, sourceCommit: 'd'.repeat(40) };
       },
       readRoute: (src) => {
         assert.equal(src, stagedSource);
@@ -469,8 +472,19 @@ test('Windows manager sync delegates prepare/apply to protected current.program 
         assert.equal(p, launcherPath);
         return launcherSha;
       },
+      publishProgram: (src, manifest, target, _verify, opts) => {
+        published.push({
+          src,
+          expectedSha: manifest.expectedSha,
+          target,
+          privateFsProgram: opts?.privateFsProgram,
+        });
+      },
       runProtectedUpgrade: async (programDir, args) => {
         calls.push({ programDir, args });
+        if (args[0] === 'reconcile') {
+          return { status: 'reconciled-healthy', hostId: f.hostId };
+        }
         if (args[0] === 'prepare') {
           return { directory: opDir, runtimeSha256: newSha };
         }
@@ -499,13 +513,20 @@ test('Windows manager sync delegates prepare/apply to protected current.program 
     },
   );
 
+  assert.deepEqual(published, [
+    { src: stagedSource, expectedSha: newSha, target: newProgram, privateFsProgram: oldProgram },
+  ]);
   assert.deepEqual(calls, [
     {
-      programDir: oldProgram,
+      programDir: newProgram,
+      args: ['reconcile'],
+    },
+    {
+      programDir: newProgram,
       args: ['prepare', stagedSource, newSha, launcherPath, launcherSha],
     },
     {
-      programDir: oldProgram,
+      programDir: newProgram,
       args: ['apply', opDir],
     },
   ]);
@@ -522,6 +543,37 @@ test('Windows manager sync delegates prepare/apply to protected current.program 
     prog: newProgram,
     hostId: f.hostId,
   });
+
+  // Same runtime version with leftover upgrades/active.json still runs reconcile.
+  const leftoverLock = join(anchor, 'upgrades', 'active.json');
+  f.put(leftoverLock, { operationId: randomUUID() });
+  calls.length = 0;
+  await windowsSync(
+    { stateDir: f.stateDir, action: 'sync', windowsRuntimeSha256: newSha },
+    stagedSource,
+    { hostId: f.hostId, running: true, intent: { desiredListening: true } },
+    {
+      home: f.home,
+      verifyRuntime: () => ({ files: {}, sourceCommit: 'd'.repeat(40) }),
+      readRoute: () => ({
+        pointer,
+        route: {
+          hostId: f.hostId,
+          program: newProgram,
+          runtimeSha256: newSha,
+          pointerSha256: pointerSha,
+        },
+      }),
+      runProtectedUpgrade: async (programDir, args) => {
+        calls.push({ programDir, args });
+        return { status: 'reconciled-healthy' };
+      },
+      loadSharedDesktopEnvironment: async () => ({ retargetProgram() {} }),
+      syncAntigravity() {},
+      confirm: async () => {},
+    },
+  );
+  assert.deepEqual(calls, [{ programDir: newProgram, args: ['reconcile'] }]);
 });
 
 test('extractSyncErrorCode preserves structured error codes and child stderr codes', () => {
@@ -552,6 +604,22 @@ test('extractSyncErrorCode preserves structured error codes and child stderr cod
       }),
     ),
     'UNSAFE_WINDOWS_PRIVATE_STATE',
+  );
+  assert.equal(
+    extractSyncErrorCode(
+      Object.assign(new Error('Command failed'), {
+        stderr: 'Error: HOST_UPGRADE_LOCK_EXISTS\n    at prepareRegularUpgrade',
+      }),
+    ),
+    'HOST_UPGRADE_LOCK_EXISTS',
+  );
+  assert.equal(
+    extractSyncErrorCode(
+      Object.assign(new Error('Command failed'), {
+        stderr: '{"status":"rejected","code":"UPGRADE_RUNTIME_LISTENER_REJECTED"}',
+      }),
+    ),
+    'UPGRADE_RUNTIME_LISTENER_REJECTED',
   );
   assert.equal(extractSyncErrorCode(new Error('something unexpected')), 'HOST_MANAGER_SYNC_FAILED');
 });
@@ -884,9 +952,83 @@ test('script policy errors survive localized and nested child failures without d
     extractSyncErrorCode({ stderr: 'CategoryInfo : SecurityError: (:) [], PSSecurityException' }),
     blocked,
   );
+  assert.equal(
+    extractSyncErrorCode({
+      stderr:
+        'CategoryInfo : SecurityError: (:) [], ParentContainsErrorRecordException\nFullyQualifiedErrorId : UnauthorizedAccess',
+    }),
+    blocked,
+  );
   assert.equal(extractSyncErrorCode({ stderr: 'Access is denied', code: 'EACCES' }), 'EACCES');
   assert.equal(
     extractSyncErrorCode({ stderr: 'UNSAFE_HOST_BOOTSTRAP_OWNER' }),
     'UNSAFE_HOST_BOOTSTRAP_OWNER',
   );
+});
+
+test('publishProtectedWindowsProgram writes via native privateFs and replaces verified inherited-DACL duplicates', async (t) => {
+  const f = fixture(t);
+  const sha = '7'.repeat(64);
+  const source = join(f.home, 'staged-runtime');
+  const target = join(f.home, 'programs', sha);
+  const sampleRel = 'apps/host-agent/dist/runtime-entry.js';
+  f.put(join(source, sampleRel), 'export const ok = 1;\n');
+  f.put(join(source, 'runtime-manifest.json'), JSON.stringify({ files: { [sampleRel]: {} } }));
+  mkdirSync(dirname(target), { recursive: true });
+
+  const privateDirs = [];
+  const privateFiles = new Set();
+  const makeFakePrivateFs = () => ({
+    makePrivateDirectorySync(dir) {
+      privateDirs.push(dir);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    },
+    writePrivateFileSync(filePath, data) {
+      writeFileSync(filePath, data, { flag: 'wx', mode: 0o600 });
+      privateFiles.add(filePath);
+    },
+    assertPrivateFile(filePath) {
+      if (!privateFiles.has(filePath)) throw new Error('UNSAFE_WINDOWS_PRIVATE_STATE');
+    },
+  });
+
+  // 1. Fresh publish uses makePrivateDirectorySync + writePrivateFileSync for every file.
+  const fsOps = makeFakePrivateFs();
+  await publishProtectedWindowsProgram(
+    source,
+    { files: { [sampleRel]: {} }, expectedSha: sha },
+    target,
+    () => {},
+    { privateFsProgram: join(f.home, 'programs', '8'.repeat(64)), privateFs: fsOps },
+  );
+  assert.ok(privateDirs.length >= 2);
+  assert.equal(readFileSync(join(target, sampleRel), 'utf8'), 'export const ok = 1;\n');
+
+  // 2. Existing verified target that fails assertPrivateFile (inherited DACL duplicate) is replaced
+  // with a newly staged native-private copy while preserving exact verified bytes.
+  privateDirs.length = 0;
+  privateFiles.clear();
+  await publishProtectedWindowsProgram(
+    source,
+    { files: { [sampleRel]: {} }, expectedSha: sha },
+    target,
+    () => {},
+    { privateFsProgram: join(f.home, 'programs', '8'.repeat(64)), privateFs: fsOps },
+  );
+  assert.ok(privateDirs.length >= 2);
+  assert.equal(readFileSync(join(target, sampleRel), 'utf8'), 'export const ok = 1;\n');
+
+  // 3. Once every file in target passes assertPrivateFile, re-running is a no-op.
+  privateDirs.length = 0;
+  privateFiles.clear();
+  privateFiles.add(join(target, ...sampleRel.split('/')));
+  privateFiles.add(join(target, 'runtime-manifest.json'));
+  await publishProtectedWindowsProgram(
+    source,
+    { files: { [sampleRel]: {} }, expectedSha: sha },
+    target,
+    () => {},
+    { privateFsProgram: join(f.home, 'programs', '8'.repeat(64)), privateFs: fsOps },
+  );
+  assert.equal(privateDirs.length, 0);
 });

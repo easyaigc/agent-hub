@@ -10,7 +10,7 @@
 
 检查准备结果后用 `apply <operation目录>` 切换。入口核对旧指针、配置和 Task 快照，先停止准确旧进程，再保持 Task 的触发器、Settings、Principal 和安全描述符，只替换 Exec action。配置与指针分别采用原子替换及实际备份摘要核对。它们不是一个原子事务，也不对非协作 writer 提供内核 CAS；每阶段有独立 intent 和确认回执。启动后验证认证 HTTP 的原 Host 身份，以及监听端口对应的新 child／supervisor／launcher 三层 PID、启动时间、用户、会话、路径和命令。
 
-`inspect` 可查看准备中途失败的阶段；仅在尚无 stop intent 且原指针与配置未改变时，`abandon-preparation` 可解除本次准备锁，保留产物与回执。进入切换后先用 `status <operation目录>` 核对实际状态，不自动重放。`rollback <operation目录>` 仅接受仍匹配本次旧／新摘要和 Task 的未完成事务，停止准确服务后恢复原文件及 Task。若用户或 worker 的正常启动恢复已改写配置，摘要冲突会保留现场，不能覆盖这些变化；需先核对具体差异。已成功结束的操作不会被旧 operation 自动重放或回滚。
+`inspect` 可查看准备中途失败的阶段；仅在尚无 stop intent 且原指针与配置未改变时，`abandon-preparation` 可解除本次准备锁，保留产物与回执。`reconcile` 用于只读核对残留的 `upgrades/active.json`：若持锁进程仍存活且未记录 `interrupted.json` 则拒绝（`HOST_UPGRADE_LOCK_BUSY`）；若尚无 `stop-intent` 且原指针/配置未变则按 `abandon-preparation` 解除准备锁；若已完成切换并记录 `started.json`（如首次健康检查超时后新服务实际已就绪），则在严格核对现行指针、配置（允许 worker 正常启动恢复仅更新已核实的 `CODEX_EXECUTABLE`、`CODEX_DESKTOP_VERSION`、`CODEX_SHARED_SERVER_TOKEN_FILE` 三项及缩进格式，其余所有键严格一致）、Task 路由、新运行包清单、认证 HTTP 身份（`/v1/workspace` 并在预热超时或 503 时回退 `/v1/connection-routes`）与三层运行态验证（`verify-runtime`）全部通过后补齐收尾回执并释放锁，绝不重放 `stop`/`apply`/`start`；其余中间态仍保持拒绝（`HOST_UPGRADE_RECONCILE_REQUIRED`）并保留现场。进入切换后先用 `status <operation目录>` 核对实际状态，不自动重放。`rollback <operation目录>` 仅接受仍匹配本次旧／新摘要和 Task 的未完成事务，停止准确服务后恢复原文件及 Task。若用户或 worker 的正常启动恢复已改写配置，摘要冲突会保留现场，不能覆盖这些变化；需先核对具体差异。已成功结束的操作不会被旧 operation 自动重放或回滚。
 
 升级和回退只会清理有归属回执的旧 Responses URL。若入口移除了该行，它会在停止 Host 前结束本次尝试；按[退役说明](runtime.md#windows-原生建议-responses-转发退役)正常重开 Codex 后，再从同一事务继续。曾准备的旧计划可查询或回退，带旧转发设置的计划不能继续应用。回退也剔除旧设置，保留原备份与回执。
 

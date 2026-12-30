@@ -497,7 +497,7 @@ export function extractSyncErrorCode(error) {
   if (isCode(error?.message)) return error.message;
   if (isCode(error?.code)) return error.code;
   const matched = text.match(
-    /\b((?:(?:UNSAFE_|UNPROTECTED_|SHARED_)?(?:HOST|WINDOWS)|BRIDGE|MANAGED|SHARED_TASK|LIFECYCLE)_[A-Z0-9_]{2,70})\b/,
+    /\b((?:(?:UNSAFE_|UNPROTECTED_|SHARED_)?(?:HOST|WINDOWS)|BRIDGE|MANAGED|SHARED_TASK|LIFECYCLE|UPGRADE)_[A-Z0-9_]{2,70})\b/,
   );
   if (matched) return matched[1];
   return 'HOST_MANAGER_SYNC_FAILED';
@@ -644,31 +644,138 @@ function detectReusableWindowsInstance(home, preferredStateDir) {
   return null;
 }
 
-function publishProtectedWindowsProgram(source, manifest, targetProgram, verifyFn) {
-  if (existsSync(targetProgram)) {
-    verifyFn(targetProgram, manifest.expectedSha);
-    return;
-  }
-  const programsDir = dirname(targetProgram);
-  const stageDir = join(programsDir, `.stage-${randomUUID()}`);
-  mkdirSync(stageDir, { recursive: true });
-  try {
-    const names = [...Object.keys(manifest.files), 'runtime-manifest.json'];
-    for (const name of names) {
-      const srcPath = join(source, ...name.split('/'));
-      const dstPath = join(stageDir, ...name.split('/'));
-      mkdirSync(dirname(dstPath), { recursive: true });
-      writeFileSync(dstPath, readFileSync(srcPath), { flag: 'wx' });
-    }
-    verifyFn(stageDir, manifest.expectedSha);
-    renameSync(stageDir, targetProgram);
-  } catch (error) {
+function renameDirectoryWithRetry(fromDir, toDir) {
+  let renamed = false;
+  for (let attempt = 0; attempt < 6; attempt++) {
     try {
-      rmSync(stageDir, { recursive: true, force: true });
-    } catch {
-      /* Best-effort cleanup of incomplete staging directory. */
+      renameSync(fromDir, toDir);
+      renamed = true;
+      break;
+    } catch (renameErr) {
+      if (
+        process.platform !== 'win32' ||
+        !['EPERM', 'EBUSY', 'EACCES'].includes(renameErr?.code) ||
+        attempt === 5
+      )
+        throw renameErr;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * (attempt + 1));
     }
-    throw error;
+  }
+  if (!renamed) throw new Error('HOST_RUNTIME_PUBLISH_FAILED');
+}
+
+export async function publishProtectedWindowsProgram(
+  source,
+  manifest,
+  targetProgram,
+  verifyFn,
+  { privateFsProgram, privateFs } = {},
+) {
+  const names = [...Object.keys(manifest.files), 'runtime-manifest.json'];
+  let ownedPrivateFs = null;
+  const previousStorage = process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE;
+  const previousPolicy = process.env.PSExecutionPolicyPreference;
+  try {
+    let fsOps = privateFs ?? null;
+    if (!fsOps && process.platform === 'win32' && privateFsProgram) {
+      process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE = 'profile-v1';
+      process.env.PSExecutionPolicyPreference = 'RemoteSigned';
+      ownedPrivateFs = await import(
+        pathToFileURL(join(privateFsProgram, 'packages/codex-adapter/dist/desktop-platform.js'))
+          .href
+      );
+      fsOps = ownedPrivateFs;
+    }
+
+    let replaceUnprotectedTarget = false;
+    if (existsSync(targetProgram)) {
+      verifyFn(targetProgram, manifest.expectedSha);
+      if (!fsOps?.assertPrivateFile) return;
+      let allPrivate = true;
+      for (const name of names) {
+        try {
+          fsOps.assertPrivateFile(join(targetProgram, ...name.split('/')));
+        } catch {
+          allPrivate = false;
+          break;
+        }
+      }
+      if (allPrivate) return;
+      // Never touch the active current.program; only replace an inert, already-verified
+      // target directory whose files had inherited DACLs from an older publisher.
+      if (
+        privateFsProgram &&
+        resolve(targetProgram).toLowerCase() === resolve(privateFsProgram).toLowerCase()
+      ) {
+        throw new Error('UNSAFE_WINDOWS_PRIVATE_STATE');
+      }
+      replaceUnprotectedTarget = true;
+    }
+
+    const programsDir = dirname(targetProgram);
+    const stageDir = join(programsDir, `.stage-${randomUUID()}`);
+    const makeDir = fsOps?.makePrivateDirectorySync
+      ? (dir) => fsOps.makePrivateDirectorySync(dir)
+      : (dir) => mkdirSync(dir, { recursive: true });
+    const writeFile = fsOps?.writePrivateFileSync
+      ? (dst, bytes) => fsOps.writePrivateFileSync(dst, bytes, { flag: 'wx' })
+      : (dst, bytes) => writeFileSync(dst, bytes, { flag: 'wx' });
+
+    makeDir(stageDir);
+    const createdDirs = new Set([stageDir]);
+    let retiredDir = null;
+    try {
+      for (const name of names) {
+        const srcPath = join(source, ...name.split('/'));
+        const dstPath = join(stageDir, ...name.split('/'));
+        const parent = dirname(dstPath);
+        if (!createdDirs.has(parent)) {
+          makeDir(parent);
+          createdDirs.add(parent);
+        }
+        writeFile(dstPath, readFileSync(srcPath));
+      }
+      verifyFn(stageDir, manifest.expectedSha);
+      // Close the private-state native worker before renaming so no lingering handles remain.
+      ownedPrivateFs?.closeWindowsPrivateStateBackend?.();
+      ownedPrivateFs = null;
+      if (replaceUnprotectedTarget) {
+        retiredDir = join(programsDir, `.retire-${randomUUID()}`);
+        renameDirectoryWithRetry(targetProgram, retiredDir);
+      }
+      renameDirectoryWithRetry(stageDir, targetProgram);
+      if (retiredDir) {
+        try {
+          rmSync(retiredDir, { recursive: true, force: true });
+        } catch {
+          /* Best-effort cleanup of retired unprotected duplicate. */
+        }
+      }
+    } catch (error) {
+      if (retiredDir && existsSync(retiredDir) && !existsSync(targetProgram)) {
+        try {
+          renameDirectoryWithRetry(retiredDir, targetProgram);
+        } catch {
+          /* Preserve retired directory if restore fails. */
+        }
+      }
+      try {
+        rmSync(stageDir, { recursive: true, force: true });
+      } catch {
+        /* Best-effort cleanup of incomplete staging directory. */
+      }
+      throw error;
+    }
+  } finally {
+    try {
+      ownedPrivateFs?.closeWindowsPrivateStateBackend?.();
+    } catch {
+      /* Best-effort backend shutdown. */
+    }
+    if (previousStorage === undefined) delete process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE;
+    else process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE = previousStorage;
+    if (previousPolicy === undefined) delete process.env.PSExecutionPolicyPreference;
+    else process.env.PSExecutionPolicyPreference = previousPolicy;
   }
 }
 
@@ -729,7 +836,7 @@ export async function windowsBootstrapActivate(
   const { protectedHostProgram } = await import('./windows-host-regular-layout.mjs');
   if (!protectedHostProgram(program, home)) throw new Error('UNSAFE_HOST_BOOTSTRAP_SOURCE');
   const { verifyManagerRuntime } = await import('./windows-host-regular-runtime.mjs');
-  verifyManagerRuntime(program, options.windowsRuntimeSha256);
+  const manifest = verifyManagerRuntime(program, options.windowsRuntimeSha256);
 
   const platformMod = await import(
     pathToFileURL(join(program, 'packages/codex-adapter/dist/desktop-platform.js')).href
@@ -858,7 +965,9 @@ export async function windowsBootstrapActivate(
     const pointerDoc = {
       format: 'windows-host-regular-installation-v1',
       hostId,
+      operationId: randomUUID(),
       runtimeSha256: options.windowsRuntimeSha256,
+      sourceCommit: manifest.sourceCommit,
       program,
       state: stateDir,
       configuration: configPath,
@@ -1069,7 +1178,7 @@ export async function windowsFreshInstall(
   const targetProgram = join(anchor, 'programs', options.windowsRuntimeSha256);
 
   bootstrapDirs(source, hostId);
-  publishProtectedWindowsProgram(
+  await publishProtectedWindowsProgram(
     source,
     { ...manifest, expectedSha: options.windowsRuntimeSha256 },
     targetProgram,
@@ -1095,6 +1204,7 @@ export async function windowsSync(
     readRoute,
     queryLauncherPath,
     hashFile = digest,
+    publishProgram = publishProtectedWindowsProgram,
     runProtectedUpgrade = defaultRunProtectedUpgrade,
     bootstrapDirs = bootstrapProtectedDirs,
     runProtectedSelf = defaultRunProtectedSelf,
@@ -1106,7 +1216,7 @@ export async function windowsSync(
 ) {
   const verify =
     verifyRuntime ?? (await import('./windows-host-regular-runtime.mjs')).verifyManagerRuntime;
-  verify(source, options.windowsRuntimeSha256);
+  const manifest = verify(source, options.windowsRuntimeSha256);
   const readRouteFn =
     readRoute ?? (await import('./windows-host-regular-installed.mjs')).readRegularServiceRoute;
 
@@ -1187,11 +1297,19 @@ export async function windowsSync(
         ).trim();
     if (basename(launcherPath).toLowerCase() !== 'host-launcher.exe')
       throw new Error('WINDOWS_LAUNCHER_INVALID');
-    // Execute prepare/apply from the verified protected current.program under
-    // ~/.config/agent-hub/windows-host-v1/programs/<oldSha> so private-bootstrap.ps1
-    // satisfies Assert-HostBootstrapSource under profile-v1 while publishing the
-    // verified staged source into the protected runtime directory.
-    const plan = await runProtectedUpgrade(current.program, [
+    const targetProgram = join(dirname(current.program), options.windowsRuntimeSha256);
+    // Publish the verified staged source into ~/.config/agent-hub/windows-host-v1/programs/<newSha>
+    // first so reconcile/prepare/apply run from the new protected program (satisfying profile-v1
+    // Assert-HostBootstrapSource while healing interrupted locks left by older Host versions).
+    await publishProgram(
+      source,
+      { ...(manifest ?? {}), expectedSha: options.windowsRuntimeSha256 },
+      targetProgram,
+      verify,
+      { privateFsProgram: current.program },
+    );
+    await runProtectedUpgrade(targetProgram, ['reconcile']);
+    const plan = await runProtectedUpgrade(targetProgram, [
       'prepare',
       source,
       options.windowsRuntimeSha256,
@@ -1200,7 +1318,12 @@ export async function windowsSync(
     ]);
     if (!plan?.directory || plan.runtimeSha256 !== options.windowsRuntimeSha256)
       throw new Error('HOST_UPGRADE_PLAN_INVALID');
-    await runProtectedUpgrade(current.program, ['apply', plan.directory]);
+    await runProtectedUpgrade(targetProgram, ['apply', plan.directory]);
+  } else {
+    const upgradesLockPath = join(dirname(dirname(current.program)), 'upgrades', 'active.json');
+    if (existsSync(upgradesLockPath)) {
+      await runProtectedUpgrade(current.program, ['reconcile']);
+    }
   }
   const active = readCurrent();
   if (active.runtimeSha256 !== options.windowsRuntimeSha256 || active.hostId !== current.hostId)

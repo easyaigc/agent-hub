@@ -360,7 +360,13 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
     ),
   );
   makePrivateDirectorySync(operations);
-  const fd = openPrivateFileSync(lock, 'wx');
+  let fd;
+  try {
+    fd = openPrivateFileSync(lock, 'wx');
+  } catch (error) {
+    if (error?.code === 'EEXIST') fail('HOST_UPGRADE_LOCK_EXISTS');
+    throw error;
+  }
   try {
     writePrivateFileSync(
       fd,
@@ -402,33 +408,227 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
     sourceCommit: manifest.sourceCommit,
   };
 }
-async function health(plan) {
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+export async function probeUpgradeHealth(
+  plan,
+  {
+    fetchImpl = fetch,
+    readToken = () => readPrivate(join(plan.oldRoute.state, 'access-token')).toString().trim(),
+    deadlineMs = 60000,
+    workspaceTimeoutMs = 8000,
+    routesTimeoutMs = 5000,
+    pollIntervalMs = 1000,
+  } = {},
+) {
   const config = plan.newConfiguration.environment;
-  const token = readPrivate(join(plan.oldRoute.state, 'access-token')).toString().trim();
+  const token = readToken();
   const headers = { authorization: `Bearer ${token}` };
   const base = `http://127.0.0.1:${config.HOST_AGENT_PORT}`;
-  const until = Date.now() + 45000;
+  const until = Date.now() + deadlineMs;
   let last = 'HOST_UPGRADE_HEALTH_TIMEOUT';
   while (Date.now() < until) {
+    let tryRoutesFallback = false;
     try {
-      const res = await fetch(base + '/v1/workspace', {
+      const res = await fetchImpl(base + '/v1/workspace', {
         headers,
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(workspaceTimeoutMs),
       });
-      const value = await res.json();
-      if (
-        !res.ok ||
-        value.hostId !== plan.oldRoute.hostId ||
-        value.connectionMode !== 'desktop-runtime'
-      )
-        fail('HOST_UPGRADE_HEALTH_IDENTITY');
-      return { hostId: value.hostId, connectionMode: value.connectionMode };
+      if (res.status === 503) {
+        // Host HTTP server is alive while workspace catalog is warming up.
+        tryRoutesFallback = true;
+      } else {
+        const value = await res.json();
+        if (
+          !res.ok ||
+          value.hostId !== plan.oldRoute.hostId ||
+          value.connectionMode !== 'desktop-runtime'
+        )
+          fail('HOST_UPGRADE_HEALTH_IDENTITY');
+        return { hostId: value.hostId, connectionMode: value.connectionMode };
+      }
     } catch (error) {
-      last = error.message;
+      if (error?.message === 'HOST_UPGRADE_HEALTH_IDENTITY') {
+        last = error.message;
+      } else {
+        tryRoutesFallback = true;
+        last = error?.message ?? 'HOST_UPGRADE_HEALTH_TIMEOUT';
+      }
     }
-    await new Promise((done) => setTimeout(done, 1000));
+    if (tryRoutesFallback) {
+      try {
+        const routesRes = await fetchImpl(
+          base + '/v1/connection-routes?hostId=' + encodeURIComponent(plan.oldRoute.hostId),
+          {
+            headers,
+            signal: AbortSignal.timeout(routesTimeoutMs),
+          },
+        );
+        if (routesRes.ok) {
+          const routes = await routesRes.json();
+          if (
+            routes?.target?.hostId === plan.oldRoute.hostId &&
+            routes?.target?.runtimeId === 'desktop-runtime'
+          ) {
+            return {
+              hostId: routes.target.hostId,
+              connectionMode: routes.target.runtimeId,
+            };
+          }
+          last = 'HOST_UPGRADE_HEALTH_IDENTITY';
+        }
+      } catch {
+        /* Keep polling until deadline. */
+      }
+    }
+    await new Promise((done) => setTimeout(done, pollIntervalMs));
   }
   fail(last.startsWith('HOST_UPGRADE_') ? last : 'HOST_UPGRADE_HEALTH_TIMEOUT');
+}
+async function health(plan) {
+  return probeUpgradeHealth(plan);
+}
+const WORKER_REFRESHED_CONFIG_ENV_KEYS = new Set([
+  'CODEX_EXECUTABLE',
+  'CODEX_DESKTOP_VERSION',
+  'CODEX_SHARED_SERVER_TOKEN_FILE',
+]);
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) out[key] = canonicalJson(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * After `started.json`, the new worker's normal startup recovery may pretty-print
+ * `windows-host.json` and refresh verified Codex Desktop metadata keys
+ * (`CODEX_EXECUTABLE`, `CODEX_DESKTOP_VERSION`, `CODEX_SHARED_SERVER_TOKEN_FILE`).
+ * Every other configuration field and environment variable must still match identically.
+ */
+export function configurationMatchesUpgradedPlan(currentConfigBytes, plannedNewConfiguration) {
+  if (hash(currentConfigBytes) === hash(json(plannedNewConfiguration))) return true;
+  let current;
+  try {
+    current = JSON.parse(
+      Buffer.isBuffer(currentConfigBytes)
+        ? currentConfigBytes.toString('utf8')
+        : String(currentConfigBytes),
+    );
+  } catch {
+    return false;
+  }
+  if (
+    !current ||
+    typeof current !== 'object' ||
+    Array.isArray(current) ||
+    !current.environment ||
+    typeof current.environment !== 'object' ||
+    Array.isArray(current.environment)
+  )
+    return false;
+  const { environment: currentEnv, ...currentRest } = current;
+  const { environment: plannedEnv, ...plannedRest } = plannedNewConfiguration;
+  if (JSON.stringify(canonicalJson(currentRest)) !== JSON.stringify(canonicalJson(plannedRest))) {
+    return false;
+  }
+  const allKeys = new Set([...Object.keys(currentEnv), ...Object.keys(plannedEnv)]);
+  for (const key of allKeys) {
+    if (currentEnv[key] === plannedEnv[key]) continue;
+    if (!WORKER_REFRESHED_CONFIG_ENV_KEYS.has(key)) return false;
+    if (typeof currentEnv[key] !== 'string' || !currentEnv[key].trim()) return false;
+  }
+  return true;
+}
+
+export async function reconcileRegularUpgrade(deps = {}) {
+  const {
+    lockPath = lock,
+    operationsDir = operations,
+    pointerPath = pointer,
+    readPrivateFile = readPrivate,
+    loadOperation = load,
+    abandonPreparation = () => inspectUpgradePreparation(true),
+    verifyRuntime = verifyRegularRuntime,
+    runTask = task,
+    checkHealth = health,
+    writeReceipt = receipt,
+    releaseLock = release,
+    processAlive = isProcessAlive,
+  } = deps;
+  if (!existsSync(lockPath)) return { active: false, status: 'idle' };
+  const lockValue = JSON.parse(readPrivateFile(lockPath));
+  if (!/^[a-f0-9-]{36}$/.test(lockValue.operationId ?? '')) fail('HOST_UPGRADE_LOCK_CHANGED');
+  const directory = join(operationsDir, lockValue.operationId);
+  const hasPhase = (name) => existsSync(join(directory, name + '.json'));
+  // Never disturb an active upgrade process that has not recorded interruption.
+  if (
+    !hasPhase('interrupted') &&
+    Number.isInteger(lockValue.pid) &&
+    lockValue.pid > 0 &&
+    lockValue.pid !== process.pid &&
+    processAlive(lockValue.pid)
+  ) {
+    fail('HOST_UPGRADE_LOCK_BUSY');
+  }
+  const pointerSha = hash(readPrivateFile(pointerPath));
+  const configSha = hash(readPrivateFile(lockValue.configuration));
+  if (
+    !hasPhase('stop-intent') &&
+    pointerSha === lockValue.pointerSha256 &&
+    configSha === lockValue.configurationSha256
+  ) {
+    return abandonPreparation();
+  }
+  const { plan } = loadOperation(directory);
+  const requiredPhases = [
+    'prepared',
+    'stop-intent',
+    'stopped',
+    'task-replaced',
+    'configuration-replaced',
+    'pointer-replaced',
+    'run-intent',
+    'started',
+  ];
+  if (!requiredPhases.every(hasPhase) || hasPhase('rollback-intent') || hasPhase('rolled-back')) {
+    fail('HOST_UPGRADE_RECONCILE_REQUIRED');
+  }
+  const expectedNewPointerSha = hash(json(plan.newRoute));
+  const currentConfigBytes = readPrivateFile(plan.oldRoute.configuration);
+  if (
+    pointerSha !== expectedNewPointerSha ||
+    !configurationMatchesUpgradedPlan(currentConfigBytes, plan.newConfiguration)
+  ) {
+    fail('HOST_UPGRADE_RECONCILE_REQUIRED');
+  }
+  verifyRuntime(plan.newRoute.program, plan.newRoute.runtimeSha256);
+  const status = runTask('status', directory);
+  if (status?.route !== 'new' || !status.enabled || !status.running) {
+    fail('HOST_UPGRADE_RECONCILE_REQUIRED');
+  }
+  const result = await checkHealth(plan);
+  const runtime = runTask('verify-runtime', directory);
+  if (!hasPhase('runtime-verified')) {
+    writeReceipt(directory, 'runtime-verified', { ...runtime, reconciled: true });
+  }
+  if (!hasPhase('healthy')) {
+    writeReceipt(directory, 'healthy', { ...result, reconciled: true });
+  }
+  return { ...releaseLock(directory, plan), status: 'reconciled-healthy', ...result };
 }
 export async function applyRegularUpgrade(operation) {
   const { directory, plan } = load(operation);
@@ -551,6 +751,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     } else if (action === 'inspect' && args.length === 0) result = inspectUpgradePreparation();
     else if (action === 'abandon-preparation' && args.length === 0)
       result = inspectUpgradePreparation(true);
+    else if (action === 'reconcile' && args.length === 0) result = await reconcileRegularUpgrade();
     else if (action === 'apply' && args.length === 1) result = await applyRegularUpgrade(args[0]);
     else if (action === 'rollback' && args.length === 1)
       result = await rollbackRegularUpgrade(args[0]);

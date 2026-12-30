@@ -67,11 +67,12 @@ export function planRegularUpgrade({
   if (
     current.format !== 'windows-host-regular-installation-v1' ||
     !uuid.test(current.hostId ?? '') ||
-    !uuid.test(current.operationId ?? '') ||
+    (current.operationId !== undefined && !uuid.test(current.operationId)) ||
     !sha256.test(current.runtimeSha256 ?? '') ||
-    !commit.test(current.sourceCommit ?? '') ||
+    (current.sourceCommit !== undefined && !commit.test(current.sourceCommit)) ||
     current.runtimeSha256 === desiredRuntimeSha256 ||
-    current.operationId.toLowerCase() === operationId.toLowerCase()
+    (current.operationId !== undefined &&
+      current.operationId.toLowerCase() === operationId.toLowerCase())
   )
     reject();
   noSecrets(current);

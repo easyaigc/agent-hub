@@ -3683,6 +3683,11 @@ export class HostDesktopServiceController {
           const { client, target, capabilities } = await this.resolveLocalAdminTarget();
           const supported = capabilities.includes(SCHEDULED_TASKS_CAPABILITY);
           if (!supported) {
+            const syncReason = this.programSync
+              ? '本机 Host 正在同步更新，请稍后刷新'
+              : this.programWarning
+                ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
+                : '本机 Host 版本较旧，暂不支持定时任务';
             hosts.push({
               hostKey: 'local',
               hostId: target.hostId,
@@ -3690,7 +3695,7 @@ export class HostDesktopServiceController {
               isLocal: true,
               supported: false,
               reachable: true,
-              error: '本机 Host 版本较旧，暂不支持定时任务',
+              error: syncReason,
             });
           } else {
             const res = await client.listScheduledTasks(target);
@@ -3810,6 +3815,11 @@ export class HostDesktopServiceController {
         try {
           const { client, target, capabilities } = await this.resolveLocalAdminTarget();
           if (!capabilities.includes(SCHEDULED_TASKS_CAPABILITY)) {
+            const syncReason = this.programSync
+              ? '本机 Host 正在同步更新，请稍后刷新'
+              : this.programWarning
+                ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
+                : '本机 Host 版本较旧，暂不支持定时任务';
             hosts.push({
               hostKey: 'local',
               hostId: target.hostId,
@@ -3817,7 +3827,7 @@ export class HostDesktopServiceController {
               isLocal: true,
               supported: false,
               reachable: true,
-              error: '本机 Host 版本较旧，暂不支持定时任务',
+              error: syncReason,
             });
           } else {
             const res = await client.getScheduledTaskCalendar(target, calParams);

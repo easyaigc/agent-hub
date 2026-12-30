@@ -83,3 +83,20 @@ test('leaves an installation without the retired setting unchanged', () => {
   const v = args();
   assert.deepEqual(planRegularUpgrade(v).newConfiguration, v.configuration);
 });
+
+test('accepts legacy desktop fresh-install pointers lacking operationId/sourceCommit while still rejecting malformed values', () => {
+  const v = args();
+  delete v.current.operationId;
+  delete v.current.sourceCommit;
+  const result = planRegularUpgrade(v);
+  assert.equal(result.newRoute.operationId, op);
+  assert.equal(result.newRoute.sourceCommit, v.desiredSourceCommit);
+
+  const badOp = args();
+  badOp.current.operationId = 'not-a-uuid';
+  assert.throws(() => planRegularUpgrade(badOp), /HOST_UPGRADE_PLAN_REJECTED/);
+
+  const badCommit = args();
+  badCommit.current.sourceCommit = 'not-a-commit';
+  assert.throws(() => planRegularUpgrade(badCommit), /HOST_UPGRADE_PLAN_REJECTED/);
+});

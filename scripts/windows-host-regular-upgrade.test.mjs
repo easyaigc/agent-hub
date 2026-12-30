@@ -10,7 +10,10 @@ import {
 } from '../packages/codex-adapter/dist/desktop-platform.js';
 import {
   assertUpgradeRuntimeIdentity,
+  configurationMatchesUpgradedPlan,
+  probeUpgradeHealth,
   publishUpgradeRuntime,
+  reconcileRegularUpgrade,
   replaceUpgradeFile,
 } from './windows-host-regular-upgrade.mjs';
 const digest = (b) => createHash('sha256').update(b).digest('hex');
@@ -122,5 +125,257 @@ test('replacement fences reject stale input before write and preserve actual bac
   } finally {
     closeWindowsPrivateStateBackend();
     rmSync(base, { recursive: true });
+  }
+});
+
+test('probeUpgradeHealth falls back to /v1/connection-routes when /v1/workspace is warming up or slow', async () => {
+  const hostId = randomUUID();
+  const plan = {
+    oldRoute: { hostId, state: '/tmp/unused' },
+    newConfiguration: { environment: { HOST_AGENT_PORT: '8794' } },
+  };
+  const calls = [];
+  const res = await probeUpgradeHealth(plan, {
+    readToken: () => 'test-token',
+    deadlineMs: 3000,
+    pollIntervalMs: 10,
+    fetchImpl: async (url) => {
+      calls.push(url);
+      if (url.endsWith('/v1/workspace')) {
+        return { ok: false, status: 503, json: async () => ({ error: 'warming up' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 1,
+          target: { hostId, runtimeId: 'desktop-runtime' },
+          httpsEndpoints: [],
+        }),
+      };
+    },
+  });
+  assert.deepEqual(res, { hostId, connectionMode: 'desktop-runtime' });
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /\/v1\/connection-routes\?hostId=/);
+
+  // Mismatched identity on fallback route must still fail with HOST_UPGRADE_HEALTH_IDENTITY.
+  await assert.rejects(
+    probeUpgradeHealth(plan, {
+      readToken: () => 'test-token',
+      deadlineMs: 60,
+      pollIntervalMs: 10,
+      fetchImpl: async (url) => {
+        if (url.endsWith('/v1/workspace')) throw new Error('AbortError');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            version: 1,
+            target: { hostId: randomUUID(), runtimeId: 'desktop-runtime' },
+          }),
+        };
+      },
+    }),
+    /HOST_UPGRADE_HEALTH_IDENTITY/,
+  );
+});
+
+test('reconcileRegularUpgrade finalizes interrupted post-start health timeouts and refuses unsafe mid-switch states', async () => {
+  const base = resolve('.local/upgrade-reconcile-fixture-' + randomUUID());
+  const opsDir = join(base, 'upgrades');
+  const lockPath = join(opsDir, 'active.json');
+  const pointerPath = join(base, 'current.json');
+  const configPath = join(base, 'windows-host.json');
+  const opId = randomUUID();
+  const hostId = randomUUID();
+  const opDir = join(opsDir, opId);
+  const newRoute = {
+    format: 'windows-host-regular-installation-v1',
+    hostId,
+    operationId: opId,
+    runtimeSha256: '2'.repeat(64),
+    sourceCommit: 'a'.repeat(40),
+    program: join(base, 'programs', '2'.repeat(64)),
+    state: join(base, 'state'),
+    configuration: configPath,
+  };
+  const newConfiguration = {
+    environment: {
+      CODEX_RUNTIME_MODE: 'desktop-runtime',
+      HOST_AGENT_STATE_DIR: join(base, 'state'),
+      HOST_AGENT_PORT: '8794',
+    },
+  };
+  const plan = {
+    operationId: opId,
+    oldRoute: { hostId, configuration: configPath, state: join(base, 'state') },
+    newRoute,
+    newConfiguration,
+  };
+  const readPlain = (p) => readFileSync(p);
+
+  try {
+    makePrivateDirectorySync(opDir);
+    // 1. No active lock -> idle
+    const idle = await reconcileRegularUpgrade({
+      lockPath,
+      operationsDir: opsDir,
+      pointerPath,
+      readPrivateFile: readPlain,
+    });
+    assert.deepEqual(idle, { active: false, status: 'idle' });
+
+    const oldPointerBytes = JSON.stringify({ hostId, runtimeSha256: '1'.repeat(64) }) + '\n';
+    const oldConfigBytes = JSON.stringify({ environment: { HOST_AGENT_PORT: '8794' } }) + '\n';
+    writePrivateFileSync(pointerPath, oldPointerBytes);
+    writePrivateFileSync(configPath, oldConfigBytes);
+    writePrivateFileSync(
+      lockPath,
+      JSON.stringify({
+        operationId: opId,
+        planSha256: '0'.repeat(64),
+        pointerSha256: digest(oldPointerBytes),
+        configuration: configPath,
+        configurationSha256: digest(oldConfigBytes),
+        pid: 999999,
+      }) + '\n',
+    );
+
+    // 2. Live lock holder without interrupted.json -> refuse HOST_UPGRADE_LOCK_BUSY
+    await assert.rejects(
+      reconcileRegularUpgrade({
+        lockPath,
+        operationsDir: opsDir,
+        pointerPath,
+        readPrivateFile: readPlain,
+        processAlive: () => true,
+      }),
+      /HOST_UPGRADE_LOCK_BUSY/,
+    );
+
+    // 3. Dead lock holder before stop-intent with unchanged pointer/config -> abandon preparation
+    let abandoned = false;
+    const abandonedRes = await reconcileRegularUpgrade({
+      lockPath,
+      operationsDir: opsDir,
+      pointerPath,
+      readPrivateFile: readPlain,
+      processAlive: () => false,
+      abandonPreparation: () => {
+        abandoned = true;
+        return { active: false, status: 'abandoned-preparation' };
+      },
+    });
+    assert.equal(abandoned, true);
+    assert.equal(abandonedRes.status, 'abandoned-preparation');
+
+    // 4. Interrupted after stop-intent before started -> refuse HOST_UPGRADE_RECONCILE_REQUIRED
+    writePrivateFileSync(join(opDir, 'prepared.json'), '{}\n');
+    writePrivateFileSync(join(opDir, 'stop-intent.json'), '{}\n');
+    writePrivateFileSync(
+      join(opDir, 'interrupted.json'),
+      JSON.stringify({ code: 'HOST_UPGRADE_HEALTH_TIMEOUT' }) + '\n',
+    );
+    await assert.rejects(
+      reconcileRegularUpgrade({
+        lockPath,
+        operationsDir: opsDir,
+        pointerPath,
+        readPrivateFile: readPlain,
+        loadOperation: () => ({ directory: opDir, plan }),
+        processAlive: () => true, // ignored once interrupted.json exists
+      }),
+      /HOST_UPGRADE_RECONCILE_REQUIRED/,
+    );
+
+    // 5. Interrupted after started (exact LAPTOP-F0OKUIVU scenario) -> verify and release lock cleanly
+    for (const phase of [
+      'stopped',
+      'task-replaced',
+      'configuration-replaced',
+      'pointer-replaced',
+      'run-intent',
+      'started',
+    ]) {
+      writePrivateFileSync(join(opDir, phase + '.json'), '{}\n');
+    }
+    writePrivateFileSync(pointerPath, JSON.stringify(newRoute) + '\n');
+    writePrivateFileSync(configPath, JSON.stringify(newConfiguration) + '\n');
+    const writtenReceipts = [];
+    const taskActions = [];
+    let released = false;
+    const reconciled = await reconcileRegularUpgrade({
+      lockPath,
+      operationsDir: opsDir,
+      pointerPath,
+      readPrivateFile: readPlain,
+      loadOperation: () => ({ directory: opDir, plan }),
+      verifyRuntime: (prog, sha) => {
+        assert.equal(prog, newRoute.program);
+        assert.equal(sha, newRoute.runtimeSha256);
+      },
+      runTask: (action) => {
+        taskActions.push(action);
+        if (action === 'status') return { route: 'new', enabled: true, running: true };
+        if (action === 'verify-runtime') return { status: 'verified', listenerPid: 51492 };
+        throw new Error('UNEXPECTED_TASK_ACTION:' + action);
+      },
+      checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+      writeReceipt: (_dir, phase, extra) => {
+        writtenReceipts.push({ phase, extra });
+      },
+      releaseLock: () => {
+        released = true;
+        return {
+          operationId: opId,
+          directory: opDir,
+          hostId,
+          runtimeSha256: newRoute.runtimeSha256,
+        };
+      },
+    });
+    assert.deepEqual(taskActions, ['status', 'verify-runtime']);
+    assert.deepEqual(
+      writtenReceipts.map((r) => r.phase),
+      ['runtime-verified', 'healthy'],
+    );
+    assert.equal(writtenReceipts[0].extra.reconciled, true);
+    assert.equal(writtenReceipts[1].extra.reconciled, true);
+    assert.equal(released, true);
+    assert.equal(reconciled.status, 'reconciled-healthy');
+    assert.equal(reconciled.hostId, hostId);
+
+    // 6. Worker startup refresh updating CODEX_EXECUTABLE / CODEX_DESKTOP_VERSION (pretty-printed) is accepted,
+    // while any change to HOST_AGENT_PORT, HOST_AGENT_STATE_DIR, or unexpected env keys is strictly rejected.
+    const refreshedConfigBytes = Buffer.from(
+      JSON.stringify(
+        {
+          environment: {
+            ...newConfiguration.environment,
+            CODEX_EXECUTABLE: 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.9\\app\\Codex.exe',
+            CODEX_DESKTOP_VERSION: '26.9.0',
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    assert.equal(configurationMatchesUpgradedPlan(refreshedConfigBytes, newConfiguration), true);
+    const alteredPortBytes = Buffer.from(
+      JSON.stringify({
+        environment: { ...newConfiguration.environment, HOST_AGENT_PORT: '9999' },
+      }) + '\n',
+    );
+    assert.equal(configurationMatchesUpgradedPlan(alteredPortBytes, newConfiguration), false);
+    const unexpectedKeyBytes = Buffer.from(
+      JSON.stringify({
+        environment: { ...newConfiguration.environment, EXTRA_UNEXPECTED: '1' },
+      }) + '\n',
+    );
+    assert.equal(configurationMatchesUpgradedPlan(unexpectedKeyBytes, newConfiguration), false);
+  } finally {
+    closeWindowsPrivateStateBackend();
+    rmSync(base, { recursive: true, force: true });
   }
 });

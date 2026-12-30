@@ -13,7 +13,7 @@ import {
   PRODUCTION_TRUST_ANCHORS,
 } from '../apps/host-desktop/src/main/release-trust-config.ts';
 import { verifySignedReleaseManifest } from '../packages/service-runtime/dist/release-manifest.js';
-import { requiredDesktopReleaseAssets } from './check-host-desktop-release.mjs';
+import { requiredDesktopReleaseAssets } from './host-desktop-release-assets.mjs';
 
 export const PRODUCTION_OSS_BUCKET = 'wangbo0808';
 export const PRODUCTION_OSS_ENDPOINT = 'https://oss-cn-shanghai.aliyuncs.com';

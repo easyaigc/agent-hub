@@ -131,7 +131,7 @@ export function verifyWindowsSetupInnerSignatures(
           longPathAwareOk = peHasLongPathAwareManifest(file);
         }
       } else if (basename(file) === 'host-runtime.tar.gz') {
-        const rtDir = join(workDir, 'host-runtime');
+        const rtDir = mkdtempSync(join(workDir, 'host-runtime-'));
         extractTarGz(file, rtDir);
         for (const rtFile of walkFiles(rtDir)) {
           if (!PE_EXTENSIONS.test(rtFile)) continue;

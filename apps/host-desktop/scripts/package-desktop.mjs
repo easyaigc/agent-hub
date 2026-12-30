@@ -60,6 +60,14 @@ try {
     stdio: 'inherit',
   });
 
+  // 0a. Build & pre-sign Rust Windows native helpers when targeting win32
+  if (targetPlatform === 'win32') {
+    execFileSync(process.execPath, [join(appRoot, 'scripts/stage-windows-native-helper.mjs')], {
+      cwd: appRoot,
+      stdio: 'inherit',
+    });
+  }
+
   // 0b. Build standalone @codex-manage/host-agent runtime bundle for blank-state desktop install
   execFileSync(
     process.execPath,
@@ -96,9 +104,12 @@ try {
 
   // Copy built assets, entitlements, and Forge config into clean stage
   cpSync(join(appRoot, 'dist'), join(stageDir, 'dist'), { recursive: true });
-  // Never bundle macOS Mach-O native helper into non-darwin targets
+  // Never bundle macOS Mach-O native helper into non-darwin targets, nor Windows PE helpers into non-win32 targets
   if (targetPlatform !== 'darwin') {
     rmSync(join(stageDir, 'dist/native'), { recursive: true, force: true });
+  }
+  if (targetPlatform !== 'win32') {
+    rmSync(join(stageDir, 'dist/windows-native'), { recursive: true, force: true });
   }
   cpSync(join(appRoot, 'dist-preload'), join(stageDir, 'dist-preload'), { recursive: true });
   if (existsSync(join(appRoot, 'build'))) {
@@ -208,5 +219,41 @@ if (process.platform === 'darwin' && targetPlatform === 'darwin' && signingIdent
     execFileSync('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath], {
       stdio: 'inherit',
     });
+  }
+}
+
+if (targetPlatform === 'win32' && mode === 'make') {
+  const { readWindowsSigningConfig } = await import('./windows-token-signing.mjs');
+  const { signWindowsSquirrelSetup } = await import('./sign-windows-squirrel-setup.mjs');
+  const { verifyWindowsSetupInnerSignatures } =
+    await import('../../../scripts/verify-windows-setup-signatures.mjs');
+  const squirrelDir = join(outDir, 'make', 'squirrel.windows', targetArch);
+  const rootPkg = JSON.parse(readFileSync(join(appRoot, 'package.json'), 'utf8'));
+  const setupExe = join(squirrelDir, `Agent Hub Host Manager-${rootPkg.version} Setup.exe`);
+  if (existsSync(setupExe)) {
+    const winSignConfig = readWindowsSigningConfig(process.env);
+    if (winSignConfig) {
+      const signResult = signWindowsSquirrelSetup({
+        setupExePath: setupExe,
+        makeDir: squirrelDir,
+        cacheDir: join(appRoot, '.cache', 'windows-signed'),
+      });
+      console.log(JSON.stringify({ windowsSignedSetup: signResult }, null, 2));
+      const verifyReport = verifyWindowsSetupInnerSignatures(setupExe);
+      if (!verifyReport.ok) {
+        throw new Error(
+          `Windows Setup.exe inner signature verification failed: unsigned=${JSON.stringify(verifyReport.unsigned)}, invalidDigest=${JSON.stringify(verifyReport.invalidDigest)}, longPathAwareOk=${verifyReport.longPathAwareOk}`,
+        );
+      }
+      console.log(
+        JSON.stringify({
+          windowsInnerSignaturesVerified: true,
+          totalPeFiles: verifyReport.totalPeFiles,
+          longPathAwareOk: verifyReport.longPathAwareOk,
+        }),
+      );
+    } else if (process.argv.includes('--require-win-sign')) {
+      throw new Error('Windows signing credentials are required when --require-win-sign is set');
+    }
   }
 }

@@ -684,7 +684,57 @@ function buildPowerShellTaskQueryArgs(taskName: string): string[] {
   ];
 }
 
+function resolveWindowsNativeTaskHelper(): string | undefined {
+  const explicit = process.env.AGENT_HUB_WINDOWS_HELPER_EXE?.trim();
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const candidates = [
+    ...(explicit ? [explicit] : []),
+    ...(resourcesPath ? [join(resourcesPath, 'windows-native', 'agent-hub-win-helper.exe')] : []),
+    join(import.meta.dirname, '..', '..', '..', 'bin', 'agent-hub-win-helper.exe'),
+    join(import.meta.dirname, '..', '..', '..', '..', 'bin', 'agent-hub-win-helper.exe'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+export function parseNativeWindowsTaskJson(raw: string): WindowsScheduledTaskStatus | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = JSON.parse(trimmed) as {
+    installed?: boolean;
+    state?: number;
+    enabled?: boolean;
+    running?: boolean;
+  };
+  if (typeof parsed.installed !== 'boolean') return null;
+  if (!parsed.installed) {
+    return { installed: false, running: false, enabled: false };
+  }
+  const running = typeof parsed.running === 'boolean' ? parsed.running : parsed.state === 4;
+  const enabled =
+    typeof parsed.enabled === 'boolean' ? parsed.enabled && parsed.state !== 1 : parsed.state !== 1;
+  return { installed: true, running, enabled };
+}
+
 function defaultWindowsTaskInspector(taskName: string): WindowsScheduledTaskStatus {
+  // Fastest & locale-independent path (~5ms): direct Win32 Task Scheduler 2.0 COM via signed helper.
+  const nativeHelper = resolveWindowsNativeTaskHelper();
+  if (nativeHelper) {
+    try {
+      const out = execFileSync(nativeHelper, ['task-query', taskName], {
+        encoding: 'utf8',
+        timeout: 2_500,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const parsed = parseNativeWindowsTaskJson(out);
+      if (parsed) return parsed;
+    } catch {
+      /* Fall through to schtasks.exe / PowerShell fallback when helper is unavailable. */
+    }
+  }
   // Fast path (~40-60ms): schtasks.exe avoids PowerShell's 3-4s startup/CIM overhead.
   try {
     const outBuf = execFileSync('schtasks.exe', ['/Query', '/TN', taskName, '/FO', 'LIST'], {
@@ -778,6 +828,16 @@ function execFileTextAsync(
 export async function inspectWindowsScheduledTaskAsync(
   taskName: string,
 ): Promise<WindowsScheduledTaskStatus> {
+  const nativeHelper = resolveWindowsNativeTaskHelper();
+  if (nativeHelper) {
+    try {
+      const out = await execFileTextAsync(nativeHelper, ['task-query', taskName], 2_500);
+      const parsed = parseNativeWindowsTaskJson(out);
+      if (parsed) return parsed;
+    } catch {
+      /* Fall through to schtasks.exe / PowerShell fallback. */
+    }
+  }
   try {
     const outBuf = await execFileBufferAsync(
       'schtasks.exe',

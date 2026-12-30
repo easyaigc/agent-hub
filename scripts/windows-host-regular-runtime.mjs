@@ -134,7 +134,12 @@ export function regularCompiledFiles(repository, component) {
 }
 
 /** Collect the actual compiled closure; never include configuration or state. */
-export function collectRegularRuntime(repository, nodeExecutable, managerVersion) {
+export function collectRegularRuntime(
+  repository,
+  nodeExecutable,
+  managerVersion,
+  nativeHelpersDir,
+) {
   repository = resolve(repository);
   const git = (...args) =>
     execFileSync('git', args, { cwd: repository, encoding: 'utf8', windowsHide: true });
@@ -262,6 +267,14 @@ export function collectRegularRuntime(repository, nodeExecutable, managerVersion
   )
     fail('HOST_RUNTIME_DEPENDENCY_VERSION_CHANGED');
   add('bin/node.exe', nodeBytes);
+  if (nativeHelpersDir) {
+    for (const helperName of ['agent-hub-win-helper.exe', 'agent-hub-win-launcher.exe']) {
+      const helperPath = join(nativeHelpersDir, helperName);
+      if (existsSync(helperPath)) {
+        add('bin/' + helperName, regularBytes(helperPath));
+      }
+    }
+  }
   const inventory = Object.fromEntries(
     [...files]
       .sort(([a], [b]) => a.localeCompare(b, 'en'))
@@ -325,6 +338,7 @@ export function freezeRegularRuntime(
   nodeExecutable,
   operationDirectory,
   managerVersion,
+  nativeHelpersDir,
 ) {
   const relativePath = relative(
     resolve(operationDirectory),
@@ -334,7 +348,12 @@ export function freezeRegularRuntime(
   const target = join(operationDirectory, 'runtime');
   if (!lstatSync(operationDirectory).isDirectory() || existsSync(target))
     fail('HOST_RUNTIME_DESTINATION_EXISTS');
-  const collected = collectRegularRuntime(repository, nodeExecutable, managerVersion);
+  const collected = collectRegularRuntime(
+    repository,
+    nodeExecutable,
+    managerVersion,
+    nativeHelpersDir,
+  );
   mkdirSync(target);
   for (const [name, bytes] of collected.files) {
     const path = join(target, ...name.split('/'));

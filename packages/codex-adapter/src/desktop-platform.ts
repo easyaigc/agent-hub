@@ -167,6 +167,50 @@ export function inspectWindowsCli(path: string): { sha256: string } {
 }
 
 const nativeExecutables = new Map<string, string>();
+const BUNDLED_NATIVE_HELPER_NAMES = Object.freeze({
+  'private-state': 'agent-hub-win-helper.exe',
+  'host-launcher': 'agent-hub-win-launcher.exe',
+} as const);
+
+/**
+ * Resolves a precompiled, Authenticode-signed Rust Windows native helper bundled with the
+ * runtime or desktop app, avoiding runtime PowerShell / Add-Type / csc.exe compilation.
+ */
+export function resolveBundledWindowsNativeHelper(
+  binaryName:
+    'agent-hub-win-helper.exe' | 'agent-hub-win-launcher.exe' = 'agent-hub-win-helper.exe',
+  environment = process.env,
+): string | undefined {
+  const envKey =
+    binaryName === 'agent-hub-win-launcher.exe'
+      ? 'AGENT_HUB_WINDOWS_LAUNCHER_EXE'
+      : 'AGENT_HUB_WINDOWS_HELPER_EXE';
+  const explicit = environment[envKey]?.trim();
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    ...(explicit ? [explicit] : []),
+    ...(resourcesPath ? [join(resourcesPath, 'windows-native', binaryName)] : []),
+    // Frozen Windows runtime layout: <runtime>/packages/codex-adapter/dist -> <runtime>/bin
+    join(moduleDir, '..', '..', '..', 'bin', binaryName),
+    // Deployed node_modules layout: <runtime>/node_modules/@codex-manage/codex-adapter/dist -> <runtime>/bin
+    join(moduleDir, '..', '..', '..', '..', 'bin', binaryName),
+    // Monorepo dev/build output layout
+    join(moduleDir, '..', '..', '..', 'apps', 'host-desktop', 'dist', 'windows-native', binaryName),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const stat = lstatSync(candidate);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      return realpathSync.native ? realpathSync.native(candidate) : realpathSync(candidate);
+    } catch {
+      /* Try next candidate. */
+    }
+  }
+  return undefined;
+}
+
 /** A Host-only opt-in. Never substitute LOCALAPPDATA or accept a caller path. */
 export function windowsNativeStorageRoot(environment = process.env, profile = homedir()): string {
   const mode = environment.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE;
@@ -185,6 +229,16 @@ function windowsPrivateStateExecutable(
 ): string {
   observeStage?.('environment');
   if (active && !active()) throw new Error('Native owner closed before bootstrap');
+  // Prefer precompiled, Authenticode-signed Rust native helpers when bundled so Smart App Control
+  // and constrained PowerShell policies never encounter runtime csc.exe/Add-Type unsigned binaries.
+  if (name === 'private-state' || name === 'host-launcher') {
+    const bundledName = BUNDLED_NATIVE_HELPER_NAMES[name];
+    const bundled = resolveBundledWindowsNativeHelper(bundledName);
+    if (bundled) {
+      observeStage?.('resolve-binary');
+      return bundled;
+    }
+  }
   const storageRoot = windowsNativeStorageRoot();
   const cacheKey = name + '\n' + storageRoot;
   const cached = nativeExecutables.get(cacheKey);
@@ -344,6 +398,15 @@ export function closeWindowsPrivateStateBackend(): void {
 /** Explicit, verified aliases for the same product's helper storage only. */
 export function windowsHostLauncherConfiguration(): { executable: string; roots: string[] } {
   const executable = windowsHostLauncherExecutable();
+  const baseName = basename(executable).toLowerCase();
+  if (baseName === 'agent-hub-win-launcher.exe') {
+    const programRoot = dirname(dirname(executable));
+    const roots = new Set([programRoot]);
+    if (process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE === 'profile-v1') {
+      roots.add(windowsNativeStorageRoot());
+    }
+    return { executable, roots: [...roots] };
+  }
   if (process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE === 'profile-v1') {
     // A separate product namespace, not an exception for the rejected aliases.
     // Existing tasks still must match this exact action before service control.

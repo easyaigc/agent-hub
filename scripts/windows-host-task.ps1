@@ -49,7 +49,7 @@ foreach ($root in $helperRoots) {
     if ($root -isnot [string] -or [string]::IsNullOrWhiteSpace($root)) { throw 'Invalid private Host helper root' }
 }
 $rootPatterns = @($helperRoots | ForEach-Object { [Regex]::Escape($_) })
-$launcherPattern = '^(?:' + ($rootPatterns -join '|') + ')[\\/][a-f0-9]{64}[\\/]host-launcher\.exe$'
+$launcherPattern = '^(?:' + ($rootPatterns -join '|') + ')[\\/](?:[a-f0-9]{64}[\\/]host-launcher\.exe|bin[\\/]agent-hub-win-launcher\.exe)$'
 if ($LauncherPath -notmatch $launcherPattern) { throw 'Invalid private Host launcher path' }
 function Test-HostLauncher([string]$Path) { return $Path -match $launcherPattern }
 function Get-HostCommandPattern($Words, [string]$Suffix = '') {
@@ -171,7 +171,7 @@ function Add-HostProcesses($Candidates, $Tracked, [string]$Sid) {
 function Update-HostRoots($Tracked, [string]$Sid) {
     # Provider-side Name filter and selected properties; never enumerate the whole machine.
     $nodeName = [Regex]::Match($NodePath, '[^\\/]+$').Value.Replace("'", "\'")
-    $records = @(Get-HostProcesses "Name = '$nodeName' OR Name = 'host-launcher.exe'")
+    $records = @(Get-HostProcesses "Name = '$nodeName' OR Name = 'host-launcher.exe' OR Name = 'agent-hub-win-launcher.exe'")
     $pattern = Get-HostCommandPattern @($NodePath, $WorkerPath, $ConfigPath) '(?:\s+--host-child)?'
     $candidates = @()
     foreach ($record in $records) {

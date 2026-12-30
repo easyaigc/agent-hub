@@ -675,11 +675,16 @@ export async function publishProtectedWindowsProgram(
   let ownedPrivateFs = null;
   const previousStorage = process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE;
   const previousPolicy = process.env.PSExecutionPolicyPreference;
+  const previousHelperExe = process.env.AGENT_HUB_WINDOWS_HELPER_EXE;
   try {
     let fsOps = privateFs ?? null;
     if (!fsOps && process.platform === 'win32' && privateFsProgram) {
       process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE = 'profile-v1';
       process.env.PSExecutionPolicyPreference = 'RemoteSigned';
+      const stagedHelper = join(source, 'bin/agent-hub-win-helper.exe');
+      if (existsSync(stagedHelper) && !process.env.AGENT_HUB_WINDOWS_HELPER_EXE) {
+        process.env.AGENT_HUB_WINDOWS_HELPER_EXE = stagedHelper;
+      }
       ownedPrivateFs = await import(
         pathToFileURL(join(privateFsProgram, 'packages/codex-adapter/dist/desktop-platform.js'))
           .href
@@ -776,6 +781,8 @@ export async function publishProtectedWindowsProgram(
     else process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE = previousStorage;
     if (previousPolicy === undefined) delete process.env.PSExecutionPolicyPreference;
     else process.env.PSExecutionPolicyPreference = previousPolicy;
+    if (previousHelperExe === undefined) delete process.env.AGENT_HUB_WINDOWS_HELPER_EXE;
+    else process.env.AGENT_HUB_WINDOWS_HELPER_EXE = previousHelperExe;
   }
 }
 
@@ -1295,7 +1302,8 @@ export async function windowsSync(
           ],
           { encoding: 'utf8', windowsHide: true },
         ).trim();
-    if (basename(launcherPath).toLowerCase() !== 'host-launcher.exe')
+    const launcherBase = basename(launcherPath).toLowerCase();
+    if (launcherBase !== 'host-launcher.exe' && launcherBase !== 'agent-hub-win-launcher.exe')
       throw new Error('WINDOWS_LAUNCHER_INVALID');
     const targetProgram = join(dirname(current.program), options.windowsRuntimeSha256);
     // Publish the verified staged source into ~/.config/agent-hub/windows-host-v1/programs/<newSha>

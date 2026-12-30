@@ -89,12 +89,17 @@ export function planRegularUpgrade({
     'native-helpers',
   );
   const launcherDir = path.dirname(launcherPath);
-  if (
-    !same(path.dirname(launcherDir), launcherRoot) ||
-    !sha256.test(path.basename(launcherDir)) ||
-    path.basename(launcherPath).toLowerCase() !== 'host-launcher.exe'
-  )
-    reject();
+  const launcherBase = path.basename(launcherPath).toLowerCase();
+  const isLegacyLauncher =
+    launcherBase === 'host-launcher.exe' &&
+    same(path.dirname(launcherDir), launcherRoot) &&
+    sha256.test(path.basename(launcherDir));
+  const isBundledLauncher =
+    launcherBase === 'agent-hub-win-launcher.exe' &&
+    path.basename(launcherDir).toLowerCase() === 'bin' &&
+    sha256.test(path.basename(path.dirname(launcherDir))) &&
+    same(path.dirname(path.dirname(launcherDir)), programs);
+  if (!isLegacyLauncher && !isBundledLauncher) reject();
   for (const v of [current.program, current.configuration, current.state]) absolute(v);
   if (
     !same(current.program, path.join(programs, current.runtimeSha256)) ||

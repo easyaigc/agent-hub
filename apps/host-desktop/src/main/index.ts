@@ -44,6 +44,7 @@ import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
 import { HostDesktopServiceController } from './service-controller.js';
 import { handleWindowsSquirrelEvents } from './squirrel-events.js';
 import { DesktopManagerStore, type SecretProtector } from './store.js';
+import { detectWindowsProcessElevated } from './windows-elevation.js';
 
 // Handle Windows Squirrel lifecycle flags FIRST so install/update/uninstall never touch independent Host
 // and strictly exit with Update.exe's status code without executing normal app startup.
@@ -1272,6 +1273,15 @@ if (!squirrelEvent.handled) {
           ? { isAvailable: () => false, encrypt: (s) => s, decrypt: (s) => s }
           : createPrivateFileSecretProtector(storeDir),
       );
+      if (detectWindowsProcessElevated(() => app.getAppMetrics()) === true) {
+        store.addDiagnostic({
+          scope: 'lifecycle',
+          stage: 'windows-elevation',
+          level: 'warn',
+          message:
+            '当前桌面管理器正以 Windows 管理员权限运行，建议以普通用户身份启动以避免文件归属与计划任务权限异常',
+        });
+      }
       const unifiedConfigDir =
         prereleaseE2eConfig || acceptanceCaptureDir
           ? join(storeDir, 'unified-config')

@@ -1,0 +1,760 @@
+//! Native Win32 private-state ACL & handle-lease implementation.
+//! Replaces runtime-compiled C# `private-state.exe` and `private-state.ps1`.
+//! Zero PowerShell, zero csc.exe, zero temporary unsigned DLLs.
+
+use crate::{
+    MAX_FRAME_CHARACTERS, parse_private_state_frame,
+};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    io::{self, BufReader, Read, Write},
+    os::windows::ffi::OsStrExt,
+    ptr::{null, null_mut},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
+        ERROR_PATH_NOT_FOUND, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    },
+    Security::{
+        ACCESS_ALLOWED_ACE,
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+        },
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
+    },
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW, GetFileInformationByHandle,
+        GetFullPathNameW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    },
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
+};
+
+const SYSTEM_SID: &str = "S-1-5-18";
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
+
+static LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct OwnedHandle(HANDLE);
+unsafe impl Send for OwnedHandle {}
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct OwnedSd(*mut core::ffi::c_void);
+impl Drop for OwnedSd {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PrivateStateError {
+    pub native_type: &'static str,
+    pub step: Option<&'static str>,
+}
+
+impl PrivateStateError {
+    fn new(native_type: &'static str) -> Self {
+        Self {
+            native_type,
+            step: None,
+        }
+    }
+
+    fn with_step(native_type: &'static str, step: &'static str) -> Self {
+        Self {
+            native_type,
+            step: Some(step),
+        }
+    }
+
+    pub fn format_wire(&self) -> String {
+        match self.step {
+            Some(step) => format!("UNSAFE_WINDOWS_PRIVATE_STATE:{}:{step}", self.native_type),
+            None => format!("UNSAFE_WINDOWS_PRIVATE_STATE:{}", self.native_type),
+        }
+    }
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    OsStr::new(value).encode_wide().chain(Some(0)).collect()
+}
+
+struct CurrentUser {
+    _buf: Vec<usize>,
+    sid: PSID,
+    sid_string: String,
+}
+
+unsafe fn sid_to_string(sid: PSID) -> Result<String, PrivateStateError> {
+    unsafe {
+        let mut ptr = null_mut();
+        if ConvertSidToStringSidW(sid, &mut ptr) == 0 || ptr.is_null() {
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        let mut len = 0;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        LocalFree(ptr.cast());
+        Ok(s)
+    }
+}
+
+unsafe fn current_user() -> Result<CurrentUser, PrivateStateError> {
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(PrivateStateError::new("UnauthorizedAccessException"));
+        }
+        let _token_guard = OwnedHandle(token);
+        let mut size = 0u32;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut size);
+        if size == 0 {
+            return Err(PrivateStateError::new("UnauthorizedAccessException"));
+        }
+        let mut buf = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size, &mut size) == 0 {
+            return Err(PrivateStateError::new("UnauthorizedAccessException"));
+        }
+        let sid = (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+        if sid.is_null() {
+            return Err(PrivateStateError::new("UnauthorizedAccessException"));
+        }
+        let sid_string = sid_to_string(sid)?;
+        Ok(CurrentUser {
+            _buf: buf,
+            sid,
+            sid_string,
+        })
+    }
+}
+
+fn normalize_extended_path(raw: &str) -> Result<String, PrivateStateError> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(PrivateStateError::with_step(
+            "ArgumentException",
+            "normalize-path",
+        ));
+    }
+    let stripped = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        format!(r"\\{}", &raw[8..])
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || (b[2] != b'\\' && b[2] != b'/')
+        {
+            return Err(PrivateStateError::with_step(
+                "ArgumentException",
+                "normalize-path",
+            ));
+        }
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+
+    let input_w = wide(&stripped);
+    let mut buf = vec![0u16; 32_768];
+    let len = unsafe {
+        GetFullPathNameW(
+            input_w.as_ptr(),
+            buf.len() as u32,
+            buf.as_mut_ptr(),
+            null_mut(),
+        )
+    };
+    if len == 0 {
+        return Err(PrivateStateError::with_step(
+            "Win32Exception",
+            "normalize-path",
+        ));
+    }
+    if len as usize >= buf.len() {
+        return Err(PrivateStateError::with_step(
+            "PathTooLongException",
+            "normalize-path",
+        ));
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    if let Some(unc_tail) = full.strip_prefix(r"\\") {
+        Ok(format!(r"\\?\UNC\{unc_tail}"))
+    } else {
+        Ok(format!(r"\\?\{full}"))
+    }
+}
+
+fn parent_directory(extended: &str) -> Result<Option<String>, PrivateStateError> {
+    let root = if extended.len() >= 8 && extended[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        let tail = &extended[8..];
+        let server_end = tail.find('\\').ok_or_else(|| PrivateStateError::new("IOException"))?;
+        if server_end == 0 {
+            return Err(PrivateStateError::new("IOException"));
+        }
+        let after_server = &tail[server_end + 1..];
+        match after_server.find('\\') {
+            Some(share_end) => 8 + server_end + 1 + share_end + 1,
+            None => extended.len(),
+        }
+    } else if extended.len() >= 7
+        && extended.as_bytes()[5] == b':'
+        && extended.as_bytes()[6] == b'\\'
+    {
+        7
+    } else {
+        return Err(PrivateStateError::new("IOException"));
+    };
+
+    let bytes = extended.as_bytes();
+    let mut end = bytes.len();
+    while end > root && bytes[end - 1] == b'\\' {
+        end -= 1;
+    }
+    if end <= root {
+        return Ok(None);
+    }
+    let trimmed = &extended[..end];
+    match trimmed.rfind('\\') {
+        Some(sep) => Ok(Some(extended[..sep.max(root)].to_owned())),
+        None => Ok(None),
+    }
+}
+
+fn build_private_sddl(user_sid: &str, is_dir: bool) -> String {
+    let flags = if is_dir { "OICI" } else { "" };
+    let mut sddl = format!("O:{user_sid}D:P(A;{flags};FA;;;{user_sid})");
+    if user_sid != SYSTEM_SID {
+        sddl.push_str(&format!("(A;{flags};FA;;;{SYSTEM_SID})"));
+    }
+    if user_sid != ADMINISTRATORS_SID {
+        sddl.push_str(&format!("(A;{flags};FA;;;{ADMINISTRATORS_SID})"));
+    }
+    sddl
+}
+
+unsafe fn sddl_to_sd(sddl: &str) -> Result<OwnedSd, PrivateStateError> {
+    unsafe {
+        let mut sd = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(sddl).as_ptr(),
+            1,
+            &mut sd,
+            null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        Ok(OwnedSd(sd))
+    }
+}
+
+unsafe fn check_handle_security(
+    handle: HANDLE,
+    user: &CurrentUser,
+) -> Result<(), PrivateStateError> {
+    unsafe {
+        let mut owner: PSID = null_mut();
+        let mut dacl = null_mut();
+        let mut sd = null_mut();
+        let code = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        );
+        let _sd_guard = OwnedSd(sd);
+        if code != 0 || sd.is_null() {
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        if owner.is_null() || EqualSid(owner, user.sid) == 0 {
+            return Err(PrivateStateError::with_step(
+                "UnauthorizedAccessException",
+                "owner-check",
+            ));
+        }
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut queried_dacl = null_mut();
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut queried_dacl, &mut defaulted) == 0
+            || present == 0
+            || queried_dacl.is_null()
+        {
+            return Err(PrivateStateError::with_step(
+                "UnauthorizedAccessException",
+                "dacl-presence-check",
+            ));
+        }
+        let ace_count = (*queried_dacl).AceCount;
+        for index in 0..u32::from(ace_count) {
+            let mut ace = null_mut();
+            if GetAce(queried_dacl, index, &mut ace) == 0 || ace.is_null() {
+                return Err(PrivateStateError::with_step(
+                    "UnauthorizedAccessException",
+                    "dacl-ace-type-check",
+                ));
+            }
+            let allowed = &*(ace.cast::<ACCESS_ALLOWED_ACE>());
+            if allowed.Header.AceType != ACE_TYPE_ACCESS_ALLOWED {
+                return Err(PrivateStateError::with_step(
+                    "UnauthorizedAccessException",
+                    "dacl-ace-type-check",
+                ));
+            }
+            let ace_sid: PSID = (&allowed.SidStart as *const u32).cast_mut().cast();
+            if EqualSid(ace_sid, user.sid) == 0 {
+                let sid_str = sid_to_string(ace_sid)?;
+                if sid_str != SYSTEM_SID && sid_str != ADMINISTRATORS_SID {
+                    return Err(PrivateStateError::with_step(
+                        "UnauthorizedAccessException",
+                        "dacl-allow-subject-check",
+                    ));
+                }
+            }
+        }
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0
+            || (control & SE_DACL_PROTECTED) == 0
+        {
+            return Err(PrivateStateError::with_step(
+                "UnauthorizedAccessException",
+                "dacl-protection-check",
+            ));
+        }
+        Ok(())
+    }
+}
+
+unsafe fn open_existing_handle(
+    extended: &str,
+    access: u32,
+) -> Result<(OwnedHandle, bool), PrivateStateError> {
+    unsafe {
+        let handle = CreateFileW(
+            wide(extended).as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            let err = GetLastError();
+            if err == ERROR_FILE_NOT_FOUND {
+                return Err(PrivateStateError::new("FileNotFoundException"));
+            }
+            if err == ERROR_PATH_NOT_FOUND {
+                return Err(PrivateStateError::new("DirectoryNotFoundException"));
+            }
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        let owned = OwnedHandle(handle);
+        let mut info: BY_HANDLE_FILE_INFORMATION = core::mem::zeroed();
+        if GetFileInformationByHandle(owned.0, &mut info) == 0 {
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(PrivateStateError::new("IOException"));
+        }
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        Ok((owned, is_dir))
+    }
+}
+
+unsafe fn apply_private_dacl(
+    handle: HANDLE,
+    user: &CurrentUser,
+    is_dir: bool,
+) -> Result<(), PrivateStateError> {
+    unsafe {
+        // Verify owner first; never perform owner takeover.
+        let mut owner: PSID = null_mut();
+        let mut sd = null_mut();
+        let code = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        );
+        let _sd_guard = OwnedSd(sd);
+        if code != 0 || owner.is_null() {
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        if EqualSid(owner, user.sid) == 0 {
+            return Err(PrivateStateError::with_step(
+                "UnauthorizedAccessException",
+                "owner-check",
+            ));
+        }
+
+        let desired_sd = sddl_to_sd(&build_private_sddl(&user.sid_string, is_dir))?;
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut desired_dacl = null_mut();
+        if GetSecurityDescriptorDacl(desired_sd.0, &mut present, &mut desired_dacl, &mut defaulted)
+            == 0
+            || present == 0
+            || desired_dacl.is_null()
+        {
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        let set_code = SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            desired_dacl,
+            null_mut(),
+        );
+        if set_code != 0 {
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        check_handle_security(handle, user)
+    }
+}
+
+fn ensure_directory(extended: &str, target: bool, user: &CurrentUser) -> Result<(), PrivateStateError> {
+    let attrs = unsafe { GetFileAttributesW(wide(extended).as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES {
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(PrivateStateError::with_step(
+                "IOException",
+                "directory-attributes",
+            ));
+        }
+        if target {
+            execute_action_extended("protect", extended, user)
+                .map_err(|e| PrivateStateError {
+                    native_type: e.native_type,
+                    step: e.step.or(Some("directory-protect")),
+                })?;
+        }
+        return Ok(());
+    }
+    let missing = unsafe { GetLastError() };
+    if missing != ERROR_FILE_NOT_FOUND && missing != ERROR_PATH_NOT_FOUND {
+        return Err(PrivateStateError::with_step(
+            "Win32Exception",
+            "directory-attributes",
+        ));
+    }
+    let parent = parent_directory(extended)?
+        .ok_or_else(|| PrivateStateError::with_step("IOException", "directory-parent"))?;
+    if parent == extended {
+        return Err(PrivateStateError::with_step(
+            "IOException",
+            "directory-parent",
+        ));
+    }
+    ensure_directory(&parent, false, user)?;
+
+    let sd = unsafe { sddl_to_sd(&build_private_sddl(&user.sid_string, true)) }.map_err(|e| {
+        PrivateStateError {
+            native_type: e.native_type,
+            step: Some("directory-descriptor"),
+        }
+    })?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let created = unsafe { CreateDirectoryW(wide(extended).as_ptr(), &sa) };
+    if created == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_ALREADY_EXISTS {
+            return Err(PrivateStateError::with_step(
+                "Win32Exception",
+                "create-directory",
+            ));
+        }
+        let action = if target { "protect" } else { "check" };
+        execute_action_extended(action, extended, user).map_err(|e| PrivateStateError {
+            native_type: e.native_type,
+            step: e.step.or(Some("directory-protect")),
+        })?;
+    } else {
+        execute_action_extended("protect", extended, user).map_err(|e| PrivateStateError {
+            native_type: e.native_type,
+            step: e.step.or(Some("directory-protect")),
+        })?;
+    }
+    Ok(())
+}
+
+fn execute_action_extended(
+    action: &str,
+    extended: &str,
+    user: &CurrentUser,
+) -> Result<(), PrivateStateError> {
+    match action {
+        "check" => unsafe {
+            let (handle, _) = open_existing_handle(extended, READ_CONTROL | FILE_READ_ATTRIBUTES)?;
+            check_handle_security(handle.0, user)
+        },
+        "protect" => unsafe {
+            let (handle, is_dir) =
+                open_existing_handle(extended, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)?;
+            if !is_dir {
+                return Err(PrivateStateError::new("IOException"));
+            }
+            apply_private_dacl(handle.0, user, true)
+        },
+        "protect-file" => unsafe {
+            let (handle, is_dir) =
+                open_existing_handle(extended, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)?;
+            if is_dir {
+                return Err(PrivateStateError::new("IOException"));
+            }
+            apply_private_dacl(handle.0, user, false)
+        },
+        "create-directory" => ensure_directory(extended, true, user),
+        _ => Err(PrivateStateError::new("ArgumentException")),
+    }
+}
+
+pub fn execute_once(action: &str, raw_path: &str) -> Result<String, PrivateStateError> {
+    let user = unsafe { current_user()? };
+    let extended = normalize_extended_path(raw_path)?;
+    execute_action_extended(action, &extended, &user)?;
+    Ok("PRIVATE_STATE_OK".to_owned())
+}
+
+fn generate_reservation_token() -> String {
+    let count = LEASE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let raw = format!("{pid:016x}:{count:016x}:{nanos:032x}");
+    crate::sha256_hex(raw.as_bytes())[..32].to_owned()
+}
+
+fn create_private_file_receipt(
+    raw_path: &str,
+    leases: &Mutex<HashMap<String, OwnedHandle>>,
+    user: &CurrentUser,
+) -> Result<String, PrivateStateError> {
+    let extended = normalize_extended_path(raw_path)?;
+    let parent = parent_directory(&extended)?.ok_or_else(|| PrivateStateError::new("IOException"))?;
+    execute_action_extended("check", &parent, user)?;
+
+    {
+        let map = leases
+            .lock()
+            .map_err(|_| PrivateStateError::new("IOException"))?;
+        if map.len() >= 64 {
+            return Err(PrivateStateError::new("IOException"));
+        }
+    }
+
+    let sd = unsafe { sddl_to_sd(&build_private_sddl(&user.sid_string, false)) }?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let handle = unsafe {
+        CreateFileW(
+            wide(&extended).as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_READ_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, // Intentionally omits FILE_SHARE_DELETE
+            &sa,
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS {
+            return Err(PrivateStateError::new("PrivateStateAlreadyExistsException"));
+        }
+        return Err(PrivateStateError::new("Win32Exception"));
+    }
+    let owned = OwnedHandle(handle);
+    unsafe { check_handle_security(owned.0, user)? };
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { core::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(owned.0, &mut info) } == 0 {
+        return Err(PrivateStateError::new("Win32Exception"));
+    }
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+        return Err(PrivateStateError::new("IOException"));
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let token = generate_reservation_token();
+    let receipt = format!(
+        "PRIVATE_STATE_CREATED:{token}:{:08x}:{index:016x}",
+        info.dwVolumeSerialNumber
+    );
+    let mut map = leases
+        .lock()
+        .map_err(|_| PrivateStateError::new("IOException"))?;
+    if map.len() >= 64 {
+        return Err(PrivateStateError::new("IOException"));
+    }
+    map.insert(token, owned);
+    Ok(receipt)
+}
+
+fn release_private_file(
+    token: &str,
+    leases: &Mutex<HashMap<String, OwnedHandle>>,
+) -> Result<String, PrivateStateError> {
+    if !crate::is_hex_lower(token, 32) {
+        return Err(PrivateStateError::new("ArgumentException"));
+    }
+    let mut map = leases
+        .lock()
+        .map_err(|_| PrivateStateError::new("IOException"))?;
+    match map.remove(token) {
+        Some(handle) => {
+            drop(handle);
+            Ok("PRIVATE_STATE_OK".to_owned())
+        }
+        None => Err(PrivateStateError::new("UnauthorizedAccessException")),
+    }
+}
+
+fn read_ascii_line<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte)? {
+            0 => {
+                if !buf.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame"));
+                }
+                return Ok(None);
+            }
+            _ => {
+                let b = byte[0];
+                if b == b'\n' {
+                    return String::from_utf8(buf)
+                        .map(Some)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8"));
+                }
+                if b == 0 || b > 127 || buf.len() >= MAX_FRAME_CHARACTERS {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid frame byte"));
+                }
+                buf.push(b);
+            }
+        }
+    }
+}
+
+/// Long-lived stdin/stdout server compatible with `desktop-private-state-native-worker.ts`.
+pub fn serve() -> i32 {
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let leases = Arc::new(Mutex::new(HashMap::<String, OwnedHandle>::new()));
+    let executing = Arc::new(Mutex::new(false));
+    {
+        let mut out = match stdout.lock() {
+            Ok(g) => g,
+            Err(_) => return 1,
+        };
+        if out.write_all(b"PRIVATE_STATE_READY\t1\n").is_err() || out.flush().is_err() {
+            return 1;
+        }
+    }
+
+    let mut reader = BufReader::with_capacity(4096, io::stdin());
+    let mut previous_id = 0i32;
+
+    loop {
+        let line = match read_ascii_line(&mut reader) {
+            Ok(Some(l)) => l,
+            Ok(None) => return 0,
+            Err(_) => return 1,
+        };
+        if line == "QUIT" {
+            return 0;
+        }
+        let frame = match parse_private_state_frame(&line, previous_id) {
+            Ok(f) => f,
+            Err(_) => return 1,
+        };
+        {
+            let mut busy = match executing.lock() {
+                Ok(g) => g,
+                Err(_) => return 1,
+            };
+            if *busy {
+                return 1;
+            }
+            *busy = true;
+        }
+        previous_id = frame.id;
+
+        let stdout_ref = Arc::clone(&stdout);
+        let leases_ref = Arc::clone(&leases);
+        let executing_ref = Arc::clone(&executing);
+
+        std::thread::spawn(move || {
+            let response = (|| -> Result<String, PrivateStateError> {
+                if std::env::set_current_dir(&frame.cwd).is_err() {
+                    return Err(PrivateStateError::new("DirectoryNotFoundException"));
+                }
+                let user = unsafe { current_user()? };
+                match frame.action.as_str() {
+                    "create-file" => create_private_file_receipt(&frame.path, &leases_ref, &user),
+                    "release-file" => release_private_file(&frame.path, &leases_ref),
+                    other => {
+                        let extended = normalize_extended_path(&frame.path)?;
+                        execute_action_extended(other, &extended, &user)?;
+                        Ok("PRIVATE_STATE_OK".to_owned())
+                    }
+                }
+            })()
+            .unwrap_or_else(|err| err.format_wire());
+
+            let write_res = (|| -> io::Result<()> {
+                let mut out = stdout_ref
+                    .lock()
+                    .map_err(|_| io::Error::other("stdout poisoned"))?;
+                writeln!(out, "{}\t{response}", frame.id)?;
+                out.flush()?;
+                if let Ok(mut busy) = executing_ref.lock() {
+                    *busy = false;
+                }
+                Ok(())
+            })();
+            if write_res.is_err() {
+                std::process::exit(1);
+            }
+        });
+    }
+}

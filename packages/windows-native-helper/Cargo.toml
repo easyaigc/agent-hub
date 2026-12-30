@@ -1,0 +1,46 @@
+[package]
+name = "agent-hub-windows-native-helper"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "agent_hub_windows_native_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agent-hub-win-helper"
+path = "src/bin/agent_hub_win_helper.rs"
+
+[[bin]]
+name = "agent-hub-win-launcher"
+path = "src/bin/agent_hub_win_launcher.rs"
+
+[dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+sha2 = "=0.10.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.60.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Ole",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

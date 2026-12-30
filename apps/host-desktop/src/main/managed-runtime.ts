@@ -4,9 +4,9 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import type { HostLifecycleOperationReceipt } from '@codex-manage/protocol';
 import { managedProgramDigest, resolveNodeBinaryForHost } from '@codex-manage/service-runtime';
+import { extractTarGzBufferSafe } from './tar-extract.js';
 
 type ManagedAction =
   | { action: 'sync' }
@@ -37,11 +37,7 @@ export async function stageManagerProgram(source: string, version: string, root:
   if (!existsSync(program)) {
     const tmp = await mkdtemp(join(directory, '.stage-'));
     try {
-      const tar =
-        process.platform === 'win32'
-          ? join(process.env.SystemRoot!, 'System32/tar.exe')
-          : '/usr/bin/tar';
-      await promisify(execFile)(tar, ['-xzf', archive, '-C', tmp], { windowsHide: true });
+      await extractTarGzBufferSafe(bytes, tmp);
       if ((await managedProgramDigest(tmp)) !== manifest.programSha256)
         throw new Error('Host 解包校验失败');
       await rename(tmp, program);

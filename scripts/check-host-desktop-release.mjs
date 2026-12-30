@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createWriteStream, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   PRODUCTION_ALLOWED_RELEASE_HOSTS,
   PRODUCTION_RELEASE_FEED_URL,
@@ -10,6 +13,7 @@ import {
   isStrictSemver2,
   verifySignedReleaseManifest,
 } from '../packages/service-runtime/dist/release-manifest.js';
+import { verifyWindowsSetupInnerSignatures } from './verify-windows-setup-signatures.mjs';
 
 const requiredAssets = [
   ['darwin', 'arm64', 'dmg'],
@@ -76,14 +80,48 @@ async function checkDesktopRelease(args) {
       const response = await openReleaseUrl(asset.url, 300_000);
       const hash = createHash('sha256');
       let size = 0;
-      for await (const chunk of response.body) {
-        size += chunk.length;
-        assert(size <= asset.sizeBytes, `文件大小超出清单 ${asset.filename}`);
-        hash.update(chunk);
+      const shouldVerifyWinInner = asset.platform === 'win32' && asset.kind === 'setup-exe';
+      const tmpDir = shouldVerifyWinInner
+        ? mkdtempSync(join(tmpdir(), 'agent-hub-release-check-'))
+        : null;
+      const tmpSetupPath = tmpDir ? join(tmpDir, asset.filename) : null;
+      const writer = tmpSetupPath ? createWriteStream(tmpSetupPath) : null;
+      try {
+        for await (const chunk of response.body) {
+          size += chunk.length;
+          assert(size <= asset.sizeBytes, `文件大小超出清单 ${asset.filename}`);
+          hash.update(chunk);
+          if (writer) {
+            await new Promise((resolveWrite, rejectWrite) => {
+              writer.write(chunk, (err) => (err ? rejectWrite(err) : resolveWrite()));
+            });
+          }
+        }
+        if (writer) {
+          await new Promise((resolveEnd, rejectEnd) => {
+            writer.end((err) => (err ? rejectEnd(err) : resolveEnd()));
+          });
+        }
+        assert.equal(size, asset.sizeBytes, `文件大小不匹配 ${asset.filename}`);
+        assert.equal(hash.digest('hex'), asset.sha256, `文件摘要不匹配 ${asset.filename}`);
+        let innerPeCount;
+        if (tmpSetupPath) {
+          const inner = verifyWindowsSetupInnerSignatures(tmpSetupPath);
+          assert(
+            inner.ok,
+            `Windows 安装包内层二进制签名核验失败 ${asset.filename}: unsigned=${JSON.stringify(inner.unsigned)}, invalidDigest=${JSON.stringify(inner.invalidDigest)}, longPathAwareOk=${inner.longPathAwareOk}`,
+          );
+          innerPeCount = inner.totalPeFiles;
+        }
+        return {
+          file: asset.filename,
+          sizeBytes: size,
+          sha256: asset.sha256,
+          ...(innerPeCount !== undefined ? { innerPeCount, innerSignaturesVerified: true } : {}),
+        };
+      } finally {
+        if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
       }
-      assert.equal(size, asset.sizeBytes, `文件大小不匹配 ${asset.filename}`);
-      assert.equal(hash.digest('hex'), asset.sha256, `文件摘要不匹配 ${asset.filename}`);
-      return { file: asset.filename, sizeBytes: size, sha256: asset.sha256 };
     }),
   );
   console.log(JSON.stringify({ tag, sequence: payload.sequence, checked }, null, 2));

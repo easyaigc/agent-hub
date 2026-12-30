@@ -7,12 +7,14 @@ const appleIdPassword = process.env.APPLE_APP_SPECIFIC_PASSWORD;
 const appleTeamId = process.env.APPLE_TEAM_ID;
 
 const nwHelperBinary = join(import.meta.dirname, 'dist/native/nw-bonjour-browser');
+const windowsNativeDir = join(import.meta.dirname, 'dist/windows-native');
 const companionBundleDir = join(import.meta.dirname, 'dist/companion');
 const hostRuntimeBundleDir = join(import.meta.dirname, 'dist/host-runtime');
 const windowIconPng = join(import.meta.dirname, 'build/icon.png');
 const windowIconIco = join(import.meta.dirname, 'build/icon.ico');
 const extraResource = [
   ...(existsSync(nwHelperBinary) ? [nwHelperBinary] : []),
+  ...(existsSync(windowsNativeDir) ? [windowsNativeDir] : []),
   ...(existsSync(companionBundleDir) ? [companionBundleDir] : []),
   ...(existsSync(hostRuntimeBundleDir) ? [hostRuntimeBundleDir] : []),
   ...(existsSync(windowIconPng) ? [windowIconPng] : []),
@@ -64,6 +66,7 @@ export default {
       /^\/dist\/host-runtime/,
       /^\/dist\/companion/,
       /^\/dist\/native/,
+      /^\/dist\/windows-native/,
       /^\/tsconfig/,
       /^\/vite\.config/,
       /^\/forge\.config/,

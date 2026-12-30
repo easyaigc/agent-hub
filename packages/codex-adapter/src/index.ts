@@ -24,6 +24,7 @@ export {
   openPrivateFile,
   writePrivateFileSync,
   renamePrivateFileSync,
+  resolveBundledWindowsNativeHelper,
 } from './desktop-platform.js';
 export { runDesktopStdioBridge } from './desktop-stdio-bridge.js';
 

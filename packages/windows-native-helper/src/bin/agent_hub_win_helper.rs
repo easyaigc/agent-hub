@@ -1,0 +1,120 @@
+//! Precompiled, Authenticode-signed Windows native helper for Agent Hub.
+//! Eliminates runtime PowerShell / Add-Type / csc.exe / schtasks.exe dependencies.
+
+use agent_hub_windows_native_helper::HELPER_VERSION;
+use std::env;
+
+#[cfg(windows)]
+fn run_windows(args: &[String]) -> i32 {
+    use agent_hub_windows_native_helper::{win_authenticode, win_private_state, win_task_scheduler};
+
+    match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!("{HELPER_VERSION}");
+            0
+        }
+        Some("serve") if args.len() == 1 => win_private_state::serve(),
+        Some("private-state") if args.len() == 3 => {
+            match win_private_state::execute_once(&args[1], &args[2]) {
+                Ok(out) => {
+                    println!("{out}");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("{}", err.format_wire());
+                    1
+                }
+            }
+        }
+        Some(action @ ("check" | "protect" | "protect-file" | "create-directory"))
+            if args.len() == 2 =>
+        {
+            match win_private_state::execute_once(action, &args[1]) {
+                Ok(out) => {
+                    println!("{out}");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("{}", err.format_wire());
+                    1
+                }
+            }
+        }
+        Some("verify-authenticode") if args.len() == 2 => {
+            let result = win_authenticode::verify_file(&args[1]);
+            match serde_json::to_string(&result) {
+                Ok(json) => {
+                    println!("{json}");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("AUTHENTICODE_SERIALIZE_ERROR: {err}");
+                    1
+                }
+            }
+        }
+        Some("task-query") if args.len() == 2 => match win_task_scheduler::query_task(&args[1]) {
+            Ok(status) => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_owned())
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("TASK_QUERY_ERROR: {err}");
+                1
+            }
+        },
+        Some(cmd @ ("task-run" | "task-stop" | "task-delete")) if args.len() == 2 => {
+            let action = &cmd["task-".len()..];
+            match win_task_scheduler::control_task(action, &args[1], None) {
+                Ok(res) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned())
+                    );
+                    if res.ok { 0 } else { 2 }
+                }
+                Err(err) => {
+                    eprintln!("TASK_CONTROL_ERROR: {err}");
+                    1
+                }
+            }
+        }
+        Some("task-set-enabled") if args.len() == 3 => {
+            match win_task_scheduler::control_task("set-enabled", &args[1], Some(&args[2])) {
+                Ok(res) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned())
+                    );
+                    if res.ok { 0 } else { 2 }
+                }
+                Err(err) => {
+                    eprintln!("TASK_CONTROL_ERROR: {err}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("USAGE: agent-hub-win-helper <serve|private-state|verify-authenticode|task-query|task-run|task-stop|task-set-enabled|task-delete|--version>");
+            2
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_windows(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("{HELPER_VERSION}");
+        return 0;
+    }
+    eprintln!("agent-hub-win-helper only executes Win32 operations on Windows");
+    1
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    std::process::exit(run_windows(&args));
+}

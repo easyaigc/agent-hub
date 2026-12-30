@@ -51,11 +51,13 @@ try {
         'Windows 发布需要原生 Windows Node 24 x64 或 HOST_DESKTOP_WINDOWS_NODE 指向同版本 node.exe',
       );
     }
+    const nativeHelpersDir = join(appRoot, 'dist', 'windows-native');
     const frozen = freezeRegularRuntime(
       repoRoot,
       realpathSync(nodeExe),
       realpathSync(stageDir),
       managerVersion,
+      existsSync(nativeHelpersDir) ? realpathSync(nativeHelpersDir) : undefined,
     );
     windowsRuntimeSha256 = frozen.sha256;
     runtimeRoot = frozen.target;

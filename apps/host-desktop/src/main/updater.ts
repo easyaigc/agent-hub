@@ -802,8 +802,48 @@ export function verifyMacOsStagedZipArchive(
   }
 }
 
+function resolveWindowsNativeAuthenticodeHelper(): string | undefined {
+  const explicit = process.env.AGENT_HUB_WINDOWS_HELPER_EXE?.trim();
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const candidates = [
+    ...(explicit ? [explicit] : []),
+    ...(resourcesPath ? [join(resourcesPath, 'windows-native', 'agent-hub-win-helper.exe')] : []),
+    join(import.meta.dirname, '..', '..', 'dist', 'windows-native', 'agent-hub-win-helper.exe'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+export function parseWindowsAuthenticodeVerificationOutput(raw: string): {
+  Status?: string;
+  Subject?: string;
+  SimpleName?: string;
+  StatusCode?: number;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith('{')) {
+    return JSON.parse(trimmed) as {
+      Status?: string;
+      Subject?: string;
+      SimpleName?: string;
+      StatusCode?: number;
+    };
+  }
+  return JSON.parse(Buffer.from(trimmed, 'base64').toString('utf8')) as {
+    Status?: string;
+    Subject?: string;
+    SimpleName?: string;
+    StatusCode?: number;
+  };
+}
+
 /**
- * Verifies Windows Setup.exe Authenticode signature & signer identity via PowerShell when required.
+ * Verifies Windows Setup.exe Authenticode signature & signer identity.
+ * Prefers our precompiled signed Win32 native helper (`WinVerifyTrust` + `CryptQueryObject`)
+ * with zero PowerShell dependency; falls back to Windows PowerShell 5.1 only if helper is absent.
  */
 async function verifyWindowsAuthenticodeSignature(
   exePath: string,
@@ -821,43 +861,65 @@ async function verifyWindowsAuthenticodeSignature(
   }
   if (!asset.signatureIdentity) return;
 
-  const escapedPath = exePath.replaceAll("'", "''");
-  const psScript = [
-    "$ErrorActionPreference = 'Stop'",
-    '[Console]::OutputEncoding = [System.Text.Encoding]::ASCII',
-    "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')",
-    `$sig = Get-AuthenticodeSignature -LiteralPath '${escapedPath}'`,
-    "$json = [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; SimpleName = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' } } | ConvertTo-Json -Compress",
-    '[Console]::WriteLine([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json)))',
-  ].join('; ');
-  // Electron can inherit incompatible PowerShell 7 module paths from its launcher.
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([name]) => name.toUpperCase() !== 'PSMODULEPATH'),
-  );
   let stdout: string;
-  try {
-    ({ stdout } = await promisify(execFile)(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      { env, encoding: 'utf8', windowsHide: true, timeout: 20_000, ...(signal ? { signal } : {}) },
-    ));
-  } catch (cause) {
-    signal?.throwIfAborted();
-    throw Object.assign(
-      new Error('无法运行 Windows Authenticode 签名核验，已中止安装', { cause }),
-      {
-        code: 'AUTHENTICODE_CHECK_FAILED',
-      },
+  const nativeHelper = resolveWindowsNativeAuthenticodeHelper();
+  if (nativeHelper) {
+    try {
+      ({ stdout } = await promisify(execFile)(nativeHelper, ['verify-authenticode', exePath], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 15_000,
+        ...(signal ? { signal } : {}),
+      }));
+    } catch (cause) {
+      signal?.throwIfAborted();
+      throw Object.assign(
+        new Error('无法运行 Windows 原生 Authenticode 签名核验，已中止安装', { cause }),
+        {
+          code: 'AUTHENTICODE_CHECK_FAILED',
+        },
+      );
+    }
+  } else {
+    const escapedPath = exePath.replaceAll("'", "''");
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      '[Console]::OutputEncoding = [System.Text.Encoding]::ASCII',
+      "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')",
+      `$sig = Get-AuthenticodeSignature -LiteralPath '${escapedPath}'`,
+      "$json = [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; SimpleName = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' } } | ConvertTo-Json -Compress",
+      '[Console]::WriteLine([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json)))',
+    ].join('; ');
+    // Electron can inherit incompatible PowerShell 7 module paths from its launcher.
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => name.toUpperCase() !== 'PSMODULEPATH'),
     );
+    try {
+      ({ stdout } = await promisify(execFile)(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        {
+          env,
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 20_000,
+          ...(signal ? { signal } : {}),
+        },
+      ));
+    } catch (cause) {
+      signal?.throwIfAborted();
+      throw Object.assign(
+        new Error('无法运行 Windows Authenticode 签名核验，已中止安装', { cause }),
+        {
+          code: 'AUTHENTICODE_CHECK_FAILED',
+        },
+      );
+    }
   }
   let parsed: { Status?: string; Subject?: string; SimpleName?: string };
   try {
-    // Keep the child's stdout ASCII so Windows console code pages cannot alter publisher names.
-    parsed = JSON.parse(Buffer.from(stdout.trim(), 'base64').toString('utf8')) as {
-      Status?: string;
-      Subject?: string;
-      SimpleName?: string;
-    };
+    // Native helper emits UTF-8 JSON; PowerShell fallback emits ASCII base64-encoded UTF-8 JSON.
+    parsed = parseWindowsAuthenticodeVerificationOutput(stdout);
   } catch {
     throw Object.assign(new Error('Authenticode 核验输出格式无效，已中止安装'), {
       code: 'AUTHENTICODE_CHECK_FAILED',

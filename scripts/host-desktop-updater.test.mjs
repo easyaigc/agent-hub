@@ -869,6 +869,7 @@ test('Windows Squirrel events manage only shell shortcuts and propagate non-zero
   const baseExec =
     'C:\\Users\\demo\\AppData\\Local\\AgentHubHostManager\\app-0.1.0\\AgentHubHostManager.exe';
 
+  let companionHookCalls = 0;
   const installRes = handleWindowsSquirrelEvents({
     platform: 'win32',
     argv: [baseExec, '--squirrel-install'],
@@ -877,9 +878,13 @@ test('Windows Squirrel events manage only shell shortcuts and propagate non-zero
       calls.push({ exe, args });
       return { status: 0 };
     },
+    onInstallOrUpdate: () => {
+      companionHookCalls += 1;
+    },
   });
   assert.equal(installRes.handled, true);
   assert.equal(installRes.exitCode, 0);
+  assert.equal(companionHookCalls, 1);
   assert.deepEqual(calls[0]?.args, ['--createShortcut', 'AgentHubHostManager.exe']);
 
   const uninstallRes = handleWindowsSquirrelEvents({
@@ -890,20 +895,28 @@ test('Windows Squirrel events manage only shell shortcuts and propagate non-zero
       calls.push({ exe, args });
       return { status: 0 };
     },
+    onInstallOrUpdate: () => {
+      companionHookCalls += 1;
+    },
   });
   assert.equal(uninstallRes.handled, true);
   assert.equal(uninstallRes.exitCode, 0);
+  assert.equal(companionHookCalls, 1);
   assert.deepEqual(calls[1]?.args, ['--removeShortcut', 'AgentHubHostManager.exe']);
 
-  // Non-zero exit code from Update.exe is propagated rather than silently ignored
+  // Non-zero exit code from Update.exe is propagated rather than silently ignored, and skips post-hook
   const failRes = handleWindowsSquirrelEvents({
     platform: 'win32',
     argv: [baseExec, '--squirrel-updated'],
     execPath: baseExec,
     spawnUpdateExe: () => ({ status: 5 }),
+    onInstallOrUpdate: () => {
+      companionHookCalls += 1;
+    },
   });
   assert.equal(failRes.handled, true);
   assert.equal(failRes.exitCode, 5);
+  assert.equal(companionHookCalls, 1);
   assert.ok(failRes.errorMessage);
 });
 

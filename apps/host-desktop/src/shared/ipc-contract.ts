@@ -610,6 +610,7 @@ export interface CompanionSkillTargetStatusDto {
   shouldManage: boolean;
   installed: boolean;
   upToDate: boolean;
+  conflict?: boolean;
   installedDigest: string | null;
   installedVersion: string | null;
 }
@@ -631,6 +632,7 @@ export interface CompanionStatusDto {
   };
   skills: readonly CompanionSkillTargetStatusDto[];
   needsSync: boolean;
+  canAutoSync?: boolean;
   summary: string;
 }
 

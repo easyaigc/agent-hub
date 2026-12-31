@@ -63,19 +63,37 @@ try {
     runtimeRoot = frozen.target;
   } else {
     // Deploy hoisted production-only @codex-manage/host-agent bundle into temp dir
-    execFileSync(
-      'pnpm',
-      [
-        '--filter',
-        '@codex-manage/host-agent',
-        'deploy',
-        '--prod',
-        '--legacy',
-        '--config.node-linker=hoisted',
-        stageDir,
-      ],
-      { cwd: repoRoot, stdio: 'inherit' },
-    );
+    const deployEnv = {
+      ...process.env,
+      pnpm_config_pm_on_fail: process.env.pnpm_config_pm_on_fail ?? 'ignore',
+      NPM_CONFIG_PM_ON_FAIL: process.env.NPM_CONFIG_PM_ON_FAIL ?? 'ignore',
+    };
+    const deployArgs = [
+      '--filter',
+      '@codex-manage/host-agent',
+      'deploy',
+      '--prod',
+      '--legacy',
+      '--config.node-linker=hoisted',
+      stageDir,
+    ];
+    const npmExecPath = process.env.npm_execpath;
+    if (npmExecPath && /\.(?:[cm]?js)$/i.test(npmExecPath) && existsSync(npmExecPath)) {
+      execFileSync(process.execPath, [npmExecPath, ...deployArgs], {
+        cwd: repoRoot,
+        stdio: 'inherit',
+        env: deployEnv,
+      });
+    } else if (process.platform === 'win32') {
+      execFileSync('pnpm.cmd', deployArgs, {
+        cwd: repoRoot,
+        stdio: 'inherit',
+        shell: true,
+        env: deployEnv,
+      });
+    } else {
+      execFileSync('pnpm', deployArgs, { cwd: repoRoot, stdio: 'inherit', env: deployEnv });
+    }
 
     // Copy compiled dist/ cleanly (replace hardlinked copies so we never mutate originals)
     const hostAgentDist = join(repoRoot, 'apps/host-agent/dist');

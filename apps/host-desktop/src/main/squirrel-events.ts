@@ -39,6 +39,7 @@ export function handleWindowsSquirrelEvents(
       updateExePath: string,
       args: readonly string[],
     ) => { status: number | null; error?: Error };
+    onInstallOrUpdate?: () => void;
   } = {},
 ): SquirrelEventResult {
   const platform = options.platform ?? process.platform;
@@ -70,6 +71,11 @@ export function handleWindowsSquirrelEvents(
         exitCode: res.status ?? 1,
         errorMessage: res.error?.message ?? `Update.exe --createShortcut exited with ${res.status}`,
       };
+    }
+    try {
+      options.onInstallOrUpdate?.();
+    } catch {
+      /* Companion CLI/SKILL sync during Squirrel hook is best-effort and never blocks install. */
     }
   } else if (flag === '--squirrel-uninstall') {
     // Only remove desktop manager shell shortcuts; keep independent Host service intact!

@@ -17,12 +17,12 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
 
 每次续聊、追问、答复和回传前，发送方模型先读目标会话的最近上下文和实时状态。**如果等到本轮结束才看到这条消息，对方会不会做错、白做或一直等下去？** 用户指定了时机就按其指示，否则由模型决定，无需再问是否插队。异步派发只决定发送方是否等待。对支持 `--mode` 的目标，显式选择接收方的处理时机。
 
-- **立即介入当前轮**。澄清当前疑问、纠正目标或做法、要求暂停某一步、收窄范围或解除阻塞时，直接用 `--mode steer --expected-turn-id <当前 turnId>` 追加到同一任务，不要先排队。即使标为“最终交付”，对方正等这个结果才能继续，也应立即追加。混合指令先写当前纠正，再写后续条件，例如“改用 B 环境，先别发布，验证完再整理报告”。
+- **立即介入当前轮**。澄清当前疑问、纠正目标或做法、要求暂停某一步、收窄范围或解除阻塞时，直接用 `--mode steer`（Codex / EasyWork 必传 `--expected-turn-id <当前 turnId>`；Antigravity 推荐先跑 `antigravity history` 取 `activeTurnId` 传 `--expected-turn-id <activeTurnId>`，亦支持省略以直接校验活动轮次）追加到同一任务，不要先排队。即使标为“最终交付”，对方正等这个结果才能继续，也应立即追加。混合指令先写当前纠正，再写后续条件，例如“改用 B 环境，先别发布，验证完再整理报告”。
 - **可以等本轮结束**。例如“这轮跑完再整理报告”或不影响当前决策的常规进展，运行中用 `--mode queue`。
 - **目标已空闲**。确认没有活动轮次且新消息仍有用，选 `--mode next-turn`。
-- **同一条消息已经排队**。用 `queue` 查询原项。只有需要提前处理且原项可执行时才用 `queue-execute` 提升。此操作会执行原消息，禁止复制正文再发。
+- **同一条消息已经排队**。用 `queue`（`codex queue` / `antigravity queue`）查询原项。只有需要提前处理且原项可执行（`canExecuteNow: true`）时才用 `queue-execute` 提升。此操作会执行原消息，禁止复制正文再发。
 
-Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 owner、能力和准确轮次，按 [CLI 命令参考](references/cli-reference.md) 操作。目标不支持即时追加（如 Antigravity）、轮次变化或等待审批时，核对实际状态并说明即时介入的限制，不静默改排队。记录选择理由和实际回执，结果未知先查原操作。追加受理不代表已中断工具或已执行纠正。
+Codex、EasyWork 与 Antigravity（v2 对端声明 `antigravity:queue:v1` 时）省略 `--mode` 均会走 `auto`（遇忙排队，不会自动选 `steer`）。发送前核对原 owner、能力（Codex `steer`、EasyWork 原生通道、Antigravity `antigravity:steer:v1`）和准确轮次，按 [CLI 命令参考](references/cli-reference.md) 操作。旧端未开放对应能力（如旧版 Antigravity `bound-v1` 或官方 `PreInvocation` Hook 尚未就绪）、轮次已结束／已变化或正等待桌面审批时，核对实际状态并说明即时介入的限制，不静默改排队。记录选择理由和实际回执，结果未知先查原操作。追加受理不代表已中断正在流式输出的当前步或执行中的工具（Antigravity `steer` 在当前运行轮的下一次 `PreInvocation` 钩子边界注入；若本轮恰好刚结束未再触发 `PreInvocation`，sidecar 会在转入空闲时优先首位投递，共享 `claim` 原子锁保证绝不重复投递）。
 
 ### 常用命令
 
@@ -47,10 +47,13 @@ Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 ow
    - 远程权限审批（免抢鼠标/桌面弹窗）：先查 `agent-hub easywork approvals --peer <peer> --thread-id <id>` 获取待确认项与 `requestId`，核对 `title` / `canonicalTarget` / `approvalScopePolicy` 后调用 `agent-hub easywork approve --peer <peer> --thread-id <id> --request-id <requestId> [--decision approve|allow_once|allow_for_session|deny] [--remember]` 或 `agent-hub easywork deny --peer <peer> --thread-id <id> --request-id <requestId>`（传同一 `--operation-id` 幂等不重放）。
    - 按需查历史 / 队列 / 回执 / 取消运行轮 / 归档收尾：`agent-hub easywork history` / `queue` / `receipt` / `stop` / `archive` / `unarchive`
 4. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
-   - 指定模型和推理强度时，先用 `agent-hub antigravity models --peer <peer>` 核对目标返回的 `id` 和 `supportedEfforts`。例如目录确认 Gemini Carbon 有 High 时，新建或用户续聊加 `--model gemini-4-carbon --effort high`。不可用时报告具体限制，禁止改发默认模型、把档位写进提示词代替参数或重放原操作。回执的 `resolvedModel` 是投递目标，实际模型看 `completion.observedModel` 与 `completion.modelMatched`，缺失时仍未确认。
+   - 指定模型和推理强度时，先用 `agent-hub antigravity models --peer <peer>` 核对目标返回的 `id` 和 `supportedEfforts`。例如目录确认 Gemini Carbon 有 High 时，新建或用户续聊（非 `steer`）加 `--model gemini-4-carbon --effort high`。不可用时报告具体限制，禁止改发默认模型、把档位写进提示词代替参数或重放原操作。回执的 `resolvedModel` 是投递目标，实际模型看 `completion.observedModel` 与 `completion.modelMatched`，缺失时仍未确认。
    - 列出现有会话：`agent-hub antigravity list --peer <peer>`
-   - 按需查看状态或单次操作结果：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
-   - 向已有会话异步发送（默认作为用户消息提交，需系统消息时显式加 `--as-system`）：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> --text "..."`
+   - 按需查看整体能力（含 `antigravity:queue:v1` / `antigravity:steer:v1` / `antigravity:stop:v1`）或单次操作回执：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
+   - 续聊或回传先用 `agent-hub antigravity history --peer <peer> --conversation-id <uuid> [--limit 5]` 读取最近消息、`runState`、`turnInProgress` 与 `activeTurnId`，按[消息时机](#已有对话的消息何时执行)选择模式：
+     - **当前运行轮立即插入（`steer`）**：确认支持 `antigravity:steer:v1` 且 `turnInProgress: true`，执行 `agent-hub antigravity send --peer <peer> --conversation-id <uuid> --operation-id <uuid> --mode steer [--expected-turn-id <activeTurnId>] --text-file <消息文件>`（沿用当前轮设置，禁止传 `--model`/`--effort`/`--title`/`--as-system`；初始回执 `state: "accepted"`，钩子注入后转为 `"running"`）。
+     - **排队或空闲发新轮**：默认作为用户消息提交（需系统消息时显式加 `--as-system`，仅非 `steer` 可用），按状态传 `--mode queue`（或省略走 `auto`）与 `--mode next-turn`：`agent-hub antigravity send --peer <peer> --conversation-id <uuid> [--mode queue|next-turn] --text "..."`
+   - 队列查询、原地立即提升插入、原子取消与软停止当前运行轮：`agent-hub antigravity queue --peer <peer> --conversation-id <uuid>`、`antigravity queue-execute --peer <peer> --conversation-id <uuid> --queued-message-id <原 operationId> [--expected-turn-id <activeTurnId>]`（仅提升 `canExecuteNow: true` 且未指定 `--effort` 的原排队项，绝不重发正文）、`antigravity queue-cancel --peer <peer> --conversation-id <uuid> --queued-message-id <原 operationId>`、`antigravity stop --peer <peer> --conversation-id <uuid> --turn-id <activeTurnId>`。
    - 创建新会话并异步派发：`agent-hub antigravity create --peer <peer> --text "..."`
    - 任务完结且不再需要该分派会话时收尾归档：`agent-hub antigravity archive --peer <peer> --conversation-id <uuid>`（需要恢复时用 `antigravity unarchive`）。
    - 仅在用户**明确要求**“持续等待／等对方回复再继续”时，才附加 `--wait`（及可选 `--timeout-ms`）。
@@ -145,10 +148,10 @@ Codex 省略 `--mode` 会走 `auto`，遇忙直接排队。发送前核对原 ow
 - **严格上下文预算**：
   - 协调正文含来源头最多 **8 KiB UTF-8**（建议 2 KiB 内）；Antigravity 单条最多 **4000 字符**；CLI 输出不超过 **16 KiB**。
   - 禁止在正文中塞入 Base64、data URI、大文件、完整补丁或长日志——必须先走 `agent-hub transfer send` 并确认退出码 `0`（`status: "completed"`），正文只引用 `operationId`、远端 `destinationPath`、大小与 `sha256`（对端按只读方式读取该绝对路径并核对 `sha256`）。
-- **操作不可变与防重放**：除 Antigravity 明确受理前拒绝（`ANTIGRAVITY_REJECTED_BUSY`，按 CLI 参考核对后可原样重试）外，重复传入同一小写 UUID `--operation-id` 时只查询已有回执、不重发正文或字节；网络超时/结果未知时先查 `receipt` / `create-status` / `antigravity status` / `transfer status`，切勿盲目重放。注意 `codex queue-execute` 当前无 `--operation-id` 幂等账本，调用前务必先查队列状态、避免重复执行。
+- **操作不可变与防重放**：除 Antigravity 明确受理前拒绝（`ANTIGRAVITY_REJECTED_BUSY`，按 CLI 参考核对后可原样重试）外，重复传入同一小写 UUID `--operation-id` 时只查询已有回执、不重发正文或字节；网络超时/结果未知时先查 `receipt` / `create-status` / `antigravity status` / `transfer status`，切勿盲目重放。注意 `codex queue-execute` 当前无 `--operation-id` 幂等账本（`antigravity queue-execute` / `queue-cancel` / `stop` 在服务端按原 `operationId` / `turnId` 原生幂等），调用前均应先查 `history` 或 `queue` 状态、避免盲目重复执行。
 - **权限、模型速度与推理设置说明**：
   - **权限模式默认与显式审批边界**：Host 模式下的 Codex 自动化协作（包括只读评审、代码核对、探测与同通道回传）**一律强制完全权限 `full-access`**（隐藏低权限参数，误传也会改写为 `full-access`）。EasyWork 省略 `--permission-mode` 时**默认 `allow_all`**，仅在需要受控高风险确认或逐步审批时显式传入 `--permission-mode confirm_high_risk` / `confirm_every_operation`，并配合 `easywork approvals` / `approve` / `deny` 完成远程无抢焦点审批。只读评审等“不改仓库文件”的约束写在任务提示词中即可，同时默认省略 `model` / `effort` / `speed` / `serviceTier` 以沿用目标原有模型与速度设置。
-  - **`steer` 与队列提升不改原轮和原意图**：`--mode steer`（须传 `--expected-turn-id`）与 `codex queue-execute` 均**禁止**传入权限参数或 `--effort`，分别沿用当前运行轮或原队列项的设置与意图；若运行中目标桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
+  - **`steer` 与队列提升不改原轮和原意图**：`--mode steer`（Codex / EasyWork 须传 `--expected-turn-id`，Antigravity 推荐传 `--expected-turn-id`）与 `codex queue-execute` / `antigravity queue-execute` 均**禁止**传入权限参数、`--effort`（Antigravity `steer` 亦禁止传 `--model`/`--title`/`--as-system`），分别沿用当前运行轮或原队列项的设置与意图；若运行中目标 Codex 桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
   - **兼容旧端、不重放与安全边界**：兼容旧版 `hosts.json` / `antigravity v1` / 旧账本；已受理或结果未知的操作重入仅查原回执，不重放、不代点审批、不修改全局安全设置。
 - **绝不泄露凭据**：严禁输出或回传 `aht_` / `ahp_` 授权码、`deviceToken`、Host Key 或私钥内容。
 

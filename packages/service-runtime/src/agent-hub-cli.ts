@@ -33,11 +33,15 @@ import {
   stopEasyWorkTurn,
 } from './easywork-client.js';
 import {
+  cancelPeerAntigravityQueuedMessage,
   createPeerCodexThread,
   createPeerScheduledTask,
   deletePeerScheduledTask,
+  executePeerAntigravityQueuedMessage,
   executePeerCodexQueuedMessage,
+  fetchPeerAntigravityHistory,
   fetchPeerAntigravityModels,
+  fetchPeerAntigravityQueue,
   fetchPeerAntigravityStatus,
   fetchPeerCodexCreationStatus,
   fetchPeerCodexHistory,
@@ -57,13 +61,46 @@ import {
   setPeerAntigravityConversationArchived,
   setPeerCodexThreadArchived,
   setPeerScheduledTaskEnabled,
+  stopPeerAntigravityTurn,
   transferPeerFile,
   updatePeerScheduledTask,
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.4.4';
+export const AGENT_HUB_CLI_VERSION = '0.4.5';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
+
+function boundAntigravityOperationForCli(
+  record: Record<string, unknown>,
+  maxReplyChars: number,
+  maxTextChars: number,
+): Record<string, unknown> {
+  let out: Record<string, unknown> = record;
+  if (typeof out.text === 'string' && out.text.length > maxTextChars) {
+    out = {
+      ...out,
+      text: out.text.slice(0, maxTextChars),
+      textTruncated: true,
+      textTotalChars: out.text.length,
+    };
+  }
+  const completion = out.completion;
+  if (completion && typeof completion === 'object' && !Array.isArray(completion)) {
+    const comp = completion as Record<string, unknown>;
+    if (typeof comp.reply === 'string' && comp.reply.length > maxReplyChars) {
+      out = {
+        ...out,
+        completion: {
+          ...comp,
+          reply: comp.reply.slice(0, maxReplyChars),
+          replyTruncated: true,
+          replyTotalChars: comp.reply.length,
+        },
+      };
+    }
+  }
+  return out;
+}
 
 const ANTIGRAVITY_DELIVERED_STATES = new Set([
   'accepted',
@@ -180,8 +217,13 @@ const USAGE = [
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
   '  agent-hub antigravity models --peer <name|alias|hostId>  (see supportedEfforts for each model)',
   '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
+  '  agent-hub antigravity history --peer <name|alias|hostId> --conversation-id <uuid> [--limit <n>] [--cursor <cursor>]',
   '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id> [--effort <level>]] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
-  '  agent-hub antigravity send --peer <name|alias|hostId> [--mode auto|queue|next-turn] [--conversation-id <uuid>] [--title <str>] [--model <id> [--effort <level>]] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]',
+  '  agent-hub antigravity send --peer <name|alias|hostId> [--mode auto|queue|next-turn|steer] [--expected-turn-id <id>] [--conversation-id <uuid>] [--title <str>] [--model <id> [--effort <level>]] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]  (steer forbids --model/--effort/--title/--as-system)',
+  '  agent-hub antigravity queue --peer <name|alias|hostId> --conversation-id <uuid>',
+  '  agent-hub antigravity queue-execute --peer <name|alias|hostId> --conversation-id <uuid> --queued-message-id <uuid> [--expected-turn-id <id>]  (reuses original item; forbids --model/--effort)',
+  '  agent-hub antigravity queue-cancel --peer <name|alias|hostId> --conversation-id <uuid> --queued-message-id <uuid>',
+  '  agent-hub antigravity stop --peer <name|alias|hostId> --conversation-id <uuid> --turn-id <id>',
   '  agent-hub antigravity archive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub antigravity unarchive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
@@ -680,7 +722,8 @@ export async function runAgentHubCli(
         throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
       if (
         values.effort !== undefined &&
-        (values['as-system'] || (sub !== 'create' && sub !== 'send'))
+        sub !== 'queue-execute' &&
+        ((values['as-system'] && values.mode !== 'steer') || (sub !== 'create' && sub !== 'send'))
       ) {
         throw Object.assign(new Error('--effort requires antigravity create or user send'), {
           code: 'INVALID_ARGUMENT',
@@ -692,12 +735,33 @@ export async function runAgentHubCli(
         return 0;
       }
       if (sub === 'status') {
+        const singleOp = Boolean(values['operation-id']);
         const res = await fetchPeerAntigravityStatus(
           activeRegistry,
           peerSelector,
           values['operation-id'],
         );
-        printBoundedJson({ operation: 'antigravity:status', ...res }, activeSecrets, stdout);
+        const boundedOperations = Array.isArray(res.status.operations)
+          ? res.status.operations.map((op) =>
+              boundAntigravityOperationForCli(
+                op as unknown as Record<string, unknown>,
+                singleOp ? 8_000 : 900,
+                singleOp ? 2_000 : 400,
+              ),
+            )
+          : res.status.operations;
+        printBoundedJson(
+          {
+            operation: 'antigravity:status',
+            ...res,
+            status: {
+              ...res.status,
+              operations: boundedOperations,
+            },
+          },
+          activeSecrets,
+          stdout,
+        );
         return 0;
       }
       if (sub === 'list') {
@@ -716,7 +780,28 @@ export async function runAgentHubCli(
         );
         return 0;
       }
+      if (sub === 'history') {
+        if (!values['conversation-id']) {
+          throw Object.assign(new Error('--conversation-id is required'), {
+            code: 'CONVERSATION_ID_REQUIRED',
+          });
+        }
+        const limit = values.limit ? Number(values.limit) : undefined;
+        const res = await fetchPeerAntigravityHistory(activeRegistry, peerSelector, {
+          conversationId: values['conversation-id'],
+          ...(limit && Number.isFinite(limit) ? { limit } : {}),
+          ...(values.cursor ? { cursor: values.cursor } : {}),
+        });
+        printBoundedJson({ operation: 'antigravity:history', ...res }, activeSecrets, stdout);
+        return 0;
+      }
       if (sub === 'create') {
+        if (values.mode !== undefined || values['expected-turn-id'] !== undefined) {
+          throw Object.assign(
+            new Error('--mode and --expected-turn-id are only supported on antigravity send'),
+            { code: 'INVALID_ARGUMENT' },
+          );
+        }
         const text = readMessageInput(values.text, values['text-file']);
         const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
         const res = await sendPeerAntigravityMessage(activeRegistry, peerSelector, {
@@ -737,6 +822,11 @@ export async function runAgentHubCli(
             operation: 'antigravity:create',
             deliveryConfirmed: delivery.deliveryConfirmed,
             ...res,
+            receipt: boundAntigravityOperationForCli(
+              res.receipt as Record<string, unknown>,
+              8_000,
+              2_000,
+            ),
           },
           activeSecrets,
           stdout,
@@ -752,8 +842,8 @@ export async function runAgentHubCli(
         const text = readMessageInput(values.text, values['text-file']);
         const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
         const mode = values.mode ?? 'auto';
-        if (mode !== 'auto' && mode !== 'queue' && mode !== 'next-turn') {
-          throw Object.assign(new Error('Expected auto, queue or next-turn'), {
+        if (mode !== 'auto' && mode !== 'queue' && mode !== 'next-turn' && mode !== 'steer') {
+          throw Object.assign(new Error('Expected auto, queue, next-turn or steer'), {
             code: 'INVALID_ARGUMENT',
           });
         }
@@ -765,6 +855,9 @@ export async function runAgentHubCli(
           ...(values.title ? { title: values.title } : {}),
           ...(values.model ? { model: values.model } : {}),
           ...(values.effort !== undefined ? { effort: values.effort } : {}),
+          ...(values['expected-turn-id'] !== undefined
+            ? { expectedTurnId: values['expected-turn-id'] }
+            : {}),
           asUser,
           mode,
           text,
@@ -778,11 +871,98 @@ export async function runAgentHubCli(
             operation: 'antigravity:send',
             deliveryConfirmed: delivery.deliveryConfirmed,
             ...res,
+            receipt: boundAntigravityOperationForCli(
+              res.receipt as Record<string, unknown>,
+              8_000,
+              2_000,
+            ),
           },
           activeSecrets,
           stdout,
         );
         return delivery.exitCode;
+      }
+      if (sub === 'queue') {
+        if (!values['conversation-id']) {
+          throw Object.assign(new Error('--conversation-id is required'), {
+            code: 'CONVERSATION_ID_REQUIRED',
+          });
+        }
+        const res = await fetchPeerAntigravityQueue(activeRegistry, peerSelector, {
+          conversationId: values['conversation-id'],
+        });
+        printBoundedJson({ operation: 'antigravity:queue', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'queue-execute') {
+        if (!values['conversation-id']) {
+          throw Object.assign(new Error('--conversation-id is required'), {
+            code: 'CONVERSATION_ID_REQUIRED',
+          });
+        }
+        if (!values['queued-message-id']) {
+          throw Object.assign(new Error('--queued-message-id is required'), {
+            code: 'QUEUED_MESSAGE_ID_REQUIRED',
+          });
+        }
+        if (
+          values.text !== undefined ||
+          values['text-file'] !== undefined ||
+          values.model !== undefined ||
+          values.effort !== undefined ||
+          values.title !== undefined ||
+          values['as-system'] ||
+          values['as-user']
+        ) {
+          throw Object.assign(new Error('QUEUE_EXECUTE_REUSES_ORIGINAL_INPUT'), {
+            code: 'QUEUE_EXECUTE_REUSES_ORIGINAL_INPUT',
+          });
+        }
+        const res = await executePeerAntigravityQueuedMessage(activeRegistry, peerSelector, {
+          conversationId: values['conversation-id'],
+          queuedMessageId: values['queued-message-id'],
+          ...(values['expected-turn-id'] !== undefined
+            ? { expectedTurnId: values['expected-turn-id'] }
+            : {}),
+        });
+        printBoundedJson({ operation: 'antigravity:queue-execute', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'queue-cancel') {
+        if (!values['conversation-id']) {
+          throw Object.assign(new Error('--conversation-id is required'), {
+            code: 'CONVERSATION_ID_REQUIRED',
+          });
+        }
+        if (!values['queued-message-id']) {
+          throw Object.assign(new Error('--queued-message-id is required'), {
+            code: 'QUEUED_MESSAGE_ID_REQUIRED',
+          });
+        }
+        const res = await cancelPeerAntigravityQueuedMessage(activeRegistry, peerSelector, {
+          conversationId: values['conversation-id'],
+          queuedMessageId: values['queued-message-id'],
+        });
+        printBoundedJson({ operation: 'antigravity:queue-cancel', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+      if (sub === 'stop') {
+        if (!values['conversation-id']) {
+          throw Object.assign(new Error('--conversation-id is required'), {
+            code: 'CONVERSATION_ID_REQUIRED',
+          });
+        }
+        if (!values['turn-id']) {
+          throw Object.assign(new Error('--turn-id is required'), {
+            code: 'TURN_ID_REQUIRED',
+          });
+        }
+        const res = await stopPeerAntigravityTurn(activeRegistry, peerSelector, {
+          conversationId: values['conversation-id'],
+          turnId: values['turn-id'],
+        });
+        printBoundedJson({ operation: 'antigravity:stop', ...res }, activeSecrets, stdout);
+        return 0;
       }
       if (sub === 'archive' || sub === 'unarchive') {
         if (!values['conversation-id']) {
@@ -800,7 +980,7 @@ export async function runAgentHubCli(
       }
       throw Object.assign(
         new Error(
-          'Expected antigravity subcommand: status | models | list | create | send | archive | unarchive',
+          'Expected antigravity subcommand: status | models | list | history | create | send | queue | queue-execute | queue-cancel | stop | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',

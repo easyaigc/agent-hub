@@ -2128,3 +2128,53 @@ test('Host install fallback carries only the platform, version and safe reason; 
   assert.equal(hostInstallationReady(snap), false);
   assert.equal(hostInstallationReady({ ...snap, localAdminAvailable: true }), true);
 });
+
+test('HostDesktopServiceController auto-syncs companion CLI and SKILL on startup/upgrade and newly added client roots while coalescing concurrent calls', async () => {
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const dir = makeTempPrivateDir('agent-hub-companion-autosync-');
+  const companionSrc = join(import.meta.dirname, '../apps/host-desktop/dist/companion');
+  try {
+    const fakeHome = join(dir, 'home');
+    mkdirSync(fakeHome, { recursive: true });
+    const store = new DesktopManagerStore(join(dir, 'store'), makeTestSecretProtector());
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir: join(dir, 'host-state'),
+      homeDir: fakeHome,
+      companionSourceDir: companionSrc,
+      autoSyncCompanion: true,
+      unifiedConfigDir: join(dir, 'unified'),
+      localAdminEndpointOverride: join(dir, 'unused.sock'),
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+    });
+
+    // Coalesced concurrent installCompanion calls run cleanly and sync CLI + agents/codex/antigravity
+    const [r1, r2] = await Promise.all([
+      controller.syncCompanionIfNeeded(),
+      controller.installCompanion(),
+    ]);
+    assert.ok(r1);
+    assert.equal(r1.changedCli, true);
+    assert.equal(r2.status.needsSync, false);
+    assert.equal(await controller.syncCompanionIfNeeded(), null);
+
+    // When user later installs Claude Code (~/.claude appears) and Desktop Manager resumes background checks,
+    // companion SKILL is automatically synced into ~/.claude/skills/agent-hub without manual intervention.
+    mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+    const beforeResume = await controller.getCompanionStatus();
+    assert.equal(beforeResume.needsSync, true);
+    assert.equal(beforeResume.canAutoSync, true);
+
+    controller.resumeBackgroundUpdateChecks();
+    const deadline = Date.now() + 2_000;
+    let afterResume = await controller.getCompanionStatus();
+    while (afterResume.needsSync && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+      afterResume = await controller.getCompanionStatus();
+    }
+    assert.equal(afterResume.needsSync, false);
+    assert.equal(existsSync(join(fakeHome, '.claude', 'skills', 'agent-hub', 'SKILL.md')), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

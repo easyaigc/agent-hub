@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -22,6 +23,7 @@ import {
   makePrivateDirectorySync,
   protectWindowsStateDirectory,
 } from '../packages/codex-adapter/dist/index.js';
+import { runAgentHubCli, UnifiedPeerRegistry } from '../packages/service-runtime/dist/index.js';
 
 import {
   antigravityDesktop,
@@ -659,4 +661,592 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(
   assert.ok(dispatchedCalls[0].includes('PROMOTED_ITEM_3'));
   assert.ok(dispatchedCalls[1].includes('FIFO_ITEM_1'));
   assert.ok(!dispatchedCalls.some((l) => l.includes('CANCELLED_ITEM_2')));
+});
+
+function makeSelfSignedCert(dir, cn) {
+  const keyPath = join(dir, 'key.pem');
+  const certPath = join(dir, 'cert.pem');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '30',
+      '-subj',
+      `/CN=${cn}`,
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+    ],
+    { stdio: 'pipe' },
+  );
+  const cert = readFileSync(certPath, 'utf8');
+  const key = readFileSync(keyPath, 'utf8');
+  const fpRaw = execFileSync(
+    'openssl',
+    ['x509', '-in', certPath, '-noout', '-fingerprint', '-sha256'],
+    { encoding: 'utf8' },
+  );
+  const fingerprint = fpRaw.replace(/^.*=/, '').replaceAll(':', '').trim().toLowerCase();
+  return { cert, key, fingerprint };
+}
+
+test('agent-hub antigravity CLI exposes history, --mode steer, queue, queue-execute, queue-cancel, stop, ledger idempotency, and 16KiB bounded status', async (t) => {
+  const { root, bridgeDir, dataRoot, bindingFile, onCleanup } = makeBindingFixture(t);
+  const binding = localBinding(bindingFile);
+  const hookEntry = resolve('apps/host-agent/dist/antigravity/hook-entry.js');
+
+  const hostId = 'host-agy-cli-steer';
+  const parentTarget = {
+    agentId: 'codex',
+    hostId,
+    workspaceId: 'ws-cli-steer',
+    runtimeId: 'rt-cli-steer',
+  };
+  const target = deriveAntigravityTarget(bindingFile, parentTarget);
+  const notifications = new NotificationPublisher({
+    target,
+    statePath: join(binding.directory, 'notif.json'),
+  });
+  const desktop = antigravityDesktop(bindingFile, parentTarget, notifications);
+  onCleanup(() => desktop.close());
+
+  const certDir = join(root, 'cert');
+  const unifiedDir = join(root, 'unified-cfg');
+  mkdirSync(certDir, { recursive: true, mode: 0o700 });
+  const cert = makeSelfSignedCert(certDir, 'Agy-CLI-Steer');
+  const deviceToken = 'token-' + randomUUID();
+  let sendPostCount = 0;
+
+  const readBody = async (req, limit) => {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > limit) throw new Error('BODY_TOO_LARGE');
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  };
+
+  const hostServer = createHttpsServer({ cert: cert.cert, key: cert.key }, async (req, res) => {
+    const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+    if (req.headers.authorization !== `Bearer ${deviceToken}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+    if (url.pathname === '/v1/antigravity' && req.method === 'POST') {
+      sendPostCount += 1;
+    }
+    if (url.pathname === '/v1/antigravity' || url.pathname.startsWith('/v1/antigravity/')) {
+      try {
+        const payload = await desktop.respond(req, url, readBody);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      } catch (err) {
+        res.writeHead(err.status ?? 500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+  await new Promise((r) => hostServer.listen(0, '127.0.0.1', r));
+  onCleanup(async () => {
+    await new Promise((r) => hostServer.close(() => r()));
+  });
+  const hostPort = hostServer.address().port;
+
+  const registry = new UnifiedPeerRegistry(unifiedDir);
+  const certPath = registry.saveCertificatePem(hostId, cert.cert);
+  registry.upsertPeer(
+    {
+      id: `codex:${hostId}`,
+      agentId: 'codex',
+      name: 'CLI Steer Host',
+      alias: 'steer-host',
+      target: parentTarget,
+      fingerprint: cert.fingerprint,
+      trustedFingerprint: cert.fingerprint,
+      certificatePath: certPath,
+      certificateChanged: false,
+      routes: [{ kind: 'lan', endpoint: `https://127.0.0.1:${hostPort}`, active: true }],
+      capabilities: ['antigravity:desktop:v2'],
+      supportsAntigravity: true,
+      authorizationStatus: 'authorized',
+      authKind: 'device-token-v1',
+      updatedAt: new Date().toISOString(),
+    },
+    { deviceToken },
+  );
+
+  const runCli = async (args) => {
+    const lines = [];
+    const exitCode = await runAgentHubCli(['--config-dir', unifiedDir, ...args], {
+      stdout: (line) => lines.push(line),
+    });
+    const raw = lines.join('\n');
+    return { exitCode, raw, json: raw.startsWith('{') ? JSON.parse(raw) : null };
+  };
+
+  // Help output exposes --mode auto|queue|next-turn|steer and new subcommands
+  const helpRes = await runCli(['--help']);
+  assert.equal(helpRes.exitCode, 0);
+  assert.ok(helpRes.raw.includes('--mode auto|queue|next-turn|steer'));
+  assert.ok(helpRes.raw.includes('agent-hub antigravity history'));
+  assert.ok(helpRes.raw.includes('agent-hub antigravity queue-execute'));
+  assert.ok(helpRes.raw.includes('agent-hub antigravity queue-cancel'));
+  assert.ok(helpRes.raw.includes('agent-hub antigravity stop'));
+
+  const convId = randomUUID();
+  writeConversationSnapshot(bridgeDir, [
+    {
+      id: convId,
+      title: 'CLI Steer Active Chat',
+      runState: 'RUN_STATE_RUNNING',
+      updateTime: '2026-12-31T14:00:00Z',
+    },
+  ]);
+  writeTranscript(dataRoot, convId, [
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      status: 'DONE',
+      content: '<USER_REQUEST>\nAudit gateway state\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      content: 'Scanning files...',
+    },
+  ]);
+
+  // 1. Before hooks.json is configured, steer / queue-execute / stop fail cleanly with capability errors
+  const noHookSteer = await runCli([
+    'antigravity',
+    'send',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--mode',
+    'steer',
+    '--text',
+    'Should fail before hook ready',
+  ]);
+  assert.equal(noHookSteer.exitCode, 1);
+  assert.equal(noHookSteer.json.error, 'ANTIGRAVITY_STEER_UNAVAILABLE');
+  assert.equal(sendPostCount, 0);
+
+  const noHookStop = await runCli([
+    'antigravity',
+    'stop',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--turn-id',
+    'turn-0',
+  ]);
+  assert.equal(noHookStop.exitCode, 1);
+  assert.equal(noHookStop.json.error, 'ANTIGRAVITY_STOP_UNAVAILABLE');
+
+  // Enable official hook
+  assert.equal(ensureAntigravityHookConfigured(binding, hookEntry, bindingFile), true);
+
+  // 2. Parameter validation guards on steer and queue-execute
+  for (const extraFlags of [
+    ['--model', 'flash'],
+    ['--model', 'gemini-4-carbon', '--effort', 'high'],
+    ['--title', 'Disallowed Title'],
+    ['--as-system'],
+  ]) {
+    const rejected = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'steer-host',
+      '--conversation-id',
+      convId,
+      '--mode',
+      'steer',
+      '--text',
+      'Invalid override',
+      ...extraFlags,
+    ]);
+    assert.equal(rejected.exitCode, 1);
+    assert.equal(rejected.json.error, 'STEER_CANNOT_CHANGE_GENERATION_SETTINGS');
+  }
+  const unexpectedTurnOnQueue = await runCli([
+    'antigravity',
+    'send',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--mode',
+    'queue',
+    '--expected-turn-id',
+    'turn-x',
+    '--text',
+    'Queue must not pass expected-turn-id in CLI',
+  ]);
+  assert.equal(unexpectedTurnOnQueue.exitCode, 1);
+  assert.equal(unexpectedTurnOnQueue.json.error, 'EXPECTED_TURN_ONLY_FOR_IMMEDIATE_INPUT');
+
+  const invalidQueueExec = await runCli([
+    'antigravity',
+    'queue-execute',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--queued-message-id',
+    randomUUID(),
+    '--text',
+    'Forbidden new text',
+  ]);
+  assert.equal(invalidQueueExec.exitCode, 1);
+  assert.equal(invalidQueueExec.json.error, 'QUEUE_EXECUTE_REUSES_ORIGINAL_INPUT');
+  assert.equal(sendPostCount, 0);
+
+  // 3. Read conversation history to get activeTurnId, then steer with expectedTurnId
+  const histRes = await runCli([
+    'antigravity',
+    'history',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--limit',
+    '5',
+  ]);
+  assert.equal(histRes.exitCode, 0);
+  assert.equal(histRes.json.operation, 'antigravity:history');
+  assert.equal(histRes.json.turnInProgress, true);
+  assert.equal(histRes.json.runState, 'RUN_STATE_RUNNING');
+  assert.equal(histRes.json.activeTurnId, `agy-turn-${convId.slice(0, 8)}-0`);
+  assert.equal(histRes.json.messages[0].text, 'Audit gateway state');
+
+  // Stale expectedTurnId surfaces Host 409 diagnostic message
+  const staleSteer = await runCli([
+    'antigravity',
+    'send',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--mode',
+    'steer',
+    '--expected-turn-id',
+    'stale-turn-id',
+    '--text',
+    'Should reject stale turn',
+  ]);
+  assert.equal(staleSteer.exitCode, 1);
+  assert.equal(staleSteer.json.error, 'ANTIGRAVITY_HTTP_409');
+  assert.match(staleSteer.json.message, /当前运行任务已变化/);
+  assert.equal(sendPostCount, 1);
+
+  // Matching expectedTurnId succeeds, records immutable ledger, and injects on PreInvocation
+  const steerOpId = randomUUID();
+  const steerRes = await runCli([
+    'antigravity',
+    'send',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--operation-id',
+    steerOpId,
+    '--mode',
+    'steer',
+    '--expected-turn-id',
+    histRes.json.activeTurnId,
+    '--text',
+    'Use read-only worktree path B immediately',
+  ]);
+  assert.equal(steerRes.exitCode, 0, JSON.stringify(steerRes.json));
+  assert.equal(steerRes.json.deliveryConfirmed, true);
+  assert.equal(steerRes.json.reusedExisting, false);
+  assert.equal(steerRes.json.receipt.mode, 'steer');
+  assert.equal(steerRes.json.receipt.state, 'accepted');
+  assert.equal(sendPostCount, 2);
+
+  // Idempotent re-entry with same operationId does NOT repost
+  const steerRepeat = await runCli([
+    'antigravity',
+    'send',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--operation-id',
+    steerOpId,
+    '--mode',
+    'steer',
+    '--expected-turn-id',
+    histRes.json.activeTurnId,
+    '--text',
+    'Use read-only worktree path B immediately',
+  ]);
+  assert.equal(steerRepeat.exitCode, 0);
+  assert.equal(steerRepeat.json.reusedExisting, true);
+  assert.equal(sendPostCount, 2);
+
+  // Reusing same operationId with different expectedTurnId or mode triggers OPERATION_ID_CONFLICT
+  const steerTurnConflict = await runCli([
+    'antigravity',
+    'send',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--operation-id',
+    steerOpId,
+    '--mode',
+    'steer',
+    '--expected-turn-id',
+    'different-turn-id',
+    '--text',
+    'Use read-only worktree path B immediately',
+  ]);
+  assert.equal(steerTurnConflict.exitCode, 1);
+  assert.equal(steerTurnConflict.json.error, 'OPERATION_ID_CONFLICT');
+  assert.equal(sendPostCount, 2);
+
+  // Real PreInvocation hook claims and injects steerOpId -> status transitions to running
+  const preSteer = spawnSync(process.execPath, [hookEntry, bindingFile], {
+    input: JSON.stringify({
+      conversationId: convId,
+      hookEventName: 'PreInvocation',
+      invocationNum: 1,
+    }),
+    encoding: 'utf8',
+  });
+  assert.equal(preSteer.status, 0);
+  const preSteerJson = JSON.parse(preSteer.stdout);
+  assert.ok(
+    preSteerJson.injectSteps?.[0]?.userMessage?.includes(
+      'Use read-only worktree path B immediately',
+    ),
+  );
+  const steerStatusAfterHook = await runCli([
+    'antigravity',
+    'status',
+    '--peer',
+    'steer-host',
+    '--operation-id',
+    steerOpId,
+  ]);
+  assert.equal(steerStatusAfterHook.exitCode, 0);
+  assert.equal(steerStatusAfterHook.json.status.operations[0].state, 'running');
+
+  // 4. Queue two items, inspect via `antigravity queue`, cancel #1, promote #2 via `queue-execute`, and soft-stop
+  const q1 = randomUUID();
+  const q2 = randomUUID();
+  for (const [id, msg] of [
+    [q1, 'Queued follow-up 1'],
+    [q2, 'Queued follow-up 2'],
+  ]) {
+    const qRes = await runCli([
+      'antigravity',
+      'send',
+      '--peer',
+      'steer-host',
+      '--conversation-id',
+      convId,
+      '--operation-id',
+      id,
+      '--mode',
+      'queue',
+      '--text',
+      msg,
+    ]);
+    assert.equal(qRes.exitCode, 0);
+    assert.equal(qRes.json.receipt.state, 'queued');
+  }
+
+  const queueList = await runCli([
+    'antigravity',
+    'queue',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+  ]);
+  assert.equal(queueList.exitCode, 0);
+  assert.deepEqual(
+    queueList.json.queuedMessages.map((m) => m.clientMessageId),
+    [q1, q2],
+  );
+  assert.equal(queueList.json.queuedMessages[0].canExecuteNow, true);
+
+  const cancelQ1 = await runCli([
+    'antigravity',
+    'queue-cancel',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--queued-message-id',
+    q1,
+  ]);
+  assert.equal(cancelQ1.exitCode, 0);
+  assert.equal(cancelQ1.json.result.ok, true);
+  assert.equal(cancelQ1.json.result.receipt.state, 'cancelled');
+
+  const currentHist = await runCli([
+    'antigravity',
+    'history',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+  ]);
+  const promoteQ2 = await runCli([
+    'antigravity',
+    'queue-execute',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--queued-message-id',
+    q2,
+    '--expected-turn-id',
+    currentHist.json.activeTurnId,
+  ]);
+  assert.equal(promoteQ2.exitCode, 0);
+  assert.equal(promoteQ2.json.result.ok, true);
+
+  const prePromote = spawnSync(process.execPath, [hookEntry, bindingFile], {
+    input: JSON.stringify({
+      conversationId: convId,
+      hookEventName: 'PreInvocation',
+      invocationNum: 2,
+    }),
+    encoding: 'utf8',
+  });
+  assert.ok(
+    JSON.parse(prePromote.stdout).injectSteps?.[0]?.userMessage?.includes('Queued follow-up 2'),
+  );
+
+  const histBeforeStop = await runCli([
+    'antigravity',
+    'history',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+  ]);
+  const stopCliRes = await runCli([
+    'antigravity',
+    'stop',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--turn-id',
+    histBeforeStop.json.activeTurnId,
+  ]);
+  assert.equal(stopCliRes.exitCode, 0);
+  assert.equal(stopCliRes.json.result.ok, true);
+  assert.equal(stopCliRes.json.result.pending, true);
+
+  // Settle all active operations and transition to IDLE -> steer when idle fails with 409
+  const postStop = spawnSync(process.execPath, [hookEntry, bindingFile], {
+    input: JSON.stringify({
+      conversationId: convId,
+      hookEventName: 'PostInvocation',
+      invocationNum: 2,
+    }),
+    encoding: 'utf8',
+  });
+  assert.equal(JSON.parse(postStop.stdout).terminationBehavior, 'terminate');
+  spawnSync(process.execPath, [hookEntry, bindingFile], {
+    input: JSON.stringify({
+      conversationId: convId,
+      hookEventName: 'Stop',
+      fullyIdle: true,
+      terminationReason: 'TERMINAL_CUSTOM_HOOK',
+    }),
+    encoding: 'utf8',
+  });
+  writeConversationSnapshot(bridgeDir, [
+    {
+      id: convId,
+      title: 'CLI Steer Active Chat',
+      runState: 'RUN_STATE_IDLE',
+      updateTime: '2026-12-31T14:05:00Z',
+    },
+  ]);
+
+  const idleSteer = await runCli([
+    'antigravity',
+    'send',
+    '--peer',
+    'steer-host',
+    '--conversation-id',
+    convId,
+    '--mode',
+    'steer',
+    '--text',
+    'Steer on idle chat',
+  ]);
+  assert.equal(idleSteer.exitCode, 1);
+  assert.equal(idleSteer.json.error, 'ANTIGRAVITY_HTTP_409');
+  assert.match(idleSteer.json.message, /当前任务已结束/);
+
+  // 5. 8 completed operations with 12,000-char replies stay within 16KiB CLI output budget
+  const largeReply = 'R'.repeat(12_000);
+  let lastLargeOpId = '';
+  for (let i = 0; i < 8; i += 1) {
+    const id = randomUUID();
+    lastLargeOpId = id;
+    const opDir = join(bridgeDir, 'operations', id);
+    mkdirSync(opDir, { recursive: true, mode: 0o700 });
+    putObject(join(opDir, 'command.json'), {
+      operationId: id,
+      action: 'send',
+      conversationId: convId,
+      text: 'T'.repeat(2_500),
+      acceptedAt: new Date(Date.now() + i * 1000).toISOString(),
+      queueSeq: 100 + i,
+    });
+    putObject(join(opDir, 'completion.json'), {
+      outcome: 'completed',
+      reply: largeReply,
+      finishedAt: new Date(Date.now() + i * 1000 + 500).toISOString(),
+    });
+  }
+
+  const summaryStatus = await runCli(['antigravity', 'status', '--peer', 'steer-host']);
+  assert.equal(summaryStatus.exitCode, 0);
+  assert.ok(Buffer.byteLength(summaryStatus.raw, 'utf8') <= 16 * 1024);
+  assert.equal(summaryStatus.json.status.operations.length, 8);
+  assert.equal(summaryStatus.json.status.operations[0].completion.replyTruncated, true);
+  assert.equal(summaryStatus.json.status.operations[0].completion.replyTotalChars, 12_000);
+
+  const singleStatus = await runCli([
+    'antigravity',
+    'status',
+    '--peer',
+    'steer-host',
+    '--operation-id',
+    lastLargeOpId,
+  ]);
+  assert.equal(singleStatus.exitCode, 0);
+  assert.ok(Buffer.byteLength(singleStatus.raw, 'utf8') <= 16 * 1024);
+  assert.equal(singleStatus.json.status.operations[0].completion.reply.length, 8_000);
+  assert.equal(singleStatus.json.status.operations[0].completion.replyTruncated, true);
 });

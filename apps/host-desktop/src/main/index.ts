@@ -17,6 +17,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join, resolve } from 'node:path';
 import {
   ensurePrivateDirectory,
+  inspectCompanionStatus,
+  installCompanionAssets,
   resolveAgentHubConfigDir,
   writeAtomicPrivateFile,
   type TrustAnchorKey,
@@ -54,7 +56,22 @@ import { detectWindowsProcessElevated } from './windows-elevation.js';
 
 // Handle Windows Squirrel lifecycle flags FIRST so install/update/uninstall never touch independent Host
 // and strictly exit with Update.exe's status code without executing normal app startup.
-const squirrelEvent = handleWindowsSquirrelEvents();
+const squirrelEvent = handleWindowsSquirrelEvents({
+  onInstallOrUpdate: () => {
+    const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+    const devCompanionDir = resolve(import.meta.dirname, '../companion');
+    const options = {
+      candidateSourceDirs: [
+        ...(resourcesPath ? [join(resourcesPath, 'companion')] : []),
+        devCompanionDir,
+      ],
+    };
+    const status = inspectCompanionStatus(options);
+    if (status.sourceAvailable && (status.canAutoSync ?? status.needsSync)) {
+      installCompanionAssets(options);
+    }
+  },
+});
 if (squirrelEvent.handled) {
   app.exit(squirrelEvent.exitCode);
 }
@@ -1365,6 +1382,7 @@ if (!squirrelEvent.handled) {
           appVersion: app.getVersion(),
           unifiedConfigDir,
           allowTestOverrides,
+          autoSyncCompanion: !acceptanceCaptureDir && !prereleaseE2eConfig,
           requireSignedUpdateBundle: prereleaseE2eConfig ? false : app.isPackaged,
           ...(app.isPackaged && !acceptanceCaptureDir && !prereleaseE2eConfig
             ? { managedRuntimeSource: join(process.resourcesPath, 'host-runtime') }
@@ -1688,17 +1706,9 @@ if (!squirrelEvent.handled) {
           );
           Menu.setApplicationMenu(applicationMenu);
         }
-        void controller
-          .getCompanionStatus()
-          .then((status) => {
-            if (status.sourceAvailable && status.needsSync) {
-              return controller.installCompanion();
-            }
-            return undefined;
-          })
-          .catch(() => {
-            /* Non-blocking startup sync; user can also trigger manually in LocalServicePage. */
-          });
+        void controller.syncCompanionIfNeeded().catch(() => {
+          /* Non-blocking startup sync; user can also trigger manually in LocalServicePage. */
+        });
         tray = new Tray(createTrayIcon());
         tray.on('click', () => {
           showMainWindow();

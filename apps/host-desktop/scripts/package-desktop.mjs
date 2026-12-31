@@ -19,14 +19,21 @@ function readArgValue(prefix) {
 }
 
 function runPnpm(args, options) {
+  const env = {
+    ...process.env,
+    pnpm_config_pm_on_fail: process.env.pnpm_config_pm_on_fail ?? 'ignore',
+    NPM_CONFIG_PM_ON_FAIL: process.env.NPM_CONFIG_PM_ON_FAIL ?? 'ignore',
+    ...(options?.env ?? {}),
+  };
+  const mergedOptions = { ...options, env };
   const npmExecPath = process.env.npm_execpath;
   if (npmExecPath && /\.(?:[cm]?js)$/i.test(npmExecPath) && existsSync(npmExecPath)) {
-    return execFileSync(process.execPath, [npmExecPath, ...args], options);
+    return execFileSync(process.execPath, [npmExecPath, ...args], mergedOptions);
   }
   if (process.platform === 'win32') {
-    return execFileSync('pnpm.cmd', args, { ...options, shell: true });
+    return execFileSync('pnpm.cmd', args, { ...mergedOptions, shell: true });
   }
-  return execFileSync('pnpm', args, options);
+  return execFileSync('pnpm', args, mergedOptions);
 }
 
 function runElectronForge(appRootDir, args, options) {
@@ -117,6 +124,24 @@ try {
   }
   cpSync(join(appRoot, 'forge.config.mjs'), join(stageDir, 'forge.config.mjs'));
 
+  // Enforce that embedded companion CLI + SKILL and standalone Host runtime are staged completely.
+  for (const requiredStagedRel of [
+    'dist/companion/manifest.json',
+    'dist/companion/cli/agent-hub.mjs',
+    'dist/companion/skills/agent-hub/SKILL.md',
+    'dist/companion/skills/agent-hub/agents/openai.yaml',
+    'dist/companion/skills/agent-hub/references/cli-reference.md',
+    'dist/companion/skills/agent-hub/references/setup-and-grants.md',
+    'dist/companion/coordination/SKILL.md',
+    'dist/host-runtime/manifest.json',
+    'dist/host-runtime/host-runtime.tar.gz',
+  ]) {
+    const stagedAssetPath = join(stageDir, requiredStagedRel);
+    if (!existsSync(stagedAssetPath)) {
+      throw new Error(`Required embedded desktop asset missing from stage: ${requiredStagedRel}`);
+    }
+  }
+
   // Keep stage isolated from workspace root pnpm config so Forge sees a clean hoisted prod package
   writeFileSync(join(stageDir, '.npmrc'), 'node-linker=hoisted\n');
 
@@ -178,6 +203,39 @@ try {
         rmSync(dst, { recursive: true, force: true });
         cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
       }
+    }
+  }
+
+  // Verify the packaged app bundle actually embeds the freshly built companion CLI + SKILL manifest.
+  const packagedBundleDir = join(outDir, bundleFolderName);
+  if (existsSync(packagedBundleDir)) {
+    const expectedManifest = JSON.parse(
+      readFileSync(join(appRoot, 'dist/companion/manifest.json'), 'utf8'),
+    );
+    const packagedCompanionDir =
+      targetPlatform === 'darwin'
+        ? join(packagedBundleDir, 'Agent Hub Host Manager.app/Contents/Resources/companion')
+        : join(packagedBundleDir, 'resources/companion');
+    const packagedManifestPath = join(packagedCompanionDir, 'manifest.json');
+    if (
+      !existsSync(packagedManifestPath) ||
+      !existsSync(join(packagedCompanionDir, 'cli/agent-hub.mjs')) ||
+      !existsSync(join(packagedCompanionDir, 'skills/agent-hub/SKILL.md')) ||
+      !existsSync(join(packagedCompanionDir, 'skills/agent-hub/references/cli-reference.md'))
+    ) {
+      throw new Error(
+        `Packaged desktop bundle is missing embedded companion CLI/SKILL resources at ${packagedCompanionDir}`,
+      );
+    }
+    const packagedManifest = JSON.parse(readFileSync(packagedManifestPath, 'utf8'));
+    if (
+      packagedManifest.cliSha256 !== expectedManifest.cliSha256 ||
+      packagedManifest.skillDigest !== expectedManifest.skillDigest ||
+      packagedManifest.cliVersion !== expectedManifest.cliVersion
+    ) {
+      throw new Error(
+        `Packaged companion manifest mismatch: expected v${expectedManifest.cliVersion} (${expectedManifest.cliSha256}/${expectedManifest.skillDigest}), got v${packagedManifest.cliVersion} (${packagedManifest.cliSha256}/${packagedManifest.skillDigest})`,
+      );
     }
   }
 

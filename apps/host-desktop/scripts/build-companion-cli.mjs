@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync,
@@ -21,6 +22,17 @@ const skillOutDir = join(companionRoot, 'skills', 'agent-hub');
 
 if (!existsSync(join(skillSrcDir, 'SKILL.md'))) {
   throw new Error(`Companion skill source not found: ${skillSrcDir}`);
+}
+
+// Always compile workspace runtime dependencies first so scripts/agent-hub.mjs
+// never bundles stale packages/service-runtime/dist output during standalone builds.
+const tscBin = join(repoRoot, 'node_modules/typescript/bin/tsc');
+for (const pkg of ['packages/protocol', 'packages/service-runtime']) {
+  const tsconfig = join(repoRoot, pkg, 'tsconfig.json');
+  if (!existsSync(tsconfig)) {
+    throw new Error(`Required workspace tsconfig missing: ${tsconfig}`);
+  }
+  execFileSync(process.execPath, [tscBin, '-p', tsconfig], { cwd: repoRoot, stdio: 'inherit' });
 }
 
 const nodeBuiltins = new Set([
@@ -63,6 +75,19 @@ writeFileSync(bundledCliPath, bundledCliWithShebang, { mode: 0o755 });
 
 mkdirSync(join(companionRoot, 'skills'), { recursive: true });
 cpSync(skillSrcDir, skillOutDir, { recursive: true });
+rmSync(join(skillOutDir, '.agent-hub-skill-meta.json'), { force: true });
+
+for (const requiredRel of [
+  'SKILL.md',
+  'agents/openai.yaml',
+  'references/cli-reference.md',
+  'references/setup-and-grants.md',
+]) {
+  const expectedPath = join(skillOutDir, requiredRel);
+  if (!existsSync(expectedPath)) {
+    throw new Error(`Bundled companion skill is missing required file: ${expectedPath}`);
+  }
+}
 
 // The standalone coordination skill has a separate lifecycle. Never bundle its
 // assets (installed Host programs, state, or embedded checkouts) into the GUI.
@@ -86,7 +111,7 @@ function computeDirDigest(dir) {
       a.name.localeCompare(b.name),
     );
     for (const e of entries) {
-      if (e.name === '.DS_Store') continue;
+      if (e.name === '.DS_Store' || e.name === '.agent-hub-skill-meta.json') continue;
       const full = join(cur, e.name);
       if (e.isDirectory()) walk(full);
       else if (e.isFile()) files.push(full);
@@ -104,7 +129,10 @@ function computeDirDigest(dir) {
 const cliSha256 = createHash('sha256').update(readFileSync(bundledCliPath)).digest('hex');
 const skillDigest = computeDirDigest(skillOutDir);
 const cliVersionMatch = bundledCliRaw.match(/AGENT_HUB_CLI_VERSION\s*=\s*["']([^"']+)["']/);
-const cliVersion = cliVersionMatch?.[1] ?? '0.2.0';
+if (!cliVersionMatch?.[1]) {
+  throw new Error('Failed to extract AGENT_HUB_CLI_VERSION from bundled companion CLI');
+}
+const cliVersion = cliVersionMatch[1];
 
 writeFileSync(
   join(companionRoot, 'manifest.json'),

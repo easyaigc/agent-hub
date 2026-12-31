@@ -39,6 +39,7 @@ export interface CompanionSkillTargetStatus {
   shouldManage: boolean;
   installed: boolean;
   upToDate: boolean;
+  conflict?: boolean;
   installedDigest: string | null;
   installedVersion: string | null;
 }
@@ -60,6 +61,7 @@ export interface CompanionStatus {
   };
   skills: CompanionSkillTargetStatus[];
   needsSync: boolean;
+  canAutoSync?: boolean;
   summary: string;
 }
 
@@ -100,6 +102,19 @@ function collectFilesRecursive(rootDir: string): string[] {
   };
   walk(rootDir);
   return out;
+}
+
+const LEGACY_MANAGED_SKILL_FILES = [
+  'SKILL.md',
+  'agents/openai.yaml',
+  'references/cli-reference.md',
+  'references/setup-and-grants.md',
+] as const;
+
+function collectRelativeSkillFiles(rootDir: string): string[] {
+  return collectFilesRecursive(rootDir).map((filePath) =>
+    relative(rootDir, filePath).split('\\').join('/'),
+  );
 }
 
 export function computeDirectoryDigest(rootDir: string): string {
@@ -176,12 +191,36 @@ function buildShimScript(platform: NodeJS.Platform, runtimePath: string): string
     return [
       '@echo off',
       'setlocal',
+      'set "NODE_BIN=%AGENT_HUB_NODE_BIN%"',
+      'if defined NODE_BIN if exist "%NODE_BIN%" goto :run',
+      'set "NODE_BIN="',
       'where node >nul 2>nul',
-      'if errorlevel 1 (',
-      '  echo {"status":"failed","error":"NODE_NOT_FOUND","message":"Node.js is required to run agent-hub CLI."} 1>&2',
-      '  exit /b 127',
+      'if not errorlevel 1 (',
+      '  set "NODE_BIN=node"',
+      '  goto :run',
       ')',
-      `node "${escaped}" %*`,
+      'if defined ProgramFiles if exist "%ProgramFiles%\\nodejs\\node.exe" (',
+      '  set "NODE_BIN=%ProgramFiles%\\nodejs\\node.exe"',
+      '  goto :run',
+      ')',
+      'if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\\Programs\\nodejs\\node.exe" (',
+      '  set "NODE_BIN=%LOCALAPPDATA%\\Programs\\nodejs\\node.exe"',
+      '  goto :run',
+      ')',
+      'if defined NVM_SYMLINK if exist "%NVM_SYMLINK%\\node.exe" (',
+      '  set "NODE_BIN=%NVM_SYMLINK%\\node.exe"',
+      '  goto :run',
+      ')',
+      'if defined USERPROFILE if exist "%USERPROFILE%\\.config\\agent-hub\\windows-host-v1\\programs" (',
+      '  for /d %%D in ("%USERPROFILE%\\.config\\agent-hub\\windows-host-v1\\programs\\*") do (',
+      '    if exist "%%~fD\\bin\\node.exe" set "NODE_BIN=%%~fD\\bin\\node.exe"',
+      '  )',
+      ')',
+      'if defined NODE_BIN goto :run',
+      'echo {"status":"failed","error":"NODE_NOT_FOUND","message":"Node.js is required to run agent-hub CLI."} 1>&2',
+      'exit /b 127',
+      ':run',
+      `"%NODE_BIN%" "${escaped}" %*`,
       '',
     ].join('\r\n');
   }
@@ -190,12 +229,29 @@ function buildShimScript(platform: NodeJS.Platform, runtimePath: string): string
     '#!/bin/sh',
     '# Managed by Agent Hub Host Manager — do not edit manually.',
     'NODE_BIN="${AGENT_HUB_NODE_BIN:-}"',
+    'if [ -n "$NODE_BIN" ] && [ ! -x "$NODE_BIN" ]; then',
+    '  NODE_BIN=""',
+    'fi',
     'if [ -z "$NODE_BIN" ]; then',
     '  NODE_BIN="$(command -v node 2>/dev/null || true)"',
     'fi',
     'if [ -z "$NODE_BIN" ]; then',
-    '  for candidate in /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.local/bin/node"; do',
+    '  for candidate in \\',
+    '    /opt/homebrew/bin/node \\',
+    '    /usr/local/bin/node \\',
+    '    "$HOME/.local/bin/node" \\',
+    '    "$HOME/.volta/bin/node" \\',
+    '    "$HOME/.local/share/mise/shims/node" \\',
+    '    "$HOME/.asdf/shims/node" \\',
+    '    "$HOME/.local/share/fnm/aliases/default/bin/node" \\',
+    '    "$HOME/Library/Application Support/fnm/aliases/default/bin/node" \\',
+    '    /opt/local/bin/node; do',
     '    if [ -x "$candidate" ]; then NODE_BIN="$candidate"; break; fi',
+    '  done',
+    'fi',
+    'if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then',
+    '  for candidate in "$HOME/.nvm/versions/node"/*/bin/node; do',
+    '    if [ -x "$candidate" ]; then NODE_BIN="$candidate"; fi',
     '  done',
     'fi',
     'if [ -z "$NODE_BIN" ]; then',
@@ -268,28 +324,39 @@ function writeAtomicExecutableFile(filePath: string, content: string | Buffer, m
 }
 
 // A newly managed root may already contain an unrelated skill of the same
-// name. Never replace custom files or follow a link into another installation.
+// name. Never replace custom files or follow a link into another installation,
+// while allowing previously managed Agent Hub files to evolve or retire cleanly.
 function safeSkill(home: string, target: string, source: string) {
   if (!ordinaryPath(home, target)) return false;
   if (!existsSync(target)) return true;
   try {
-    const check = (dir: string, template: string): boolean =>
+    const meta = readSkillMeta(target);
+    const allowedManaged = new Set<string>(meta.isManagedSkill ? meta.managedFiles : []);
+    const check = (dir: string, template: string, relPrefix = ''): boolean =>
       readdirSync(dir, { withFileTypes: true }).every((entry) => {
         const path = join(dir, entry.name);
+        const st = lstatSync(path, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink()) return false;
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         const upstream = join(template, entry.name);
-        if (entry.isDirectory()) return existsSync(upstream) && check(path, upstream);
+        if (st.isDirectory()) {
+          const upstreamHasDir = existsSync(upstream);
+          const wasManagedSubdir = [...allowedManaged].some((item) => item.startsWith(`${rel}/`));
+          return (upstreamHasDir || wasManagedSubdir) && check(path, upstream, rel);
+        }
         return (
-          entry.isFile() &&
+          st.isFile() &&
           (entry.name === '.DS_Store' ||
-            entry.name === COMPANION_SKILL_META_FILE ||
-            existsSync(upstream))
+            rel === COMPANION_SKILL_META_FILE ||
+            existsSync(upstream) ||
+            allowedManaged.has(rel))
         );
       });
     if (!check(target, source)) return false;
     const md = join(target, 'SKILL.md');
     return (
       !existsSync(md) ||
-      existsSync(join(target, COMPANION_SKILL_META_FILE)) ||
+      meta.isManagedSkill ||
       /^name:\s*agent-hub\s*$/m.test(readFileSync(md, 'utf8'))
     );
   } catch {
@@ -297,20 +364,44 @@ function safeSkill(home: string, target: string, source: string) {
   }
 }
 
-function readSkillMeta(targetDir: string): { digest: string | null; version: string | null } {
+function readSkillMeta(targetDir: string): {
+  digest: string | null;
+  version: string | null;
+  isManagedSkill: boolean;
+  managedFiles: readonly string[];
+} {
   const metaPath = join(targetDir, COMPANION_SKILL_META_FILE);
-  if (!existsSync(metaPath)) return { digest: null, version: null };
+  if (!existsSync(metaPath)) {
+    return { digest: null, version: null, isManagedSkill: false, managedFiles: [] };
+  }
   try {
+    const st = lstatSync(metaPath, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.isSymbolicLink()) {
+      return { digest: null, version: null, isManagedSkill: false, managedFiles: [] };
+    }
     const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+      skillName?: unknown;
       skillDigest?: unknown;
       cliVersion?: unknown;
+      managedFiles?: unknown;
     };
+    const isManagedSkill = parsed.skillName === COMPANION_SKILL_NAME;
+    const managedFiles =
+      isManagedSkill &&
+      Array.isArray(parsed.managedFiles) &&
+      parsed.managedFiles.every((item): item is string => typeof item === 'string')
+        ? parsed.managedFiles
+        : isManagedSkill
+          ? LEGACY_MANAGED_SKILL_FILES
+          : [];
     return {
       digest: typeof parsed.skillDigest === 'string' ? parsed.skillDigest : null,
       version: typeof parsed.cliVersion === 'string' ? parsed.cliVersion : null,
+      isManagedSkill,
+      managedFiles,
     };
   } catch {
-    return { digest: null, version: null };
+    return { digest: null, version: null, isManagedSkill: false, managedFiles: [] };
   }
 }
 
@@ -394,9 +485,12 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
     const safe = bundled
       ? safeSkill(paths.homeDir, targetDir, bundled.skillSrcDir)
       : ordinaryPath(paths.homeDir, targetDir);
-    if (!safe && shouldManage) conflicts.push(relative(paths.homeDir, targetDir));
+    const conflict = Boolean(!safe && shouldManage);
+    if (conflict) conflicts.push(relative(paths.homeDir, targetDir));
     const skillMdExists = safe && existsSync(join(targetDir, 'SKILL.md'));
-    const meta = skillMdExists ? readSkillMeta(targetDir) : { digest: null, version: null };
+    const meta = skillMdExists
+      ? readSkillMeta(targetDir)
+      : { digest: null, version: null, isManagedSkill: false, managedFiles: [] };
     const actualDigest = skillMdExists ? computeDirectoryDigest(targetDir) : null;
     const upToDate = Boolean(
       bundled &&
@@ -413,6 +507,7 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
       shouldManage,
       installed: skillMdExists,
       upToDate,
+      ...(conflict ? { conflict: true } : {}),
       installedDigest: actualDigest,
       installedVersion: meta.version,
     };
@@ -435,6 +530,13 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
       managedSkills.some((s) => !s.upToDate) ||
       migration?.pending ||
       migration?.blocked.length),
+  );
+  const canAutoSync = Boolean(
+    bundled &&
+    bundled.coordinationReady &&
+    (!cliUpToDate ||
+      managedSkills.some((s) => !s.upToDate && !s.conflict) ||
+      Boolean(migration?.pending)),
   );
 
   let summary: string;
@@ -473,6 +575,7 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
     },
     skills,
     needsSync,
+    canAutoSync,
     summary,
   };
 }
@@ -488,6 +591,7 @@ function syncSkillDirectoryAtomically(
   const backupDir = join(skillsParent, `.${COMPANION_SKILL_NAME}.bak-${randomUUID()}`);
   try {
     cpSync(sourceSkillDir, stageDir, { recursive: true });
+    const managedFiles = collectRelativeSkillFiles(sourceSkillDir);
     writeFileSync(
       join(stageDir, COMPANION_SKILL_META_FILE),
       JSON.stringify(
@@ -496,6 +600,7 @@ function syncSkillDirectoryAtomically(
           skillName: COMPANION_SKILL_NAME,
           cliVersion: meta.cliVersion,
           skillDigest: meta.skillDigest,
+          managedFiles,
           installedAt: new Date().toISOString(),
         },
         null,

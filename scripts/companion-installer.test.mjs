@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -249,6 +250,124 @@ test('unknown links and personal files are not overwritten or reported as synchr
   assert.equal(existsSync(join(homeDir, '.codex/AGENTS.md')), false);
   const custom = join(dir, 'agent-hub/custom.md');
   writeFileSync(custom, 'personal');
-  assert.equal(installCompanionAssets(config).status.needsSync, true);
+  const afterConflict = installCompanionAssets(config);
+  assert.equal(afterConflict.status.needsSync, true);
+  assert.equal(afterConflict.status.canAutoSync, false);
   assert.equal(readFileSync(custom, 'utf8'), 'personal');
 });
+
+for (const platform of ['darwin', 'win32']) {
+  test(`companion installer cleanly upgrades older CLI + SKILL bundle across file additions/retirements and shim updates on ${platform}`, (t) => {
+    const workRoot = mkdtempSync(join(tmpdir(), `hub-ver-upgrade-${platform}-`));
+    t.after(() => rmSync(workRoot, { recursive: true, force: true }));
+
+    const homeDir = join(workRoot, 'home');
+    const localAppData = join(homeDir, 'AppData', 'Local');
+    mkdirSync(join(homeDir, '.claude'), { recursive: true });
+
+    // Build a synthetic v0.4.4 previous release bundle that also contained an old retired doc
+    const oldSource = join(workRoot, 'companion-old');
+    cpSync(bundledCompanionDir, oldSource, { recursive: true });
+    writeFileSync(
+      join(oldSource, 'cli', 'agent-hub.mjs'),
+      '#!/usr/bin/env node\nconst AGENT_HUB_CLI_VERSION = "0.4.4";\nconsole.log(JSON.stringify({ cliVersion: AGENT_HUB_CLI_VERSION }));\n',
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(oldSource, 'skills', 'agent-hub', 'SKILL.md'),
+      '---\nname: agent-hub\ndescription: legacy v0.4.4 skill\n---\n# Old Skill\n',
+    );
+    writeFileSync(
+      join(oldSource, 'skills', 'agent-hub', 'references', 'legacy-retired-doc.md'),
+      '# Retired reference from older Desktop Manager\n',
+    );
+    const oldManifest = JSON.parse(readFileSync(join(oldSource, 'manifest.json'), 'utf8'));
+    oldManifest.cliVersion = '0.4.4';
+    writeFileSync(join(oldSource, 'manifest.json'), JSON.stringify(oldManifest, null, 2) + '\n');
+
+    const first = installCompanionAssets({
+      sourceDir: oldSource,
+      homeDir,
+      localAppData,
+      platform,
+    });
+    assert.equal(first.changedCli, true);
+    assert.deepEqual(first.updatedSkills.sort(), ['agents', 'antigravity', 'claude', 'codex']);
+    assert.equal(first.status.needsSync, false);
+    assert.equal(
+      existsSync(
+        join(homeDir, '.agents', 'skills', 'agent-hub', 'references', 'legacy-retired-doc.md'),
+      ),
+      true,
+    );
+
+    // Simulate an older one-line shim script from an earlier Desktop Manager build
+    writeFileSync(
+      first.status.cli.shimPath,
+      platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\n',
+    );
+
+    // Now upgrade to the current packaged companion bundle (v0.4.5+):
+    const statusBeforeUpgrade = inspectCompanionStatus({
+      sourceDir: bundledCompanionDir,
+      homeDir,
+      localAppData,
+      platform,
+    });
+    assert.equal(statusBeforeUpgrade.needsSync, true);
+    assert.equal(statusBeforeUpgrade.canAutoSync, true);
+    assert.equal(statusBeforeUpgrade.cli.upToDate, false);
+    for (const s of statusBeforeUpgrade.skills) {
+      assert.equal(s.upToDate, false);
+      assert.equal(Boolean(s.conflict), false);
+    }
+
+    const upgraded = installCompanionAssets({
+      sourceDir: bundledCompanionDir,
+      homeDir,
+      localAppData,
+      platform,
+    });
+    assert.equal(upgraded.changedCli, true);
+    assert.deepEqual(upgraded.updatedSkills.sort(), ['agents', 'antigravity', 'claude', 'codex']);
+    assert.equal(upgraded.status.needsSync, false);
+    assert.equal(upgraded.status.canAutoSync, false);
+
+    // Retired file from v0.4.4 MUST be removed, and new SKILL + references + meta MUST match bundled digest!
+    for (const target of upgraded.status.skills) {
+      assert.equal(target.upToDate, true);
+      assert.equal(target.installedDigest, upgraded.status.bundledSkillDigest);
+      assert.equal(
+        existsSync(join(target.targetDir, 'references', 'legacy-retired-doc.md')),
+        false,
+      );
+      assert.equal(existsSync(join(target.targetDir, 'references', 'cli-reference.md')), true);
+      const meta = JSON.parse(
+        readFileSync(join(target.targetDir, '.agent-hub-skill-meta.json'), 'utf8'),
+      );
+      assert.equal(meta.skillDigest, upgraded.status.bundledSkillDigest);
+      assert.equal(meta.cliVersion, upgraded.status.bundledVersion);
+      assert.ok(Array.isArray(meta.managedFiles) && meta.managedFiles.includes('SKILL.md'));
+    }
+
+    if (platform === 'win32') {
+      const winShim = readFileSync(upgraded.status.cli.shimPath, 'utf8');
+      assert.match(winShim, /AGENT_HUB_NODE_BIN/);
+      assert.match(winShim, /windows-host-v1\\programs/);
+    } else {
+      // Verify POSIX shim discovers node from ~/.nvm/versions/node/*/bin/node even with stripped PATH!
+      const nvmNodeDir = join(homeDir, '.nvm', 'versions', 'node', 'v24.99.0', 'bin');
+      mkdirSync(nvmNodeDir, { recursive: true });
+      symlinkSync(process.execPath, join(nvmNodeDir, 'node'));
+      const out = execFileSync('/bin/sh', [upgraded.status.cli.shimPath, 'version'], {
+        cwd: tmpdir(),
+        encoding: 'utf8',
+        env: {
+          HOME: homeDir,
+          PATH: '/usr/bin:/bin',
+        },
+      });
+      assert.equal(JSON.parse(out).cliVersion, upgraded.status.bundledVersion);
+    }
+  });
+}

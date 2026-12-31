@@ -167,6 +167,8 @@ export interface ServiceControllerOptions {
   appBundlePath?: string;
   companionSourceDir?: string;
   companionHomeDir?: string;
+  /** Enable automatic background CLI/SKILL reconciliation during Host lifecycle & update checks. */
+  autoSyncCompanion?: boolean;
   hostRuntimeSourceDir?: string;
   managedRuntimeSource?: string;
   updateFeedUrl?: string;
@@ -635,18 +637,40 @@ export class HostDesktopServiceController {
 
   startBackgroundUpdateChecks(options?: { intervalMs?: number; initialDelayMs?: number }): void {
     this.updater.startBackgroundChecks(options?.intervalMs, options?.initialDelayMs);
+    this.stopCompanionSyncTimer();
+    if (this.options.autoSyncCompanion) {
+      const companionIntervalMs = Math.max(30_000, options?.intervalMs ?? 6 * 60 * 60 * 1000);
+      this.companionSyncTimer = setInterval(() => {
+        void this.syncCompanionIfNeeded().catch(() => {});
+      }, companionIntervalMs);
+      this.companionSyncTimer.unref();
+    }
   }
 
   resumeBackgroundUpdateChecks(): void {
     this.updater.resumeBackgroundChecks();
+    if (this.options.autoSyncCompanion) {
+      void this.syncCompanionIfNeeded().catch(() => {});
+    }
   }
 
   async checkAndDownloadUpdate(): Promise<DesktopUpdateStateDto> {
+    if (this.options.autoSyncCompanion) {
+      void this.syncCompanionIfNeeded().catch(() => {});
+    }
     return await this.updater.checkAndDownloadUpdate();
   }
 
   stopBackgroundUpdateChecks(): void {
+    this.stopCompanionSyncTimer();
     this.updater.stopBackgroundChecks();
+  }
+
+  private stopCompanionSyncTimer(): void {
+    if (this.companionSyncTimer) {
+      clearInterval(this.companionSyncTimer);
+      this.companionSyncTimer = null;
+    }
   }
 
   confirmAppReadyForReconciliation(): void {
@@ -1003,6 +1027,9 @@ export class HostDesktopServiceController {
   private installFailureCode: string | undefined;
   private lastProgramSyncCompletedAt = 0;
   private autoInstalling = false;
+  private companionInstallInFlight: Promise<CompanionInstallResultDto> | null = null;
+  private companionSyncTimer: ReturnType<typeof setInterval> | null = null;
+  private lastCompanionConflictSummary: string | null = null;
 
   private refreshDetectedHostStateDir(): void {
     if (process.platform !== 'win32' || this.options.hostStateDir) return;
@@ -1208,6 +1235,11 @@ export class HostDesktopServiceController {
   }
 
   async reconcileInstalledProgram() {
+    if (this.options.autoSyncCompanion) {
+      void this.syncCompanionIfNeeded().catch(() => {
+        /* Companion CLI/SKILL sync is reported independently in diagnostics & Local Service. */
+      });
+    }
     await this.synchronizeProgram({ action: 'sync' });
   }
 
@@ -1287,6 +1319,9 @@ export class HostDesktopServiceController {
     loginAutostartPreference: boolean;
   }): Promise<{ installation: LocalInstallationDto; receipt: HostLifecycleOperationReceipt }> {
     this.store.setHostAutoInstallSuppressed(false);
+    if (this.options.autoSyncCompanion) {
+      void this.syncCompanionIfNeeded().catch(() => {});
+    }
     if (process.platform === 'darwin' && !this.options.localAdminEndpointOverride) {
       const managed = this.options.managedRuntimeSource
         ? await this.synchronizeProgram({ ...options, action: 'install' })
@@ -3501,10 +3536,11 @@ export class HostDesktopServiceController {
       ...(resourcesPath ? [join(resourcesPath, 'companion')] : []),
       devCompanionDir,
     ];
+    const resolvedHomeDir = this.options.companionHomeDir ?? this.homeDir;
     return {
       ...(this.options.companionSourceDir ? { sourceDir: this.options.companionSourceDir } : {}),
       candidateSourceDirs,
-      ...(this.options.companionHomeDir ? { homeDir: this.options.companionHomeDir } : {}),
+      ...(resolvedHomeDir ? { homeDir: resolvedHomeDir } : {}),
     };
   }
 
@@ -3513,17 +3549,57 @@ export class HostDesktopServiceController {
   }
 
   async installCompanion(): Promise<CompanionInstallResultDto> {
-    const result = installCompanionAssets(this.resolveCompanionInstallOptions());
-    this.store.addDiagnostic({
-      level: result.status.needsSync ? 'warn' : 'info',
-      scope: 'companion',
-      stage: 'install',
-      message: result.status.needsSync
-        ? result.status.summary
-        : `已同步 Agent 协作 CLI 与 SKILL（v${result.status.bundledVersion ?? 'unknown'}，CLI=${result.changedCli ? '已更新' : '已最新'}，SKILL=${result.updatedSkills.length > 0 ? result.updatedSkills.join(',') : '已最新'}）`,
+    if (this.companionInstallInFlight) {
+      return await this.companionInstallInFlight;
+    }
+    const task = (async () => {
+      const result = installCompanionAssets(this.resolveCompanionInstallOptions());
+      if (!result.status.needsSync) {
+        this.lastCompanionConflictSummary = null;
+      }
+      this.store.addDiagnostic({
+        level: result.status.needsSync ? 'warn' : 'info',
+        scope: 'companion',
+        stage: 'install',
+        message: result.status.needsSync
+          ? result.status.summary
+          : `已同步 Agent 协作 CLI 与 SKILL（v${result.status.bundledVersion ?? 'unknown'}，CLI=${result.changedCli ? '已更新' : '已最新'}，SKILL=${result.updatedSkills.length > 0 ? result.updatedSkills.join(',') : '已最新'}）`,
+      });
+      this.options.onStateChanged?.();
+      return result;
+    })().finally(() => {
+      if (this.companionInstallInFlight === task) {
+        this.companionInstallInFlight = null;
+      }
     });
-    this.options.onStateChanged?.();
-    return result;
+    this.companionInstallInFlight = task;
+    return await task;
+  }
+
+  async syncCompanionIfNeeded(): Promise<CompanionInstallResultDto | null> {
+    if (this.companionInstallInFlight) {
+      return await this.companionInstallInFlight;
+    }
+    const status = await this.getCompanionStatus();
+    if (!status.sourceAvailable || !status.needsSync) {
+      if (!status.needsSync) {
+        this.lastCompanionConflictSummary = null;
+      }
+      return null;
+    }
+    if (status.canAutoSync === false) {
+      if (this.lastCompanionConflictSummary !== status.summary) {
+        this.lastCompanionConflictSummary = status.summary;
+        this.store.addDiagnostic({
+          level: 'warn',
+          scope: 'companion',
+          stage: 'auto-sync',
+          message: status.summary,
+        });
+      }
+      return null;
+    }
+    return await this.installCompanion();
   }
 
   async getAgentSetupGuide(agentId: InstallableAgentId): Promise<AgentSetupGuideDto> {

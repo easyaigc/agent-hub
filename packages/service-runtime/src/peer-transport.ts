@@ -1228,12 +1228,18 @@ export interface AntigravityStatusResponse {
   operations: Array<{
     operationId: string;
     action?: 'send' | 'create';
+    mode?: 'next-turn' | 'queue' | 'steer';
     model?: string;
     effort?: string;
     resolvedModel?: string;
     conversationId: string | null;
     acceptedAt: string;
     state: string;
+    queueSource?: string;
+    queuePresent?: boolean;
+    canExecuteNow?: boolean;
+    text?: string;
+    attachmentIds?: string[];
     completion?: {
       outcome: 'completed' | 'failed' | 'interrupted' | 'cancelled';
       observedModel?: string;
@@ -1702,7 +1708,8 @@ export async function sendPeerAntigravityMessage(
   selector: string,
   options: {
     operationId?: string;
-    mode?: 'auto' | 'next-turn' | 'queue';
+    mode?: 'auto' | 'next-turn' | 'queue' | 'steer';
+    expectedTurnId?: string;
     action?: 'send' | 'create';
     conversationId?: string;
     title?: string;
@@ -1736,6 +1743,46 @@ export async function sendPeerAntigravityMessage(
       code: 'INVALID_ARGUMENT',
     });
   }
+  if (
+    options.action === 'create' &&
+    ((options.mode !== undefined && options.mode !== 'auto' && options.mode !== 'next-turn') ||
+      options.expectedTurnId !== undefined)
+  ) {
+    throw Object.assign(
+      new Error('queue/steer modes and --expected-turn-id are only valid for antigravity send'),
+      { code: 'INVALID_ARGUMENT' },
+    );
+  }
+  const mode = validateSendMode(options.mode);
+  let expectedTurnId: string | undefined;
+  if (mode === 'steer') {
+    if (
+      options.effort !== undefined ||
+      options.model !== undefined ||
+      options.title !== undefined ||
+      options.asUser === false
+    ) {
+      throw Object.assign(
+        new Error(
+          'STEER_CANNOT_CHANGE_GENERATION_SETTINGS: --mode steer appends to the active turn and cannot override --model, --effort, --title, or --as-system',
+        ),
+        { code: 'STEER_CANNOT_CHANGE_GENERATION_SETTINGS' },
+      );
+    }
+    if (options.expectedTurnId !== undefined) {
+      const trimmedTurn = options.expectedTurnId.trim();
+      if (!trimmedTurn || trimmedTurn.length > 160) {
+        throw Object.assign(new Error('INVALID_EXPECTED_TURN_ID'), {
+          code: 'INVALID_EXPECTED_TURN_ID',
+        });
+      }
+      expectedTurnId = trimmedTurn;
+    }
+  } else if (options.expectedTurnId !== undefined) {
+    throw Object.assign(new Error('EXPECTED_TURN_ONLY_FOR_IMMEDIATE_INPUT'), {
+      code: 'EXPECTED_TURN_ONLY_FOR_IMMEDIATE_INPUT',
+    });
+  }
   const effort = options.effort?.toLowerCase();
   if (
     effort !== undefined &&
@@ -1756,7 +1803,6 @@ export async function sendPeerAntigravityMessage(
   ensurePrivateDirectory(registry.operationsDir);
   const ledgerPath = join(registry.operationsDir, `antigravity-${operationId}.json`);
 
-  const mode = options.mode ?? 'auto';
   const intentSha256 = sha256Hex(
     JSON.stringify([
       options.action,
@@ -1767,8 +1813,9 @@ export async function sendPeerAntigravityMessage(
       options.action === 'send' ? (options.asUser ?? true) : options.asUser,
       mode,
       textSha,
-      // Do not change the fingerprint of pre-effort requests.
+      // Do not change the fingerprint of pre-effort or pre-expectedTurnId requests.
       ...(effort !== undefined ? [effort] : []),
+      ...(expectedTurnId !== undefined ? [`turn:${expectedTurnId}`] : []),
     ]),
   );
   let ledger: AntigravityLedgerRecord | undefined;
@@ -1777,7 +1824,8 @@ export async function sendPeerAntigravityMessage(
     ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as AntigravityLedgerRecord;
     if (
       ledger.operationId !== operationId ||
-      (effort !== undefined && !ledger.intentSha256) ||
+      ((effort !== undefined || mode === 'steer' || expectedTurnId !== undefined) &&
+        !ledger.intentSha256) ||
       (ledger.intentSha256 !== undefined && ledger.intentSha256 !== intentSha256) ||
       ledger.hostId !== peer.target.hostId ||
       ledger.textSha256 !== textSha ||
@@ -1868,12 +1916,31 @@ export async function sendPeerAntigravityMessage(
       code: 'ANTIGRAVITY_QUEUE_UNAVAILABLE',
     });
   }
+  const canSteer = isV2 && fresh.status.capabilities?.includes('antigravity:steer:v1');
+  if (mode === 'steer' && !canSteer) {
+    throw Object.assign(
+      new Error(
+        'ANTIGRAVITY_STEER_UNAVAILABLE: Target Antigravity Host does not advertise antigravity:steer:v1',
+      ),
+      {
+        code: 'ANTIGRAVITY_STEER_UNAVAILABLE',
+      },
+    );
+  }
   let resolvedAction: 'send' | 'create';
   let targetConversationId: string | null;
   let payload: string;
 
   if (isV2) {
     resolvedAction = options.action ?? (requestedConversationId ? 'send' : 'create');
+    if (resolvedAction !== 'send' && (mode === 'queue' || mode === 'steer')) {
+      throw Object.assign(
+        new Error(
+          'CONVERSATION_ID_REQUIRED: Specify --conversation-id <uuid> (from "agent-hub antigravity list") for queue or steer',
+        ),
+        { code: 'CONVERSATION_ID_REQUIRED' },
+      );
+    }
     if (resolvedAction === 'send') {
       targetConversationId = requestedConversationId ?? fresh.status.conversationId ?? null;
       if (!targetConversationId) {
@@ -1888,13 +1955,29 @@ export async function sendPeerAntigravityMessage(
       targetConversationId = null;
     }
     const resolvedAsUser = resolvedAction === 'send' ? (options.asUser ?? true) : options.asUser;
+    const useStrictV3 =
+      effort !== undefined ||
+      (mode === 'steer' && Boolean(fresh.status.capabilities?.includes('antigravity:write:v3')));
+    const wireDeliveryMode =
+      resolvedAction === 'send'
+        ? mode === 'steer'
+          ? 'steer'
+          : canQueue && mode !== 'next-turn'
+            ? 'queue'
+            : undefined
+        : undefined;
     payload = JSON.stringify({
-      ...(effort !== undefined
-        ? { version: 3, target: fresh.status.target, effort }
+      ...(useStrictV3
+        ? {
+            version: 3,
+            target: fresh.status.target,
+            ...(effort !== undefined ? { effort } : {}),
+          }
         : { version: 2 }),
       hostId: peer.target.hostId,
       action: resolvedAction,
-      ...(resolvedAction === 'send' && canQueue && mode !== 'next-turn' ? { mode: 'queue' } : {}),
+      ...(wireDeliveryMode ? { mode: wireDeliveryMode } : {}),
+      ...(wireDeliveryMode === 'steer' && expectedTurnId ? { expectedTurnId } : {}),
       ...(targetConversationId ? { conversationId: targetConversationId } : {}),
       ...(options.title ? { title: options.title } : {}),
       ...(options.model ? { model: options.model } : {}),
@@ -1994,9 +2077,12 @@ export async function sendPeerAntigravityMessage(
         code: 'ANTIGRAVITY_REJECTED_BUSY',
       });
     }
-    throw Object.assign(new Error(`ANTIGRAVITY_POST_HTTP_${result.statusCode}`), {
-      code: `ANTIGRAVITY_HTTP_${result.statusCode}`,
-    });
+    throw createPeerHttpError(
+      result.statusCode,
+      result.bodyText,
+      `ANTIGRAVITY_HTTP_${result.statusCode}`,
+      result.headers,
+    );
   }
 
   const receipt = JSON.parse(result.bodyText) as AntigravityStatusResponse['operations'][number];
@@ -3140,6 +3226,431 @@ export async function setPeerAntigravityConversationArchived(
     action,
     endpointUsed: result.endpointUsed,
     reusedExisting: false,
+    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+  };
+}
+
+interface RawAntigravityHistoryResponse {
+  conversationId?: unknown;
+  runState?: unknown;
+  turnInProgress?: unknown;
+  activeTurnId?: unknown;
+  lastObservedModel?: unknown;
+  backgroundTaskCount?: unknown;
+  lastActivityAt?: unknown;
+  nextCursor?: unknown;
+  messages?: Array<{
+    id?: unknown;
+    role?: unknown;
+    kind?: unknown;
+    status?: unknown;
+    model?: unknown;
+    createdAt?: unknown;
+    text?: unknown;
+  }>;
+  receipts?: Array<{
+    clientMessageId?: unknown;
+    state?: unknown;
+    queueSource?: unknown;
+    queuePresent?: unknown;
+    canExecuteNow?: unknown;
+    text?: unknown;
+  }>;
+}
+
+export async function fetchPeerAntigravityHistory(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { conversationId: string; limit?: number; cursor?: string },
+): Promise<{
+  hostId: string;
+  conversationId: string;
+  endpointUsed: string;
+  runState: string;
+  turnInProgress: boolean;
+  activeTurnId: string | null;
+  lastObservedModel?: string;
+  backgroundTaskCount?: number;
+  lastActivityAt?: string;
+  nextCursor: string | null;
+  queuedCount: number;
+  messages: Array<{
+    id?: string;
+    role: string;
+    kind?: string;
+    status?: string;
+    model?: string;
+    createdAt?: string;
+    text: string;
+    textTruncated?: boolean;
+    textTotalChars?: number;
+  }>;
+}> {
+  const conversationId = options.conversationId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(conversationId)) {
+    throw Object.assign(new Error('INVALID_CONVERSATION_ID'), { code: 'INVALID_CONVERSATION_ID' });
+  }
+  const cursor = options.cursor?.trim();
+  if (cursor !== undefined && !/^\d+$/.test(cursor)) {
+    throw Object.assign(new Error('INVALID_CURSOR'), { code: 'INVALID_CURSOR' });
+  }
+  const limit = Math.max(1, Math.min(20, Math.floor(options.limit ?? 5)));
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const qs = new URLSearchParams({
+    hostId: peer.target.hostId,
+    conversationId,
+    limit: String(limit),
+  });
+  if (cursor !== undefined) {
+    qs.set('cursor', cursor);
+  }
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/antigravity/history?${qs.toString()}`,
+    method: 'GET',
+    timeoutMs: 12_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(
+      result.statusCode,
+      result.bodyText,
+      `ANTIGRAVITY_HTTP_${result.statusCode}`,
+      result.headers,
+    );
+  }
+  const data = JSON.parse(result.bodyText) as RawAntigravityHistoryResponse;
+  const rawMsgs = Array.isArray(data.messages) ? data.messages.slice(-limit) : [];
+  const rawReceipts = Array.isArray(data.receipts) ? data.receipts : [];
+  const perMessageBudget = Math.min(
+    2_000,
+    Math.max(300, Math.floor(10_000 / Math.max(1, rawMsgs.length))),
+  );
+  const messages = rawMsgs.map((m) => {
+    const fullText = typeof m.text === 'string' ? m.text : '';
+    const truncated = fullText.length > perMessageBudget;
+    return {
+      ...(typeof m.id === 'string' ? { id: m.id } : {}),
+      role: typeof m.role === 'string' ? m.role : 'unknown',
+      ...(typeof m.kind === 'string' ? { kind: m.kind } : {}),
+      ...(typeof m.status === 'string' ? { status: m.status } : {}),
+      ...(typeof m.model === 'string' ? { model: m.model } : {}),
+      ...(typeof m.createdAt === 'string' ? { createdAt: m.createdAt } : {}),
+      text: truncated ? fullText.slice(0, perMessageBudget) : fullText,
+      ...(truncated ? { textTruncated: true, textTotalChars: fullText.length } : {}),
+    };
+  });
+  return {
+    hostId: peer.target.hostId,
+    conversationId,
+    endpointUsed: result.endpointUsed,
+    runState: typeof data.runState === 'string' ? data.runState : 'UNKNOWN',
+    turnInProgress: data.turnInProgress === true,
+    activeTurnId: typeof data.activeTurnId === 'string' ? data.activeTurnId : null,
+    ...(typeof data.lastObservedModel === 'string'
+      ? { lastObservedModel: data.lastObservedModel }
+      : {}),
+    ...(typeof data.backgroundTaskCount === 'number'
+      ? { backgroundTaskCount: data.backgroundTaskCount }
+      : {}),
+    ...(typeof data.lastActivityAt === 'string' ? { lastActivityAt: data.lastActivityAt } : {}),
+    nextCursor: typeof data.nextCursor === 'string' ? data.nextCursor : null,
+    queuedCount: rawReceipts.filter((r) => r.state === 'queued' || r.queuePresent === true).length,
+    messages,
+  };
+}
+
+export async function fetchPeerAntigravityQueue(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { conversationId: string },
+): Promise<{
+  hostId: string;
+  conversationId: string;
+  endpointUsed: string;
+  runState: string;
+  turnInProgress: boolean;
+  activeTurnId: string | null;
+  queuedMessages: Array<{
+    clientMessageId: string;
+    operationId: string;
+    state: string;
+    queueSource?: string;
+    queuePresent?: boolean;
+    canExecuteNow?: boolean;
+    textSha256?: string;
+  }>;
+}> {
+  const conversationId = options.conversationId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(conversationId)) {
+    throw Object.assign(new Error('INVALID_CONVERSATION_ID'), { code: 'INVALID_CONVERSATION_ID' });
+  }
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const qs = new URLSearchParams({
+    hostId: peer.target.hostId,
+    conversationId,
+    limit: '1',
+  });
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/antigravity/history?${qs.toString()}`,
+    method: 'GET',
+    timeoutMs: 12_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(
+      result.statusCode,
+      result.bodyText,
+      `ANTIGRAVITY_HTTP_${result.statusCode}`,
+      result.headers,
+    );
+  }
+  const data = JSON.parse(result.bodyText) as RawAntigravityHistoryResponse;
+  const rawReceipts = Array.isArray(data.receipts) ? data.receipts : [];
+  const queuedMessages = rawReceipts
+    .filter((item) => item.state === 'queued' || item.queuePresent === true)
+    .map((item) => {
+      const id = typeof item.clientMessageId === 'string' ? item.clientMessageId : '';
+      return {
+        clientMessageId: id,
+        operationId: id,
+        state: typeof item.state === 'string' ? item.state : 'unknown',
+        ...(typeof item.queueSource === 'string' ? { queueSource: item.queueSource } : {}),
+        ...(typeof item.queuePresent === 'boolean' ? { queuePresent: item.queuePresent } : {}),
+        ...(typeof item.canExecuteNow === 'boolean' ? { canExecuteNow: item.canExecuteNow } : {}),
+        ...(typeof item.text === 'string' ? { textSha256: sha256Hex(item.text) } : {}),
+      };
+    });
+  return {
+    hostId: peer.target.hostId,
+    conversationId,
+    endpointUsed: result.endpointUsed,
+    runState: typeof data.runState === 'string' ? data.runState : 'UNKNOWN',
+    turnInProgress: data.turnInProgress === true,
+    activeTurnId: typeof data.activeTurnId === 'string' ? data.activeTurnId : null,
+    queuedMessages,
+  };
+}
+
+export async function executePeerAntigravityQueuedMessage(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    conversationId: string;
+    queuedMessageId: string;
+    expectedTurnId?: string;
+  },
+): Promise<{
+  hostId: string;
+  conversationId: string;
+  queuedMessageId: string;
+  endpointUsed: string;
+  result: Record<string, unknown>;
+}> {
+  const conversationId = options.conversationId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(conversationId)) {
+    throw Object.assign(new Error('INVALID_CONVERSATION_ID'), { code: 'INVALID_CONVERSATION_ID' });
+  }
+  const queuedMessageId = options.queuedMessageId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(queuedMessageId)) {
+    throw Object.assign(new Error('INVALID_QUEUED_MESSAGE_ID'), {
+      code: 'INVALID_QUEUED_MESSAGE_ID',
+    });
+  }
+  let expectedTurnId: string | undefined;
+  if (options.expectedTurnId !== undefined) {
+    const trimmed = options.expectedTurnId.trim();
+    if (!trimmed || trimmed.length > 160) {
+      throw Object.assign(new Error('INVALID_EXPECTED_TURN_ID'), {
+        code: 'INVALID_EXPECTED_TURN_ID',
+      });
+    }
+    expectedTurnId = trimmed;
+  }
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const fresh = await fetchPeerAntigravityStatus(registry, selector);
+  if (fresh.status.mode !== 'machine-v2') {
+    throw Object.assign(
+      new Error('ANTIGRAVITY_V2_REQUIRED: Target Antigravity Host does not run machine-v2 mode'),
+      { code: 'ANTIGRAVITY_V2_REQUIRED' },
+    );
+  }
+  if (!fresh.status.target) {
+    throw Object.assign(new Error('ANTIGRAVITY_BINDING_UNAVAILABLE'), {
+      code: 'ANTIGRAVITY_BINDING_UNAVAILABLE',
+    });
+  }
+  if (!fresh.status.capabilities?.includes('antigravity:steer:v1')) {
+    throw Object.assign(
+      new Error(
+        'ANTIGRAVITY_STEER_UNAVAILABLE: Target Antigravity Host does not advertise antigravity:steer:v1',
+      ),
+      { code: 'ANTIGRAVITY_STEER_UNAVAILABLE' },
+    );
+  }
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/antigravity/queue/execute',
+    method: 'POST',
+    body: JSON.stringify({
+      hostId: peer.target.hostId,
+      target: fresh.status.target,
+      threadId: conversationId,
+      clientMessageId: queuedMessageId,
+      ...(expectedTurnId ? { expectedTurnId } : {}),
+    }),
+    timeoutMs: 12_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(
+      result.statusCode,
+      result.bodyText,
+      `ANTIGRAVITY_HTTP_${result.statusCode}`,
+      result.headers,
+    );
+  }
+  return {
+    hostId: peer.target.hostId,
+    conversationId,
+    queuedMessageId,
+    endpointUsed: result.endpointUsed,
+    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+  };
+}
+
+export async function cancelPeerAntigravityQueuedMessage(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    conversationId: string;
+    queuedMessageId: string;
+  },
+): Promise<{
+  hostId: string;
+  conversationId: string;
+  queuedMessageId: string;
+  endpointUsed: string;
+  result: Record<string, unknown>;
+}> {
+  const conversationId = options.conversationId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(conversationId)) {
+    throw Object.assign(new Error('INVALID_CONVERSATION_ID'), { code: 'INVALID_CONVERSATION_ID' });
+  }
+  const queuedMessageId = options.queuedMessageId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(queuedMessageId)) {
+    throw Object.assign(new Error('INVALID_QUEUED_MESSAGE_ID'), {
+      code: 'INVALID_QUEUED_MESSAGE_ID',
+    });
+  }
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const fresh = await fetchPeerAntigravityStatus(registry, selector);
+  if (fresh.status.mode !== 'machine-v2') {
+    throw Object.assign(
+      new Error('ANTIGRAVITY_V2_REQUIRED: Target Antigravity Host does not run machine-v2 mode'),
+      { code: 'ANTIGRAVITY_V2_REQUIRED' },
+    );
+  }
+  if (!fresh.status.target) {
+    throw Object.assign(new Error('ANTIGRAVITY_BINDING_UNAVAILABLE'), {
+      code: 'ANTIGRAVITY_BINDING_UNAVAILABLE',
+    });
+  }
+  if (!fresh.status.capabilities?.includes('antigravity:queue:v1')) {
+    throw Object.assign(new Error('ANTIGRAVITY_QUEUE_UNAVAILABLE'), {
+      code: 'ANTIGRAVITY_QUEUE_UNAVAILABLE',
+    });
+  }
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/antigravity/queue/cancel',
+    method: 'POST',
+    body: JSON.stringify({
+      hostId: peer.target.hostId,
+      target: fresh.status.target,
+      threadId: conversationId,
+      clientMessageId: queuedMessageId,
+    }),
+    timeoutMs: 12_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(
+      result.statusCode,
+      result.bodyText,
+      `ANTIGRAVITY_HTTP_${result.statusCode}`,
+      result.headers,
+    );
+  }
+  return {
+    hostId: peer.target.hostId,
+    conversationId,
+    queuedMessageId,
+    endpointUsed: result.endpointUsed,
+    result: JSON.parse(result.bodyText) as Record<string, unknown>,
+  };
+}
+
+export async function stopPeerAntigravityTurn(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    conversationId: string;
+    turnId: string;
+  },
+): Promise<{
+  hostId: string;
+  conversationId: string;
+  turnId: string;
+  endpointUsed: string;
+  result: Record<string, unknown>;
+}> {
+  const conversationId = options.conversationId.trim().toLowerCase();
+  if (!UUID_PATTERN.test(conversationId)) {
+    throw Object.assign(new Error('INVALID_CONVERSATION_ID'), { code: 'INVALID_CONVERSATION_ID' });
+  }
+  const turnId = options.turnId.trim();
+  if (!turnId || turnId.length > 160) {
+    throw Object.assign(new Error('INVALID_TURN_ID'), { code: 'INVALID_TURN_ID' });
+  }
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const fresh = await fetchPeerAntigravityStatus(registry, selector);
+  if (fresh.status.mode !== 'machine-v2') {
+    throw Object.assign(
+      new Error('ANTIGRAVITY_V2_REQUIRED: Target Antigravity Host does not run machine-v2 mode'),
+      { code: 'ANTIGRAVITY_V2_REQUIRED' },
+    );
+  }
+  if (!fresh.status.target) {
+    throw Object.assign(new Error('ANTIGRAVITY_BINDING_UNAVAILABLE'), {
+      code: 'ANTIGRAVITY_BINDING_UNAVAILABLE',
+    });
+  }
+  if (!fresh.status.capabilities?.includes('antigravity:stop:v1')) {
+    throw Object.assign(
+      new Error(
+        'ANTIGRAVITY_STOP_UNAVAILABLE: Target Antigravity Host does not advertise antigravity:stop:v1',
+      ),
+      { code: 'ANTIGRAVITY_STOP_UNAVAILABLE' },
+    );
+  }
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: '/v1/antigravity/stop',
+    method: 'POST',
+    body: JSON.stringify({
+      hostId: peer.target.hostId,
+      target: fresh.status.target,
+      threadId: conversationId,
+      turnId,
+    }),
+    timeoutMs: 12_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(
+      result.statusCode,
+      result.bodyText,
+      `ANTIGRAVITY_HTTP_${result.statusCode}`,
+      result.headers,
+    );
+  }
+  return {
+    hostId: peer.target.hostId,
+    conversationId,
+    turnId,
+    endpointUsed: result.endpointUsed,
     result: JSON.parse(result.bodyText) as Record<string, unknown>,
   };
 }

@@ -4,7 +4,8 @@ param(
     [int]$ListenerPort = 0,
     [int]$ProxyPid = 0,
     [int]$ExecutorPid = 0,
-    [int]$ExecutorPort = 0
+    [int]$ExecutorPort = 0,
+    [switch]$Serve
 )
 $ErrorActionPreference = 'Stop'
 try {
@@ -162,33 +163,43 @@ try {
         if ($ExecutorPid -lt 1 -or $ExecutorPort -lt 1024 -or $ExecutorPort -gt 65535 -or $ProxyPid -lt 1 -or $ListenerPort -lt 1024 -or $ListenerPort -gt 65535) {
             throw 'SHARED_SERVICE_INVALID'
         }
-        $execListeners = @([CodexManageSharedPeer]::LoopbackListeners($ExecutorPort))
-        if ($execListeners.Count -ne 1 -or $execListeners[0] -ne [uint32]$ExecutorPid) {
-            throw 'SHARED_EXECUTOR_LISTENER_MISMATCH'
-        }
-        $proxyListeners = @([CodexManageSharedPeer]::LoopbackListeners($ListenerPort))
-        if ($proxyListeners.Count -ne 1 -or $proxyListeners[0] -ne [uint32]$ProxyPid) {
-            throw 'SHARED_PROXY_LISTENER_MISMATCH'
-        }
-        if ([CodexManageSharedPeer]::Owner([uint32]$ExecutorPid) -ne $currentSid) { throw 'WRONG_DESKTOP_USER' }
-        if ([CodexManageSharedPeer]::Owner([uint32]$ProxyPid) -ne $currentSid) { throw 'WRONG_DESKTOP_USER' }
-        $execProc = Get-Process -Id $ExecutorPid -ErrorAction Stop
-        $proxyProc = Get-Process -Id $ProxyPid -ErrorAction Stop
-        if ($execProc.SessionId -ne $currentSession -or $proxyProc.SessionId -ne $currentSession) {
-            throw 'WRONG_DESKTOP_SESSION'
-        }
-        if (-not $execProc.Path -or -not $proxyProc.Path) { throw 'DESKTOP_PATH_UNAVAILABLE' }
-        @{
-            executorPid = [uint32]$ExecutorPid
-            executorStartedAtUnixMs = [DateTimeOffset]::new($execProc.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
-            executorPath = $execProc.Path
-            proxyPid = [uint32]$ProxyPid
-            proxyStartedAtUnixMs = [DateTimeOffset]::new($proxyProc.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
-            proxyPath = $proxyProc.Path
-            userSid = $currentSid
-            sameUser = $true
-            sameSession = $true
-        } | ConvertTo-Json -Compress
+        if ($Serve) { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) }
+        do {
+            if ($Serve) {
+                $request = [Console]::ReadLine()
+                if ($null -eq $request) { break }
+                if ($request -notmatch '^[1-9][0-9]{0,9}$') { throw 'SHARED_SERVICE_INVALID' }
+            }
+            $execListeners = @([CodexManageSharedPeer]::LoopbackListeners($ExecutorPort))
+            if ($execListeners.Count -ne 1 -or $execListeners[0] -ne [uint32]$ExecutorPid) {
+                throw 'SHARED_EXECUTOR_LISTENER_MISMATCH'
+            }
+            $proxyListeners = @([CodexManageSharedPeer]::LoopbackListeners($ListenerPort))
+            if ($proxyListeners.Count -ne 1 -or $proxyListeners[0] -ne [uint32]$ProxyPid) {
+                throw 'SHARED_PROXY_LISTENER_MISMATCH'
+            }
+            if ([CodexManageSharedPeer]::Owner([uint32]$ExecutorPid) -ne $currentSid) { throw 'WRONG_DESKTOP_USER' }
+            if ([CodexManageSharedPeer]::Owner([uint32]$ProxyPid) -ne $currentSid) { throw 'WRONG_DESKTOP_USER' }
+            $execProc = Get-Process -Id $ExecutorPid -ErrorAction Stop
+            $proxyProc = Get-Process -Id $ProxyPid -ErrorAction Stop
+            if ($execProc.SessionId -ne $currentSession -or $proxyProc.SessionId -ne $currentSession) {
+                throw 'WRONG_DESKTOP_SESSION'
+            }
+            if (-not $execProc.Path -or -not $proxyProc.Path) { throw 'DESKTOP_PATH_UNAVAILABLE' }
+            $result = @{
+                executorPid = [uint32]$ExecutorPid
+                executorStartedAtUnixMs = [DateTimeOffset]::new($execProc.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
+                executorPath = $execProc.Path
+                proxyPid = [uint32]$ProxyPid
+                proxyStartedAtUnixMs = [DateTimeOffset]::new($proxyProc.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
+                proxyPath = $proxyProc.Path
+                userSid = $currentSid
+                sameUser = $true
+                sameSession = $true
+            } | ConvertTo-Json -Compress
+            if ($Serve) { [Console]::WriteLine($request + "`t" + $result) }
+            else { $result }
+        } while ($Serve)
     }
 } catch {
     $known = @(

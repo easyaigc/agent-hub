@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -13,18 +13,22 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import type { Socket } from 'node:net';
 import {
-  assertPrivateFile,
+  assertPrivateFileAsync,
+  resolveBundledWindowsNativeHelper,
   windowsPowerShellEnvironment,
   type WindowsDesktopIdentity,
 } from './desktop-platform.js';
-import { windowsHostScriptArgs, withWindowsProcessCreation } from './windows-process.js';
-
-const execute = promisify(execFile);
+import {
+  windowsHostScriptArgs,
+  withWindowsProcessCreation,
+  withWindowsProcessCreationAsync,
+} from './windows-process.js';
 
 export const WINDOWS_SHARED_LISTENER_TIMEOUT = 'DESKTOP_SHARED_LISTENER_TIMEOUT';
 
@@ -89,7 +93,7 @@ export function defaultWindowsSharedServiceConfigPath(): string {
 
 const sha256Cache = new Map<string, { stamp: string; sha256: string }>();
 
-function hashFileSha256(filePath: string): string {
+function fileIdentity(filePath: string) {
   const physical = realpathSync.native(filePath);
   const stat = lstatSync(physical, { bigint: true });
   if (!stat.isFile() || stat.isSymbolicLink())
@@ -103,6 +107,40 @@ function hashFileSha256(filePath: string): string {
     stat.ctimeNs,
     stat.birthtimeNs,
   ].join('|');
+  return { physical, stamp, stat };
+}
+
+function rememberHash(physical: string, stamp: string, sha256: string) {
+  sha256Cache.set(physical, { stamp, sha256 });
+  while (sha256Cache.size > 32) sha256Cache.delete(sha256Cache.keys().next().value!);
+  return sha256;
+}
+
+// Only the standalone installer needs synchronous discovery. A reconnect on
+// the HTTP server must yield between reads even after an executable upgrade.
+async function hashServiceFile(filePath: string) {
+  const { physical, stamp, stat } = fileIdentity(filePath);
+  const cached = sha256Cache.get(physical);
+  if (cached?.stamp === stamp) return cached.sha256;
+  const file = await open(physical, constants.O_RDONLY);
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new Error('Service file changed');
+    const digest = createHash('sha256');
+    for await (const chunk of file.createReadStream({
+      autoClose: false,
+      highWaterMark: 1024 * 1024,
+    }))
+      digest.update(chunk);
+    if (fileIdentity(filePath).stamp !== stamp) throw new Error('Service file changed');
+    return rememberHash(physical, stamp, digest.digest('hex'));
+  } finally {
+    await file.close();
+  }
+}
+
+function hashFileSha256(filePath: string): string {
+  const { physical, stamp, stat } = fileIdentity(filePath);
   const cached = sha256Cache.get(physical);
   if (cached && cached.stamp === stamp) return cached.sha256;
   const fd = openSync(physical, constants.O_RDONLY);
@@ -117,10 +155,7 @@ function hashFileSha256(filePath: string): string {
       digest.update(chunk.subarray(0, count));
       offset += count;
     }
-    const sha256 = digest.digest('hex');
-    sha256Cache.set(physical, { stamp, sha256 });
-    while (sha256Cache.size > 32) sha256Cache.delete(sha256Cache.keys().next().value!);
-    return sha256;
+    return rememberHash(physical, stamp, digest.digest('hex'));
   } finally {
     closeSync(fd);
   }
@@ -322,9 +357,9 @@ function assertLoopbackWsUrl(value: string): URL {
   return url;
 }
 
-function readBoundedPrivateJson(filePath: string, maxBytes = 16384): Record<string, unknown> {
+async function readBoundedPrivateJson(filePath: string, maxBytes = 16384) {
   if (!isAbsolute(filePath)) throw new Error('Absolute private file path required');
-  assertPrivateFile(filePath);
+  await assertPrivateFileAsync(filePath);
   const stat = lstatSync(filePath);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maxBytes)
     throw new Error('Invalid Windows shared service private file');
@@ -346,79 +381,203 @@ const powerShellExe = () =>
     'powershell.exe',
   );
 
-async function queryWindowsSharedServiceProcesses(
+function probeTimeout() {
+  return Object.assign(new Error('Windows shared service probe timed out'), {
+    code: WINDOWS_SHARED_LISTENER_TIMEOUT,
+    listenerProbeFailure: WINDOWS_SHARED_LISTENER_TIMEOUT,
+  });
+}
+
+type ServiceTarget = [
+  executorPid: number,
+  executorPort: number,
+  proxyPid: number,
+  proxyPort: number,
+];
+const probes = new Map<string, SharedProbe>();
+let legacyHelper: string | undefined;
+
+// Keep only the transport. No positive ownership result survives its request.
+// The tuple is fixed at spawn; stdin accepts only decimal correlation IDs.
+class SharedProbe {
+  private request = 0;
+  private pending: Promise<string> | undefined;
+  private idle?: NodeJS.Timeout;
+  private child?: ChildProcessWithoutNullStreams;
+  private retire = () => {
+    clearTimeout(this.idle);
+    if (probes.get(this.key) === this) probes.delete(this.key);
+    if (this.child) {
+      this.child.stdin.destroy();
+      this.child.kill();
+    }
+  };
+
+  constructor(
+    private readonly key: string,
+    private readonly target: ServiceTarget,
+  ) {}
+
+  query(timeoutMs: number) {
+    if (this.pending) return this.pending;
+    clearTimeout(this.idle);
+    const deadline = performance.now() + timeoutMs;
+    this.pending = this.exchange(deadline)
+      .then((result) => {
+        this.idle = setTimeout(this.retire, 60_000).unref();
+        // stdin EOF on parent exit closes both implementations.
+        this.child?.unref();
+        for (const pipe of this.child?.stdio ?? []) (pipe as Socket)?.unref?.();
+        if (this.child?.exitCode !== null || this.child?.signalCode !== null) this.retire();
+        return result;
+      })
+      .catch((error: unknown) => {
+        this.retire();
+        if ((error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT') throw probeTimeout();
+        throw error;
+      })
+      .finally(() => {
+        this.pending = undefined;
+      });
+    return this.pending;
+  }
+
+  private async exchange(deadline: number): Promise<string> {
+    const [exec, port, proxy, listener] = this.target.map(String);
+    const bundled = this.child ? undefined : resolveBundledWindowsNativeHelper();
+    const helper = bundled !== legacyHelper ? bundled : undefined;
+    if (!this.child) {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) throw probeTimeout();
+      this.child = await withWindowsProcessCreationAsync(remaining, () =>
+        spawn(
+          helper ?? powerShellExe(),
+          helper
+            ? ['serve-shared', ...this.target.map(String)]
+            : [
+                ...windowsHostScriptArgs,
+                peerHelperPath(),
+                '-Action',
+                'verify-service',
+                '-Serve',
+                '-ExecutorPid',
+                exec!,
+                '-ExecutorPort',
+                port!,
+                '-ProxyPid',
+                proxy!,
+                '-ListenerPort',
+                listener!,
+              ],
+          {
+            windowsHide: true,
+            stdio: 'pipe',
+            ...(helper ? {} : { env: windowsPowerShellEnvironment() }),
+          },
+        ),
+      );
+      const child = this.child;
+      const lost = () => {
+        if (this.child === child) this.retire();
+      };
+      child.once('close', () => {
+        if (!this.pending) lost();
+      });
+      child.on('error', lost);
+      for (const pipe of child.stdio) pipe?.on('error', lost);
+      child.stderr.resume();
+    }
+    const child = this.child;
+    child.ref();
+    for (const pipe of child.stdio) (pipe as Socket)?.ref?.();
+    const id = ++this.request;
+    return new Promise<string>((resolve, reject) => {
+      let buffer = Buffer.alloc(0);
+      const done = () => {
+        clearTimeout(timer);
+        child.off('close', closed);
+        child.stdout.off('data', receive);
+      };
+      const closed = (code: number | null) => {
+        done();
+        // Older signed binaries return usage (2) for unknown subcommands.
+        // Never fall back after a negative ownership result (1).
+        if (helper && id === 1 && code === 2 && !buffer.length) {
+          legacyHelper = helper;
+          delete this.child;
+          this.request = 0;
+          resolve(this.exchange(deadline));
+        } else reject(new Error('Windows shared service ownership rejected'));
+      };
+      const receive = (chunk: Buffer) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        const newline = buffer.indexOf(10);
+        if (buffer.length <= 16384 && newline < 0) return;
+        done();
+        const frame = buffer.toString('utf8');
+        const prefix = String(id) + '\t';
+        if (performance.now() >= deadline) reject(probeTimeout());
+        else if (
+          buffer.length > 16384 ||
+          newline !== buffer.length - 1 ||
+          !frame.startsWith(prefix)
+        )
+          reject(new Error('Invalid Windows shared service response'));
+        else resolve(frame.slice(prefix.length));
+      };
+      const timer = setTimeout(
+        () => {
+          done();
+          reject(probeTimeout());
+        },
+        Math.max(1, deadline - performance.now()),
+      );
+      child.once('close', closed);
+      child.stdout.on('data', receive);
+      child.stdin.write(String(id) + '\n');
+    });
+  }
+}
+
+export async function queryWindowsSharedServiceProcesses(
   executorPid: number,
   executorPort: number,
   proxyPid: number,
   proxyPort: number,
   timeoutMs = 5000,
-): Promise<{
-  executorPid: number;
-  executorStartedAtUnixMs: number;
-  executorPath: string;
-  proxyPid: number;
-  proxyStartedAtUnixMs: number;
-  proxyPath: string;
-  userSid: string;
-  sameUser: boolean;
-  sameSession: boolean;
-}> {
-  const deadline = AbortSignal.timeout(timeoutMs);
-  try {
-    const { stdout } = await withWindowsProcessCreation(timeoutMs, () =>
-      execute(
-        powerShellExe(),
-        [
-          ...windowsHostScriptArgs,
-          peerHelperPath(),
-          '-Action',
-          'verify-service',
-          '-ExecutorPid',
-          String(executorPid),
-          '-ExecutorPort',
-          String(executorPort),
-          '-ProxyPid',
-          String(proxyPid),
-          '-ListenerPort',
-          String(proxyPort),
-        ],
-        {
-          encoding: 'utf8',
-          windowsHide: true,
-          signal: deadline,
-          maxBuffer: 16384,
-          env: windowsPowerShellEnvironment(),
-        },
-      ),
-    );
-    const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
-    if (
-      parsed.sameUser !== true ||
-      parsed.sameSession !== true ||
-      typeof parsed.userSid !== 'string' ||
-      typeof parsed.executorPath !== 'string' ||
-      typeof parsed.proxyPath !== 'string'
-    )
-      throw new Error('Windows shared service ownership rejected');
-    return {
-      executorPid: Number(parsed.executorPid),
-      executorStartedAtUnixMs: Number(parsed.executorStartedAtUnixMs),
-      executorPath: parsed.executorPath,
-      proxyPid: Number(parsed.proxyPid),
-      proxyStartedAtUnixMs: Number(parsed.proxyStartedAtUnixMs),
-      proxyPath: parsed.proxyPath,
-      userSid: parsed.userSid,
-      sameUser: true,
-      sameSession: true,
-    };
-  } catch (error) {
-    if (deadline.aborted && (error as NodeJS.ErrnoException)?.code === 'ABORT_ERR') {
-      throw Object.assign(new Error('Windows shared service probe timed out'), {
-        listenerProbeFailure: WINDOWS_SHARED_LISTENER_TIMEOUT,
-      });
-    }
-    throw error;
-  }
+) {
+  const target: ServiceTarget = [executorPid, executorPort, proxyPid, proxyPort];
+  const key = target.join(':');
+  let probe = probes.get(key);
+  if (!probe) probes.set(key, (probe = new SharedProbe(key, target)));
+  const parsed = JSON.parse(await probe.query(timeoutMs)) as Record<string, unknown>;
+  if (
+    parsed.sameUser !== true ||
+    parsed.sameSession !== true ||
+    parsed.executorPid !== executorPid ||
+    parsed.proxyPid !== proxyPid ||
+    typeof parsed.userSid !== 'string' ||
+    !parsed.userSid ||
+    typeof parsed.executorPath !== 'string' ||
+    !parsed.executorPath ||
+    typeof parsed.proxyPath !== 'string' ||
+    !parsed.proxyPath ||
+    !Number.isSafeInteger(parsed.executorStartedAtUnixMs) ||
+    !Number.isSafeInteger(parsed.proxyStartedAtUnixMs)
+  )
+    throw new Error('Windows shared service ownership rejected');
+  return {
+    executorPid,
+    proxyPid,
+    userSid: parsed.userSid,
+    executorPath: parsed.executorPath,
+    executorStartedAtUnixMs: Number(parsed.executorStartedAtUnixMs),
+    proxyStartedAtUnixMs: Number(parsed.proxyStartedAtUnixMs),
+  };
+}
+
+export function isWindowsSharedProbeTimeout(error: unknown) {
+  return (error as NodeJS.ErrnoException)?.code === WINDOWS_SHARED_LISTENER_TIMEOUT;
 }
 
 /**
@@ -426,6 +585,26 @@ async function queryWindowsSharedServiceProcesses(
  * official codex.exe app-server). Never starts, restarts, or modifies either.
  */
 export async function verifyWindowsDesktopSharedService(
+  urlValue: string,
+  configuredConfigPath?: string,
+): Promise<VerifiedWindowsSharedService> {
+  try {
+    return await inspectWindowsDesktopSharedService(urlValue, configuredConfigPath);
+  } catch (error) {
+    const cause = error as { code?: string; stage?: string; nativeFailure?: string };
+    if (
+      cause?.code === 'WINDOWS_PRIVATE_STATE_UNAVAILABLE' &&
+      (cause.stage === 'startup-deadline' ||
+        cause.stage === 'response-deadline' ||
+        cause.nativeFailure === 'startup-deadline' ||
+        cause.nativeFailure === 'execution-deadline')
+    )
+      throw probeTimeout();
+    throw error;
+  }
+}
+
+async function inspectWindowsDesktopSharedService(
   urlValue: string,
   configuredConfigPath?: string,
 ): Promise<VerifiedWindowsSharedService> {
@@ -437,7 +616,9 @@ export async function verifyWindowsDesktopSharedService(
       process.env.CODEX_WINDOWS_SHARED_SERVICE_CONFIG ||
       defaultWindowsSharedServiceConfigPath(),
   );
-  const config = readBoundedPrivateJson(configPath) as unknown as WindowsSharedServiceConfig;
+  const config = (await readBoundedPrivateJson(
+    configPath,
+  )) as unknown as WindowsSharedServiceConfig;
   if (
     config.schemaVersion !== 1 ||
     typeof config.upstreamUrl !== 'string' ||
@@ -450,8 +631,10 @@ export async function verifyWindowsDesktopSharedService(
   const configuredProxy = assertLoopbackWsUrl(config.proxyUrl);
   if (configuredUpstream.origin !== upstreamUrl.origin)
     throw new Error('Windows shared service upstream URL mismatch');
-  assertPrivateFile(config.tokenFile);
-  const owner = readBoundedPrivateJson(config.ownerFile) as unknown as WindowsSharedServiceOwner;
+  await assertPrivateFileAsync(config.tokenFile);
+  const owner = (await readBoundedPrivateJson(
+    config.ownerFile,
+  )) as unknown as WindowsSharedServiceOwner;
   if (
     owner.schemaVersion !== 1 ||
     owner.upstreamUrl !== upstreamUrl.origin ||
@@ -459,6 +642,8 @@ export async function verifyWindowsDesktopSharedService(
     resolve(owner.tokenFile).toLowerCase() !== resolve(config.tokenFile).toLowerCase() ||
     !Number.isSafeInteger(owner.executorPid) ||
     owner.executorPid <= 1 ||
+    !Number.isSafeInteger(owner.executorStartedAtUnixMs) ||
+    !Number.isSafeInteger(owner.proxyStartedAtUnixMs) ||
     !Number.isSafeInteger(owner.proxyPid) ||
     owner.proxyPid <= 1 ||
     !/^[a-f0-9]{64}$/.test(owner.executorSha256) ||
@@ -481,10 +666,10 @@ export async function verifyWindowsDesktopSharedService(
     Math.abs(live.proxyStartedAtUnixMs - owner.proxyStartedAtUnixMs) > 2000
   )
     throw new Error('Windows shared service process identity changed');
-  const currentExecutorSha = hashFileSha256(owner.executorPath);
+  const currentExecutorSha = await hashServiceFile(owner.executorPath);
   if (currentExecutorSha !== owner.executorSha256)
     throw new Error('Windows shared service executor digest changed');
-  const currentDesktopSha = hashFileSha256(owner.desktopExecutable);
+  const currentDesktopSha = await hashServiceFile(owner.desktopExecutable);
   if (currentDesktopSha !== owner.desktopSha256)
     throw new Error('Windows desktop executable digest changed');
   const identityHash = createHash('sha256')

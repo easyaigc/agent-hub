@@ -4,6 +4,7 @@ import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import {
+  copyFileSync,
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -15,6 +16,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { superviseWorker, workerRecoveryState } from './host-worker-supervisor.mjs';
 import { installWindowsPrivateStateFixture } from './fixtures/windows-private-state-boundary.mjs';
@@ -177,6 +179,61 @@ try {
   // Only OS trust APIs above are replaced; discovery/cache/generation are real.
   const { DesktopInstallation } =
     await import('../packages/codex-adapter/dist/desktop-installation.js');
+  // Exercise the default worker boundary too. A synchronous OS inspection
+  // cannot complete until the Host event loop acknowledges it has started.
+  const workerFixture = join(directory, 'inspection');
+  mkdirSync(workerFixture);
+  writeFileSync(join(workerFixture, 'package.json'), '{"type":"module"}');
+  for (const file of [
+    'desktop-installation.js',
+    'desktop-installation-worker.js',
+    'windows-process.js',
+  ])
+    copyFileSync(
+      new URL('../packages/codex-adapter/dist/' + file, import.meta.url),
+      join(workerFixture, file),
+    );
+  writeFileSync(
+    join(workerFixture, 'windows-shared-service.js'),
+    'export function verifyWindowsDesktopSharedService() { throw Error() } export function isWindowsSharedProbeTimeout() {return false}',
+  );
+  writeFileSync(
+    join(workerFixture, 'desktop-platform.js'),
+    `
+    import { isMainThread } from 'node:worker_threads';
+    import { getWindowsProcessGate } from './windows-process.js';
+    Object.defineProperty(process, 'platform', {value:'win32'});
+    let signal;
+    export function readMacDesktopVersion() { throw Error() }
+    export function loadWindowsDesktop(control) {
+      if (isMainThread || getWindowsProcessGate().byteLength !== 4) throw Error();
+      signal = new Int32Array(control);
+      Atomics.store(signal, 0, 1);
+      Atomics.notify(signal, 0);
+      if (Atomics.wait(signal, 0, 1, 5000) === 'timed-out') throw Error();
+      throw Object.assign(Error(), {code: 'WINDOWS_CLI_NOT_FOUND'});
+    }
+    export function closeWindowsPrivateStateBackend() { Atomics.store(signal, 0, 3); }
+  `,
+  );
+  const { DesktopInstallation: IsolatedInstallation } = await import(
+    pathToFileURL(join(workerFixture, 'desktop-installation.js'))
+  );
+  const inspectionSignal = new Int32Array(new SharedArrayBuffer(4));
+  const inspecting = new IsolatedInstallation(
+    { windowsDesktopConfig: inspectionSignal.buffer },
+    'host',
+  ).resolve();
+  const rejected = assert.rejects(inspecting, { code: 'WINDOWS_CLI_NOT_FOUND' });
+  await Atomics.waitAsync(inspectionSignal, 0, 0, 5000).value;
+  assert.equal(Atomics.exchange(inspectionSignal, 0, 2), 1);
+  Atomics.notify(inspectionSignal, 0);
+  await rejected;
+  assert.equal(
+    Atomics.load(inspectionSignal, 0),
+    3,
+    'Worker closes its private helper before discovery settles',
+  );
   const originalNow = Date.now;
   let clock = originalNow();
   const originalCli = readFileSync(cli);
@@ -186,6 +243,8 @@ try {
     const coordinator = new DesktopInstallation(
       { windowsDesktopConfig: desktopPath, executable: 'missing-cli' },
       'host',
+      // OS stubs above belong to this isolate. Exercise the same loader here.
+      async (...args) => loadWindowsDesktop(...args),
     );
     const beforeDiscovery = calls.filter((args) => args.includes('inspect')).length;
     const snapshots = await Promise.all(Array.from({ length: 12 }, () => coordinator.resolve()));

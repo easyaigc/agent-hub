@@ -118,6 +118,62 @@ test('offsets, chunk integrity, manifest identity and idempotent replay', async 
   assert.deepEqual(await readdir(f.outputs), [m.id]);
 });
 
+test('prepare scans retained receipts once per store and retries verify only their own manifest', async (t) => {
+  const f = await fixture(t),
+    original = f.store();
+  const data = Buffer.from('history');
+  const archived = [];
+  for (let index = 0; index < 12; index++) {
+    const m = manifest(data.length, digest(data));
+    archived.push(m.id);
+    await original.prepare(m);
+    if (index % 2) await original.cancel(m.id);
+    else {
+      await original.chunk(m.id, 0, m.sha256, data);
+      await original.complete(m.id);
+    }
+  }
+  const store = f.store();
+  const reads = t.mock.method(store, 'read');
+  const a = manifest(data.length, digest(data));
+  const b = manifest(data.length, digest(data));
+  await store.prepare(a);
+  assert.equal(
+    reads.mock.calls.filter(({ arguments: [id] }) => archived.includes(id)).length,
+    archived.length,
+  );
+  reads.mock.resetCalls();
+  await store.prepare(b);
+  assert.deepEqual(reads.mock.calls.map(({ arguments: [id] }) => id).sort(), [a.id, b.id].sort());
+  reads.mock.resetCalls();
+  await store.prepare(a);
+  assert.deepEqual(
+    reads.mock.calls.map(({ arguments: [id] }) => id),
+    [a.id],
+  );
+  assert.equal((await store.status(archived[0])).phase, 'completed');
+  await assert.rejects(store.prepare({ ...a, name: 'changed' }), {
+    code: 'UPLOAD_MANIFEST_CONFLICT',
+  });
+});
+
+test('two new preparations reserve the last pending slot only once, including zero-offset crash receipts', async (t) => {
+  const f = await fixture(t),
+    store = f.store();
+  const data = Buffer.from('pending');
+  const make = () => manifest(data.length, digest(data));
+  const first = await store.prepare(make());
+  const directory = join(f.dir, 'state', 'resumable-uploads');
+  await rm(join(directory, first.manifest.id + '.partial'));
+  // Create the same durable state as a crash between receipt and partial creation.
+  for (let i = 1; i < 63; i++) await store.save({ ...first, manifest: make() });
+  const results = await Promise.allSettled([store.prepare(make()), store.prepare(make())]);
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(results.find((r) => r.status === 'rejected').reason.code, 'UPLOAD_PENDING_LIMIT');
+  await store.cancel(first.manifest.id);
+  assert.equal((await store.prepare(make())).phase, 'uploading');
+});
+
 test('restart truncates an uncommitted disk tail and resumes durable prefix', async (t) => {
   const f = await fixture(t),
     a = Buffer.from('durable-prefix-unique-123'),
@@ -387,3 +443,88 @@ test(
     assert.equal(await readFile(marker, 'utf8'), 'unchanged');
   },
 );
+
+test('abort frees the same ID and admission while an old scan is still blocked, without a late write', async (t) => {
+  const f = await fixture(t),
+    store = f.store();
+  const input = manifest(1, digest('x'));
+  const entered = Promise.withResolvers(),
+    release = Promise.withResolvers();
+  const scan = store.scan.bind(store);
+  let calls = 0;
+  t.mock.method(store, 'scan', async (...args) => {
+    if (++calls === 1) {
+      entered.resolve();
+      await release.promise;
+    }
+    return scan(...args);
+  });
+  const saves = t.mock.method(store, 'save');
+  const controller = new AbortController();
+  const first = store.prepare(input, controller.signal);
+  await entered.promise;
+  controller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  assert.equal(store.active.size, 0);
+  await rejectedStatus(store.status(input.id), 404);
+  const retry = await store.prepare(input);
+  release.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await store.status(input.id), retry);
+  assert.equal(saves.mock.callCount(), 1);
+});
+
+test('abort while queued skips the reservation, while a committing receipt retains its lock', async (t) => {
+  const f = await fixture(t),
+    store = f.store();
+  const one = manifest(1, digest('a')),
+    two = manifest(1, digest('b'));
+  const committing = Promise.withResolvers(),
+    release = Promise.withResolvers(),
+    queued = Promise.withResolvers();
+  const save = store.save.bind(store),
+    admit = store.admit.bind(store);
+  t.mock.method(store, 'save', async (receipt) => {
+    committing.resolve();
+    await release.promise;
+    return save(receipt);
+  });
+  const a = new AbortController(),
+    b = new AbortController();
+  const first = store.prepare(one, a.signal);
+  await committing.promise;
+  a.abort();
+  await assert.rejects(store.prepare(one), { code: 'UPLOAD_BUSY' });
+  t.mock.method(store, 'admit', (...args) => {
+    queued.resolve();
+    return admit(...args);
+  });
+  const second = store.prepare(two, b.signal);
+  await queued.promise;
+  b.abort();
+  await assert.rejects(second, { name: 'AbortError' });
+  release.resolve();
+  assert.deepEqual(await first, await store.status(one.id));
+  await rejectedStatus(store.status(two.id), 404);
+  await store.prepare(two);
+  assert.equal(store.active.size, 0);
+});
+
+test('admission never removes terminal partials or writes unrelated expired receipts', async (t) => {
+  const f = await fixture(t),
+    store = f.store();
+  const old = manifest(1, digest('a')),
+    terminal = manifest(1, digest('t'));
+  const expired = await store.prepare(old);
+  await store.save({ ...expired, updatedAt: new Date(0).toISOString() });
+  await store.prepare(terminal);
+  await store.cancel(terminal.id);
+  const partial = join(f.dir, 'state', 'resumable-uploads', terminal.id + '.partial');
+  await writeFile(partial, 't');
+  await store.prepare(manifest(1, digest('b')));
+  assert.equal((await store.status(old.id)).phase, 'uploading');
+  assert.equal((await stat(partial)).size, 1);
+  await store.prune();
+  assert.equal((await store.status(old.id)).reason, 'expired');
+  await assert.rejects(stat(partial), { code: 'ENOENT' });
+});

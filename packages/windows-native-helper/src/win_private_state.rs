@@ -48,7 +48,7 @@ const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
 
 static LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 unsafe impl Send for OwnedHandle {}
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -123,9 +123,17 @@ unsafe fn sid_to_string(sid: PSID) -> Result<String, PrivateStateError> {
 }
 
 unsafe fn current_user() -> Result<CurrentUser, PrivateStateError> {
+    unsafe { process_user(GetCurrentProcess()) }
+}
+
+pub(crate) fn process_sid(process: &OwnedHandle) -> Option<String> {
+    unsafe { process_user(process.0).ok().map(|user| user.sid_string) }
+}
+
+unsafe fn process_user(process: HANDLE) -> Result<CurrentUser, PrivateStateError> {
     unsafe {
         let mut token: HANDLE = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return Err(PrivateStateError::new("UnauthorizedAccessException"));
         }
         let _token_guard = OwnedHandle(token);
@@ -395,19 +403,20 @@ unsafe fn apply_private_dacl(
     unsafe {
         // Verify owner first; never perform owner takeover.
         let mut owner: PSID = null_mut();
+        let mut current_dacl = null_mut();
         let mut sd = null_mut();
         let code = GetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             null_mut(),
-            null_mut(),
+            &mut current_dacl,
             null_mut(),
             &mut sd,
         );
         let _sd_guard = OwnedSd(sd);
-        if code != 0 || owner.is_null() {
+        if code != 0 || sd.is_null() || owner.is_null() {
             return Err(PrivateStateError::new("Win32Exception"));
         }
         if EqualSid(owner, user.sid) == 0 {
@@ -427,6 +436,22 @@ unsafe fn apply_private_dacl(
             || desired_dacl.is_null()
         {
             return Err(PrivateStateError::new("Win32Exception"));
+        }
+        // As in the C# helper, avoid propagating an unchanged inheritable ACL
+        // over all historical receipts. Both descriptors stay live here.
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 {
+            return Err(PrivateStateError::new("Win32Exception"));
+        }
+        if control & SE_DACL_PROTECTED != 0 && !current_dacl.is_null() {
+            let size = usize::from((*desired_dacl).AclSize);
+            if size == usize::from((*current_dacl).AclSize)
+                && std::slice::from_raw_parts(current_dacl.cast::<u8>(), size)
+                    == std::slice::from_raw_parts(desired_dacl.cast::<u8>(), size)
+            {
+                return check_handle_security(handle, user);
+            }
         }
         let set_code = SetSecurityInfo(
             handle,
@@ -560,6 +585,24 @@ fn generate_reservation_token() -> String {
         .unwrap_or(0);
     let raw = format!("{pid:016x}:{count:016x}:{nanos:032x}");
     crate::sha256_hex(raw.as_bytes())[..32].to_owned()
+}
+
+#[test]
+fn matching_protected_directory_needs_no_write_dac() {
+    let path = std::env::temp_dir().join(format!("hub-acl-{}", generate_reservation_token()));
+    let raw = path.to_str().unwrap();
+    execute_once("create-directory", raw).unwrap();
+    // A repeated SetSecurityInfo would fail on this read-only handle.
+    let repeated = unsafe {
+        let user = current_user().unwrap();
+        let extended = normalize_extended_path(raw).unwrap();
+        let (handle, is_dir) =
+            open_existing_handle(&extended, READ_CONTROL | FILE_READ_ATTRIBUTES).unwrap();
+        assert!(is_dir);
+        apply_private_dacl(handle.0, &user, is_dir)
+    };
+    std::fs::remove_dir(path).unwrap();
+    repeated.unwrap();
 }
 
 fn create_private_file_receipt(

@@ -1,3 +1,4 @@
+import { DESKTOP_SHARED_LISTENER_TIMEOUT } from './desktop-shared-control.js';
 import { CodexHistoryReader, type HistoryExecutableResolver } from './history-reader.js';
 import { RuntimeError, RuntimeSession } from './runtime-session.js';
 import type { WorkspaceSidebar } from '@codex-manage/protocol';
@@ -134,6 +135,12 @@ export class DesktopWorkspaceView {
         if (this.closed) throw error;
         if (error !== this.readFailure) {
           const nativeCode = (error as { code?: unknown })?.code;
+          if (nativeCode === DESKTOP_SHARED_LISTENER_TIMEOUT) {
+            // Never cache an inconclusive listener check as a catalog outage.
+            this.retryAt = 0;
+            this.scheduleRecovery();
+            throw new RuntimeError(503, '原桌面监听进程校验超时，请稍后重试', nativeCode);
+          }
           const code =
             typeof nativeCode === 'string' &&
             /^(?:CODEX_READER_|WINDOWS_)[A-Z0-9_]+$/.test(nativeCode)

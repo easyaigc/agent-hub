@@ -629,3 +629,142 @@ test('DesktopWorkspaceView refresh and notificationObservations never hydrate co
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+nodeTest(
+  'Windows flush yields for 20 MiB of attachments and receipts and preserves all durable IDs',
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'persist-large-windows-'));
+    const file = join(dir, 'runtime.json');
+    const store = new RuntimePersistence(file, dir, { platform: 'win32' });
+    t.after(async () => {
+      store.close();
+      await store.settleBackground();
+      await rm(dir, { recursive: true, force: true });
+    });
+    store.load();
+    store.acquireReplyWriter(target);
+    const state = {
+      hostId: target.hostId,
+      threads: Array.from({ length: 724 }, (_, id) => ({ id: 'thread-' + id, messages: [] })),
+      attachments: Array.from({ length: 9134 }, (_, id) => ({ id, path: 'x'.repeat(1920) + id })),
+      receipts: Array.from({ length: 1480 }, (_, id) => ({
+        id,
+        reply: { text: 'y'.repeat(2220) + id },
+      })),
+    };
+    // Intercepting the synchronous path prevents an accidental pass from a timer
+    // firing before a blocking save, or a late synchronous ACL/rename fallback.
+    const syncSave = t.mock.method(store, 'atomicWrite', () =>
+      assert.fail('unexpected synchronous write'),
+    );
+    const started = performance.now();
+    let ticks = 0,
+      last = started,
+      maxGap = 0;
+    const timer = setInterval(() => {
+      const now = performance.now();
+      maxGap = Math.max(maxGap, now - last);
+      last = now;
+      ticks++;
+    }, 5);
+    try {
+      await store.saveAsync(state);
+      state.receipts.at(-1).state = 'submitted';
+      await store.saveAsync(state);
+    } finally {
+      clearInterval(timer);
+      syncSave.mock.restore();
+    }
+    const elapsed = performance.now() - started;
+    const data = await readFile(file);
+    t.diagnostic(
+      JSON.stringify({
+        bytes: data.byteLength,
+        saves: 2,
+        ticks,
+        elapsedMs: Math.round(elapsed),
+        maxGapMs: Math.round(maxGap),
+      }),
+    );
+    assert(ticks > 0);
+    assert(data.byteLength > 20 * 1024 * 1024);
+    const saved = JSON.parse(data);
+    assert.deepEqual(saved.attachments, state.attachments);
+    assert.deepEqual(saved.receipts, state.receipts);
+    assert.equal(saved.threads.length, 724);
+    assert.equal(saved.replyLedger.contract, 'file-flush-only');
+  },
+);
+
+nodeTest(
+  'Windows async save cannot overwrite a newer command or signal success after failed protection',
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'persist-order-windows-'));
+    const file = join(dir, 'runtime.json');
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    let fail = false;
+    const store = new RuntimePersistence(file, dir, {
+      platform: 'win32',
+      async protectAsync() {
+        entered.resolve();
+        await release.promise;
+        if (fail) throw new Error('ACL rejected');
+      },
+    });
+    t.after(async () => {
+      release.resolve();
+      store.close();
+      await store.settleBackground();
+      await rm(dir, { recursive: true, force: true });
+    });
+    store.load();
+    store.acquireReplyWriter(target);
+    const state = { hostId: target.hostId, threads: [], receipts: [{ id: 'original' }] };
+    const first = store.saveAsync(state);
+    assert.equal(store.saveAsync(state), first, 'Coalesce only before snapshot capture');
+    await entered.promise;
+    state.receipts.push({ id: 'command' });
+    store.save(state);
+    release.resolve();
+    await first;
+    const command = await readFile(file);
+    assert.deepEqual(JSON.parse(command).receipts, state.receipts);
+    fail = true;
+    state.receipts.push({ id: 'failed' });
+    await assert.rejects(store.saveAsync(state), { stage: 'protect' });
+    assert.deepEqual(await readFile(file), command);
+    assert.equal(
+      (await readdir(dir)).some((path) => path.endsWith('.tmp')),
+      false,
+    );
+  },
+);
+
+nodeTest('Windows queued saves do not coalesce across a synchronous command', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'persist-barrier-windows-'));
+  const file = join(dir, 'runtime.json');
+  const store = new RuntimePersistence(file, dir, { platform: 'win32' });
+  t.after(async () => {
+    store.close();
+    await store.settleBackground();
+    await rm(dir, { recursive: true, force: true });
+  });
+  store.load();
+  store.acquireReplyWriter(target);
+  const state = { hostId: target.hostId, threads: [], receipts: [{ id: 'first' }] };
+  const first = store.saveAsync(state);
+  state.receipts.push({ id: 'command' });
+  store.save(state);
+  state.receipts.push({ id: 'later' });
+  const later = store.saveAsync(state);
+  assert.notEqual(first, later);
+  await Promise.all([first, later]);
+  assert.deepEqual(JSON.parse(await readFile(file)).receipts, state.receipts);
+
+  const detached = store.saveAsync(structuredClone(state));
+  state.receipts.push({ id: 'newer' });
+  store.save(state);
+  await assert.rejects(detached, { stage: 'superseded' });
+  assert.deepEqual(JSON.parse(await readFile(file)).receipts, state.receipts);
+});

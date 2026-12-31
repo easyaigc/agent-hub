@@ -414,10 +414,11 @@ export async function runAgentHubCli(
         printBoundedJson(easyRes, activeSecrets, stdout);
         return 0;
       }
-      const res = await probeUnifiedPeer(activeRegistry, resolvedPeer.id);
+      const res = await probeUnifiedPeer(activeRegistry, resolvedPeer.id, { allowDegraded: true });
       printBoundedJson(
         {
           operation: 'probe',
+          ...(res.workspace ? { status: 'degraded', workspace: res.workspace } : {}),
           agentId: res.peer.agentId,
           hostId: res.peer.target.hostId,
           name: res.peer.name,
@@ -1347,11 +1348,13 @@ export async function runAgentHubCli(
 
     throw Object.assign(new Error(`Unknown command: ${cmd}`), { code: 'UNKNOWN_COMMAND' });
   } catch (error) {
-    const err = error as Partial<PeerStructuredError> & NodeJS.ErrnoException;
+    const err = error as Partial<PeerStructuredError> &
+      NodeJS.ErrnoException & { workspace?: unknown };
     printBoundedJson(
       {
         status: 'failed',
         error: err.code ?? 'CLI_ERROR',
+        ...(err.workspace ? { workspace: err.workspace } : {}),
         ...(typeof err.statusCode === 'number' ? { statusCode: err.statusCode } : {}),
         message: err.message,
         ...(typeof err.hint === 'string' ? { hint: err.hint } : {}),

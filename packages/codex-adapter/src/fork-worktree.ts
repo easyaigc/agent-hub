@@ -1,4 +1,4 @@
-import { withWindowsProcessCreation } from './windows-process.js';
+import { withWindowsProcessCreationAsync } from './windows-process.js';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
@@ -109,7 +109,7 @@ async function git(
   const file = output ? await open(output, 'wx', 0o600) : undefined;
   try {
     let processTimeout = 60_000;
-    const child = withWindowsProcessCreation(60000, (remaining) => {
+    const child = await withWindowsProcessCreationAsync(60000, (remaining) => {
       processTimeout = remaining;
       return spawn('git', [...ctx.options, ...args], {
         cwd,

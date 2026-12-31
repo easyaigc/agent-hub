@@ -1,9 +1,9 @@
-import { withWindowsProcessCreation } from './windows-process.js';
+import { withWindowsProcessCreationAsync } from './windows-process.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createJsonLineReader } from './json-lines.js';
 import type { DesktopCreationConfiguration } from './desktop-creation-driver.js';
-import { assertPrivateFile } from './desktop-platform.js';
+import { assertPrivateFileAsync } from './desktop-platform.js';
 import { localMessagePath, messageLinks } from './message-links.js';
 
 // Version-sensitive wire access stays in this package. No history file is edited.
@@ -63,7 +63,8 @@ export class CodexRuntime {
     if (this.options.mode === 'shared-runtime') {
       await this.openSharedWebsocket(generation);
     } else {
-      const child = withWindowsProcessCreation(30000, (remaining) => {
+      const child = await withWindowsProcessCreationAsync(30000, (remaining) => {
+        if (generation !== this.generation) throw new Error('Codex connection retired');
         this.startupTimeout = remaining;
         return spawn(
           this.options.executable ?? 'codex',
@@ -125,8 +126,9 @@ export class CodexRuntime {
       throw new Error('Shared app-server requires an explicit local WebSocket endpoint');
     let websocket: WebSocket;
     if (this.options.sharedWebsocketTokenFile) {
-      assertPrivateFile(this.options.sharedWebsocketTokenFile);
-      const token = readFileSync(this.options.sharedWebsocketTokenFile, 'utf8').trim();
+      await assertPrivateFileAsync(this.options.sharedWebsocketTokenFile);
+      const token = (await readFile(this.options.sharedWebsocketTokenFile, 'utf8')).trim();
+      if (generation !== this.generation) throw new Error('Shared socket closed');
       if (!token) throw new Error('Shared app-server bearer token required');
       // Node 24 undici WebSocket supports custom upgrade headers without extra dependencies.
       const WebSocketWithHeaders = WebSocket as unknown as new (

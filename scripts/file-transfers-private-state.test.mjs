@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,21 +15,19 @@ test('private-state refusal leaves a transfer retryable without publishing or st
   const adapter = t.mock.module('../packages/codex-adapter/dist/index.js', {
     namedExports: {
       RuntimeError: real.RuntimeError,
-      makePrivateDirectorySync: runningOnWindows
-        ? real.makePrivateDirectorySync
-        : (path) => mkdirSync(path, { recursive: true, mode: 0o700 }),
+      makePrivateDirectory: runningOnWindows
+        ? real.makePrivateDirectory
+        : (path) => mkdir(path, { recursive: true, mode: 0o700 }),
       openPrivateFile: (...args) => real.openPrivateFile(...args),
-      renamePrivateFileSync: (...args) => real.renamePrivateFileSync(...args),
-      protectWindowsStateDirectory(path) {
-        if (runningOnWindows) real.protectWindowsStateDirectory(path);
-      },
-      protectWindowsStateFile(path) {
+      renamePrivateFile: (...args) => real.renamePrivateFile(...args),
+      protectWindowsStateFileAsync(path) {
         if (refuseProtection(path)) throw reject();
-        real.protectWindowsStateFile(path);
+        return real.protectWindowsStateFileAsync(path);
       },
-      assertPrivateFile(path) {
+      assertPrivateFileAsync(path) {
         if (refuseCheck(path)) throw reject();
-        if (runningOnWindows || process.platform !== 'win32') real.assertPrivateFile(path);
+        if (runningOnWindows || process.platform !== 'win32')
+          return real.assertPrivateFileAsync(path);
       },
     },
   });
@@ -101,10 +98,10 @@ test('scoped staging refuses owner failures before writing and uses private crea
   const adapter = t.mock.module('../packages/codex-adapter/dist/index.js', {
     namedExports: {
       ...real,
-      makePrivateDirectorySync(path) {
+      makePrivateDirectory(path) {
         if (path === refused)
           throw Object.assign(new Error('Owner refused'), { code: 'UNSAFE_WINDOWS_PRIVATE_STATE' });
-        real.makePrivateDirectorySync(path);
+        return real.makePrivateDirectory(path);
       },
       openPrivateFile(path, ...args) {
         files.push(path);

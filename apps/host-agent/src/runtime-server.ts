@@ -405,6 +405,8 @@ export async function startRuntimeServer() {
       : undefined;
   const voiceExpiryTimer = setInterval(() => {
     void voice.prune().catch(() => {});
+    void uploads.prune().catch(() => {});
+    void antigravityUploads?.prune().catch(() => {});
   }, 3600_000);
   voiceExpiryTimer.unref();
   void voice.prune().catch(() => {});
@@ -554,6 +556,9 @@ export async function startRuntimeServer() {
       );
     }
   }
+  // Warm terminal receipt hints independently of the first HTTP reservation.
+  void uploads.prune().catch(() => {});
+  void antigravityUploads?.prune().catch(() => {});
   const observer = new NotificationObserver(
     session.notificationTarget(),
     notifications.observations,
@@ -1601,7 +1606,19 @@ export async function startRuntimeServer() {
           } catch {
             throw new RuntimeError(400, '无效上传清单', 'INVALID_UPLOAD_MANIFEST');
           }
-          result = await activeUploads.prepare(input);
+          const controller = new AbortController();
+          const disconnected = () => {
+            if (!response.writableFinished) controller.abort();
+          };
+          request.once('aborted', disconnected);
+          response.once('close', disconnected);
+          try {
+            if (request.aborted || response.destroyed) disconnected();
+            result = await activeUploads.prepare(input, controller.signal);
+          } finally {
+            request.off('aborted', disconnected);
+            response.off('close', disconnected);
+          }
         } else if (request.method === 'GET' && url.pathname === '/v1/uploads') {
           result = await activeUploads.status(id);
         } else if (request.method === 'POST' && url.pathname === '/v1/uploads/chunk') {

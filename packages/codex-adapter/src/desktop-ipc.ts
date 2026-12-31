@@ -11,7 +11,8 @@ import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { CodexHistoryReader } from './history-reader.js';
 import { DesktopInstallation } from './desktop-installation.js';
-import { DesktopSharedControl } from './desktop-shared-control.js';
+import { DesktopSharedControl, isDesktopSharedListenerTimeout } from './desktop-shared-control.js';
+import { isWindowsSharedProbeTimeout } from './windows-shared-service.js';
 import {
   subagentActivityStatus,
   subagentIds,
@@ -1691,6 +1692,7 @@ export class DesktopRuntime {
     try {
       installed = await this.installation.resolve(recoverInstallation || !this.ipc.ready);
     } catch (error) {
+      if (isWindowsSharedProbeTimeout(error)) throw error;
       // A trust/protocol discovery failure must revoke live command readiness.
       this.ipc.close();
       throw error;
@@ -1735,7 +1737,7 @@ export class DesktopRuntime {
             if (installed.windows) this.ipc.windowsIdentity = installed.windows.identity;
             this.bindIpc();
           }
-          await this.ipc.connect();
+          await this.ipc.connect(installed.sharedIdentity);
         } else {
           try {
             await this.ipc.connect();
@@ -1768,7 +1770,8 @@ export class DesktopRuntime {
       // Retry the native transport before trying the verified shared fallback.
       if (this.ipc instanceof DesktopSharedControl && process.platform !== 'win32')
         this.ipc = this.nativeIpc;
-      this.reader.close();
+      if (!isDesktopSharedListenerTimeout(error) && !isWindowsSharedProbeTimeout(error))
+        this.reader.close();
       throw error;
     }
   }

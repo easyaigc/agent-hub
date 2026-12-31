@@ -28,6 +28,8 @@ agent-hub peers
 agent-hub probe --peer <peer> [--agent codex|easywork]
 ```
 
+当 Codex 工作区返回 503 或探测超时时，只有同一主机上已授权的 Antigravity 实时返回 `ready: true`，节点探测才会以退出码 0 返回 `status: "degraded"` 和 `workspace.available: false`。此时可检查 `workspace.reason` 和 `workspace.diagnosticId`。`codex workspace` 仍报告原错误，不能据此向 Codex 发任务。
+
 ## 2. EasyWork 协作命令（原生 `:4319` EWDAP/1 + 加密 WSS `/channel`）
 
 EasyWork 内置 Host 运行在 `:4319`，使用 `GET /host` + `POST /connections`（局域网直连）或 `POST /pairing/claim`（配对码）+ X25519/HKDF-SHA256/AES-256-GCM 加密 `WSS /channel` 协议。通过 `agent-hub easywork pair` 或桌面端 Host Manager 完成配对后，设备绑定与私钥统一保存在 `~/.config/agent-hub/credentials-v2.json` 中（输出自动脱敏）。
@@ -201,6 +203,8 @@ agent-hub transfer status --peer <peer> --operation-id <uuid>
 # 中断后显式续传（复用同一 operationId 与已冻结字节）
 agent-hub transfer resume --peer <peer> --operation-id <uuid>
 ```
+
+普通文件传输不需要先探测 Codex 工作区。分片上传初始化响应丢失时，CLI 按原 ID 查询回执，只有清单与本地快照一致才继续。若返回 `outcome-unknown`，保留原 ID 和本地快照，先查状态再续传。
 
 **顺序与读取约定**：仅在 `transfer send` / `transfer resume` 返回退出码 `0` 且 `status: "completed"` 后，再发送引用该文件的协作消息，并在正文中注明 `operationId`、`receipt.destinationPath`、`receipt.sizeBytes` 与 `receipt.sha256`（返回退出码 `2` 表示尚未完成，不得提前发协作消息）。对端文件落盘在 Host 固定接收目录（文件名自动追加 ` (<uuid>)` 防覆盖），可能位于项目根目录之外，对端 Agent 可直接只读读取该绝对路径并核对 `sha256`。
 

@@ -140,11 +140,13 @@ ownerPort?.on('message', (request: Record<string, unknown>) => {
   }
   pending = request.id as number;
   dispatchedAt = performance.now();
-  record('native-dispatch', {
-    remainingMs: request.deadline - performance.now(),
-    action: request.action,
-    queueMs: typeof request.sentAt === 'number' ? performance.now() - request.sentAt : undefined,
-  });
+  const queueMs = typeof request.sentAt === 'number' ? dispatchedAt - request.sentAt : 0;
+  if (queueMs >= 100)
+    record('native-dispatch', {
+      remainingMs: request.deadline - dispatchedAt,
+      action: request.action,
+      queueMs,
+    });
   timer = setTimeout(
     () => {
       privateStateNativeFailure(native, 'execution-deadline');
@@ -298,13 +300,20 @@ try {
       bytes.set(response);
       Atomics.store(control, p.length, response.length);
       Atomics.store(control, p.response, pending);
-      record('native-response', {
-        elapsedMs: performance.now() - dispatchedAt,
-        code: match[2]?.startsWith('PRIVATE_STATE_') ? 'OK' : 'UNSAFE_WINDOWS_PRIVATE_STATE',
-        nativeType: match[2]?.startsWith('UNSAFE_WINDOWS_PRIVATE_STATE:')
-          ? match[2].split(':')[1]
-          : undefined,
-      });
+      const elapsedMs = performance.now() - dispatchedAt;
+      if (
+        elapsedMs >= 100 ||
+        pending === 1 ||
+        pending % 256 === 0 ||
+        !match[2]?.startsWith('PRIVATE_STATE_')
+      )
+        record('native-response', {
+          elapsedMs,
+          code: match[2]?.startsWith('PRIVATE_STATE_') ? 'OK' : 'UNSAFE_WINDOWS_PRIVATE_STATE',
+          nativeType: match[2]?.startsWith('UNSAFE_WINDOWS_PRIVATE_STATE:')
+            ? match[2].split(':')[1]
+            : undefined,
+        });
       pending = 0;
       Atomics.store(control, p.result, match[2]?.startsWith('PRIVATE_STATE_') ? p.ok : p.rejected);
       Atomics.notify(control, p.result);

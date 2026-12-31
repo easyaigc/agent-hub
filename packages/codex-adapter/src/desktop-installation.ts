@@ -1,8 +1,13 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import type { RuntimeOptions } from './runtime.js';
-import { loadWindowsDesktop, readMacDesktopVersion } from './desktop-platform.js';
-import { verifyWindowsDesktopSharedService } from './windows-shared-service.js';
+import { type loadWindowsDesktop, readMacDesktopVersion } from './desktop-platform.js';
+import { getWindowsProcessGate, registerWindowsProcessWorker } from './windows-process.js';
+import {
+  isWindowsSharedProbeTimeout,
+  verifyWindowsDesktopSharedService,
+} from './windows-shared-service.js';
 
 export const macMetadataExecutable =
   '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
@@ -10,8 +15,37 @@ type Installation = {
   executable: string;
   version: string;
   generation: string;
+  sharedIdentity?: string | undefined;
   windows?: ReturnType<typeof loadWindowsDesktop>;
 };
+
+// Legacy pipe discovery runs several synchronous, independently bounded
+// PowerShell checks and hashes the desktop archive. A workspace refresh or
+// reconnect must never run that sequence on the HTTP server's event loop.
+function inspectWindowsDesktop(...args: Parameters<typeof loadWindowsDesktop>) {
+  type Desktop = ReturnType<typeof loadWindowsDesktop>;
+  return new Promise<Desktop>((resolve, reject) => {
+    const worker = new Worker(new URL('./desktop-installation-worker.js', import.meta.url), {
+      workerData: { args, windowsProcessGate: getWindowsProcessGate() },
+    });
+    registerWindowsProcessWorker(worker);
+    let result: { desktop: Desktop } | { code?: string } | undefined;
+    worker.once('message', (message) => {
+      result = message;
+    });
+    worker.once('error', reject);
+    worker.once('exit', (status) => {
+      if (status === 0 && result && 'desktop' in result) resolve(result.desktop);
+      else
+        reject(
+          Object.assign(new Error('Windows desktop inspection failed'), {
+            code:
+              (result && 'code' in result && result.code) || 'WINDOWS_DESKTOP_INSPECTION_FAILED',
+          }),
+        );
+    });
+  });
+}
 
 // Cache only while the actual files retain their cheap identity. Replacing a
 // same-path CLI must invalidate trust immediately, even inside the probe floor.
@@ -63,6 +97,7 @@ export class DesktopInstallation {
   constructor(
     private readonly options: RuntimeOptions,
     private readonly hostId: string,
+    private readonly inspectWindows = inspectWindowsDesktop,
   ) {}
 
   resolve(force = false): Promise<Installation> {
@@ -76,7 +111,12 @@ export class DesktopInstallation {
         this.snapshotStamp !== undefined &&
         stamp(this.snapshot) === this.snapshotStamp
       )
-        return Promise.resolve(this.snapshot);
+        // A cached installation can select a reader, never attest a new socket.
+        return Promise.resolve(
+          this.snapshot.sharedIdentity
+            ? { ...this.snapshot, sharedIdentity: undefined }
+            : this.snapshot,
+        );
     }
     const work = Promise.resolve()
       .then(async () => {
@@ -87,6 +127,7 @@ export class DesktopInstallation {
             this.options.windowsSharedServiceConfig,
           );
           snapshot = {
+            sharedIdentity: verified.identityHash,
             executable: verified.executable,
             version: verified.version,
             windows: {
@@ -112,9 +153,13 @@ export class DesktopInstallation {
         } else if (process.platform === 'win32') {
           if (!this.options.windowsDesktopConfig)
             throw new Error('CODEX_DESKTOP_WINDOWS_CONFIG required');
-          const windows = loadWindowsDesktop(this.options.windowsDesktopConfig, this.hostId, {
-            executable: this.options.executable,
-          });
+          const windows = await this.inspectWindows(
+            this.options.windowsDesktopConfig,
+            this.hostId,
+            {
+              executable: this.options.executable,
+            },
+          );
           snapshot = {
             executable: windows.executable!,
             version: windows.archive.version,
@@ -148,6 +193,11 @@ export class DesktopInstallation {
         return snapshot;
       })
       .catch((error: unknown) => {
+        if (isWindowsSharedProbeTimeout(error)) {
+          // This call fails, but an already verified transport stays available.
+          this.nextCheck = 0;
+          return Promise.reject(error);
+        }
         this.failure = error;
         this.nextCheck = Date.now() + this.retryDelay;
         this.retryDelay = Math.min(15_000, this.retryDelay * 2);

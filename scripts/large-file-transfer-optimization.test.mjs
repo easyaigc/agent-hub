@@ -24,6 +24,7 @@ import {
   UPLOAD_CAPABILITY,
   UPLOAD_CHUNK_BYTES,
 } from '../packages/protocol/dist/index.js';
+import { RuntimeSession, RuntimeError } from '../packages/codex-adapter/dist/index.js';
 import { ResumableUploads } from '../apps/host-agent/dist/resumable-uploads.js';
 import { startRuntimeServer } from '../apps/host-agent/dist/runtime-server.js';
 import {
@@ -126,6 +127,164 @@ async function runCli(argv, configDir) {
   return { code, raw: lines.join('\n'), json: JSON.parse(lines.join('\n')) };
 }
 
+test('Codex 503 or timeout reports only the live authenticated Antigravity host, never a healthy workspace', async (t) => {
+  const root = makeTempDir('agent-hub-degraded-');
+  const tls = makeSelfSignedCert(root, '127.0.0.1');
+  const hostId = randomUUID(),
+    token = randomUUID(),
+    diagnosticId = randomUUID();
+  const target = { agentId: 'codex', hostId, workspaceId: hostId, runtimeId: 'desktop-runtime' };
+  const agyTarget = { ...target, agentId: 'antigravity', runtimeId: 'sidecar' };
+  let workspaceStatus = 503,
+    ready = true,
+    checks = 0;
+  const server = createHttpsServer({ key: tls.key, cert: tls.cert }, (req, res) => {
+    assert.equal(req.headers.authorization, 'Bearer ' + token);
+    if (req.url === '/v1/workspace') {
+      if (workspaceStatus === 0) return;
+      res.writeHead(workspaceStatus);
+      res.end(
+        JSON.stringify({
+          code: workspaceStatus === 403 ? 'AGENT_SCOPE_FORBIDDEN' : 'CODEX_RUNTIME_DISCONNECTED',
+          diagnosticId,
+        }),
+      );
+      return;
+    }
+    assert.equal(req.url, '/v1/antigravity?hostId=' + hostId);
+    checks++;
+    res.end(
+      JSON.stringify({ version: 1, mode: 'machine-v2', target: agyTarget, ready, phase: 'idle' }),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+  const registry = registerDirectPeer(join(root, 'registry'), {
+    hostId,
+    target,
+    certPem: tls.cert,
+    fingerprint: tls.fingerprint,
+    token,
+    routes: [{ kind: 'lan', endpoint: `https://127.0.0.1:${server.address().port}`, active: true }],
+  });
+  const before = readFileSync(registry.peersPath);
+  const probe = () => runCli(['probe', '--peer', hostId], registry.configDir);
+  const result = await probe();
+  assert.equal(result.code, 0);
+  assert.equal(result.json.status, 'degraded');
+  assert.deepEqual(result.json.workspace, {
+    available: false,
+    statusCode: 503,
+    reason: 'CODEX_RUNTIME_DISCONNECTED',
+    diagnosticId,
+  });
+  assert.equal(result.json.antigravity.ready, true);
+  assert.equal(result.json.antigravityV2, true);
+  assert.deepEqual(readFileSync(registry.peersPath), before);
+  const strict = await runCli(['codex', 'workspace', '--peer', hostId], registry.configDir);
+  assert.equal(strict.code, 1);
+  assert.equal(strict.json.error, 'HTTP_503');
+  assert.deepEqual(strict.json.workspace, result.json.workspace);
+  await assert.rejects(probeUnifiedPeer(registry, hostId), { code: 'HTTP_503' });
+  workspaceStatus = 403;
+  assert.equal((await probe()).json.error, 'AGENT_SCOPE_FORBIDDEN');
+  assert.equal(checks, 1);
+  workspaceStatus = 503;
+  ready = false;
+  assert.equal((await probe()).json.error, 'HTTP_503');
+  ready = true;
+  agyTarget.hostId = randomUUID();
+  assert.equal((await probe()).json.error, 'HOST_IDENTITY_MISMATCH');
+  agyTarget.hostId = hostId;
+  workspaceStatus = 0;
+  const timed = await probe();
+  assert.equal(timed.json.status, 'degraded');
+  assert.equal(timed.json.workspace.reason, 'TIMEOUT');
+});
+
+test(
+  'pinned 64 KiB transfer completes while the real Host workspace is waiting on a disconnected desktop',
+  { timeout: 30000 },
+  async (t) => {
+    const root = makeTempDir('agent-hub-workspace-stall-');
+    const tls = makeSelfSignedCert(root, '127.0.0.1');
+    const token = randomUUID() + randomUUID();
+    const saved = { ...process.env };
+    const started = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    let service;
+    t.after(async () => {
+      release.resolve();
+      service?.close();
+      await service?.diagnostics.close();
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+      rmSync(root, { recursive: true, force: true });
+    });
+    t.mock.method(RuntimeSession.prototype, 'connect', async () => {});
+    t.mock.method(RuntimeSession.prototype, 'connectDesktopReader', async () => {
+      started.resolve();
+      await release.promise;
+      throw new RuntimeError(503, 'offline', 'CODEX_RUNTIME_DISCONNECTED');
+    });
+    Object.assign(process.env, {
+      CODEX_RUNTIME_MODE: 'desktop-runtime',
+      CODEX_HOME: root,
+      HOST_AGENT_BIND: '127.0.0.1',
+      HOST_AGENT_PORT: '0',
+      HOST_AGENT_STATE_DIR: join(root, 'state'),
+      HOST_AGENT_ROOT: root,
+      HOST_AGENT_TOKEN: token,
+      HOST_AGENT_TRANSFER_DIR: join(root, 'downloads'),
+      HOST_AGENT_TLS_CERT: tls.certPath,
+      HOST_AGENT_TLS_KEY: join(root, 'key.pem'),
+      HOST_AGENT_DISCOVERY: '0',
+      HOST_AGENT_DISCOVERY_BONJOUR: '0',
+    });
+    service = await startRuntimeServer();
+    const target = service.session.readingTarget(),
+      hostId = target.hostId;
+    assert.equal(service.session.ready, false);
+    const registry = registerDirectPeer(join(root, 'cli'), {
+      hostId,
+      target,
+      certPem: tls.cert,
+      fingerprint: tls.fingerprint,
+      token,
+      routes: [
+        {
+          kind: 'lan',
+          endpoint: `https://127.0.0.1:${service.server.address().port}`,
+          active: true,
+        },
+      ],
+    });
+    const workspace = runCli(['codex', 'workspace', '--peer', hostId], registry.configDir);
+    await started.promise;
+    const data = randomBytes(64 * 1024),
+      filePath = join(root, 'small.bin');
+    writeFileSync(filePath, data);
+    const began = performance.now();
+    const result = await transferPeerFile(registry, hostId, {
+      action: 'send',
+      operationId: randomUUID(),
+      filePath,
+    });
+    t.diagnostic(
+      `64 KiB HTTPS upload with workspace pending: ${Math.round(performance.now() - began)} ms`,
+    );
+    assert.equal(result.status, 'completed');
+    assert.deepEqual(readFileSync(result.receipt.destinationPath), data);
+    assert.equal(service.session.ready, false);
+    release.resolve();
+    assert.equal((await workspace).json.error, 'HTTP_503');
+  },
+);
+
 test('resumable-upload-v1 negotiates 4 MiB direct chunks, reuses 1 TLS connection via keep-alive, preserves 256 KiB capabilities JSON, and recovers mid-transfer disconnects without duplicate files', async () => {
   const workDir = makeTempDir('agent-hub-opt-ka-');
   const tls = makeSelfSignedCert(workDir, '127.0.0.1');
@@ -162,6 +321,8 @@ test('resumable-upload-v1 negotiates 4 MiB direct chunks, reuses 1 TLS connectio
   let handshakeCount = 0;
   let chunkCallCount = 0;
   let dropOnceAfterTwoChunks = false;
+  let dropPrepare;
+  let prepares = 0;
   const seenCapabilitiesBodies = [];
 
   const server = createHttpsServer({ key: tls.key, cert: tls.cert }, async (req, res) => {
@@ -204,7 +365,18 @@ test('resumable-upload-v1 negotiates 4 MiB direct chunks, reuses 1 TLS connectio
       if (req.method === 'POST' && url.pathname === '/v1/uploads') {
         const chunks = [];
         for await (const c of req) chunks.push(c);
-        const receipt = await uploads.prepare(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        prepares++;
+        if (dropPrepare === 'before') {
+          req.socket.destroy();
+          return;
+        }
+        const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (dropPrepare === 'conflict') input.name = 'other.bin';
+        const receipt = await uploads.prepare(input);
+        if (dropPrepare) {
+          req.socket.destroy();
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(receipt));
         return;
@@ -315,6 +487,36 @@ test('resumable-upload-v1 negotiates 4 MiB direct chunks, reuses 1 TLS connectio
     );
     const matchingDownloads = readdirSync(downloadsDir).filter((n) => n.includes(op2));
     assert.equal(matchingDownloads.length, 1, 'Must never publish duplicate destination files');
+
+    const small = join(workDir, 'small.bin');
+    writeFileSync(small, randomBytes(64 * 1024));
+    for (const when of ['before', 'after', 'conflict']) {
+      dropPrepare = when;
+      prepares = 0;
+      const operationId = randomUUID();
+      const transfer = transferPeerFile(registry, hostId, {
+        action: 'send',
+        operationId,
+        filePath: small,
+      });
+      if (when === 'conflict') {
+        await assert.rejects(transfer, { code: 'UPLOAD_MANIFEST_CONFLICT' });
+        await assert.rejects(
+          transferPeerFile(registry, hostId, { action: 'resume', operationId }),
+          {
+            code: 'UPLOAD_MANIFEST_CONFLICT',
+          },
+        );
+        assert.equal((await uploads.status(operationId)).committedBytes, 0);
+      } else
+        assert.equal((await transfer).status, when === 'after' ? 'completed' : 'outcome-unknown');
+      assert.equal(prepares, 1, 'a lost prepare response must never replay POST');
+      assert.equal(
+        existsSync(join(configDir, 'file-transfers', operationId, 'content.bin')),
+        when !== 'after',
+      );
+      assert.equal(completedReceipts.has(operationId), when === 'after');
+    }
   } finally {
     await new Promise((r) => server.close(r));
     rmSync(workDir, { recursive: true, force: true });

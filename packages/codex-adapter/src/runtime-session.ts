@@ -1001,7 +1001,10 @@ export class RuntimeSession {
         })
         .catch((error: unknown) => {
           runtimeFailure('runtime-reconnect', error);
-          this.reconnectDelay = Math.min(this.reconnectDelay * 2, 15_000);
+          this.reconnectDelay =
+            (error as NodeJS.ErrnoException)?.code === DESKTOP_SHARED_LISTENER_TIMEOUT
+              ? 1000
+              : Math.min(this.reconnectDelay * 2, 15_000);
         })
         .finally(() => {
           this.reconnecting = false;
@@ -1019,6 +1022,16 @@ export class RuntimeSession {
       if (readOnly && !this.needsCommit) this.persistence.saveRead(this.state);
       else this.persistence.save(this.state);
       this.needsCommit = false;
+    } catch (error) {
+      this.needsCommit = true;
+      runtimeFailure('command-save', error);
+      throw new RuntimeSaveError(error);
+    }
+  }
+  private async saveAsync(readOnly = false): Promise<void> {
+    if (process.platform !== 'win32' || this.needsCommit) return this.save(readOnly);
+    try {
+      await this.persistence.saveAsync(this.state);
     } catch (error) {
       this.needsCommit = true;
       runtimeFailure('command-save', error);
@@ -2725,7 +2738,7 @@ export class RuntimeSession {
       this.loaded.add(threadId);
       if (!cursor) await runtime.ipc.refreshModelSettings(threadId);
       await this.refreshNativeQueue(threadId);
-      this.save(true);
+      await this.saveAsync(true);
       return this.history(threadId);
     }
     // The service intentionally omits zero-turn metadata from its interactive
@@ -2782,7 +2795,7 @@ export class RuntimeSession {
         ...current.filter((v) => !thread.messages.some((older) => older.id === v.id)),
       );
       thread.historyCursor = string(page.nextCursor) || null;
-      this.save();
+      await this.saveAsync();
       return this.history(threadId);
     }
     if (!this.loaded.has(threadId) || this.mode === 'shared-runtime') {
@@ -2905,7 +2918,7 @@ export class RuntimeSession {
         if (changed) {
           // Official events received while reading are newer than that snapshot.
           this.loaded.add(threadId);
-          this.save();
+          await this.saveAsync();
           return this.history(threadId);
         }
       }
@@ -2950,7 +2963,7 @@ export class RuntimeSession {
         }
       }
       this.loaded.add(threadId);
-      this.save();
+      await this.saveAsync();
     }
     return this.history(threadId);
   }
@@ -4014,10 +4027,9 @@ export class RuntimeSession {
       sha256: manifest.sha256,
       path,
     };
-    if (!existing) {
-      this.state.attachments.push(attachment);
-      this.save();
-    }
+    if (!existing) this.state.attachments.push(attachment);
+    // Reconcile a failed publication before returning an earlier in-memory ID.
+    if (!existing || this.needsCommit) await this.saveAsync();
     return this.cleanAttachment(attachment);
   }
   upload(threadId: string, name: string, mediaType: string, data: Buffer, expectedHash: string) {
@@ -4102,7 +4114,7 @@ export class RuntimeSession {
       if (!file) {
         file = { ...source, ...metadata, id: randomUUID() };
         this.state.attachments.push(file);
-        this.save();
+        await this.saveAsync();
       }
       const preparedId = file.id;
       return {
@@ -4179,7 +4191,7 @@ export class RuntimeSession {
       if (!current) {
         current = { ...source, ...metadata, id: randomUUID() };
         this.state.attachments.push(current);
-        this.save();
+        await this.saveAsync();
       }
       return {
         hostId: this.hostId,
@@ -4430,7 +4442,7 @@ export class RuntimeSession {
       );
     try {
       const file = await this.registerMessageFile(thread, messageId, source.path, source.reference);
-      this.save();
+      await this.saveAsync();
       return {
         hostId: this.hostId,
         threadId,
@@ -4527,7 +4539,7 @@ export class RuntimeSession {
       const failure = attachmentFileError(error);
       throw new RuntimeError(failure.status, failure.message, failure.code);
     }
-    this.save();
+    await this.saveAsync();
     return {
       hostId: this.hostId,
       threadId,

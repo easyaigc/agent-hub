@@ -6,6 +6,7 @@ import http from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { ResumableUploads } from '../apps/host-agent/dist/resumable-uploads.js';
 import { startRuntimeServer } from '../apps/host-agent/dist/runtime-server.js';
 
 // Real HTTP/runtime/storage; only the Codex CLI JSON-RPC boundary is a fixture.
@@ -109,6 +110,33 @@ test(
         status: 409,
       });
       await api('/v1/uploads' + query(), { body: manifest, auth: null, status: 401 });
+      // Close the response after the manifest body has been consumed. A request
+      // 'aborted' listener alone misses this case.
+      const scan = ResumableUploads.prototype.scan;
+      const entered = Promise.withResolvers(),
+        cancelled = Promise.withResolvers();
+      try {
+        ResumableUploads.prototype.scan = async function (signal, prune) {
+          if (prune) return scan.call(this, signal, prune);
+          entered.resolve();
+          signal.addEventListener('abort', () => cancelled.resolve(), { once: true });
+          await cancelled.promise;
+          signal.throwIfAborted();
+        };
+        const req = http.request(endpoint + '/v1/uploads' + query(), {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        });
+        req.on('error', () => {});
+        req.end(JSON.stringify(manifest));
+        await entered.promise;
+        req.destroy();
+        await cancelled.promise;
+        await api('/v1/uploads' + q(), { status: 404 });
+      } finally {
+        ResumableUploads.prototype.scan = scan;
+        cancelled.resolve();
+      }
       await api('/v1/uploads' + query(), { body: manifest });
       await sendChunk(chunk.length).then(
         () => assert.fail('wrong offset accepted'),

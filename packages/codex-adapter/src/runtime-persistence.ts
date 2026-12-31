@@ -1,7 +1,9 @@
+import { Worker } from 'node:worker_threads';
 import { beginCpuStage } from './cpu-stages.js';
 import { PersistenceSnapshots } from './persistence-snapshots.js';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  createReadStream,
   existsSync,
   readFileSync,
   renameSync,
@@ -124,8 +126,65 @@ function privateBytes(file: string): Buffer {
   return readFileSync(file);
 }
 
+type EncodedState = { bytes: Uint8Array; hash: string };
+class StateEncoder {
+  private worker: Worker | undefined;
+  private sequence = 0;
+  private readonly pending = new Map<
+    number,
+    { resolve(value: EncodedState): void; reject(error: Error): void }
+  >();
+
+  encode(value: unknown): Promise<EncodedState> {
+    if (!this.worker) {
+      const worker = (this.worker = new Worker(
+        new URL('./runtime-state-encoder.js', import.meta.url),
+        { execArgv: [] },
+      ));
+      worker.on('message', (reply: EncodedState & { id: number }) => {
+        if (worker !== this.worker) return;
+        this.pending.get(reply.id)?.resolve(reply);
+        this.pending.delete(reply.id);
+        if (!this.pending.size) worker.unref();
+      });
+      const failed = () => {
+        if (this.worker === worker) this.close();
+      };
+      worker.once('error', failed);
+      worker.once('exit', failed);
+      worker.unref();
+    }
+    const id = ++this.sequence;
+    const worker = this.worker;
+    return new Promise((resolve, reject) => {
+      worker.postMessage({ id, value });
+      this.pending.set(id, { resolve, reject });
+      worker.ref();
+    });
+  }
+
+  close() {
+    const worker = this.worker;
+    this.worker = undefined;
+    if (worker) void worker.terminate();
+    for (const work of this.pending.values()) work.reject(new Error('State encoder closed'));
+    this.pending.clear();
+  }
+}
+
+function fileStamp(path: string) {
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return (
+    stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].join(':')
+  );
+}
+
 /** Command recovery is durable immediately; replaceable history never sits on its write path. */
 export class RuntimePersistence<State extends RuntimeState> {
+  private readonly encoder = new StateEncoder();
+  private barriers = Promise.resolve();
+  private pendingSave: { state: State; requestedAt: number; work: Promise<void> } | undefined;
+  private lastBarrier: { state: State; version: number } | undefined;
   private readonly snapshots = new PersistenceSnapshots();
   private backgroundNoopSeen = false;
   private snapshotIneligibleHead: string | undefined;
@@ -587,12 +646,39 @@ export class RuntimePersistence<State extends RuntimeState> {
     return !this.closed && current();
   }
 
-  /** Only replaceable Windows background I/O uses this path; command barriers stay synchronous. */
+  // Verify the complete ledger without a synchronous 20 MiB read and hash.
+  // Check the pathname stamp again in the same turn as the nonce and rename.
+  private async writerFenceAsync() {
+    if (!this.writer) return () => {};
+    const stamp = fileStamp(this.file);
+    const head = this.ledgerHead;
+    if (stamp !== undefined) {
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(this.file, { highWaterMark: 1024 * 1024 }))
+        hash.update(chunk);
+      if (hash.digest('hex') !== head)
+        throw new RuntimePersistenceError('writer-continuity', undefined);
+    } else if (head !== undefined)
+      throw new RuntimePersistenceError('writer-continuity', undefined);
+    return () => {
+      const owner = JSON.parse(readFileSync(this.writerFile, 'utf8'));
+      if (
+        owner.nonce !== this.writer?.nonce ||
+        owner.pid !== process.pid ||
+        head !== this.ledgerHead ||
+        fileStamp(this.file) !== stamp
+      )
+        throw new RuntimePersistenceError('writer-continuity', undefined);
+    };
+  }
+
+  /** Windows only. Explicit saves can bypass a hold, never a newer writer. */
   private async atomicWriteBackground(
     file: string,
     value: unknown,
     durable: boolean,
     current: () => boolean,
+    explicit = false,
   ): Promise<boolean> {
     const temporary = file + '.' + randomUUID() + '.tmp';
     let owned = false;
@@ -600,55 +686,54 @@ export class RuntimePersistence<State extends RuntimeState> {
     let stage = 'serialize';
     let handle: Awaited<ReturnType<typeof openPrivateFile>> | undefined;
     try {
-      const json = serialize(value);
-      if (file === this.file) {
-        this.assertReplyWriter();
-        if (
-          this.writer &&
-          this.durableHead !== undefined &&
-          this.ledgerHead === this.durableHead &&
-          digest(json) === this.durableHead
-        ) {
-          await assertPrivateFileAsync(file);
-          if (!(await this.publicationAllowed(current)) || this.closed || !current()) return false;
-          this.assertReplyWriter();
-          return true;
+      const ledger = file === this.file;
+      const { bytes, hash } = await this.encoder.encode(value);
+      if (this.closed || !current()) return false;
+      const unchanged =
+        ledger && this.writer && this.ledgerHead === hash && this.durableHead === hash;
+      if (!unchanged) {
+        stage = 'write';
+        handle = await openPrivateFile(temporary, 'wx', 0o600);
+        owned = true;
+        await handle.writeFile(bytes);
+        stage = 'protect';
+        if (this.options.protectAsync) await this.options.protectAsync(temporary);
+        else if (this.options.protect) this.options.protect(temporary);
+        else await protectWindowsStateFileAsync(temporary);
+        if (durable) {
+          stage = 'file-fsync';
+          if (this.options.fsync) this.options.fsync(handle.fd);
+          else await handle.sync();
         }
-        this.durableHead = undefined;
+        await handle.close();
+        handle = undefined;
       }
-      stage = 'write';
-      handle = await openPrivateFile(temporary, 'wx', 0o600);
-      owned = true;
-      await handle.writeFile(json);
-      stage = 'protect';
-      if (this.options.protectAsync) await this.options.protectAsync(temporary);
-      else if (this.options.protect) this.options.protect(temporary);
-      else await protectWindowsStateFileAsync(temporary);
-      if (durable) {
-        stage = 'file-fsync';
-        if (this.options.fsync) this.options.fsync(handle.fd);
-        else await handle.sync();
-      }
-      await handle.close();
-      handle = undefined;
-      if (!(await this.publicationAllowed(current)) || this.closed || !current()) return false;
-      // Main alone publishes. A synchronous save/read/close or newer cache
-      // version makes this temporary file obsolete before it can replace data.
-      if (file === this.file) this.assertReplyWriter();
       stage = 'publish';
-      (this.options.rename ?? renamePrivateFileSync)(temporary, file);
-      published = true;
-      if (file === this.file) {
-        this.ledgerHead = digest(json);
-        this.durableHead = digest(json);
+      for (;;) {
+        if (!explicit && !(await this.publicationAllowed(current))) return false;
+        if (this.closed || !current()) return false;
+        const fence = ledger ? await this.writerFenceAsync() : undefined;
+        // No native synchronous ACL calls at publication. Check both paths,
+        // then recheck identity, generation, holds and writer without yielding.
+        const source = unchanged ? undefined : fileStamp(temporary);
+        const target = fileStamp(file);
+        if (!unchanged) await assertPrivateFileAsync(temporary);
+        if (target !== undefined) await assertPrivateFileAsync(file);
+        if (this.closed || !current()) return false;
+        if (!explicit && this.backgroundHolds) continue;
+        fence?.();
+        if ((!unchanged && fileStamp(temporary) !== source) || fileStamp(file) !== target)
+          throw new RuntimePersistenceError('publication-identity', undefined);
+        if (unchanged) return true;
+        (this.options.rename ?? renameSync)(temporary, file);
+        published = true;
+        if (ledger) this.ledgerHead = this.durableHead = hash;
+        return true;
       }
-      return true;
     } catch (error) {
       throw new RuntimePersistenceError(stage, error);
     } finally {
-      await handle?.close().catch(() => {
-        // The original failure is retained; cleanup of the owned path still follows.
-      });
+      await handle?.close().catch(() => {});
       if (owned && !published) {
         try {
           await unlinkFile(temporary);
@@ -657,6 +742,61 @@ export class RuntimePersistence<State extends RuntimeState> {
         }
       }
     }
+  }
+
+  /** Awaitable durable barrier for Windows reads and attachment updates. A
+   * synchronous command or close always wins over an in-flight snapshot. */
+  saveAsync(state: State): Promise<void> {
+    if ((this.options.platform ?? process.platform) !== 'win32') {
+      this.save(state);
+      return Promise.resolve();
+    }
+    const requestedAt = this.writeVersion;
+    if (this.pendingSave?.state === state && this.pendingSave.requestedAt === requestedAt)
+      return this.pendingSave.work;
+    const work = this.barriers.then(async () => {
+      if (this.pendingSave?.work === work) this.pendingSave = undefined;
+      const superseded = () => {
+        // An intervening synchronous command already flushed this exact live
+        // session. Never resubmit a detached older state over a successor.
+        if (
+          this.closed ||
+          this.lastBarrier?.state !== state ||
+          this.lastBarrier.version !== this.writeVersion
+        )
+          throw new RuntimePersistenceError('superseded', undefined);
+      };
+      if (this.closed) throw new RuntimePersistenceError('closed', undefined);
+      if (this.lastBarrier && this.lastBarrier.version > requestedAt) return superseded();
+      const release = this.deferBackground();
+      try {
+        const version = ++this.writeVersion;
+        const current = () => this.writeVersion === version;
+        this.hostId = state.hostId;
+        const threads = state.threads.slice();
+        try {
+          if (
+            !(await this.atomicWriteBackground(
+              this.file,
+              this.persistedState(state),
+              true,
+              current,
+              true,
+            ))
+          )
+            return superseded();
+        } catch (error) {
+          if (!current()) return superseded();
+          throw error;
+        }
+        if (current()) this.trackHistoryReferences(threads);
+      } finally {
+        release();
+      }
+    });
+    this.pendingSave = { state, requestedAt, work };
+    this.barriers = work.catch(() => {});
+    return work;
   }
 
   private async saveBackgroundAsync(): Promise<void> {
@@ -688,7 +828,7 @@ export class RuntimePersistence<State extends RuntimeState> {
 
   /** Wait for owned temporary I/O cleanup; does not flush or execute a command. */
   async settleBackground(): Promise<void> {
-    await Promise.allSettled([this.backgroundTask, this.historyTask]);
+    await Promise.allSettled([this.backgroundTask, this.historyTask, this.barriers]);
   }
 
   load(restore?: (messages: unknown[]) => void): State | undefined {
@@ -911,9 +1051,14 @@ export class RuntimePersistence<State extends RuntimeState> {
         if (this.snapshots.has('state')) this.backgroundNoopSeen = false;
         this.snapshots.forget('state');
         this.atomicWrite(this.file, metadata, true, replaceable, reuse ? 'state' : undefined);
-        this.ledgerHead = digest(readFileSync(this.file));
+        // Windows has already hashed the exact bytes supplied to the atomic
+        // replacement. The next save independently revalidates the full head.
+        if ((this.options.platform ?? process.platform) !== 'win32')
+          this.ledgerHead = digest(readFileSync(this.file));
       }
       this.trackHistoryReferences(state.threads);
+      if (!background && (this.options.platform ?? process.platform) === 'win32')
+        this.lastBarrier = { state, version: this.writeVersion };
       if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
       this.backgroundTimer = undefined;
       this.backgroundDueAt = 0;
@@ -1072,6 +1217,8 @@ export class RuntimePersistence<State extends RuntimeState> {
   close(replyWorkFenced = false): void {
     if (this.closed) return;
     this.closed = true;
+    this.encoder.close();
+    this.lastBarrier = undefined;
     this.snapshots.clear();
     this.writeVersion++;
     this.wakePublications();

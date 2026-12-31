@@ -250,11 +250,16 @@ if(process.env.FIXTURE_MSIX_REDIRECT==='1')fs.realpathSync.native=(path,...optio
   }
   return native(path,...options);
 };
-childProcess.execFile = () => {throw Error('Unexpected async native call')};
-childProcess.execFile[Symbol.for('nodejs.util.promisify.custom')] = async (file,args) => {
+import {PassThrough} from 'node:stream';
+import {EventEmitter} from 'node:events';
+childProcess.spawn = (file,args,options) => {
   assert.deepEqual(args.slice(0,5), ['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File']);
-  assert(args.includes('verify-service'));
-  return { stdout: JSON.stringify({executorPid:111,proxyPid:222,executorPath:${JSON.stringify(cli)},proxyPath:'proxy.exe',executorStartedAtUnixMs:123456,proxyStartedAtUnixMs:123457,userSid:'fixture',sameUser:true,sameSession:process.env.FIXTURE_WRONG_SESSION !== '1'}) };
+  assert(args.includes('verify-service') && args.includes('-Serve'));
+  assert(options.windowsHide);
+  assert.equal(Atomics.load(new Int32Array(getWindowsProcessGate()),0),1);
+  const [stdin,stdout,stderr]=[new PassThrough(),new PassThrough(),new PassThrough()];
+  stdin.on('data', id=>stdout.write(String(id).trim()+'\\t'+JSON.stringify({executorPid:111,proxyPid:222,executorPath:${JSON.stringify(cli)},proxyPath:'proxy.exe',executorStartedAtUnixMs:123456,proxyStartedAtUnixMs:123457,userSid:'fixture',sameUser:true,sameSession:process.env.FIXTURE_WRONG_SESSION !== '1'})+'\\n'));
+  return Object.assign(new EventEmitter(),{stdin,stdout,stderr,stdio:[stdin,stdout,stderr],exitCode:null,signalCode:null,ref(){},unref(){},kill(){}});
 };
 childProcess.execFileSync = (file, args, options) => {
   if(args.includes('-File')) assert.deepEqual(args.slice(0,5), ['-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File']);

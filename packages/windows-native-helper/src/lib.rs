@@ -17,6 +17,8 @@ pub mod win_authenticode;
 pub mod win_private_state;
 #[cfg(windows)]
 pub mod win_task_scheduler;
+#[cfg(windows)]
+pub mod win_shared_service;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeFileEntry {

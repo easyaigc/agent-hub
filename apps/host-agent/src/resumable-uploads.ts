@@ -11,20 +11,40 @@ import {
 } from '@codex-manage/protocol';
 import {
   RuntimeError,
-  assertPrivateDirectory,
-  assertPrivateFile,
-  makePrivateDirectorySync,
+  assertPrivateDirectoryAsync,
+  assertPrivateFileAsync,
+  makePrivateDirectory,
   openPrivateFile,
-  renamePrivateFileSync,
-  protectWindowsStateDirectory,
-  protectWindowsStateFile,
+  renamePrivateFile,
+  protectWindowsStateFileAsync,
 } from '@codex-manage/codex-adapter';
+
+// Only relinquish a slot while waiting for read-only work. Once a receipt
+// write starts it owns the slot through publication, even on disconnect.
+async function cancellable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([work, cancelled]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
 
 /** Owns bytes only. Publication callbacks are idempotent; never execute model input. */
 export class ResumableUploads {
   private readonly directories: string[];
   private readonly root: string;
   private readonly active = new Set<string>();
+  // Terminal IDs never become pending again. This is only a scan hint: direct
+  // reads (including retries) still verify the actual private receipt.
+  private readonly finished = new Set<string>();
+  private admission = Promise.resolve();
   constructor(
     private readonly hostId: string,
     stateDirectory: string | { directory: string; scope: string },
@@ -53,11 +73,10 @@ export class ResumableUploads {
     // Native recursive creation treats existing ancestors as namespace only.
     // Validate each owned component before descending into it.
     for (const path of this.directories) {
-      makePrivateDirectorySync(path);
+      await makePrivateDirectory(path);
       const value = await lstat(path);
       if (!value.isDirectory() || value.isSymbolicLink())
         throw new RuntimeError(409, '上传暂存目录无效', 'UPLOAD_STAGING_INVALID');
-      protectWindowsStateDirectory(path);
     }
   }
   private async syncDirectory() {
@@ -80,9 +99,11 @@ export class ResumableUploads {
       } finally {
         await file.close();
       }
-      protectWindowsStateFile(temporary);
-      renamePrivateFileSync(temporary, path);
+      await protectWindowsStateFileAsync(temporary);
+      await renamePrivateFile(temporary, path);
       await this.syncDirectory();
+      if (receipt.phase === 'completed' || receipt.phase === 'cancelled')
+        this.finished.add(receipt.manifest.id);
     } finally {
       await rm(temporary, { force: true });
     }
@@ -91,8 +112,8 @@ export class ResumableUploads {
     const path = this.paths(id).record;
     try {
       if (process.platform === 'win32')
-        for (const directory of this.directories) assertPrivateDirectory(directory);
-      assertPrivateFile(path);
+        for (const directory of this.directories) await assertPrivateDirectoryAsync(directory);
+      await assertPrivateFileAsync(path);
       const value = JSON.parse(await readFile(path, 'utf8')) as UploadReceipt;
       const manifest = parseUploadManifest(value.manifest);
       if (
@@ -133,33 +154,85 @@ export class ResumableUploads {
       this.active.delete(id);
     }
   }
-  /** Only our inactive, unpublished byte snapshots expire; receipts are retained. */
-  async prune() {
-    await this.directory();
-    for (const name of await readdir(this.root)) {
+  private expired(receipt: UploadReceipt) {
+    return (
+      (receipt.phase === 'uploading' || receipt.phase === 'verifying') &&
+      !receipt.publicationStarted &&
+      Date.now() - Date.parse(receipt.updatedAt) > 7 * 86400_000
+    );
+  }
+
+  /** The caller holds this upload's exclusive slot. */
+  private async expire(receipt: UploadReceipt) {
+    if (this.expired(receipt)) {
+      receipt.phase = 'cancelled';
+      receipt.reason = 'expired';
+      await this.save(receipt);
+      await rm(this.paths(receipt.manifest.id).bytes, { force: true });
+    }
+    return receipt;
+  }
+  // Reservation is read-only. Even a zero-offset receipt without a partial
+  // consumes a slot after a crash. Maintenance never runs under admission.
+  private async scan(signal?: AbortSignal, prune = false) {
+    const names = new Set(await readdir(this.root));
+    let pending = 0,
+      reserved = 0n;
+    for (const name of names) {
+      signal?.throwIfAborted();
       if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
       const id = name.slice(0, -5);
-      if (this.active.has(id) || this.active.size >= 2) continue;
-      await this.exclusive(id, async () => {
-        const receipt = await this.read(id);
-        if (['completed', 'cancelled'].includes(receipt.phase)) {
+      const partial = names.has(id + '.partial');
+      if (this.finished.has(id) && !partial) continue;
+      const receipt = await this.read(id);
+      if (receipt.phase === 'completed' || receipt.phase === 'cancelled') {
+        this.finished.add(id);
+        if (prune && partial && !this.active.has(id))
           await rm(this.paths(id).bytes, { force: true });
-          return;
-        }
-        if (
-          !['uploading', 'verifying'].includes(receipt.phase) ||
-          receipt.publicationStarted ||
-          Date.now() - Date.parse(receipt.updatedAt) <= 7 * 86400_000
-        )
-          return;
-        receipt.phase = 'cancelled';
-        receipt.reason = 'expired';
-        await this.save(receipt);
-        await rm(this.paths(id).bytes, { force: true });
-      });
+        continue;
+      }
+      if (prune && this.expired(receipt) && !this.active.has(id)) {
+        // Until the cancellation is durable admission must still reserve space.
+        // A chunk may have refreshed the receipt since the directory scan.
+        if (this.active.size < 2)
+          await this.exclusive(id, async () => this.expire(await this.read(id)));
+        continue;
+      }
+      pending++;
+      reserved += BigInt(receipt.manifest.sizeBytes - receipt.committedBytes);
+      if (receipt.manifest.purpose === 'file-transfer')
+        reserved += BigInt(receipt.manifest.sizeBytes);
+    }
+    return { pending, reserved };
+  }
+  private maintenance: Promise<void> | undefined;
+  prune() {
+    return (this.maintenance ??= this.directory()
+      .then(() => this.scan(undefined, true))
+      .then(() => {})
+      .finally(() => {
+        this.maintenance = undefined;
+      }));
+  }
+
+  /** Serialize only new reservations, never status, chunks, publication or workspace reads. */
+  private async admit<T>(action: () => Promise<T>, signal?: AbortSignal) {
+    const predecessor = this.admission;
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    this.admission = predecessor.then(() => promise);
+    try {
+      await cancellable(predecessor, signal);
+      signal?.throwIfAborted();
+      return await action();
+    } finally {
+      resolve();
     }
   }
-  async prepare(input: unknown) {
+  async prepare(input: unknown, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     let manifest: UploadManifest;
     try {
       manifest = parseUploadManifest(input);
@@ -168,11 +241,12 @@ export class ResumableUploads {
     }
     if (manifest.hostId !== this.hostId)
       throw new RuntimeError(403, '电脑身份不一致', 'HOST_IDENTITY_MISMATCH');
-    await this.prune();
     return this.exclusive(manifest.id, async () => {
-      await this.directory();
+      await cancellable(this.directory(), signal);
+      signal?.throwIfAborted();
       try {
-        const previous = await this.read(manifest.id);
+        const previous = await cancellable(this.read(manifest.id), signal);
+        signal?.throwIfAborted();
         if (
           Object.keys(manifest).some(
             (key) =>
@@ -185,66 +259,60 @@ export class ResumableUploads {
             '同一上传 ID 的文件和目标不能改变',
             'UPLOAD_MANIFEST_CONFLICT',
           );
-        return previous;
+        return await this.expire(previous);
       } catch (error) {
         if (!(error instanceof RuntimeError) || error.status !== 404) throw error;
       }
-      await this.destination.validate(manifest);
-      let pending = 0,
-        reserved = 0n;
-      for (const name of await readdir(this.root)) {
-        if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
-        const previous = await this.read(name.slice(0, -5));
-        if (['uploading', 'verifying'].includes(previous.phase)) {
-          pending++;
-          reserved += BigInt(previous.manifest.sizeBytes - previous.committedBytes);
-          if (previous.manifest.purpose === 'file-transfer')
-            reserved += BigInt(previous.manifest.sizeBytes);
+      signal?.throwIfAborted();
+      await cancellable(this.destination.validate(manifest), signal);
+      return this.admit(async () => {
+        const { pending, reserved } = await cancellable(this.scan(signal), signal);
+        signal?.throwIfAborted();
+        if (pending >= 64)
+          throw new RuntimeError(
+            429,
+            '待完成上传过多，请先继续或取消已有上传',
+            'UPLOAD_PENDING_LIMIT',
+          );
+        const space = await cancellable(statfs(this.root, { bigint: true }), signal);
+        const required =
+          BigInt(manifest.sizeBytes) * (manifest.purpose === 'file-transfer' ? 2n : 1n);
+        if (required + reserved + 32n * 1024n * 1024n > space.bavail * space.bsize)
+          throw new RuntimeError(
+            507,
+            '电脑可用空间不足，请释放空间后继续上传',
+            'INSUFFICIENT_DISK_SPACE',
+          );
+        try {
+          await cancellable(lstat(this.paths(manifest.id).bytes), signal);
+          throw new RuntimeError(409, '存在未登记上传文件，请保留原记录', 'UPLOAD_ORPHAN_STAGING');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         }
-      }
-      if (pending >= 64)
-        throw new RuntimeError(
-          429,
-          '待完成上传过多，请先继续或取消已有上传',
-          'UPLOAD_PENDING_LIMIT',
-        );
-      const space = await statfs(this.root, { bigint: true });
-      const required =
-        BigInt(manifest.sizeBytes) * (manifest.purpose === 'file-transfer' ? 2n : 1n);
-      if (required + reserved + 32n * 1024n * 1024n > space.bavail * space.bsize)
-        throw new RuntimeError(
-          507,
-          '电脑可用空间不足，请释放空间后继续上传',
-          'INSUFFICIENT_DISK_SPACE',
-        );
-      try {
-        await lstat(this.paths(manifest.id).bytes);
-        throw new RuntimeError(409, '存在未登记上传文件，请保留原记录', 'UPLOAD_ORPHAN_STAGING');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-      const now = new Date().toISOString();
-      const receipt: UploadReceipt = {
-        version: 1,
-        manifest,
-        phase: 'uploading',
-        committedBytes: 0,
-        maxChunkBytes: UPLOAD_CHUNK_BYTES,
-        createdAt: now,
-        updatedAt: now,
-        result: null,
-      };
-      // Persist identity before creating bytes; a zero-offset record can recover a missing empty file.
-      await this.save(receipt);
-      const file = await openPrivateFile(this.paths(manifest.id).bytes, 'wx', 0o600);
-      try {
-        await file.sync();
-      } finally {
-        await file.close();
-      }
-      protectWindowsStateFile(this.paths(manifest.id).bytes);
-      await this.syncDirectory();
-      return receipt;
+        signal?.throwIfAborted();
+        const now = new Date().toISOString();
+        const receipt: UploadReceipt = {
+          version: 1,
+          manifest,
+          phase: 'uploading',
+          committedBytes: 0,
+          maxChunkBytes: UPLOAD_CHUNK_BYTES,
+          createdAt: now,
+          updatedAt: now,
+          result: null,
+        };
+        // Persist identity before creating bytes; a zero-offset record can recover a missing empty file.
+        await this.save(receipt);
+        const file = await openPrivateFile(this.paths(manifest.id).bytes, 'wx', 0o600);
+        try {
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await protectWindowsStateFileAsync(this.paths(manifest.id).bytes);
+        await this.syncDirectory();
+        return receipt;
+      }, signal);
     });
   }
   async status(id: string) {
@@ -284,7 +352,7 @@ export class ResumableUploads {
         );
       const path = this.paths(id).bytes;
       try {
-        assertPrivateFile(path);
+        await assertPrivateFileAsync(path);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || receipt.committedBytes !== 0)
           throw error;
@@ -294,7 +362,7 @@ export class ResumableUploads {
         } finally {
           await empty.close();
         }
-        protectWindowsStateFile(path);
+        await protectWindowsStateFileAsync(path);
       }
       const file = await open(path, constants.O_RDWR | constants.O_NOFOLLOW);
       try {
@@ -343,7 +411,7 @@ export class ResumableUploads {
       receipt.phase = 'verifying';
       await this.save(receipt);
       const path = this.paths(id).bytes;
-      assertPrivateFile(path);
+      await assertPrivateFileAsync(path);
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
         if ((await file.stat()).size !== receipt.committedBytes)

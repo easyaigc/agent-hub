@@ -404,3 +404,203 @@ test(
     await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
   },
 );
+
+test('resident verifier correlates fresh live identities, coalesces concurrent reads and retires timed-out children', async (t) => {
+  const { default: cp } = await import('node:child_process');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { queryWindowsSharedServiceProcesses: query } =
+    await import('../packages/codex-adapter/dist/windows-shared-service.js');
+  const helper = process.env.AGENT_HUB_WINDOWS_HELPER_EXE;
+  process.env.AGENT_HUB_WINDOWS_HELPER_EXE = process.execPath;
+  const spawn = cp.spawn,
+    children = [];
+  const target = [111, 7811, 222, 7812];
+  const mock = t.mock.method(cp, 'spawn', (file, args, options) => {
+    assert.equal(options.windowsHide, true);
+    assert.deepEqual(args, ['serve-shared', ...target.map(String)]);
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `
+      require('node:readline').createInterface({input:process.stdin}).on('line', id => {
+        if (id === '4') return;
+        const row = {
+          executorPid:111,proxyPid:222,executorPath:'codex.exe',proxyPath:'node.exe',
+          executorStartedAtUnixMs:Number(id),proxyStartedAtUnixMs:2000,
+          userSid:'fixture',sameUser:true,sameSession:id!=='3'
+        };
+        process.stdout.write(id+'\\t'+JSON.stringify(row)+'\\n');
+      });
+    `,
+      ],
+      options,
+    );
+    children.push(child);
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(async () => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    if (helper === undefined) delete process.env.AGENT_HUB_WINDOWS_HELPER_EXE;
+    else process.env.AGENT_HUB_WINDOWS_HELPER_EXE = helper;
+    for (const child of children)
+      if (child.exitCode === null && child.signalCode === null) {
+        const closed = new Promise((done) => child.once('close', done));
+        child.ref();
+        child.kill();
+        await closed;
+      }
+  });
+  const replies = await Promise.all([query(...target), query(...target)]);
+  assert.deepEqual(
+    replies.map((v) => v.executorStartedAtUnixMs),
+    [1, 1],
+  );
+  assert.equal((await query(...target)).executorStartedAtUnixMs, 2);
+  await assert.rejects(query(...target), /ownership rejected/);
+  await assert.rejects(query(...target, 60), {
+    code: 'DESKTOP_SHARED_LISTENER_TIMEOUT',
+    listenerProbeFailure: 'DESKTOP_SHARED_LISTENER_TIMEOUT',
+  });
+  assert.equal(children.length, 1);
+  assert.equal((await query(...target)).executorStartedAtUnixMs, 1);
+  assert.equal(children.length, 2);
+});
+
+test('Windows gate exhaustion yields the event loop and reports a coded probe timeout without spawning', async () => {
+  const { queryWindowsSharedServiceProcesses: query } =
+    await import('../packages/codex-adapter/dist/windows-shared-service.js');
+  const { getWindowsProcessGate } =
+    await import('../packages/codex-adapter/dist/windows-process.js');
+  const gate = new Int32Array(getWindowsProcessGate());
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const keepAlive = setInterval(() => {}, 1000);
+  let tick = false;
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    Atomics.store(gate, 0, 99);
+    setImmediate(() => {
+      tick = true;
+    });
+    await assert.rejects(query(77, 4500, 88, 4501, 80), {
+      code: 'DESKTOP_SHARED_LISTENER_TIMEOUT',
+    });
+    assert.equal(tick, true);
+    assert.equal(Atomics.load(gate, 0), 99);
+  } finally {
+    clearInterval(keepAlive);
+    Object.defineProperty(process, 'platform', platform);
+    Atomics.store(gate, 0, 0);
+    Atomics.notify(gate, 0);
+  }
+});
+
+test('Windows connect uses discovery once, checks again after handshake, preserves reader only on transient failure', async () => {
+  const { DesktopRuntime, DesktopCommandNotSubmitted } =
+    await import('../packages/codex-adapter/dist/desktop-ipc.js');
+  const timeout = Object.assign(new DesktopCommandNotSubmitted('deadline'), {
+    code: 'DESKTOP_SHARED_LISTENER_TIMEOUT',
+    listenerProbeFailure: 'DESKTOP_SHARED_LISTENER_TIMEOUT',
+  });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  let inspections = 0,
+    readerCloses = 0,
+    owner = 'A',
+    fail;
+  const options = { mode: 'desktop-runtime', sharedWebsocketUrl: 'ws://127.0.0.1:7634' };
+  const runtime = new DesktopRuntime(options, 'fixture', 'fixture');
+  const control = new DesktopSharedControl(options.sharedWebsocketUrl, 'cli', {
+    client: { async connect() {}, close() {} },
+    inspectService() {
+      inspections++;
+      if (fail) throw fail;
+      return owner;
+    },
+  });
+  runtime.reader = {
+    ready: true,
+    async configureExecutable() {},
+    close() {
+      readerCloses++;
+    },
+  };
+  runtime.ipc = control;
+  runtime.installation = {
+    available: true,
+    async resolve() {
+      return { executable: 'cli', sharedIdentity: 'A', generation: 'g' };
+    },
+  };
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    fail = timeout;
+    await assert.rejects(runtime.connect(), { code: timeout.code });
+    assert.equal(readerCloses, 0);
+    assert.equal(inspections, 1);
+    fail = undefined;
+    await runtime.connect();
+    assert.equal(runtime.ready, true);
+    assert.equal(inspections, 2);
+    const resolve = runtime.installation.resolve;
+    runtime.installation.resolve = async () => {
+      throw timeout;
+    };
+    await assert.rejects(runtime.connect(true), { code: timeout.code });
+    assert.equal(runtime.ready, true);
+    runtime.installation.resolve = resolve;
+    control.close();
+    owner = 'B';
+    await assert.rejects(runtime.connect(), /owner changed/);
+    assert.equal(readerCloses, 1);
+    assert.equal(control.ready, false);
+  } finally {
+    control.close();
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
+
+test('listener deadlines do not poison the discovery cache or apply 15s catalog backoff', async () => {
+  const { DesktopInstallation } =
+    await import('../packages/codex-adapter/dist/desktop-installation.js');
+  const { DesktopWorkspaceView } =
+    await import('../packages/codex-adapter/dist/desktop-workspace-view.js');
+  const timeout = Object.assign(new Error('deadline'), { code: 'DESKTOP_SHARED_LISTENER_TIMEOUT' });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const view = new DesktopWorkspaceView({ hostId: 'fixture' }, 'fixture', 'cli', 'fixture');
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    let calls = 0;
+    const installation = new DesktopInstallation(
+      { windowsDesktopConfig: 'fixture' },
+      'fixture',
+      async () => {
+        if (++calls <= 5) throw timeout;
+        throw new Error('real owner rejection');
+      },
+    );
+    for (let i = 0; i < 5; i++) {
+      await assert.rejects(installation.resolve(), { code: timeout.code });
+      assert.equal(installation.available, true);
+    }
+    assert.equal(calls, 5);
+    await assert.rejects(installation.resolve(), /owner rejection/);
+    await assert.rejects(installation.resolve(), /owner rejection/);
+    assert.equal(installation.available, false);
+    assert.equal(calls, 6);
+    let attempts = 0;
+    view.session.connectDesktopReader = async () => {
+      attempts++;
+      throw timeout;
+    };
+    for (let i = 0; i < 5; i++) {
+      await assert.rejects(view.workspace(), { code: timeout.code, status: 503 });
+      assert.equal(view.status.retryAfterMs, 0);
+    }
+    assert.equal(attempts, 5);
+  } finally {
+    view.close();
+    Object.defineProperty(process, 'platform', platform);
+  }
+});

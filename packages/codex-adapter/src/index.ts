@@ -16,14 +16,19 @@ export {
 export { CreationError } from './desktop-creation.js';
 export {
   assertPrivateDirectory,
+  assertPrivateDirectoryAsync,
   assertPrivateFile,
+  assertPrivateFileAsync,
   protectWindowsStateDirectory,
   protectWindowsStateFile,
+  protectWindowsStateFileAsync,
+  makePrivateDirectory,
   makePrivateDirectorySync,
   openPrivateFileSync,
   openPrivateFile,
   writePrivateFileSync,
   renamePrivateFileSync,
+  renamePrivateFile,
   resolveBundledWindowsNativeHelper,
 } from './desktop-platform.js';
 export { runDesktopStdioBridge } from './desktop-stdio-bridge.js';

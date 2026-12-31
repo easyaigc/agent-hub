@@ -2132,3 +2132,77 @@ test(
     assert.equal(native.events().filter((v) => v.event === 'spawn').length, 5);
   },
 );
+
+test('replacing a failed synchronous channel never parks Main during the next cold startup', async (t) => {
+  const f = await fixture(t, 'wrong-id'),
+    platform = await f.platform();
+  assert.throws(() => asWindows(() => platform.protectWindowsStateFile('old-intent')), unavailable);
+  await f.retired(f.events().find((v) => v.event === 'spawn').pid);
+  await writeFile(
+    join(f.directory, 'config.json'),
+    JSON.stringify({ mode: 'ok', log: f.log, responseBytes: f.p.responseBytes }),
+  );
+  const wait = t.mock.method(Atomics, 'wait', () =>
+    assert.fail('Main blocked waiting on recovery'),
+  );
+  try {
+    assert.throws(() => asWindows(() => platform.protectWindowsStateFile('unsubmitted')), {
+      code: 'WINDOWS_PRIVATE_STATE_UNAVAILABLE',
+      stage: 'recovering',
+    });
+  } finally {
+    wait.mock.restore();
+  }
+  await until(
+    () => f.events().filter((v) => v.event === 'spawn').length === 2,
+    'Fresh transport did not start',
+  );
+  await until(() => {
+    try {
+      asWindows(() => platform.protectWindowsStateFile('fresh-intent'));
+      return true;
+    } catch (error) {
+      if (error.stage !== 'recovering') throw error;
+      return false;
+    }
+  }, 'Fresh transport never became ready');
+  assert.deepEqual(
+    f
+      .events()
+      .filter((v) => v.event === 'request')
+      .map((v) => v.path),
+    ['old-intent', 'fresh-intent'],
+  );
+});
+
+test('private state success diagnostics are sampled and rejection is always retained', async (t) => {
+  const f = await fixture(t, 'reject-second');
+  const { runtimeDiagnosticChannel } = await import(new URL('./diagnostic-events.js', f.moduleURL));
+  const events = [];
+  const listener = (event) => {
+    if (event.scope === 'private-state' || event.scope === 'private-native') events.push(event);
+  };
+  runtimeDiagnosticChannel.subscribe(listener);
+  try {
+    const backend = f.open();
+    backend.call('check', 'first');
+    assert.throws(() => backend.call('check', 'refused'), rejected);
+    for (let i = 0; i < 300; i++) backend.call('check', 'fast');
+    await until(
+      () => events.some((v) => v.stage === 'native-response' && v.request === 256),
+      'No sample from native transport',
+    );
+    assert(
+      events.some((v) => v.scope === 'private-state' && v.code === 'UNSAFE_WINDOWS_PRIVATE_STATE'),
+    );
+    assert(
+      events.some((v) => v.scope === 'private-native' && v.code === 'UNSAFE_WINDOWS_PRIVATE_STATE'),
+    );
+    assert(
+      events.filter((v) => v.stage === 'call-finished' || v.stage === 'native-response').length <
+        20,
+    );
+  } finally {
+    runtimeDiagnosticChannel.unsubscribe(listener);
+  }
+});

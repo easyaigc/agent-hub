@@ -1145,7 +1145,7 @@ export function createWindowsPrivateStateBackend(
     const operationAt = performance.now();
     waitMs = 0;
     phase = 'startup';
-    record('call', { action });
+
     try {
       const startup = performance.now() + timeouts.startupMs;
       while (Atomics.load(control, p.state) === p.starting) {
@@ -1164,7 +1164,7 @@ export function createWindowsPrivateStateBackend(
       )
         throw unavailable();
       phase = 'response';
-      record('startup-ready', { elapsedMs: performance.now() - operationAt });
+      if (!nextId) record('startup-ready', { elapsedMs: performance.now() - operationAt });
       const id = ++nextId;
       const deadline = performance.now() + timeouts.operationMs;
       Atomics.store(control, p.request, id);
@@ -1184,7 +1184,7 @@ export function createWindowsPrivateStateBackend(
           phase = 'response-deadline';
           throw unavailable();
         }
-        record('response-wait', { remainingMs: remaining });
+
         yield { index: p.result, expected: p.waiting, timeout: remaining };
       }
       const length = Atomics.load(control, p.length);
@@ -1219,7 +1219,9 @@ export function createWindowsPrivateStateBackend(
       if ((error as { code?: string }).code !== 'UNSAFE_WINDOWS_PRIVATE_STATE') fail();
       throw error;
     } finally {
-      record('call-finished', { action, elapsedMs: performance.now() - operationAt, waitMs });
+      const elapsedMs = performance.now() - operationAt;
+      if (elapsedMs >= 100 || nextId === 1 || nextId % 256 === 0)
+        record('call-finished', { action, elapsedMs, waitMs });
       busy = false;
     }
   }
@@ -1228,6 +1230,7 @@ export function createWindowsPrivateStateBackend(
       return {
         closed,
         state: Atomics.load(control, p.state),
+        starting: Atomics.load(control, p.state) === p.starting,
         gone: Atomics.load(control, p.state) === p.gone,
         pid: Atomics.load(control, p.pid),
       };

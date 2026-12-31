@@ -13,6 +13,9 @@ fn run_windows(args: &[String]) -> i32 {
             println!("{HELPER_VERSION}");
             0
         }
+        Some("serve-shared") if args.len() == 5 => {
+            agent_hub_windows_native_helper::win_shared_service::serve(&args[1..])
+        }
         Some("serve") if args.len() == 1 => win_private_state::serve(),
         Some("private-state") if args.len() == 3 => {
             match win_private_state::execute_once(&args[1], &args[2]) {
@@ -98,7 +101,7 @@ fn run_windows(args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("USAGE: agent-hub-win-helper <serve|private-state|verify-authenticode|task-query|task-run|task-stop|task-set-enabled|task-delete|--version>");
+            eprintln!("USAGE: agent-hub-win-helper <serve|serve-shared|private-state|verify-authenticode|task-query|task-run|task-stop|task-set-enabled|task-delete|--version>");
             2
         }
     }

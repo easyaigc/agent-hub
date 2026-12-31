@@ -10,12 +10,11 @@ import {
 } from '@codex-manage/protocol';
 import {
   RuntimeError,
-  makePrivateDirectorySync,
+  makePrivateDirectory,
   openPrivateFile,
-  renamePrivateFileSync,
-  protectWindowsStateDirectory,
-  protectWindowsStateFile,
-  assertPrivateFile,
+  renamePrivateFile,
+  protectWindowsStateFileAsync,
+  assertPrivateFileAsync,
 } from '@codex-manage/codex-adapter';
 
 /** Host-owned, fixed destination. This service never submits an Agent command. */
@@ -31,14 +30,13 @@ export class FileTransfers {
   }
   private async directory(path: string) {
     try {
-      makePrivateDirectorySync(path);
+      await makePrivateDirectory(path);
       if (!(await lstat(path)).isDirectory() || (await realpath(path)) !== resolve(path))
         throw new RuntimeError(
           409,
           '文件接收目录已变化或包含符号链接，请在电脑上检查',
           'TRANSFER_DESTINATION_UNSAFE',
         );
-      protectWindowsStateDirectory(path);
     } catch (error) {
       // Windows can reject a reparse point before the portable lstat check.
       // Keep that refusal and the same transfer-level conflict contract.
@@ -79,8 +77,8 @@ export class FileTransfers {
       } finally {
         await file.close();
       }
-      protectWindowsStateFile(temporary);
-      renamePrivateFileSync(temporary, destination);
+      await protectWindowsStateFileAsync(temporary);
+      await renamePrivateFile(temporary, destination);
       await this.syncDirectory(this.records);
     } finally {
       await rm(temporary, { force: true });
@@ -109,7 +107,7 @@ export class FileTransfers {
   private async read(id: string): Promise<FileTransferReceipt> {
     const path = this.recordPath(id);
     try {
-      assertPrivateFile(path);
+      await assertPrivateFileAsync(path);
       const receipt = JSON.parse(await readFile(path, 'utf8')) as FileTransferReceipt;
       const { phase, destinationPath, createdAt, ...manifest } = receipt;
       this.manifest(manifest);
@@ -189,7 +187,7 @@ export class FileTransfers {
         throw new RuntimeError(409, '电脑上的接收文件已改变');
       // Crash recovery only adopts a file that still satisfies the same
       // Windows owner and DACL contract as a newly published file.
-      if (process.platform === 'win32') assertPrivateFile(receipt.destinationPath);
+      if (process.platform === 'win32') await assertPrivateFileAsync(receipt.destinationPath);
       file = await open(receipt.destinationPath, 'r');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
@@ -268,7 +266,7 @@ export class FileTransfers {
       const staging = join(stagingDirectory, id + '.partial');
       await rm(staging, { force: true });
 
-      assertPrivateFile(sourcePath);
+      await assertPrivateFileAsync(sourcePath);
       const srcStat = await lstat(sourcePath, { bigint: true });
       if (
         !srcStat.isFile() ||
@@ -301,7 +299,7 @@ export class FileTransfers {
           } finally {
             await stagedHandle.close();
           }
-          protectWindowsStateFile(staging);
+          await protectWindowsStateFileAsync(staging);
           await this.directory(this.destinationDirectory);
           await this.directory(stagingDirectory);
           try {
@@ -336,7 +334,7 @@ export class FileTransfers {
   ): Promise<FileTransferReceipt> {
     const file = await openPrivateFile(staging, 'wx', 0o600);
     try {
-      protectWindowsStateFile(staging);
+      await protectWindowsStateFileAsync(staging);
       let size = 0;
       const hash = createHash('sha256');
       for await (const chunk of source) {

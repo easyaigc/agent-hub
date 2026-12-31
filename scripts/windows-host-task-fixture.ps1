@@ -109,9 +109,9 @@ function Get-CimInstance($ClassName, $Filter, $Property, $OperationTimeoutSec) {
     $global:FixtureQueries++
     if ($Scenario -in @('slow-queries', 'command-budget', 'wide-tree')) { $global:FixtureElapsedMs += 2000 }
     $records = @($global:FixtureProcesses.Values | Where-Object { -not $_.Native.HasExited } | ForEach-Object { $_.Record })
-    if ($Filter -match "^Name = 'node.exe' OR Name = 'host-launcher.exe'$") {
+    if ($Filter -eq "Name = 'node.exe' OR Name = 'host-launcher.exe' OR Name = 'agent-hub-win-launcher.exe'") {
         $global:FixtureRootQueries++
-        $records | Where-Object { $_.Name -in @('node.exe', 'host-launcher.exe') }
+        $records | Where-Object { $_.Name -in @('node.exe', 'host-launcher.exe', 'agent-hub-win-launcher.exe') }
     } else {
         $clauses = [Regex]::Matches($Filter, '(ProcessId|ParentProcessId) = (\d+)')
         Assert-Fixture ($clauses.Count -gt 0 -and $clauses.Count -le 32) 'Unbounded parent query'

@@ -60,6 +60,7 @@ async function readProcessFields(pid: number, fields: string): Promise<string> {
     // owner must still invalidate the connection.
     if (deadline.aborted && (error as NodeJS.ErrnoException).code === 'ABORT_ERR')
       throw Object.assign(new DesktopCommandNotSubmitted('原桌面进程归属校验超时，请稍后重试'), {
+        code: DESKTOP_SHARED_LISTENER_TIMEOUT,
         listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
         probe: 'ps',
       });
@@ -119,6 +120,7 @@ export async function verifyDesktopSharedService(
           WINDOWS_SHARED_LISTENER_TIMEOUT
       ) {
         throw Object.assign(new DesktopCommandNotSubmitted('原桌面监听进程校验超时，请稍后重试'), {
+          code: DESKTOP_SHARED_LISTENER_TIMEOUT,
           listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
         });
       }
@@ -204,6 +206,7 @@ export async function verifyDesktopSharedService(
     throw new Error('Original desktop launcher lineage unavailable');
   if (!sockets)
     throw Object.assign(new DesktopCommandNotSubmitted('原桌面监听进程校验超时，请稍后重试'), {
+      code: DESKTOP_SHARED_LISTENER_TIMEOUT,
       listenerProbeFailure: DESKTOP_SHARED_LISTENER_TIMEOUT,
     });
   const listeners = sockets.stdout
@@ -370,10 +373,12 @@ export class DesktopSharedControl {
     if (!fresh) this.verifying = work;
     return work;
   }
-  async connect(): Promise<void> {
+  async connect(verifiedBeforeConnect?: string): Promise<void> {
     if (this.ready) return;
     const generation = ++this.generation;
-    this.identity = await this.inspectService();
+    // Discovery already performed the live preflight. Keep the independent
+    // post-handshake check so a changed listener cannot inherit that identity.
+    this.identity = verifiedBeforeConnect ?? (await this.inspectService());
     if (generation !== this.generation) throw new Error('Desktop connection closed');
     await this.client.connect();
     if (generation !== this.generation) {

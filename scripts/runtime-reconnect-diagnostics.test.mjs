@@ -785,3 +785,19 @@ test(
     }
   },
 );
+
+test('upload diagnostics name only fixed routes and redact identifiers and query strings', () => {
+  for (const suffix of ['', '/capabilities', '/chunk', '/complete', '/cancel']) {
+    const route = '/v1/uploads' + suffix;
+    assert.deepEqual(safeDiagnostic({ route, method: 'POST', body: 'private' }), {
+      route,
+      method: 'POST',
+    });
+  }
+  for (const route of [
+    '/v1/uploads?id=private',
+    '/v1/uploads/private',
+    '/v1/uploads/chunk?offset=20',
+  ])
+    assert.equal(safeDiagnostic({ route }).route, '/other');
+});

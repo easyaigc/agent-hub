@@ -114,6 +114,8 @@ const loadedDigest = (() => {
     'desktop-ipc.js',
     'desktop-shared-control.js',
     'windows-shared-service.js',
+    'desktop-installation.js',
+    'desktop-installation-worker.js',
     'desktop-framing.js',
     'desktop-creation.js',
     'runtime-session.js',

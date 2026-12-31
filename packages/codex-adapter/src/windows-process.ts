@@ -112,6 +112,17 @@ export function withWindowsProcessCreation<T>(
     // event loop is blocked. Poll it without restarting the original deadline.
     Atomics.wait(owner, 0, current, Math.min(50, remaining));
   }
+  return runWithGate(owner, timeoutMs, deadline, create, active);
+}
+
+function runWithGate<T>(
+  owner: Int32Array,
+  timeoutMs: number,
+  deadline: number,
+  create: (remainingTimeoutMs: number) => T,
+  active?: () => boolean,
+): T {
+  const token = threadId + 1;
   let invoked = false;
   let value: T | undefined;
   let failure: { error: unknown } | undefined;
@@ -132,4 +143,33 @@ export function withWindowsProcessCreation<T>(
   Atomics.notify(owner, 0);
   if (failure) throw failure.error;
   return value as T;
+}
+
+/** Wait for other isolates without parking the HTTP event loop. Acquisition and
+ * spawn still run together under the original gate, with the original deadline. */
+export async function withWindowsProcessCreationAsync<T>(
+  timeoutMs: number,
+  create: (remainingTimeoutMs: number) => T,
+): Promise<T> {
+  if (process.platform !== 'win32') return create(timeoutMs);
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs <= 0 ||
+    timeoutMs > 0x7fffffff ||
+    threadId >= 0x7fffffff
+  )
+    throw unavailable();
+  const owner = new Int32Array(getWindowsProcessGate());
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    const current = Atomics.load(owner, 0);
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw unavailable(true);
+    if (current === 0) {
+      if (Atomics.compareExchange(owner, 0, 0, threadId + 1) !== 0) continue;
+      return runWithGate(owner, timeoutMs, deadline, create);
+    }
+    if (current === threadId + 1) throw unavailable();
+    await Atomics.waitAsync(owner, 0, current, remaining).value;
+  }
 }

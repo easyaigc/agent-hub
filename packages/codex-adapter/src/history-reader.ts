@@ -1,7 +1,7 @@
 import { directParentCatalog, verifyOfficialChild, snapshotLineagePage } from './parent-lineage.js';
 import { diagnosticEvent } from './diagnostic-events.js';
 import { retireMetadataProcess } from './metadata-process.js';
-import { withWindowsProcessCreation } from './windows-process.js';
+import { withWindowsProcessCreationAsync } from './windows-process.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createJsonLineReader } from './json-lines.js';
@@ -231,7 +231,8 @@ export class CodexHistoryReader {
     const creation: { child?: ChildProcessWithoutNullStreams } = {};
     let spawnFailure: Error | undefined;
     try {
-      withWindowsProcessCreation(15000, (remaining) => {
+      await withWindowsProcessCreationAsync(15000, (remaining) => {
+        assertOpen();
         this.startupTimeout = remaining;
         creation.child = spawn(executable, ['app-server', '--stdio'], {
           windowsHide: true,
@@ -307,6 +308,7 @@ export class CodexHistoryReader {
     try {
       // Even a gate failure after spawn must retain and retire its actual child.
       if (spawnFailure) throw spawnFailure;
+      assertOpen();
       await this.rpc('initialize', {
         clientInfo: {
           name: 'codex_manage_history',

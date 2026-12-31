@@ -529,7 +529,11 @@ function executeHttpOverAgent(options: {
       }
       finish(err);
     });
-    dispatched = true;
+    // A keep-alive Agent can still be performing the pin check when write()
+    // queues the body. A failed handshake has not dispatched a POST.
+    req.once('socket', () => {
+      dispatched = true;
+    });
     if (hasFileBody) {
       fileStream = createReadStream(options.bodyFilePath!, { highWaterMark: 1024 * 1024 });
       fileStream.on('error', (err) => {
@@ -1241,45 +1245,109 @@ export interface AntigravityStatusResponse {
   }>;
 }
 
+function parseProbeAntigravity(text: string, peer: UnifiedPeerEntry) {
+  const status = JSON.parse(text) as AntigravityStatusResponse;
+  const target = status?.target;
+  if (
+    target?.agentId !== 'antigravity' ||
+    target.hostId !== peer.target.hostId ||
+    !target.workspaceId ||
+    !target.runtimeId
+  )
+    throw Object.assign(new Error('HOST_IDENTITY_MISMATCH'), { code: 'HOST_IDENTITY_MISMATCH' });
+  return status;
+}
+
+function workspaceHttpError(result: PinnedRequestResult) {
+  let code = `HTTP_${result.statusCode}`;
+  let message = `WORKSPACE_HTTP_${result.statusCode}`;
+  let reason: string | undefined;
+  let diagnosticId: string | undefined;
+  try {
+    const body = JSON.parse(result.bodyText) as Record<string, unknown>;
+    if (typeof body.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(body.code)) {
+      reason = body.code;
+      if (NON_FAILOVER_ERROR_CODES.has(reason) || reason === 'RELAY_AUTH_FAILED') {
+        code = reason;
+        if (typeof body.error === 'string' && body.error.trim()) message = body.error.trim();
+      }
+    }
+    if (typeof body.diagnosticId === 'string' && UUID_PATTERN.test(body.diagnosticId))
+      diagnosticId = body.diagnosticId;
+  } catch {
+    // Old hosts can reply with plain text.
+  }
+  return Object.assign(new Error(message), {
+    code,
+    statusCode: result.statusCode,
+    workspace: {
+      available: false,
+      statusCode: result.statusCode,
+      ...(reason ? { reason } : {}),
+      ...(diagnosticId ? { diagnosticId } : {}),
+    },
+  });
+}
+
 export async function probeUnifiedPeer(
   registry: UnifiedPeerRegistry,
   selector: string,
+  options: { allowDegraded?: boolean } = {},
 ): Promise<{
   peer: UnifiedPeerEntry;
   endpointUsed: string;
   authKind: 'device-token-v1' | 'legacy-client-key';
   capabilities: string[];
   antigravity?: AntigravityStatusResponse;
+  workspace?: { available: boolean; statusCode?: number; reason?: string; diagnosticId?: string };
 }> {
   const peer = registry.resolvePeer(selector, { agentId: 'codex' });
-  const { result, authKind } = await executeAuthenticatedPeerRequest(registry, peer, {
-    path: '/v1/workspace',
-    method: 'GET',
-    timeoutMs: 8_000,
-  });
-  if (result.statusCode !== 200) {
-    let errorCode = `HTTP_${result.statusCode}`;
-    let errorMessage = `WORKSPACE_HTTP_${result.statusCode}`;
-    try {
-      const errJson = JSON.parse(result.bodyText) as { code?: unknown; error?: unknown };
-      if (
-        errJson.code === 'AUTH_GRANT_EXPIRED' ||
-        errJson.code === 'AGENT_SCOPE_FORBIDDEN' ||
-        errJson.code === 'RELAY_AUTH_FAILED'
-      ) {
-        errorCode = errJson.code;
-        if (typeof errJson.error === 'string' && errJson.error.trim()) {
-          errorMessage = errJson.error.trim();
-        }
-      }
-    } catch {
-      /* Plain non-JSON error body. */
-    }
-    throw Object.assign(new Error(errorMessage), {
-      code: errorCode,
-      statusCode: result.statusCode,
+  let workspaceResponse;
+  try {
+    workspaceResponse = await executeAuthenticatedPeerRequest(registry, peer, {
+      path: '/v1/workspace',
+      method: 'GET',
+      timeoutMs: 8_000,
     });
+    if (workspaceResponse.result.statusCode !== 200)
+      throw workspaceHttpError(workspaceResponse.result);
+  } catch (error) {
+    // Only the CLI's node-level probe can report partial availability. Never
+    // persist a partial response as a verified Codex workspace or new grants.
+    const failure = error as Partial<ReturnType<typeof workspaceHttpError>>;
+    if (
+      !options.allowDegraded ||
+      !['HTTP_503', 'TIMEOUT'].includes(failure.code ?? '') ||
+      peer.authorizationMeta?.allowedAgents?.includes('antigravity') === false
+    )
+      throw error;
+    let live;
+    try {
+      live = await executeAuthenticatedPeerRequest(registry, peer, {
+        path: `/v1/antigravity?hostId=${encodeURIComponent(peer.target.hostId)}`,
+        method: 'GET',
+        timeoutMs: 8_000,
+      });
+    } catch (fallbackError) {
+      if (NON_FAILOVER_ERROR_CODES.has((fallbackError as NodeJS.ErrnoException).code ?? ''))
+        throw fallbackError;
+      throw error;
+    }
+    if (live.result.statusCode !== 200) throw error;
+    const antigravity = parseProbeAntigravity(live.result.bodyText, peer);
+    if (antigravity.ready !== true) throw error;
+    const capabilities = ['antigravity:desktop:v1'];
+    if (antigravity.mode === 'machine-v2') capabilities.push('antigravity:desktop:v2');
+    return {
+      peer,
+      endpointUsed: live.result.endpointUsed,
+      authKind: live.authKind,
+      capabilities,
+      antigravity,
+      workspace: failure.workspace ?? { available: false, reason: 'TIMEOUT' },
+    };
   }
+  const { result, authKind } = workspaceResponse;
   const parsed = JSON.parse(result.bodyText) as {
     host?: { hostId?: unknown; name?: unknown };
     hostId?: unknown;
@@ -1341,7 +1409,7 @@ export async function probeUnifiedPeer(
       timeoutMs: 8_000,
     });
     if (agyRes.result.statusCode === 200) {
-      antigravity = JSON.parse(agyRes.result.bodyText) as AntigravityStatusResponse;
+      antigravity = parseProbeAntigravity(agyRes.result.bodyText, peer);
       antigravitySummary = {
         ...(antigravity.mode ? { mode: antigravity.mode } : {}),
         ...(antigravity.conversationId ? { conversationId: antigravity.conversationId } : {}),
@@ -2009,11 +2077,7 @@ export async function fetchPeerCodexWorkspace(
     method: 'GET',
     timeoutMs: 10_000,
   });
-  if (result.statusCode !== 200) {
-    throw Object.assign(new Error(`WORKSPACE_HTTP_${result.statusCode}`), {
-      code: `HTTP_${result.statusCode}`,
-    });
-  }
+  if (result.statusCode !== 200) throw workspaceHttpError(result);
   const data = JSON.parse(result.bodyText) as {
     projects?: Array<{ id?: unknown; name?: unknown }>;
     threads?: Array<{
@@ -3574,6 +3638,28 @@ export async function transferPeerFile(
         ensureDirectSession(initialCapResult.endpointUsed, initialCapResult.transportUsed);
       }
 
+      const prepManifest = {
+        version: 1,
+        hostId: peer.target.hostId,
+        id: operationId,
+        purpose: 'file-transfer',
+        threadId: null,
+        creationId: null,
+        attachmentId: null,
+        name: saved.manifest.name,
+        mediaType: saved.manifest.mediaType,
+        sizeBytes: saved.manifest.sizeBytes,
+        sha256: saved.manifest.sha256,
+      };
+
+      function checkUploadManifest(receipt: Record<string, unknown>) {
+        const recorded = receipt.manifest as Record<string, unknown> | undefined;
+        if (recorded && Object.entries(prepManifest).some(([k, v]) => recorded[k] !== v))
+          throw Object.assign(new Error('UPLOAD_MANIFEST_CONFLICT'), {
+            code: 'UPLOAD_MANIFEST_CONFLICT',
+          });
+      }
+
       const queryUploadStatus = async () => {
         const res = await sendUploadReq({
           path: `/v1/uploads?${baseQs()}`,
@@ -3595,8 +3681,10 @@ export async function transferPeerFile(
             res.headers,
           );
         }
+        const receipt = JSON.parse(res.bodyText) as Record<string, unknown>;
+        checkUploadManifest(receipt);
         return {
-          receipt: JSON.parse(res.bodyText) as Record<string, unknown>,
+          receipt,
           endpointUsed: res.endpointUsed,
           transportUsed: res.transportUsed,
         };
@@ -3745,34 +3833,48 @@ export async function transferPeerFile(
           hostId: peer.target.hostId,
           target: targetParam,
         }).toString();
-        const prepBody = JSON.stringify({
-          version: 1,
-          hostId: peer.target.hostId,
-          id: operationId,
-          purpose: 'file-transfer',
-          threadId: null,
-          creationId: null,
-          attachmentId: null,
-          name: saved.manifest.name,
-          mediaType: saved.manifest.mediaType,
-          sizeBytes: saved.manifest.sizeBytes,
-          sha256: saved.manifest.sha256,
-        });
-        const prepParsed = await withConcurrencyRetry(
-          () =>
-            sendUploadReq({
-              path: `/v1/uploads?${prepQs}`,
-              method: 'POST',
-              body: prepBody,
-              timeoutMs: 20_000,
-            }),
-          (res) => {
-            endpointUsed = res.endpointUsed;
-            transportUsed = res.transportUsed;
-            return JSON.parse(res.bodyText) as Record<string, unknown>;
-          },
-        );
-        uploadReceipt = prepParsed;
+        try {
+          uploadReceipt = await withConcurrencyRetry(
+            () =>
+              sendUploadReq({
+                path: `/v1/uploads?${prepQs}`,
+                method: 'POST',
+                body: JSON.stringify(prepManifest),
+                timeoutMs: 20_000,
+              }),
+            (res) => {
+              endpointUsed = res.endpointUsed;
+              transportUsed = res.transportUsed;
+              return JSON.parse(res.bodyText) as Record<string, unknown>;
+            },
+          );
+        } catch (error) {
+          if (!isTransientOutcomeError(error)) throw error;
+          // The server may still be preparing the receipt. Only a matching
+          // durable manifest allows progress. Never replay the POST on timeout.
+          closeDirectSession();
+          const check = await queryUploadStatus().catch((lookupError: unknown) => {
+            const code = (lookupError as NodeJS.ErrnoException).code ?? '';
+            if (NON_FAILOVER_ERROR_CODES.has(code) || code === 'UPLOAD_MANIFEST_CONFLICT')
+              throw lookupError;
+            return null;
+          });
+          if (!check?.receipt?.manifest)
+            return finalize('outcome-unknown', check?.endpointUsed ?? endpointUsed);
+          uploadReceipt = check.receipt;
+          endpointUsed = check.endpointUsed;
+          transportUsed = check.transportUsed;
+        }
+        checkUploadManifest(uploadReceipt);
+        if (uploadReceipt.phase === 'completed')
+          return finalize(
+            'completed',
+            endpointUsed,
+            (uploadReceipt.result as Record<string, unknown> | undefined) ?? uploadReceipt,
+          );
+        if (uploadReceipt.phase === 'cancelled' || uploadReceipt.phase === 'failed')
+          return finalize(uploadReceipt.phase, endpointUsed, uploadReceipt);
+        if (uploadReceipt.phase !== 'uploading') return finalize('outcome-unknown', endpointUsed);
       }
 
       const legacyChunkCap = Math.min(

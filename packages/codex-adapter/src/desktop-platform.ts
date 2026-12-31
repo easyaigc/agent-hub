@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { lstat, open as openFile } from 'node:fs/promises';
+import { lstat, mkdir, open as openFile, rename } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Duplex } from 'node:stream';
 import { homedir } from 'node:os';
@@ -29,6 +29,7 @@ import {
   createWindowsPrivateStateBackend,
   type PrivateStateNativeStage,
   type WindowsPrivateFileIdentity,
+  type WindowsPrivateStateAction,
   parseWindowsPrivateFileIdentity,
   parseWindowsPrivateStateRejection,
 } from './desktop-private-state-native.js';
@@ -36,6 +37,7 @@ import {
   isWindowsScriptBlocked,
   windowsHostScriptArgs,
   withWindowsProcessCreation,
+  withWindowsProcessCreationAsync,
 } from './windows-process.js';
 import type { TraceSnapshotItem, TraceSnapshotValue } from './desktop-trace-native.js';
 
@@ -348,6 +350,7 @@ export function windowsPrivateStateNativeExecutable(
   return windowsPrivateStateExecutable('private-state', active, observeStage);
 }
 let privateStateBackend: ReturnType<typeof createWindowsPrivateStateBackend> | undefined;
+let recoveringSyncBackend = false;
 let privateStateAsyncBackend: ReturnType<typeof createWindowsPrivateStateBackend> | undefined;
 let privateStateAsyncQueue: Promise<void> = Promise.resolve();
 let privateStateAsyncGeneration = 0;
@@ -359,9 +362,21 @@ function privateState(
 ): WindowsPrivateFileIdentity | undefined {
   // A later independent call may create a new channel only after confirmed child exit.
   // Never retry this call, including when its operation may already have executed.
-  if (privateStateBackend?.status.gone) privateStateBackend = undefined;
+  if (privateStateBackend?.status.gone) {
+    recoveringSyncBackend = isMainThread && !privateStateBackend.status.closed;
+    privateStateBackend = undefined;
+  }
   privateStateBackend ??= createWindowsPrivateStateBackend();
   try {
+    // Never wait through a second cold bootstrap on the HTTP thread after a
+    // timed-out operation. The replacement starts independently; no unknown
+    // operation is replayed and callers can retry once it actually reports ready.
+    if (recoveringSyncBackend && privateStateBackend.status.starting)
+      throw Object.assign(new Error('Windows private state recovering'), {
+        code: 'WINDOWS_PRIVATE_STATE_UNAVAILABLE',
+        stage: 'recovering',
+      });
+    recoveringSyncBackend = false;
     return privateStateBackend.call(action, path);
   } catch (error) {
     try {
@@ -654,7 +669,7 @@ export function protectWindowsStateFileAsync(path: string): Promise<void> {
 }
 
 function privateStateAsync(
-  action: 'protect-file' | 'check' | 'create-file' | 'release-file',
+  action: WindowsPrivateStateAction,
   path: string,
 ): Promise<WindowsPrivateFileIdentity | undefined> {
   if (process.platform !== 'win32') return Promise.resolve(undefined);
@@ -662,12 +677,14 @@ function privateStateAsync(
   const queuedAt = performance.now();
   privateStateQueued++;
   const call = privateStateAsyncQueue.then(async () => {
-    diagnosticEvent({
-      scope: 'private-queue',
-      stage: 'dispatch',
-      pending: privateStateQueued,
-      queueMs: performance.now() - queuedAt,
-    });
+    const queueMs = performance.now() - queuedAt;
+    if (queueMs >= 100)
+      diagnosticEvent({
+        scope: 'private-queue',
+        stage: 'dispatch',
+        pending: privateStateQueued,
+        queueMs,
+      });
     if (generation !== privateStateAsyncGeneration)
       throw Object.assign(new Error('Windows private state unavailable'), {
         code: 'WINDOWS_PRIVATE_STATE_UNAVAILABLE',
@@ -695,6 +712,32 @@ export async function assertPrivateFileAsync(path: string): Promise<void> {
   if (process.platform === 'win32') await privateStateAsync('check', path);
   else if (stat.uid !== process.getuid?.() || stat.mode & 0o022)
     throw new Error('Unsafe private file');
+}
+
+/** Both Windows helpers protect the target during create-directory, including existing directories. */
+export async function makePrivateDirectory(path: string): Promise<void> {
+  if (process.platform === 'win32') await privateStateAsync('create-directory', path);
+  else await mkdir(path, { recursive: true, mode: 0o700 });
+}
+
+export async function assertPrivateDirectoryAsync(path: string): Promise<void> {
+  const stat = await lstat(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe private directory');
+  if (process.platform === 'win32') await privateStateAsync('check', path);
+  else if (stat.uid !== process.getuid?.() || stat.mode & 0o077)
+    throw new Error('Unsafe private directory');
+}
+
+export async function renamePrivateFile(source: string, target: string): Promise<void> {
+  if (process.platform === 'win32') {
+    await assertPrivateFileAsync(source);
+    try {
+      await assertPrivateFileAsync(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  await rename(source, target);
 }
 
 /** Handle-based Windows trace read. Never uses POSIX mode bits as an ACL check. */
@@ -1191,6 +1234,9 @@ export function windowsAdapterDigest(): string {
   const hash = createHash('sha256');
   for (const name of new Set([
     'desktop-platform.js',
+    'desktop-installation.js',
+    'desktop-installation-worker.js',
+    'windows-shared-service.js',
     'windows-process.js',
     'desktop-private-state-native.js',
     'desktop-private-state-native-worker.js',
@@ -1219,6 +1265,7 @@ export function windowsAdapterDigest(): string {
     'runtime-session.js',
     'approval-requests.js',
     'runtime-persistence.js',
+    'runtime-state-encoder.js',
     'runtime-diagnostics.js',
     'diagnostic-events.js',
     'runtime-diagnostic-writer.js',
@@ -1299,7 +1346,9 @@ export async function openWindowsDesktopPipe(
   if (signal?.aborted)
     throw Object.assign(new Error('Bridge startup cancelled'), { code: 'ABORT_ERR' });
   let startupMs = 30_000;
-  const child = withWindowsProcessCreation(startupMs, (remaining) => {
+  const child = await withWindowsProcessCreationAsync(startupMs, (remaining) => {
+    if (signal?.aborted)
+      throw Object.assign(new Error('Bridge startup cancelled'), { code: 'ABORT_ERR' });
     startupMs = remaining;
     return spawn(
       powershell(),

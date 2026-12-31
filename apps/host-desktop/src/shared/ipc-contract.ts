@@ -2,6 +2,7 @@ import type {
   CreateScheduledTaskInput,
   HostAccessGrantAgent,
   HostAccessGrantCreatedResult,
+  HostAccessGrantDirection,
   HostAccessGrantSummary,
   HostAccessGrantType,
   HostLocalAdminBindingSummary,
@@ -304,8 +305,14 @@ export interface PeerAuthorizationMetaDto {
   grantType?: HostAccessGrantType;
   grantId?: string;
   grantLabel?: string;
+  direction?: HostAccessGrantDirection;
   allowedAgents?: readonly HostAccessGrantAgent[];
   expiresAt?: string | null;
+}
+
+export interface PeerReciprocalOutcomeDto {
+  status: 'completed' | 'fallback_unidirectional' | 'unknown';
+  message: string;
 }
 
 export interface PeerComputerDto {
@@ -318,6 +325,7 @@ export interface PeerComputerDto {
   supportsAntigravity?: boolean;
   antigravity?: PeerAntigravitySummaryDto;
   authorizationMeta?: PeerAuthorizationMetaDto;
+  reciprocalOutcome?: PeerReciprocalOutcomeDto;
   target: HostLocalAdminMachineTarget;
   connectionMode: 'host-key' | 'automatic' | 'easywork-native';
   easyWorkPairing?: 'automatic' | 'code';
@@ -413,6 +421,7 @@ export interface InboundBindingsSnapshotDto {
 export interface CreateAccessGrantInputDto {
   grantType: HostAccessGrantType;
   allowedAgents: readonly HostAccessGrantAgent[];
+  direction?: HostAccessGrantDirection;
   label?: string;
   accessExpiresAt?: string | null;
   claimExpiresAt?: string | null;
@@ -421,6 +430,7 @@ export interface CreateAccessGrantInputDto {
 
 export interface AccessGrantsSnapshotDto {
   supported: boolean;
+  reciprocalSupported?: boolean;
   stale: boolean;
   legacyNotice?: string;
   checkedAt: string | null;
@@ -429,7 +439,12 @@ export interface AccessGrantsSnapshotDto {
 }
 
 export type HostAccessGrantCreatedDto = HostAccessGrantCreatedResult;
-export type { HostAccessGrantAgent, HostAccessGrantSummary, HostAccessGrantType };
+export type {
+  HostAccessGrantAgent,
+  HostAccessGrantDirection,
+  HostAccessGrantSummary,
+  HostAccessGrantType,
+};
 
 export interface DiagnosticEntryDto {
   id: string;
@@ -572,6 +587,8 @@ export interface PairHostInput {
   easyWorkCode?: string;
   mode: 'host-key' | 'automatic';
   alias?: string;
+  /** Strictly requires explicit `true` from visible UI consent to execute reciprocal pairing. */
+  acceptReciprocal?: boolean;
 }
 
 export interface InstallPlanDto {

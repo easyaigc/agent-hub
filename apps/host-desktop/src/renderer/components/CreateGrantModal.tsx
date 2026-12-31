@@ -3,6 +3,7 @@ import type {
   CreateAccessGrantInputDto,
   HostAccessGrantAgent,
   HostAccessGrantCreatedDto,
+  HostAccessGrantDirection,
   HostAccessGrantType,
   LocalInstallationDto,
 } from '../../shared/ipc-contract.js';
@@ -11,6 +12,7 @@ import { AntigravityIcon, CodexIcon } from './BrandIcons.js';
 
 interface Props {
   installation: LocalInstallationDto | null;
+  reciprocalSupported?: boolean;
   onClose: () => void;
   onCreate: (input: CreateAccessGrantInputDto) => Promise<HostAccessGrantCreatedDto>;
   onCopy: (text: string) => Promise<void>;
@@ -84,8 +86,17 @@ export function formatRemainingDuration(
   };
 }
 
-export function CreateGrantModal({ installation, onClose, onCreate, onCopy }: Props) {
+export function CreateGrantModal({
+  installation,
+  reciprocalSupported = true,
+  onClose,
+  onCreate,
+  onCopy,
+}: Props) {
   const [grantType, setGrantType] = useState<HostAccessGrantType>('temporary');
+  const [direction, setDirection] = useState<HostAccessGrantDirection>(
+    reciprocalSupported ? 'bidirectional' : 'unidirectional',
+  );
   const [allowCodex, setAllowCodex] = useState(true);
   const [allowAntigravity, setAllowAntigravity] = useState(true);
   const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>('24h');
@@ -147,9 +158,13 @@ export function CreateGrantModal({ installation, onClose, onCreate, onCopy }: Pr
 
     setSubmitting(true);
     try {
+      const effectiveDirection: HostAccessGrantDirection = reciprocalSupported
+        ? direction
+        : 'unidirectional';
       const res = await onCreate({
         grantType,
         allowedAgents,
+        ...(reciprocalSupported ? { direction: effectiveDirection } : {}),
         ...(label.trim() ? { label: label.trim() } : {}),
         accessExpiresAt,
         maxClaims,
@@ -170,12 +185,17 @@ export function CreateGrantModal({ installation, onClose, onCreate, onCopy }: Pr
     const primaryEndpoint = endpoints[0];
     const extraEndpoints = endpoints.slice(1, 3);
     const fp = installation?.discoveryFingerprint;
+    const directionLabel =
+      result.grant.direction === 'bidirectional'
+        ? '双向授权（配对后自动互通，权限与有效期保持一致）'
+        : '单向授权（仅对方访问本机）';
     const lines = [
       `Agent Hub ${result.grant.grantType === 'temporary' ? '临时授权' : '永久授权'}`,
       `电脑：${installation?.hostName ?? '本机 Host'}`,
       ...(primaryEndpoint ? [`地址：${primaryEndpoint}`] : []),
       ...(extraEndpoints.length > 0 ? [`备用地址：${extraEndpoints.join(' / ')}`] : []),
       ...(fp ? [`指纹前 8 位：${fp.slice(0, 8).toUpperCase()}`] : []),
+      `授权方向：${directionLabel}`,
       `授权范围：${scopeLabel}`,
       `有效期：${
         result.grant.grantType === 'temporary'
@@ -221,6 +241,36 @@ export function CreateGrantModal({ installation, onClose, onCreate, onCopy }: Pr
               )}
 
               <form onSubmit={(e) => void handleSubmit(e)}>
+                <div className="form-field">
+                  <label className="form-label">授权方向</label>
+                  <div className="segmented-control">
+                    <button
+                      type="button"
+                      data-testid="grant-direction-bidirectional"
+                      className={`segmented-btn ${direction === 'bidirectional' && reciprocalSupported ? 'active' : ''}`}
+                      disabled={!reciprocalSupported}
+                      onClick={() => setDirection('bidirectional')}
+                    >
+                      双向授权（默认）
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="grant-direction-unidirectional"
+                      className={`segmented-btn ${direction === 'unidirectional' || !reciprocalSupported ? 'active' : ''}`}
+                      onClick={() => setDirection('unidirectional')}
+                    >
+                      单向授权
+                    </button>
+                  </div>
+                  <div className="form-hint">
+                    {!reciprocalSupported
+                      ? '当前运行的本机 Host 版本暂不支持双向授权，请先重启或更新本机 Host 服务；当前仍可生成单向授权码。'
+                      : direction === 'bidirectional'
+                        ? '对端电脑使用此授权码配对时将同步建立双向连接（权限与有效期保持一致）；手机端或未运行 Host 的设备会自动处理为仅单向连接。'
+                        : '仅允许对方访问本机，不建立反向连接（对方无法被本机反向发消息）。'}
+                  </div>
+                </div>
+
                 <div className="form-field">
                   <label className="form-label">授权类型</label>
                   <div className="segmented-control">
@@ -380,6 +430,13 @@ export function CreateGrantModal({ installation, onClose, onCreate, onCopy }: Pr
               <div className="grant-code-box">
                 <div className="grant-code-header">
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span
+                      className={`pill ${
+                        created.grant.direction === 'bidirectional' ? 'pill-info' : 'pill-neutral'
+                      }`}
+                    >
+                      {created.grant.direction === 'bidirectional' ? '双向授权' : '单向授权'}
+                    </span>
                     <span
                       className={`pill ${
                         created.grant.grantType === 'temporary' ? 'pill-warn' : 'pill-success'

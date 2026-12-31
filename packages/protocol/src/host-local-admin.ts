@@ -1,4 +1,5 @@
 import type { RuntimeTarget } from './agent-management.js';
+import type { CodexPrivateConnectionReply } from './codex-private-connection.js';
 import {
   assertStrongRoomSecret,
   canonicalRelayOrigin,
@@ -34,12 +35,16 @@ export type HostLocalAdminMachineTarget = Pick<
 
 export type HostAccessGrantAgent = 'codex' | 'antigravity';
 export type HostAccessGrantType = 'permanent' | 'temporary';
+export type HostAccessGrantDirection = 'bidirectional' | 'unidirectional';
 export type HostAccessGrantStatus = 'pending' | 'active' | 'expired' | 'revoked';
+
+export const RECIPROCAL_PAIRING_CAPABILITY = 'private-connections:reciprocal:v1' as const;
 
 export interface HostAccessGrantSummary {
   grantId: string;
   label?: string;
   grantType: HostAccessGrantType;
+  direction: HostAccessGrantDirection;
   codePrefix: string;
   allowedAgents: readonly HostAccessGrantAgent[];
   /** Null means unlimited devices can claim this grant (multi-device temporary sharing). */
@@ -67,10 +72,32 @@ export interface HostLocalAdminBindingSummary {
   hostKeyAuthorized: boolean;
   grantId?: string;
   grantType?: HostAccessGrantType;
+  grantDirection?: HostAccessGrantDirection;
   grantLabel?: string;
   allowedAgents?: readonly HostAccessGrantAgent[];
   expiresAt?: string | null;
   expired?: boolean;
+  reciprocalPeerId?: string;
+  reciprocalOrigin?: 'issued_via_reciprocal';
+}
+
+export interface ReciprocalPeerDescriptor {
+  name: string;
+  platform: 'darwin' | 'win32' | 'linux' | 'unknown';
+  target: HostLocalAdminMachineTarget;
+  fingerprint: string;
+  certPem: string;
+  endpoints: readonly string[];
+  supportsAntigravity: boolean;
+  relayRoomId?: string;
+}
+
+export interface HostReciprocalBindingIssuedResult {
+  peer: ReciprocalPeerDescriptor;
+  reply: CodexPrivateConnectionReply;
+  identityProof: string;
+  binding: HostLocalAdminBindingSummary;
+  createdNewBinding: boolean;
 }
 
 export interface HostLocalAdminRevokeReceipt {
@@ -138,10 +165,27 @@ export type HostLocalAdminRequest =
       target: HostLocalAdminMachineTarget;
       grantType: HostAccessGrantType;
       allowedAgents: readonly HostAccessGrantAgent[];
+      direction?: HostAccessGrantDirection;
       label?: string;
       accessExpiresAt?: string | null;
       claimExpiresAt?: string | null;
       maxClaims?: number | null;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'issueReciprocalBinding';
+      target: HostLocalAdminMachineTarget;
+      clientOperationId: string;
+      peerTarget: HostLocalAdminMachineTarget;
+      peerPublicKey: string;
+      challengeId: string;
+      challengeNonce: string;
+      grantType: HostAccessGrantType;
+      allowedAgents: readonly HostAccessGrantAgent[];
+      expiresAt?: string | null;
+      label?: string;
+      peerName?: string;
     }
   | {
       version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
@@ -297,6 +341,7 @@ export type HostLocalAdminResponse =
         | HostLocalAdminRevokeReceipt
         | HostLocalAdminUnknownReceipt
         | HostAccessGrantCreatedResult
+        | HostReciprocalBindingIssuedResult
         | {
             target: HostLocalAdminMachineTarget;
             grants: readonly HostAccessGrantSummary[];
@@ -526,10 +571,17 @@ export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminReques
     strictObjectWithOptionals(
       raw,
       ['version', 'requestId', 'operation', 'target', 'grantType', 'allowedAgents'],
-      ['label', 'accessExpiresAt', 'claimExpiresAt', 'maxClaims'],
+      ['direction', 'label', 'accessExpiresAt', 'claimExpiresAt', 'maxClaims'],
     );
     if (raw.grantType !== 'permanent' && raw.grantType !== 'temporary') {
       throw new Error('Invalid grantType');
+    }
+    let direction: HostAccessGrantDirection | undefined;
+    if (raw.direction !== undefined) {
+      if (raw.direction !== 'bidirectional' && raw.direction !== 'unidirectional') {
+        throw new Error('Invalid direction');
+      }
+      direction = raw.direction;
     }
     const allowedAgents = parseAllowedAgents(raw.allowedAgents);
     const label =
@@ -568,10 +620,65 @@ export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminReques
       target: parseHostLocalAdminMachineTarget(raw.target),
       grantType: raw.grantType,
       allowedAgents,
+      ...(direction !== undefined ? { direction } : {}),
       ...(label ? { label } : {}),
       ...(accessExpiresAt !== undefined ? { accessExpiresAt } : {}),
       ...(claimExpiresAt !== undefined ? { claimExpiresAt } : {}),
       ...(maxClaims !== undefined ? { maxClaims } : {}),
+    };
+  }
+  if (operation === 'issueReciprocalBinding') {
+    strictObjectWithOptionals(
+      raw,
+      [
+        'version',
+        'requestId',
+        'operation',
+        'target',
+        'clientOperationId',
+        'peerTarget',
+        'peerPublicKey',
+        'challengeId',
+        'challengeNonce',
+        'grantType',
+        'allowedAgents',
+      ],
+      ['expiresAt', 'label', 'peerName'],
+    );
+    if (raw.grantType !== 'permanent' && raw.grantType !== 'temporary') {
+      throw new Error('Invalid grantType');
+    }
+    if (typeof raw.peerPublicKey !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(raw.peerPublicKey)) {
+      throw new Error('Invalid peerPublicKey');
+    }
+    if (typeof raw.challengeNonce !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(raw.challengeNonce)) {
+      throw new Error('Invalid challengeNonce');
+    }
+    const expiresAt =
+      raw.expiresAt === undefined
+        ? undefined
+        : raw.expiresAt === null
+          ? null
+          : parseIsoTimestamp(raw.expiresAt);
+    const label =
+      raw.label !== undefined ? printableBoundedString(raw.label, 0, 80).trim() : undefined;
+    const peerName =
+      raw.peerName !== undefined ? printableBoundedString(raw.peerName, 0, 80).trim() : undefined;
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'issueReciprocalBinding',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      clientOperationId: parseUuid(raw.clientOperationId),
+      peerTarget: parseHostLocalAdminMachineTarget(raw.peerTarget),
+      peerPublicKey: raw.peerPublicKey,
+      challengeId: parseUuid(raw.challengeId),
+      challengeNonce: raw.challengeNonce,
+      grantType: raw.grantType,
+      allowedAgents: parseAllowedAgents(raw.allowedAgents),
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      ...(label ? { label } : {}),
+      ...(peerName ? { peerName } : {}),
     };
   }
   if (operation === 'listGrants') {

@@ -293,6 +293,13 @@ export function AuthorizationPage({
                       >
                         <span
                           className={`pill ${
+                            grant.direction === 'bidirectional' ? 'pill-info' : 'pill-neutral'
+                          }`}
+                        >
+                          {grant.direction === 'bidirectional' ? '双向' : '单向'}
+                        </span>
+                        <span
+                          className={`pill ${
                             grant.grantType === 'temporary' ? 'pill-warn' : 'pill-neutral'
                           }`}
                         >
@@ -459,10 +466,22 @@ export function AuthorizationPage({
                               ? isTemp
                                 ? '临时授权'
                                 : '永久授权'
-                              : binding.hostKeyAuthorized
-                                ? '主管理密钥'
-                                : '历史配对'}
+                              : binding.reciprocalOrigin === 'issued_via_reciprocal'
+                                ? `${isTemp ? '临时' : '永久'} · 双向互配`
+                                : binding.hostKeyAuthorized
+                                  ? '主管理密钥'
+                                  : '历史配对'}
                         </span>
+                        {(binding.grantDirection === 'bidirectional' ||
+                          binding.reciprocalOrigin === 'issued_via_reciprocal') && (
+                          <span className="pill pill-info">
+                            {binding.reciprocalOrigin === 'issued_via_reciprocal'
+                              ? '双向互配'
+                              : binding.reciprocalPeerId
+                                ? '双向已互通'
+                                : '允许双向'}
+                          </span>
+                        )}
                         {scopeAgents.includes('codex') && (
                           <span className="pill pill-neutral" style={{ gap: 4 }}>
                             <CodexIcon size={12} />
@@ -625,8 +644,17 @@ export function AuthorizationPage({
           title={extendTarget.kind === 'grant' ? '延长授权码有效期' : '延长设备临时授权'}
           subtitle={
             extendTarget.kind === 'grant'
-              ? `授权码 ${extendTarget.grant.codePrefix}… 延期后，已通过该授权码绑定的设备有效期将同步顺延。`
-              : `延长设备 ${extendTarget.binding.alias || extendTarget.binding.publicKeySha256.slice(0, 12)} 的临时访问截止时间。`
+              ? `授权码 ${extendTarget.grant.codePrefix}… 延期后，已通过该授权码绑定的设备有效期将同步顺延。${
+                  extendTarget.grant.direction === 'bidirectional'
+                    ? '（仅更新对方访问本机的入站有效期，本机访问对方的反向授权由对端独立管理）'
+                    : ''
+                }`
+              : `延长设备 ${extendTarget.binding.alias || extendTarget.binding.publicKeySha256.slice(0, 12)} 的临时访问截止时间。${
+                  extendTarget.binding.grantDirection === 'bidirectional' ||
+                  extendTarget.binding.reciprocalOrigin === 'issued_via_reciprocal'
+                    ? '（仅更新本机入站授权，对端反向授权需在对端独立管理）'
+                    : ''
+                }`
           }
           currentExpiresAt={
             extendTarget.kind === 'grant'

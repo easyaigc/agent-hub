@@ -37,6 +37,7 @@ export const HOST_UPGRADE_TX_FILENAME = 'upgrade-transaction-v1.json';
 /** Files that MUST NEVER be overwritten or restored during an upgrade rollback. */
 export const PROTECTED_AUTHORITATIVE_STATE_FILES = new Set([
   'private-connections-v1.json',
+  'access-grants-v1.json',
   'runtime.json',
   'access-token',
   'host-manager-intent-v1.json',
@@ -2027,6 +2028,7 @@ export function stageHostUpgradeTransaction(options: {
     if (
       PROTECTED_AUTHORITATIVE_STATE_FILES.has(normalized) ||
       normalized.startsWith('private-connections') ||
+      normalized.startsWith('access-grants') ||
       normalized.startsWith('lifecycle-operations') ||
       normalized.includes('..')
     ) {

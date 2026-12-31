@@ -1258,15 +1258,64 @@ export async function probeUnifiedPeer(
     timeoutMs: 8_000,
   });
   if (result.statusCode !== 200) {
-    throw Object.assign(new Error(`WORKSPACE_HTTP_${result.statusCode}`), {
-      code: `HTTP_${result.statusCode}`,
+    let errorCode = `HTTP_${result.statusCode}`;
+    let errorMessage = `WORKSPACE_HTTP_${result.statusCode}`;
+    try {
+      const errJson = JSON.parse(result.bodyText) as { code?: unknown; error?: unknown };
+      if (
+        errJson.code === 'AUTH_GRANT_EXPIRED' ||
+        errJson.code === 'AGENT_SCOPE_FORBIDDEN' ||
+        errJson.code === 'RELAY_AUTH_FAILED'
+      ) {
+        errorCode = errJson.code;
+        if (typeof errJson.error === 'string' && errJson.error.trim()) {
+          errorMessage = errJson.error.trim();
+        }
+      }
+    } catch {
+      /* Plain non-JSON error body. */
+    }
+    throw Object.assign(new Error(errorMessage), {
+      code: errorCode,
+      statusCode: result.statusCode,
     });
   }
   const parsed = JSON.parse(result.bodyText) as {
     host?: { hostId?: unknown; name?: unknown };
     hostId?: unknown;
     capabilities?: unknown;
+    authorization?: {
+      grantType?: unknown;
+      grantId?: unknown;
+      grantLabel?: unknown;
+      direction?: unknown;
+      allowedAgents?: unknown;
+      expiresAt?: unknown;
+    };
   };
+  let authorizationMeta: UnifiedPeerEntry['authorizationMeta'] = peer.authorizationMeta;
+  if (parsed.authorization && typeof parsed.authorization === 'object') {
+    const a = parsed.authorization;
+    const allowedAgents = Array.isArray(a.allowedAgents)
+      ? a.allowedAgents.filter(
+          (x): x is 'codex' | 'antigravity' => x === 'codex' || x === 'antigravity',
+        )
+      : undefined;
+    authorizationMeta = {
+      ...(a.grantType === 'permanent' || a.grantType === 'temporary'
+        ? { grantType: a.grantType }
+        : {}),
+      ...(typeof a.grantId === 'string' ? { grantId: a.grantId } : {}),
+      ...(typeof a.grantLabel === 'string' ? { grantLabel: a.grantLabel } : {}),
+      ...(a.direction === 'bidirectional' || a.direction === 'unidirectional'
+        ? { direction: a.direction }
+        : {}),
+      ...(allowedAgents && allowedAgents.length > 0 ? { allowedAgents } : {}),
+      ...(typeof a.expiresAt === 'string' || a.expiresAt === null
+        ? { expiresAt: a.expiresAt }
+        : {}),
+    };
+  }
   const returnedHostId =
     typeof parsed.host?.hostId === 'string'
       ? parsed.host.hostId
@@ -1361,6 +1410,7 @@ export async function probeUnifiedPeer(
     capabilities,
     ...(hasAntigravityCapability ? { supportsAntigravity: true } : {}),
     ...(antigravitySummary ? { antigravity: antigravitySummary } : {}),
+    ...(authorizationMeta ? { authorizationMeta } : {}),
     certificatePath: certPath,
     trustedFingerprint: activeResult.peerFingerprint,
     fingerprint: activeResult.peerFingerprint,

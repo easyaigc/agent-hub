@@ -14,6 +14,7 @@ import {
   machineRuntimeTargetKey,
   type HostAccessGrantAgent,
   type HostAccessGrantCreatedResult,
+  type HostAccessGrantDirection,
   type HostAccessGrantStatus,
   type HostAccessGrantSummary,
   type HostAccessGrantType,
@@ -38,6 +39,8 @@ export interface StoredAccessGrant {
   target: RuntimeTarget;
   label?: string;
   grantType: HostAccessGrantType;
+  /** Optional for backward compatibility with legacy access-grants-v1.json (defaults to 'unidirectional'). */
+  direction?: HostAccessGrantDirection;
   /** SHA-256 hex digest of the plaintext grant code (plaintext is NEVER persisted). */
   codeHash: string;
   codePrefix: string;
@@ -55,6 +58,7 @@ export interface StoredAccessGrant {
 export interface CreateAccessGrantInput {
   grantType: HostAccessGrantType;
   allowedAgents: readonly HostAccessGrantAgent[];
+  direction?: HostAccessGrantDirection;
   label?: string;
   accessExpiresAt?: string | null;
   claimExpiresAt?: string | null;
@@ -119,6 +123,7 @@ export class AccessGrantStore {
       grantId: grant.grantId,
       ...(grant.label ? { label: grant.label } : {}),
       grantType: grant.grantType,
+      direction: grant.direction ?? 'unidirectional',
       codePrefix: grant.codePrefix,
       allowedAgents: [...grant.allowedAgents],
       maxClaims: grant.maxClaims,
@@ -190,6 +195,9 @@ export class AccessGrantStore {
         typeof item !== 'object' ||
         typeof item.grantId !== 'string' ||
         (item.grantType !== 'permanent' && item.grantType !== 'temporary') ||
+        (item.direction !== undefined &&
+          item.direction !== 'bidirectional' &&
+          item.direction !== 'unidirectional') ||
         typeof item.codeHash !== 'string' ||
         !/^[a-f0-9]{64}$/.test(item.codeHash) ||
         typeof item.codePrefix !== 'string' ||
@@ -277,6 +285,7 @@ export class AccessGrantStore {
       maxClaims = input.maxClaims === undefined ? 1 : input.maxClaims;
     }
 
+    const direction: HostAccessGrantDirection = input.direction ?? 'unidirectional';
     const prefix = input.grantType === 'temporary' ? 'aht_' : 'ahp_';
     const code = `${prefix}${randomBytes(24).toString('base64url')}`;
     const stored: StoredAccessGrant = {
@@ -284,6 +293,7 @@ export class AccessGrantStore {
       target: codexPrivateMachineTarget(target),
       ...(label ? { label } : {}),
       grantType: input.grantType,
+      direction,
       codeHash: hashGrantCode(code),
       codePrefix: code.slice(0, 10),
       allowedAgents,

@@ -733,7 +733,7 @@ export function isRelayDataFrame(frameType: RelayInnerFrameType): boolean {
   );
 }
 
-/** Shared exact Method + Canonical Path route allowlist (90 authenticated + 2 unauthenticated). */
+/** Shared exact Method + Canonical Path route allowlist (94 authenticated + 2 unauthenticated). */
 export const RELAY_UNAUTHENTICATED_ROUTES = new Set<string>([
   'GET /relay-host',
   'POST /connection/claim',
@@ -847,6 +847,9 @@ export const RELAY_AUTHENTICATED_ROUTES = new Set<string>([
   'GET /v1/antigravity/attachments/resolve',
   'GET /v1/antigravity/attachments/resolve-link',
   'GET /v1/antigravity/attachments/resolve-document-link',
+  // Reciprocal bidirectional pairing routes (2)
+  'POST /v1/private-connections/reciprocal/prepare',
+  'POST /v1/private-connections/reciprocal/complete',
   // Hybrid topology routes (3)
   'GET /v1/connection-routes',
   'GET /v1/discovery/peers',
@@ -876,6 +879,12 @@ export function relayRouteRequestBodyPolicy(
   const key = `${m} ${canonicalPath}`;
   if (key === 'POST /connection/claim') {
     return { maxDecompressedBytes: 8192, allowCompression: false };
+  }
+  if (key === 'POST /v1/private-connections/reciprocal/prepare') {
+    return { maxDecompressedBytes: 4096, allowCompression: false };
+  }
+  if (key === 'POST /v1/private-connections/reciprocal/complete') {
+    return { maxDecompressedBytes: 24_576, allowCompression: false };
   }
   if (key === 'POST /v1/uploads') {
     return { maxDecompressedBytes: 8192, allowCompression: true };

@@ -48,6 +48,8 @@ export interface StoredPeerRecord {
   pendingClaim?: PeerComputerDto['pendingClaim'];
   capabilities: string[];
   authorizationMeta?: PeerComputerDto['authorizationMeta'];
+  /** Monotonic credential timestamp (updated ONLY when device token/keypair changes, never on 401 verify). */
+  credentialUpdatedAt?: string;
   lastVerifiedAt?: string;
   lastError?: string;
   lastErrorCode?: string;

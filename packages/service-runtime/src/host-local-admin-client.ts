@@ -9,6 +9,7 @@ import {
   type CreateScheduledTaskInput,
   type HostAccessGrantAgent,
   type HostAccessGrantCreatedResult,
+  type HostAccessGrantDirection,
   type HostAccessGrantSummary,
   type HostAccessGrantType,
   type HostLocalAdminBindingSummary,
@@ -18,6 +19,7 @@ import {
   type HostLocalAdminResponse,
   type HostLocalAdminRevokeReceipt,
   type HostLocalAdminUnknownReceipt,
+  type HostReciprocalBindingIssuedResult,
   type RelayRuntimeConfigSummary,
   type RelayRuntimeStatus,
   type ReportScheduledTaskRunInput,
@@ -240,6 +242,7 @@ export class HostLocalAdminClient {
     input: {
       grantType: HostAccessGrantType;
       allowedAgents: readonly HostAccessGrantAgent[];
+      direction?: HostAccessGrantDirection;
       label?: string;
       accessExpiresAt?: string | null;
       claimExpiresAt?: string | null;
@@ -255,6 +258,7 @@ export class HostLocalAdminClient {
         target,
         grantType: input.grantType,
         allowedAgents: input.allowedAgents,
+        ...(input.direction !== undefined ? { direction: input.direction } : {}),
         ...(input.label ? { label: input.label } : {}),
         ...(input.accessExpiresAt !== undefined ? { accessExpiresAt: input.accessExpiresAt } : {}),
         ...(input.claimExpiresAt !== undefined ? { claimExpiresAt: input.claimExpiresAt } : {}),
@@ -264,7 +268,74 @@ export class HostLocalAdminClient {
     );
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
-    return res.result as HostAccessGrantCreatedResult;
+    const raw = res.result as HostAccessGrantCreatedResult;
+    return {
+      ...raw,
+      grant: {
+        ...raw.grant,
+        direction: raw.grant.direction ?? 'unidirectional',
+      },
+    };
+  }
+
+  async issueReciprocalBinding(
+    target: HostLocalAdminMachineTarget,
+    input: {
+      clientOperationId: string;
+      peerTarget: HostLocalAdminMachineTarget;
+      peerPublicKey: string;
+      challengeId: string;
+      challengeNonce: string;
+      grantType: HostAccessGrantType;
+      allowedAgents: readonly HostAccessGrantAgent[];
+      expiresAt?: string | null;
+      label?: string;
+      peerName?: string;
+    },
+  ): Promise<HostReciprocalBindingIssuedResult> {
+    const requestId = randomUUID();
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId,
+        operation: 'issueReciprocalBinding',
+        target,
+        clientOperationId: input.clientOperationId,
+        peerTarget: input.peerTarget,
+        peerPublicKey: input.peerPublicKey,
+        challengeId: input.challengeId,
+        challengeNonce: input.challengeNonce,
+        grantType: input.grantType,
+        allowedAgents: input.allowedAgents,
+        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+        ...(input.label ? { label: input.label } : {}),
+        ...(input.peerName ? { peerName: input.peerName } : {}),
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (res.version !== HOST_LOCAL_ADMIN_PROTOCOL_VERSION || res.requestId !== requestId) {
+      throw Object.assign(new Error('本机管理 IPC 响应标识不匹配'), {
+        code: 'LOCAL_ADMIN_PROTOCOL_MISMATCH',
+      });
+    }
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    const result = res.result as HostReciprocalBindingIssuedResult;
+    if (
+      !result ||
+      typeof result !== 'object' ||
+      !result.peer ||
+      typeof result.peer.fingerprint !== 'string' ||
+      !result.binding ||
+      typeof result.binding.publicKeySha256 !== 'string' ||
+      typeof result.identityProof !== 'string'
+    ) {
+      throw Object.assign(new Error('本机反向签发响应格式无效'), {
+        code: 'LOCAL_ADMIN_INVALID_RESPONSE',
+      });
+    }
+    return result;
   }
 
   async listGrants(target: HostLocalAdminMachineTarget): Promise<{
@@ -284,10 +355,17 @@ export class HostLocalAdminClient {
     );
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
-    return res.result as {
+    const raw = res.result as {
       target: HostLocalAdminMachineTarget;
       grants: readonly HostAccessGrantSummary[];
       checkedAt: string;
+    };
+    return {
+      ...raw,
+      grants: raw.grants.map((grant) => ({
+        ...grant,
+        direction: grant.direction ?? 'unidirectional',
+      })),
     };
   }
 
@@ -310,7 +388,8 @@ export class HostLocalAdminClient {
     );
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
-    return res.result as HostAccessGrantSummary;
+    const grant = res.result as HostAccessGrantSummary;
+    return { ...grant, direction: grant.direction ?? 'unidirectional' };
   }
 
   async revokeGrant(
@@ -330,7 +409,8 @@ export class HostLocalAdminClient {
     );
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
-    return res.result as HostAccessGrantSummary;
+    const grant = res.result as HostAccessGrantSummary;
+    return { ...grant, direction: grant.direction ?? 'unidirectional' };
   }
 
   async pruneGrants(target: HostLocalAdminMachineTarget): Promise<{ removedCount: number }> {

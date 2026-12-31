@@ -314,23 +314,36 @@ function classifyUnifiedVerifyError(error: unknown): UnifiedPeerLiveState {
       checkedAt,
     };
   }
-  if (code === 'CREDENTIALS_REJECTED') {
+  if (code === 'AUTH_GRANT_EXPIRED') {
+    return {
+      reachabilityStatus: 'reachable',
+      connectionStatus: 'disconnected',
+      authorizationStatusOverride: 'credentials_rejected',
+      lastError: '临时授权已到期，请向对方申请新的授权码后重新配对',
+      lastErrorCode: 'AUTH_GRANT_EXPIRED',
+      checkedAt,
+    };
+  }
+  if (code === 'CREDENTIALS_REJECTED' || code === 'RELAY_AUTH_FAILED' || code === 'HTTP_401') {
     return {
       reachabilityStatus: 'reachable',
       connectionStatus: 'disconnected',
       authorizationStatusOverride: 'credentials_rejected',
       lastError: '现有设备凭据被目标 Host 拒绝（401），可能已撤销或失效',
-      lastErrorCode: 'HTTP_401',
+      lastErrorCode: code === 'RELAY_AUTH_FAILED' ? 'RELAY_AUTH_FAILED' : 'HTTP_401',
       checkedAt,
     };
   }
-  if (code === 'PEER_FORBIDDEN') {
+  if (code === 'PEER_FORBIDDEN' || code === 'AGENT_SCOPE_FORBIDDEN' || code === 'HTTP_403') {
     return {
       reachabilityStatus: 'reachable',
       connectionStatus: 'disconnected',
       authorizationStatusOverride: 'forbidden',
-      lastError: '目标 Host 拒绝访问（403）',
-      lastErrorCode: 'HTTP_403',
+      lastError:
+        code === 'AGENT_SCOPE_FORBIDDEN'
+          ? '当前授权范围未开放该客户端访问（403）'
+          : '目标 Host 拒绝访问（403）',
+      lastErrorCode: code === 'AGENT_SCOPE_FORBIDDEN' ? 'AGENT_SCOPE_FORBIDDEN' : 'HTTP_403',
       checkedAt,
     };
   }
@@ -495,6 +508,29 @@ export class HostDesktopServiceController {
       allowLoopback,
       ...(this.unifiedRegistry ? { unifiedRegistry: this.unifiedRegistry } : {}),
       getNetworkConfig: () => this.networkConfigStore.read(),
+      localReciprocal: {
+        getLocalHostId: async () => {
+          try {
+            const snap = await this.inspectRawAsync();
+            return snap.hostId;
+          } catch {
+            return null;
+          }
+        },
+        issueBinding: async (input) => {
+          const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+          if (!capabilities.includes('private-connections:reciprocal:v1')) {
+            throw Object.assign(new Error('当前运行的本机 Host 版本暂不支持双向互配'), {
+              code: 'RECIPROCAL_UNSUPPORTED',
+            });
+          }
+          return await client.issueReciprocalBinding(target, input);
+        },
+        revokeBinding: async (publicKeySha256, clientOperationId) => {
+          const { client, target } = await this.resolveLocalAdminTarget();
+          await client.revokeBinding(target, publicKeySha256, clientOperationId);
+        },
+      },
       onUpdate: () => this.options.onStateChanged?.(),
     });
 
@@ -2293,6 +2329,7 @@ export class HostDesktopServiceController {
       ...(isLocalMachine ? { isLocalMachine: true } : {}),
       ...(hasAgyCap ? { supportsAntigravity: true } : {}),
       ...(antigravity ? { antigravity } : {}),
+      ...(entry.authorizationMeta ? { authorizationMeta: entry.authorizationMeta } : {}),
       target: {
         agentId: entry.target.agentId,
         hostId: entry.target.hostId,
@@ -2324,10 +2361,111 @@ export class HostDesktopServiceController {
     };
   }
 
+  /**
+   * Reconciles DesktopManagerStore from UnifiedPeerRegistry when Host Agent writes a newer
+   * verified device-token-v1 credential (e.g., via inbound reciprocal pairing) for an existing peer.
+   * Uses strict credential timestamps (never lastVerifiedAt) and prevents downgrading active permanent peers.
+   */
+  private reconcileStoredPeersFromUnified(targetPeerId?: string): void {
+    const reg = this.unifiedRegistry;
+    if (!reg) return;
+    const storedList = targetPeerId
+      ? (() => {
+          const s = this.store.getPeer(targetPeerId);
+          return s ? [s] : [];
+        })()
+      : this.store.listPeers();
+    if (storedList.length === 0) return;
+
+    const unifiedById = new Map(reg.listPeers().map((u) => [u.id, u]));
+    for (const stored of storedList) {
+      if (stored.agentId !== 'codex') continue;
+      const unified = unifiedById.get(stored.id);
+      if (
+        !unified ||
+        unified.agentId !== 'codex' ||
+        unified.authorizationStatus !== 'authorized' ||
+        unified.authKind !== 'device-token-v1'
+      ) {
+        continue;
+      }
+      const storedFp = (stored.trustedFingerprint ?? stored.fingerprint).toLowerCase();
+      const unifiedFp = (unified.trustedFingerprint ?? unified.fingerprint).toLowerCase();
+      if (!storedFp || storedFp !== unifiedFp) continue;
+
+      const cred = reg.resolveCredentialRecord(unified.id);
+      if (!cred || cred.authKind !== 'device-token-v1' || !cred.deviceToken) continue;
+
+      const isNewerCred =
+        cred.updatedAt > (stored.credentialUpdatedAt ?? '') &&
+        (Boolean(
+          unified.devicePublicKeySha256 &&
+          unified.devicePublicKeySha256 !== stored.devicePublicKeySha256,
+        ) ||
+          stored.authorizationStatus !== 'authorized');
+      if (!isNewerCred) continue;
+
+      // Never downgrade an active permanent credential with a temporary reciprocal credential
+      const storedIsActivePermanent =
+        stored.authorizationStatus === 'authorized' &&
+        stored.authorizationMeta?.grantType !== 'temporary' &&
+        !stored.authorizationMeta?.expiresAt;
+      if (storedIsActivePermanent && unified.authorizationMeta?.grantType === 'temporary') {
+        continue;
+      }
+
+      const nextRecord = {
+        ...stored,
+        name: unified.name || stored.name,
+        connectionMode: 'host-key' as const,
+        fingerprint: unifiedFp,
+        trustedFingerprint: unifiedFp,
+        certificateChanged: false,
+        routes:
+          unified.routes.length > 0
+            ? unified.routes.map((r) => ({
+                kind:
+                  r.kind === 'tailscale'
+                    ? ('tailscale' as const)
+                    : r.kind === 'manual'
+                      ? ('manual' as const)
+                      : ('lan' as const),
+                endpoint: r.endpoint,
+                ...(r.lastVerifiedAt ? { lastVerifiedAt: r.lastVerifiedAt } : {}),
+                active: r.active,
+              }))
+            : stored.routes,
+        ...(unified.relayRoute ? { relayRoute: unified.relayRoute } : {}),
+        authorizationStatus: 'authorized' as const,
+        ...(unified.devicePublicKeySha256
+          ? { devicePublicKeySha256: unified.devicePublicKeySha256 }
+          : {}),
+        ...(unified.authorizationMeta ? { authorizationMeta: unified.authorizationMeta } : {}),
+        credentialUpdatedAt: cred.updatedAt,
+        secrets: {
+          ...stored.secrets,
+          deviceTokenEnc: this.store.protectSecret(cred.deviceToken),
+          ...(cred.x25519PrivateKeyPem
+            ? { x25519PrivateKeyPemEnc: this.store.protectSecret(cred.x25519PrivateKeyPem) }
+            : {}),
+          ...(cred.x25519PublicKeyBase64Url
+            ? { x25519PublicKeyBase64Url: cred.x25519PublicKeyBase64Url }
+            : {}),
+        },
+      };
+      delete nextRecord.pendingClaim;
+      delete nextRecord.lastError;
+      delete nextRecord.lastErrorCode;
+      this.store.upsertPeer(nextRecord);
+      this.unifiedLiveState.delete(stored.id);
+    }
+  }
+
   async getPeersSnapshot(): Promise<{
     discovery: DiscoverySessionDto;
     peers: readonly PeerComputerDto[];
   }> {
+    this.reconcileStoredPeersFromUnified();
     const [rawLocal, localEasyWork] = await Promise.all([
       this.inspectRawAsync(),
       this.probeLocalEasyWorkListening(),
@@ -2520,6 +2658,7 @@ export class HostDesktopServiceController {
   }
 
   async verifyPeer(peerId: string): Promise<PeerComputerDto> {
+    this.reconcileStoredPeersFromUnified(peerId);
     const retryTimeoutMs = this.options.localPostSyncRetryTimeoutMs ?? 8_000;
     const retryDelayMs = this.options.localPostSyncRetryDelayMs ?? 350;
     const probeFn = this.options.probeUnifiedPeer ?? probeUnifiedPeer;
@@ -2767,6 +2906,7 @@ export class HostDesktopServiceController {
   }
 
   async closePeerConnection(peerId: string): Promise<PeerComputerDto> {
+    this.reconcileStoredPeersFromUnified(peerId);
     const inStore = this.store.listPeers().some((p) => p.id === peerId);
     if (inStore) {
       const closed = this.peers.closePeerConnection(peerId);
@@ -2834,6 +2974,28 @@ export class HostDesktopServiceController {
   }
 
   async setPeerAlias(peerId: string, alias: string): Promise<PeerComputerDto> {
+    this.reconcileStoredPeersFromUnified(peerId);
+    const inStore = this.store.listPeers().some((p) => p.id === peerId);
+    if (inStore) {
+      return this.peers.setPeerAlias(peerId, alias);
+    }
+    if (this.unifiedRegistry) {
+      const allUnified = this.unifiedRegistry.listPeers();
+      const exact = allUnified.find((p) => p.id === peerId);
+      const byHost = exact ? [exact] : allUnified.filter((p) => p.target.hostId === peerId);
+      const target = byHost.length === 1 ? byHost[0] : undefined;
+      if (target) {
+        const trimmed = alias.trim().slice(0, 64);
+        const updatedPeer = { ...target };
+        if (trimmed) updatedPeer.alias = trimmed;
+        else delete updatedPeer.alias;
+        this.unifiedRegistry.upsertPeer(updatedPeer);
+        this.options.onStateChanged?.();
+        const snap = await this.getPeersSnapshot();
+        const found = snap.peers.find((p) => p.id === target.id);
+        if (found) return found;
+      }
+    }
     return this.peers.setPeerAlias(peerId, alias);
   }
 
@@ -2964,6 +3126,7 @@ export class HostDesktopServiceController {
       if (!capabilities.includes('access-grants:v1')) {
         return {
           supported: false,
+          reciprocalSupported: false,
           stale: false,
           legacyNotice:
             '当前运行的本机 Host 版本尚未升级至支持临时/永久授权码，请重启或更新本机 Host 服务。',
@@ -2971,9 +3134,11 @@ export class HostDesktopServiceController {
           grants: [],
         };
       }
+      const reciprocalSupported = capabilities.includes('private-connections:reciprocal:v1');
       const res = await client.listGrants(target);
       return {
         supported: true,
+        reciprocalSupported,
         stale: false,
         checkedAt: res.checkedAt,
         grants: res.grants,
@@ -2982,6 +3147,7 @@ export class HostDesktopServiceController {
       if (error instanceof LegacyHostAdminUnavailableError) {
         return {
           supported: false,
+          reciprocalSupported: false,
           stale: true,
           legacyNotice: '本机 Host 服务未监听或版本过旧，启动监听后可生成与管理授权码。',
           checkedAt: null,
@@ -2990,6 +3156,7 @@ export class HostDesktopServiceController {
       }
       return {
         supported: true,
+        reciprocalSupported: false,
         stale: true,
         checkedAt: null,
         grants: [],
@@ -3005,14 +3172,22 @@ export class HostDesktopServiceController {
     if (!capabilities.includes('access-grants:v1')) {
       throw new Error('当前运行的本机 Host 版本不支持生成授权码，请重启或更新本机 Host 服务');
     }
-    const created = await client.createGrant(target, input);
+    const reciprocalSupported = capabilities.includes('private-connections:reciprocal:v1');
+    if (!reciprocalSupported && input.direction === 'bidirectional') {
+      throw new Error('当前运行的本机 Host 版本尚不支持双向授权码，请先重启或更新本机 Host 服务');
+    }
+    const { direction, ...baseInput } = input;
+    const created = await client.createGrant(target, {
+      ...baseInput,
+      ...(reciprocalSupported && direction !== undefined ? { direction } : {}),
+    });
     const snapshot = await this.listAccessGrants();
     this.store.addDiagnostic({
       scope: 'access-grants',
       stage: 'create',
       level: 'info',
       targetHostId: target.hostId,
-      message: `已生成${created.grant.grantType === 'temporary' ? '临时' : '永久'}授权码 ${created.grant.codePrefix}…（范围：${created.grant.allowedAgents.join('+')}）`,
+      message: `已生成${created.grant.direction === 'bidirectional' ? '双向' : '单向'}${created.grant.grantType === 'temporary' ? '临时' : '永久'}授权码 ${created.grant.codePrefix}…（范围：${created.grant.allowedAgents.join('+')}）`,
     });
     this.options.onStateChanged?.();
     return { created, snapshot };

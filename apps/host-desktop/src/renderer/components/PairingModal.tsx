@@ -6,11 +6,49 @@ import { FingerprintGroups } from './HostDetailDrawer.js';
 
 interface Props {
   peer: PeerComputerDto;
+  localHostId?: string | null;
+  localReciprocalReady?: boolean;
   onClose: () => void;
   onSubmit: (input: PairHostInput) => Promise<void>;
 }
 
-export function PairingModal({ peer, onClose, onSubmit }: Props) {
+export function parseHostKeyPasteInput(raw: string): {
+  hostKey: string;
+  directionHint: 'bidirectional' | 'unidirectional' | null;
+  extractedEndpoint: string | null;
+} {
+  const directionHint: 'bidirectional' | 'unidirectional' | null = /授权方向[:：]\s*单向/.test(raw)
+    ? 'unidirectional'
+    : /授权方向[:：]\s*双向/.test(raw)
+      ? 'bidirectional'
+      : null;
+  // Works both for multi-line clipboard text AND single-line stripped <input type="password"> values
+  const codeMatch = raw.match(
+    /(?:^|[^A-Za-z0-9_-])(ah[pt]_[A-Za-z0-9_-]{20,})(?=$|[^A-Za-z0-9_-])/,
+  );
+  if (codeMatch && codeMatch[1] && raw.trim() !== codeMatch[1]) {
+    // Stop strictly before CJK / whitespace so stripped single-line bundles don't glue "指纹..." onto the URL
+    const urlMatch = raw.match(/https:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+/);
+    return {
+      hostKey: codeMatch[1],
+      directionHint,
+      extractedEndpoint: urlMatch ? urlMatch[0] : null,
+    };
+  }
+  return {
+    hostKey: raw,
+    directionHint,
+    extractedEndpoint: null,
+  };
+}
+
+export function PairingModal({
+  peer,
+  localHostId = null,
+  localReciprocalReady = false,
+  onClose,
+  onSubmit,
+}: Props) {
   const defaultEndpoint =
     peer.routes.find((r) => r.active)?.endpoint ?? peer.routes[0]?.endpoint ?? '';
   const hasDirectRoute = Boolean(defaultEndpoint);
@@ -21,6 +59,10 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
   const [endpoint, setEndpoint] = useState(defaultEndpoint);
   const [outOfBandConfirmed, setOutOfBandConfirmed] = useState(false);
   const [hostKey, setHostKey] = useState('');
+  const [bundleDirectionHint, setBundleDirectionHint] = useState<
+    'bidirectional' | 'unidirectional' | null
+  >(null);
+  const [acceptReciprocal, setAcceptReciprocal] = useState(true);
   const [alias, setAlias] = useState(peer.alias ?? '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +70,10 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
   const [easyWorkCode, setEasyWorkCode] = useState('');
   const method = directPairingMethod(peer, transport);
   const isEasyWork = peer.agentId === 'easywork' && transport === 'direct' && method !== 'host-key';
+  const isSelfPeer = Boolean(localHostId && localHostId === peer.target.hostId);
+  const showReciprocalOption =
+    method === 'host-key' && !isSelfPeer && bundleDirectionHint !== 'unidirectional';
+  const canConsentReciprocal = showReciprocalOption && localReciprocalReady;
   const isRevoked = peer.authorizationStatus === 'revoked';
   const isCertChanged = peer.certificateChanged || peer.reachabilityStatus === 'tls_mismatch';
   const isReauth =
@@ -36,17 +82,12 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
     peer.authorizationStatus === 'forbidden';
 
   const handleHostKeyChange = (raw: string) => {
-    // Smart paste: extract authorization code (aht_ / ahp_) and optional HTTPS address from share bundle
-    const codeMatch = raw.match(/\b(ah[pt]_[A-Za-z0-9_-]{20,})\b/);
-    if (codeMatch && raw.includes('\n')) {
-      setHostKey(codeMatch[1]!);
-      const urlMatch = raw.match(/https:\/\/[^\s]+/);
-      if (urlMatch && !endpoint.trim()) {
-        setEndpoint(urlMatch[0]);
-      }
-      return;
+    const parsed = parseHostKeyPasteInput(raw);
+    setBundleDirectionHint(parsed.directionHint);
+    if (parsed.extractedEndpoint && !endpoint.trim()) {
+      setEndpoint(parsed.extractedEndpoint);
     }
-    setHostKey(raw);
+    setHostKey(parsed.hostKey);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -68,6 +109,7 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
         mode: method === 'host-key' ? 'host-key' : 'automatic',
         ...(method === 'host-key' ? { hostKey } : {}),
         ...(method === 'easywork-code' ? { easyWorkCode } : {}),
+        ...(canConsentReciprocal && acceptReciprocal ? { acceptReciprocal: true } : {}),
         ...(alias.trim() ? { alias: alias.trim() } : {}),
       });
       onClose();
@@ -253,6 +295,13 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
                   placeholder="粘贴对方发来的临时/永久授权码（或完整配对信息）"
                   value={hostKey}
                   disabled={submitting}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData('text');
+                    if (pasted) {
+                      e.preventDefault();
+                      handleHostKeyChange(pasted);
+                    }
+                  }}
                   onChange={(e) => handleHostKeyChange(e.target.value)}
                   autoComplete="off"
                   required
@@ -261,6 +310,45 @@ export function PairingModal({ peer, onClose, onSubmit }: Props) {
                   在目标电脑打开 Agent Hub Host Manager，点击「总览 → 分享授权」生成 Codex 或
                   Antigravity 授权码。也可使用原管理密钥。
                 </div>
+              </div>
+            )}
+
+            {method === 'host-key' && !isSelfPeer && (
+              <div className="form-field">
+                {bundleDirectionHint === 'unidirectional' ? (
+                  <div className="banner banner-info" style={{ marginBottom: 0 }}>
+                    <div>对方设置为单向授权：配对后仅本机可访问对方，不建立反向连接。</div>
+                  </div>
+                ) : localReciprocalReady ? (
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 8,
+                      fontSize: 12.5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid="pair-accept-reciprocal-checkbox"
+                      checked={acceptReciprocal}
+                      disabled={submitting}
+                      onChange={(e) => setAcceptReciprocal(e.target.checked)}
+                      style={{ marginTop: 2 }}
+                    />
+                    <span>
+                      同时授权对方访问本机（双向互通）
+                      <div className="cell-sub" style={{ marginTop: 2 }}>
+                        当对方使用双向授权码时，自动向对方授予相同客户端范围与有效期的反向访问权限；取消勾选则仅建立单向连接。
+                      </div>
+                    </span>
+                  </label>
+                ) : (
+                  <div className="banner banner-info" style={{ marginBottom: 0 }}>
+                    <div>本机 Host 服务未运行或版本较旧，本次配对将自动处理为仅单向连接。</div>
+                  </div>
+                )}
               </div>
             )}
 

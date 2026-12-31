@@ -6,12 +6,18 @@ import {
   diffieHellman,
   generateKeyPairSync,
   hkdfSync,
+  randomUUID,
 } from 'node:crypto';
 import {
   codexPrivateConnectionContext,
   machineRuntimeTargetKey,
   parseRelayHostDescriptor,
+  RECIPROCAL_PAIRING_CAPABILITY,
   type CodexPrivateConnectionReply,
+  type HostAccessGrantAgent,
+  type HostAccessGrantType,
+  type HostLocalAdminMachineTarget,
+  type HostReciprocalBindingIssuedResult,
 } from '@codex-manage/protocol';
 import {
   pairEasyWorkLanHost,
@@ -21,9 +27,38 @@ import {
   type ResolvedNetworkConfig,
   type UnifiedPeerRegistry,
 } from '@codex-manage/service-runtime';
-import type { PairHostInput, PeerComputerDto, PeerRelayRouteDto } from '../shared/ipc-contract.js';
+import type {
+  PairHostInput,
+  PeerAuthorizationMetaDto,
+  PeerComputerDto,
+  PeerReciprocalOutcomeDto,
+  PeerRelayRouteDto,
+} from '../shared/ipc-contract.js';
 import { probeHttpsHostDescriptor } from './discovery.js';
 import type { DesktopManagerStore, StoredPeerRecord } from './store.js';
+
+function normalizeSubmittedHostKey(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    throw Object.assign(new Error('请输入目标 Host 授权码或管理密钥'), {
+      code: 'HOST_KEY_REQUIRED',
+    });
+  }
+  const embedded = trimmed.match(
+    /(?:^|[^A-Za-z0-9_-])(ah[pt]_[A-Za-z0-9_-]{20,})(?=$|[^A-Za-z0-9_-])/,
+  );
+  const candidate = embedded?.[1] ?? trimmed;
+  for (let i = 0; i < candidate.length; i += 1) {
+    const code = candidate.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) {
+      throw Object.assign(
+        new Error('授权码格式无效，请粘贴纯授权码或包含有效授权码的完整配对信息'),
+        { code: 'INVALID_HOST_KEY_FORMAT' },
+      );
+    }
+  }
+  return candidate;
+}
 
 function rawX25519PublicKeyBase64Url(publicKeyDer: Buffer): string {
   return publicKeyDer.subarray(-32).toString('base64url');
@@ -111,6 +146,36 @@ async function pinnedHttpsJsonRequest(options: {
   };
 }
 
+export interface LocalReciprocalBridge {
+  getLocalHostId: () => Promise<string | null>;
+  issueBinding: (input: {
+    clientOperationId: string;
+    peerTarget: HostLocalAdminMachineTarget;
+    peerPublicKey: string;
+    challengeId: string;
+    challengeNonce: string;
+    grantType: HostAccessGrantType;
+    allowedAgents: readonly HostAccessGrantAgent[];
+    expiresAt: string | null;
+    label?: string;
+    peerName?: string;
+  }) => Promise<HostReciprocalBindingIssuedResult>;
+  revokeBinding: (publicKeySha256: string, clientOperationId: string) => Promise<void>;
+}
+
+interface ReciprocalPrepareReply {
+  version: 1;
+  challengeId: string;
+  challengeNonce: string;
+  target: HostLocalAdminMachineTarget;
+  publicKey: string;
+  grantId?: string;
+  grantType: HostAccessGrantType;
+  allowedAgents: readonly HostAccessGrantAgent[];
+  expiresAt: string | null;
+  grantLabel?: string;
+}
+
 export class PeerConnectionManager {
   constructor(
     private readonly store: DesktopManagerStore,
@@ -118,6 +183,7 @@ export class PeerConnectionManager {
       allowLoopback?: boolean;
       unifiedRegistry?: UnifiedPeerRegistry;
       getNetworkConfig?: () => ResolvedNetworkConfig;
+      localReciprocal?: LocalReciprocalBridge;
       onUpdate?: () => void;
     } = {},
   ) {}
@@ -149,6 +215,19 @@ export class PeerConnectionManager {
           ? undefined
           : (this.store.revealSecret(record.secrets.x25519PrivateKeyPemEnc) ?? undefined));
       const pubKey = extras?.x25519PublicKeyBase64Url ?? record.secrets.x25519PublicKeyBase64Url;
+      // Guard against stale in-memory store credentials overwriting a newer reciprocal credential written by Host Agent
+      if (!extras?.deviceToken && !extras?.clearCredential && record.agentId === 'codex') {
+        const diskCred = registry.resolveCredentialRecord(record.id);
+        if (
+          diskCred?.authKind === 'device-token-v1' &&
+          diskCred.deviceToken &&
+          diskCred.x25519PublicKeyBase64Url &&
+          diskCred.x25519PublicKeyBase64Url !== pubKey &&
+          diskCred.updatedAt > (record.credentialUpdatedAt ?? '')
+        ) {
+          return;
+        }
+      }
       const existingUnified = registry.listPeers().find((p) => p.id === record.id);
       const preservedAuthKind =
         !extras?.clearCredential &&
@@ -176,6 +255,7 @@ export class PeerConnectionManager {
           ...(record.capabilities.includes('antigravity:desktop:v1')
             ? { supportsAntigravity: true }
             : {}),
+          ...(record.authorizationMeta ? { authorizationMeta: record.authorizationMeta } : {}),
           capabilities: record.capabilities,
           authorizationStatus: record.authorizationStatus,
           authKind: preservedAuthKind,
@@ -351,11 +431,15 @@ export class PeerConnectionManager {
       return this.store.toPeerDto(record);
     }
 
-    const rawHostKey = input.hostKey?.trim() ?? '';
-    if (!rawHostKey) {
-      throw Object.assign(new Error('请输入目标 Host 管理密钥'), { code: 'HOST_KEY_REQUIRED' });
-    }
+    const rawHostKey = normalizeSubmittedHostKey(input.hostKey);
     const hostKeyBuf = Buffer.from(rawHostKey, 'utf8');
+    let phase1Done!: {
+      machineId: string;
+      endpointUrl: string;
+      expectedFp: string;
+      deviceToken: string;
+      peerName: string;
+    };
 
     try {
       // 3. Reuse existing pending keypair if not revoked, or generate fresh X25519 keypair
@@ -512,11 +596,13 @@ export class PeerConnectionManager {
       const deviceToken = decryptV1ClaimReply(reply, privateKeyPem, publicKeyBase64Url);
 
       // Atomic commit of protected device credential + metadata
+      const committedAt = new Date().toISOString();
       const completedRecord: StoredPeerRecord = {
         ...pendingRecord,
         connectionStatus: 'connected',
         authorizationStatus: 'authorized',
-        lastVerifiedAt: new Date().toISOString(),
+        credentialUpdatedAt: committedAt,
+        lastVerifiedAt: committedAt,
         secrets: {
           ...pendingRecord.secrets,
           deviceTokenEnc: this.store.protectSecret(deviceToken),
@@ -540,8 +626,14 @@ export class PeerConnectionManager {
         message: `完成 v1 设备配对（设备摘要 ${pubSha.slice(0, 12)}）`,
       });
       this.options.onUpdate?.();
-      // Immediately verify workspace reachability using the new independent device credential!
-      return await this.verifyPeer(machineId);
+      // Phase 1 settles here; verify and optional Phase 2 run outside the Phase 1 TIMEOUT catch.
+      phase1Done = {
+        machineId,
+        endpointUrl: fresh.endpointUsed,
+        expectedFp: fresh.tlsPeerFingerprint,
+        deviceToken,
+        peerName: completedRecord.alias || completedRecord.name,
+      };
     } catch (error) {
       const err = error as NodeJS.ErrnoException;
       if (err.code === 'TIMEOUT') {
@@ -559,6 +651,28 @@ export class PeerConnectionManager {
     } finally {
       hostKeyBuf.fill(0);
     }
+
+    // Immediately verify workspace reachability using the new independent device credential!
+    const verified = await this.verifyPeer(phase1Done.machineId);
+    const reciprocalOutcome = await this.runReciprocalExchangeIfEligible({
+      verifiedPeer: verified,
+      acceptReciprocal: input.acceptReciprocal === true,
+      deviceToken: phase1Done.deviceToken,
+      peerName: phase1Done.peerName,
+      sendJson: async (path, bodyObj) => {
+        const r = await pinnedHttpsJsonRequest({
+          endpointUrl: phase1Done.endpointUrl,
+          path,
+          method: 'POST',
+          expectedFingerprint: phase1Done.expectedFp,
+          authorization: `Bearer ${phase1Done.deviceToken}`,
+          body: JSON.stringify(bodyObj),
+          timeoutMs: 12_000,
+        });
+        return { statusCode: r.statusCode, bodyText: r.bodyText };
+      },
+    });
+    return reciprocalOutcome ? { ...verified, reciprocalOutcome } : verified;
   }
 
   /**
@@ -595,10 +709,7 @@ export class PeerConnectionManager {
         code: 'RELAY_NOT_CONFIGURED',
       });
     }
-    const rawHostKey = input.hostKey?.trim() ?? '';
-    if (!rawHostKey) {
-      throw Object.assign(new Error('请输入目标 Host 授权码'), { code: 'HOST_KEY_REQUIRED' });
-    }
+    const rawHostKey = normalizeSubmittedHostKey(input.hostKey);
     const hostKeyBuf = Buffer.from(rawHostKey, 'utf8');
     const machineId = machineRuntimeTargetKey(expectedTarget);
     const existing = this.store.getPeer(machineId) ?? existingById;
@@ -608,6 +719,13 @@ export class PeerConnectionManager {
       roomSecret: netCfg.roomSecret,
       ...(netCfg.accessToken ? { accessToken: netCfg.accessToken } : {}),
     });
+    let phase1RelayDone!: {
+      machineId: string;
+      expectedTarget: StoredPeerRecord['target'];
+      expectedFp: string;
+      deviceToken: string;
+      peerName: string;
+    };
 
     try {
       await roomClient.connect(10_000);
@@ -796,11 +914,13 @@ export class PeerConnectionManager {
       const reply = JSON.parse(claimRes.bodyText) as CodexPrivateConnectionReply;
       const deviceToken = decryptV1ClaimReply(reply, privateKeyPem, publicKeyBase64Url);
 
+      const committedAt = new Date().toISOString();
       const completedRecord: StoredPeerRecord = {
         ...pendingRecord,
         connectionStatus: 'connected',
         authorizationStatus: 'authorized',
-        lastVerifiedAt: new Date().toISOString(),
+        credentialUpdatedAt: committedAt,
+        lastVerifiedAt: committedAt,
         secrets: {
           ...pendingRecord.secrets,
           deviceTokenEnc: this.store.protectSecret(deviceToken),
@@ -824,9 +944,14 @@ export class PeerConnectionManager {
         message: `完成中继 E2EE v1 设备配对（设备摘要 ${pubSha.slice(0, 12)}）`,
       });
       this.options.onUpdate?.();
+      phase1RelayDone = {
+        machineId,
+        expectedTarget: completedRecord.target,
+        expectedFp: desc.fingerprint,
+        deviceToken,
+        peerName: completedRecord.alias || completedRecord.name,
+      };
       tunnel.close('PAIR_COMPLETE', true);
-      roomClient.close();
-      return await this.verifyPeer(machineId);
     } catch (error) {
       const err = error as NodeJS.ErrnoException;
       if (err.code === 'TIMEOUT' || err.code === 'RELAY_STREAM_TIMEOUT') {
@@ -840,11 +965,335 @@ export class PeerConnectionManager {
           this.options.onUpdate?.();
         }
       }
+      roomClient.close();
       throw error;
     } finally {
       hostKeyBuf.fill(0);
+    }
+
+    // Phase 2 runs cleanly outside Phase 1's error catch, reusing the connected RelayRoomClient
+    // for verify + optional reciprocal exchange on a single authenticated tunnel.
+    try {
+      const authedTunnel = await roomClient.openTunnel({
+        targetHostId: phase1RelayDone.expectedTarget.hostId,
+        expectedTarget: phase1RelayDone.expectedTarget,
+        expectedFingerprint: phase1RelayDone.expectedFp,
+        timeoutMs: 10_000,
+      });
+      try {
+        await authedTunnel.authenticateDevice(
+          phase1RelayDone.deviceToken,
+          phase1RelayDone.expectedTarget,
+        );
+        const wsRes = await authedTunnel.request({
+          method: 'GET',
+          path: '/v1/workspace',
+          headers: { authorization: `Bearer ${phase1RelayDone.deviceToken}` },
+          timeoutMs: 8_000,
+        });
+        const verified = this.applyWorkspaceVerifyResult(
+          phase1RelayDone.machineId,
+          wsRes.statusCode,
+          wsRes.bodyText,
+          authedTunnel.hostCertPem,
+          netCfg,
+        );
+        const reciprocalOutcome = await this.runReciprocalExchangeIfEligible({
+          verifiedPeer: verified,
+          acceptReciprocal: input.acceptReciprocal === true,
+          deviceToken: phase1RelayDone.deviceToken,
+          peerName: phase1RelayDone.peerName,
+          sendJson: async (path, bodyObj) => {
+            const r = await authedTunnel.request({
+              method: 'POST',
+              path,
+              headers: {
+                authorization: `Bearer ${phase1RelayDone.deviceToken}`,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify(bodyObj),
+              timeoutMs: 12_000,
+            });
+            return { statusCode: r.statusCode, bodyText: r.bodyText };
+          },
+        });
+        return reciprocalOutcome ? { ...verified, reciprocalOutcome } : verified;
+      } finally {
+        authedTunnel.close('PAIR_VERIFY_DONE', true);
+      }
+    } catch {
+      // Phase 1 already succeeded; fall back to standard verifyPeer without corrupting Phase 1 state.
+      return await this.verifyPeer(phase1RelayDone.machineId);
+    } finally {
       roomClient.close();
     }
+  }
+
+  /**
+   * Executes Phase 2 reciprocal pairing strictly outside Phase 1's transaction.
+   * Never throws and never rolls back a committed Phase 1 (B -> A) pairing.
+   */
+  private async runReciprocalExchangeIfEligible(params: {
+    verifiedPeer: PeerComputerDto;
+    acceptReciprocal: boolean;
+    deviceToken: string;
+    peerName: string;
+    sendJson: (
+      path: string,
+      body: Record<string, unknown>,
+    ) => Promise<{ statusCode: number; bodyText: string }>;
+  }): Promise<PeerReciprocalOutcomeDto | undefined> {
+    const { verifiedPeer, acceptReciprocal, peerName, sendJson } = params;
+    const auth = verifiedPeer.authorizationMeta;
+    if (
+      verifiedPeer.connectionStatus !== 'connected' ||
+      verifiedPeer.authorizationStatus !== 'authorized' ||
+      auth?.direction !== 'bidirectional' ||
+      !auth.grantId ||
+      !verifiedPeer.capabilities.includes(RECIPROCAL_PAIRING_CAPABILITY)
+    ) {
+      return undefined;
+    }
+
+    const bridge = this.options.localReciprocal;
+    // Skip silently for self-pairing (same machine)
+    if (bridge) {
+      const localHostId = await bridge.getLocalHostId().catch(() => null);
+      if (localHostId && localHostId === verifiedPeer.target.hostId) {
+        return undefined;
+      }
+    }
+
+    if (!acceptReciprocal) {
+      return {
+        status: 'fallback_unidirectional',
+        message: '已按你的选择建立单向连接（对方无法反向访问本机）',
+      };
+    }
+    if (!bridge) {
+      return {
+        status: 'fallback_unidirectional',
+        message: '本机 Host 未就绪，已自动处理为仅单向连接',
+      };
+    }
+
+    const hostIdQs = encodeURIComponent(verifiedPeer.target.hostId);
+    const preparePath = `/v1/private-connections/reciprocal/prepare?hostId=${hostIdQs}`;
+    const completePath = `/v1/private-connections/reciprocal/complete?hostId=${hostIdQs}`;
+
+    let prepared: ReciprocalPrepareReply;
+    try {
+      const prepRes = await sendJson(preparePath, {
+        version: 1,
+        target: verifiedPeer.target,
+      });
+      if (prepRes.statusCode !== 200) {
+        return {
+          status: 'fallback_unidirectional',
+          message: `正向连接已成功；对端未开启或拒绝反向交换（HTTP ${prepRes.statusCode}），已自动处理为仅单向连接`,
+        };
+      }
+      prepared = JSON.parse(prepRes.bodyText) as ReciprocalPrepareReply;
+    } catch {
+      return {
+        status: 'fallback_unidirectional',
+        message: '正向连接已成功；准备反向配对时网络异常，已自动处理为仅单向连接',
+      };
+    }
+
+    // Bind verified Phase 1 workspace policy strictly to Phase 2 prepare response (P0-1)
+    const sameAgents = (
+      a: readonly HostAccessGrantAgent[] | undefined,
+      b: readonly HostAccessGrantAgent[] | undefined,
+    ): boolean => {
+      if (!a || !b || a.length === 0 || b.length === 0) return false;
+      return [...new Set(a)].sort().join(',') === [...new Set(b)].sort().join(',');
+    };
+    const policyMatches =
+      prepared.version === 1 &&
+      typeof prepared.challengeId === 'string' &&
+      typeof prepared.challengeNonce === 'string' &&
+      typeof prepared.publicKey === 'string' &&
+      machineRuntimeTargetKey(prepared.target) === machineRuntimeTargetKey(verifiedPeer.target) &&
+      prepared.grantId === auth.grantId &&
+      prepared.grantType === auth.grantType &&
+      sameAgents(prepared.allowedAgents, auth.allowedAgents) &&
+      (prepared.expiresAt ?? null) === (auth.expiresAt ?? null);
+
+    if (!policyMatches) {
+      return {
+        status: 'fallback_unidirectional',
+        message: '正向连接已成功；双向授权参数在核对期间发生变化，已自动处理为仅单向连接',
+      };
+    }
+
+    const issueOpId = randomUUID();
+    let issued: HostReciprocalBindingIssuedResult;
+    try {
+      issued = await bridge.issueBinding({
+        clientOperationId: issueOpId,
+        peerTarget: verifiedPeer.target,
+        peerPublicKey: prepared.publicKey,
+        challengeId: prepared.challengeId,
+        challengeNonce: prepared.challengeNonce,
+        grantType: prepared.grantType,
+        allowedAgents: prepared.allowedAgents,
+        expiresAt: prepared.expiresAt ?? null,
+        ...(prepared.grantLabel ? { label: prepared.grantLabel } : {}),
+        peerName,
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const reason =
+        code === 'LEGACY_HOST_ADMIN_UNAVAILABLE' || code === 'RECIPROCAL_UNSUPPORTED'
+          ? '本机 Host 服务未运行或版本较旧'
+          : code === 'SELF_RECIPROCAL_FORBIDDEN'
+            ? '不可向本机自身建立反向连接'
+            : err instanceof Error
+              ? err.message
+              : '本机签发反向授权失败';
+      return {
+        status: 'fallback_unidirectional',
+        message: `正向连接已成功；${reason}，已自动处理为仅单向连接`,
+      };
+    }
+
+    try {
+      const compRes = await sendJson(completePath, {
+        version: 1,
+        challengeId: prepared.challengeId,
+        target: verifiedPeer.target,
+        peer: issued.peer,
+        reply: issued.reply,
+        identityProof: issued.identityProof,
+      });
+      if (compRes.statusCode === 200) {
+        this.store.addDiagnostic({
+          scope: 'peer-pairing',
+          stage: 'reciprocal-completed',
+          level: 'info',
+          targetHostId: verifiedPeer.target.hostId,
+          message: `已完成双向配对（本机反向入站摘要 ${issued.binding.publicKeySha256.slice(0, 12)}）`,
+        });
+        return {
+          status: 'completed',
+          message: '已完成双向配对，反向凭据已写入对端（双方现可直接互发消息）',
+        };
+      }
+      if (compRes.statusCode >= 400 && compRes.statusCode < 500) {
+        let serverMsg = `HTTP ${compRes.statusCode}`;
+        try {
+          const errJson = JSON.parse(compRes.bodyText) as { error?: unknown };
+          if (typeof errJson.error === 'string' && errJson.error.trim()) {
+            serverMsg = errJson.error.trim();
+          }
+        } catch {
+          /* ignore */
+        }
+        // Safe compensation: ONLY revoke if this exact operation created a brand-new binding
+        if (issued.createdNewBinding) {
+          await bridge
+            .revokeBinding(issued.binding.publicKeySha256, randomUUID())
+            .catch(() => undefined);
+        }
+        return {
+          status: 'fallback_unidirectional',
+          message: `正向连接已成功；对端拒绝写入反向凭据（${serverMsg}），已自动处理为仅单向连接`,
+        };
+      }
+      // 5xx: unknown commit outcome on A — keep B's binding visible, do NOT blind-revoke
+      return {
+        status: 'unknown',
+        message: `正向连接已成功；对端返回状态 ${compRes.statusCode}，反向同步结果待核对（可在「授权管理」核对或撤销）`,
+      };
+    } catch {
+      // Network timeout / disconnect after sending complete: unknown outcome — do NOT blind-revoke
+      return {
+        status: 'unknown',
+        message:
+          '正向连接已成功；反向同步回包超时，结果待核对（请在对端确认或在本机「授权管理」核对）',
+      };
+    }
+  }
+
+  private applyWorkspaceVerifyResult(
+    peerId: string,
+    statusCode: number,
+    bodyText: string,
+    peerCertPem: string,
+    netCfg?: ResolvedNetworkConfig,
+  ): PeerComputerDto {
+    const existing = this.store.getPeer(peerId);
+    if (!existing) throw new Error('未找到已保存的目标 Host');
+    const now = new Date().toISOString();
+    if (statusCode === 200) {
+      let caps: string[] = existing.capabilities;
+      let authMeta: PeerAuthorizationMetaDto | undefined;
+      try {
+        const parsed = JSON.parse(bodyText) as {
+          capabilities?: unknown;
+          authorization?: {
+            grantType?: unknown;
+            grantId?: unknown;
+            grantLabel?: unknown;
+            direction?: unknown;
+            allowedAgents?: unknown;
+            expiresAt?: unknown;
+          };
+        };
+        if (Array.isArray(parsed.capabilities)) {
+          caps = parsed.capabilities.filter((c): c is string => typeof c === 'string');
+        }
+        if (parsed.authorization && typeof parsed.authorization === 'object') {
+          const a = parsed.authorization;
+          const allowedAgents = Array.isArray(a.allowedAgents)
+            ? a.allowedAgents.filter(
+                (x): x is 'codex' | 'antigravity' => x === 'codex' || x === 'antigravity',
+              )
+            : undefined;
+          authMeta = {
+            ...(a.grantType === 'permanent' || a.grantType === 'temporary'
+              ? { grantType: a.grantType }
+              : {}),
+            ...(typeof a.grantId === 'string' ? { grantId: a.grantId } : {}),
+            ...(typeof a.grantLabel === 'string' ? { grantLabel: a.grantLabel } : {}),
+            ...(a.direction === 'bidirectional' || a.direction === 'unidirectional'
+              ? { direction: a.direction }
+              : {}),
+            ...(allowedAgents && allowedAgents.length > 0 ? { allowedAgents } : {}),
+            ...(typeof a.expiresAt === 'string' || a.expiresAt === null
+              ? { expiresAt: a.expiresAt }
+              : {}),
+          };
+        }
+      } catch {
+        /* ignore malformed workspace payload */
+      }
+      if (netCfg?.relayUrl && netCfg.roomId) {
+        existing.relayRoute = {
+          relayUrl: netCfg.relayUrl,
+          roomId: netCfg.roomId,
+          configRevision: netCfg.configRevision,
+          active: true,
+          lastVerifiedAt: now,
+        };
+      }
+      existing.reachabilityStatus = 'reachable';
+      existing.connectionStatus = 'connected';
+      existing.authorizationStatus = 'authorized';
+      existing.certificateChanged = false;
+      existing.capabilities = caps;
+      if (authMeta) existing.authorizationMeta = authMeta;
+      else delete existing.authorizationMeta;
+      existing.lastVerifiedAt = now;
+      delete existing.lastError;
+      delete existing.lastErrorCode;
+      this.store.upsertPeer(existing);
+      this.syncPeerToUnifiedRegistry(existing, { peerCertPem });
+      this.options.onUpdate?.();
+      return this.store.toPeerDto(existing);
+    }
+    return this.store.toPeerDto(existing);
   }
 
   /**
@@ -1091,7 +1540,7 @@ export class PeerConnectionManager {
           }
         }
         let caps: string[] = existing.capabilities;
-        let authMeta = existing.authorizationMeta;
+        let authMeta: PeerAuthorizationMetaDto | undefined;
         try {
           const parsed = JSON.parse(res.bodyText) as {
             capabilities?: unknown;
@@ -1099,6 +1548,7 @@ export class PeerConnectionManager {
               grantType?: unknown;
               grantId?: unknown;
               grantLabel?: unknown;
+              direction?: unknown;
               allowedAgents?: unknown;
               expiresAt?: unknown;
             };
@@ -1119,6 +1569,9 @@ export class PeerConnectionManager {
                 : {}),
               ...(typeof a.grantId === 'string' ? { grantId: a.grantId } : {}),
               ...(typeof a.grantLabel === 'string' ? { grantLabel: a.grantLabel } : {}),
+              ...(a.direction === 'bidirectional' || a.direction === 'unidirectional'
+                ? { direction: a.direction }
+                : {}),
               ...(allowedAgents && allowedAgents.length > 0 ? { allowedAgents } : {}),
               ...(typeof a.expiresAt === 'string' || a.expiresAt === null
                 ? { expiresAt: a.expiresAt }

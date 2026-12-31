@@ -1,4 +1,5 @@
 import { RuntimeError } from '@codex-manage/codex-adapter';
+import { RECIPROCAL_PAIRING_CAPABILITY } from '@codex-manage/protocol';
 
 export type AllowedAgent = 'codex' | 'antigravity';
 
@@ -8,6 +9,7 @@ export type RouteScope =
   | 'workspace-bootstrap'
   | 'health-bootstrap'
   | 'host-discovery'
+  | 'host-pairing'
   | 'target-shared';
 
 const ANTIGRAVITY_PATHS = new Set([
@@ -56,6 +58,11 @@ const TARGET_SHARED_EXACT_PATHS = new Set([
   '/v1/notifications/events',
 ]);
 
+const HOST_PAIRING_POST_PATHS = new Set([
+  '/v1/private-connections/reciprocal/prepare',
+  '/v1/private-connections/reciprocal/complete',
+]);
+
 const HOST_SHARED_CAPABILITIES = new Set([
   'health',
   'files:upload',
@@ -64,6 +71,7 @@ const HOST_SHARED_CAPABILITIES = new Set([
   'commands:target-bound:v1',
   'voice:target-bound:v1',
   'scheduled-tasks:v1',
+  RECIPROCAL_PAIRING_CAPABILITY,
 ]);
 
 export function isAntigravityRoutePath(pathname: string): boolean {
@@ -77,6 +85,7 @@ export function classifyRuntimeRoute(method: string, pathname: string): RouteSco
     return 'health-bootstrap';
   }
   if (method === 'GET' && HOST_DISCOVERY_GET_PATHS.has(pathname)) return 'host-discovery';
+  if (method === 'POST' && HOST_PAIRING_POST_PATHS.has(pathname)) return 'host-pairing';
   if (
     TARGET_SHARED_EXACT_PATHS.has(pathname) ||
     pathname.startsWith('/v1/notifications/recovery-v2/') ||
@@ -127,9 +136,13 @@ export function assertDeviceRouteScope(
     return scope;
   }
 
-  if (scope === 'host-discovery') {
+  if (scope === 'host-discovery' || scope === 'host-pairing') {
     if (!allowCodex && !allowAntigravity) {
-      throw new RuntimeError(403, '当前授权未开放网络发现权限', 'AGENT_SCOPE_FORBIDDEN');
+      throw new RuntimeError(
+        403,
+        scope === 'host-pairing' ? '当前授权未开放双向配对权限' : '当前授权未开放网络发现权限',
+        'AGENT_SCOPE_FORBIDDEN',
+      );
     }
     return scope;
   }

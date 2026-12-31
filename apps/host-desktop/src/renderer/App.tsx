@@ -116,6 +116,7 @@ export function App() {
   const [autoPromptedPermission, setAutoPromptedPermission] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [checkingPeerIds, setCheckingPeerIds] = useState<ReadonlySet<string>>(() => new Set());
+  const probingPeerIdsRef = useRef<Set<string>>(new Set());
   const [verifyStatuses, setVerifyStatuses] = useState<Record<string, VerifyButtonStatus>>({});
   const verifyTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const [toast, setToast] = useState<{
@@ -140,6 +141,39 @@ export function App() {
     } catch {
       /* Non-blocking background badge refresh; never gate startup readiness on remote peers. */
     }
+  }, []);
+
+  const probePeersInBackground = useCallback((targets: readonly PeerComputerDto[]) => {
+    const freshTargets = targets.filter((p) => !probingPeerIdsRef.current.has(p.id));
+    if (freshTargets.length === 0) return;
+    for (const p of freshTargets) probingPeerIdsRef.current.add(p.id);
+    setCheckingPeerIds((prev) => {
+      const next = new Set(prev);
+      for (const p of freshTargets) next.add(p.id);
+      return next;
+    });
+    void Promise.allSettled(
+      freshTargets.map(async (p) => {
+        try {
+          const verified = await window.hostDesktop.verifyPeer(p.id);
+          if (verified.connectionStatus === 'connected' && verified.supportsAntigravity) {
+            await window.hostDesktop.getPeerAntigravityStatus(verified.id).catch(() => {
+              /* Best-effort Antigravity readiness refresh. */
+            });
+          }
+        } catch {
+          /* Verification error is already persisted on the peer snapshot. */
+        } finally {
+          probingPeerIdsRef.current.delete(p.id);
+          setCheckingPeerIds((prev) => {
+            if (!prev.has(p.id)) return prev;
+            const next = new Set(prev);
+            next.delete(p.id);
+            return next;
+          });
+        }
+      }),
+    );
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -180,6 +214,19 @@ export function App() {
     if (peersRes.status === 'fulfilled') {
       setDiscovery(peersRes.value.discovery);
       setPeers(peersRes.value.peers);
+      // Automatically probe any newly arrived authorized peer whose reachability is still unknown
+      // (e.g., an inbound reciprocal peer written by Host Agent while this window stayed open).
+      const uncheckedAuthorized = peersRes.value.peers.filter(
+        (p) =>
+          p.authorizationStatus === 'authorized' &&
+          !isPeerConfigInvalid(p) &&
+          p.connectionStatus === 'disconnected' &&
+          p.reachabilityStatus === 'unknown' &&
+          p.lastErrorCode !== 'USER_DISCONNECTED',
+      );
+      if (uncheckedAuthorized.length > 0) {
+        probePeersInBackground(uncheckedAuthorized);
+      }
     }
     if (inboundRes.status === 'fulfilled') setInbound(inboundRes.value);
     if (grantsRes.status === 'fulfilled') setGrants(grantsRes.value);
@@ -188,7 +235,7 @@ export function App() {
     if (companionRes.status === 'fulfilled') setCompanion(companionRes.value);
     if (networkRes.status === 'fulfilled') setNetworkSnapshot(networkRes.value);
     setInitialLoading(false);
-  }, [refreshScheduledTaskCount]);
+  }, [probePeersInBackground, refreshScheduledTaskCount]);
 
   useEffect(() => {
     let acceptInitialSnapshot = true;
@@ -217,34 +264,14 @@ export function App() {
       // Non-blocking startup connectivity check for valid authorized peers (Codex + Antigravity v2)
       void window.hostDesktop
         .getPeersSnapshot()
-        .then(async (snap) => {
+        .then((snap) => {
           const targets = snap.peers.filter(
             (p) => p.authorizationStatus === 'authorized' && !isPeerConfigInvalid(p),
           );
-          if (targets.length === 0) return;
-          setCheckingPeerIds(new Set(targets.map((p) => p.id)));
-          await Promise.allSettled(
-            targets.map(async (p) => {
-              try {
-                const verified = await window.hostDesktop.verifyPeer(p.id);
-                if (verified.connectionStatus === 'connected' && verified.supportsAntigravity) {
-                  await window.hostDesktop.getPeerAntigravityStatus(verified.id).catch(() => {
-                    /* Best-effort Antigravity readiness refresh. */
-                  });
-                }
-              } finally {
-                setCheckingPeerIds((prev) => {
-                  if (!prev.has(p.id)) return prev;
-                  const next = new Set(prev);
-                  next.delete(p.id);
-                  return next;
-                });
-              }
-            }),
-          );
+          probePeersInBackground(targets);
         })
         .catch(() => {
-          setCheckingPeerIds(new Set());
+          /* Non-blocking startup check. */
         });
     });
     const unsubscribeState = window.hostDesktop.onStateChanged(() => {
@@ -339,9 +366,19 @@ export function App() {
   };
 
   const handlePairSubmit = async (input: PairHostInput) => {
-    await window.hostDesktop.pairHost(input);
+    const paired = await window.hostDesktop.pairHost(input);
     await refreshAll();
-    showToast('配对成功，已保存独立设备凭据并完成连接核验');
+    if (paired.reciprocalOutcome) {
+      const tone =
+        paired.reciprocalOutcome.status === 'completed'
+          ? 'success'
+          : paired.reciprocalOutcome.status === 'unknown'
+            ? 'neutral'
+            : 'neutral';
+      showToast(paired.reciprocalOutcome.message, tone);
+    } else {
+      showToast('配对成功，已保存独立设备凭据并完成连接核验');
+    }
   };
 
   const handleSelectPeer = (peer: PeerComputerDto, focus: PeerAgentKind = 'codex') => {
@@ -1554,6 +1591,12 @@ export function App() {
       {pairingPeer && (
         <PairingModal
           peer={pairingPeer}
+          localHostId={installation?.hostId ?? null}
+          localReciprocalReady={Boolean(
+            installation?.running &&
+            installation?.localAdminAvailable &&
+            grants.reciprocalSupported,
+          )}
           onClose={() => setPairingPeer(null)}
           onSubmit={handlePairSubmit}
         />
@@ -1562,6 +1605,7 @@ export function App() {
       {showCreateGrantModal && (
         <CreateGrantModal
           installation={installation}
+          reciprocalSupported={grants.reciprocalSupported !== false}
           onClose={() => setShowCreateGrantModal(false)}
           onCreate={handleCreateGrant}
           onCopy={handleCopyText}

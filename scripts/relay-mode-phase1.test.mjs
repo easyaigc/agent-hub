@@ -259,9 +259,41 @@ test('Phase 1.1: protocol invariants, golden crypto vectors, strict seq continui
   assert.throws(() => hChan.decryptOuterPacket(p1), /RELAY_SEQ_DISCONTINUITY/);
   assert.equal(hChan.decryptOuterPacket(p2).seq, 2n);
 
-  // Exact 90 authenticated method+path pairs & bidirectional checks
-  assert.equal(RELAY_AUTHENTICATED_ROUTES.size, 90);
+  // Exact 94 authenticated method+path pairs & bidirectional checks
+  assert.equal(RELAY_AUTHENTICATED_ROUTES.size, 94);
   assert.equal(RELAY_UNAUTHENTICATED_ROUTES.size, 2);
+  assert.equal(
+    RELAY_AUTHENTICATED_ROUTES.has('POST /v1/private-connections/reciprocal/prepare'),
+    true,
+  );
+  assert.equal(
+    RELAY_AUTHENTICATED_ROUTES.has('POST /v1/private-connections/reciprocal/complete'),
+    true,
+  );
+  assert.equal(
+    classifyRelayRoute('POST', '/v1/private-connections/reciprocal/prepare', {
+      authenticated: false,
+      transport: 'relay',
+      networkMode: 'relay',
+    }).allowed,
+    false,
+  );
+  assert.equal(
+    classifyRelayRoute('POST', '/v1/private-connections/reciprocal/prepare', {
+      authenticated: true,
+      transport: 'relay',
+      networkMode: 'relay',
+    }).allowed,
+    true,
+  );
+  assert.deepEqual(
+    relayRouteRequestBodyPolicy('POST', '/v1/private-connections/reciprocal/prepare'),
+    { maxDecompressedBytes: 4096, allowCompression: false },
+  );
+  assert.deepEqual(
+    relayRouteRequestBodyPolicy('POST', '/v1/private-connections/reciprocal/complete'),
+    { maxDecompressedBytes: 24_576, allowCompression: false },
+  );
   assert.equal(RELAY_AUTHENTICATED_ROUTES.has('GET /v1/threads/fork'), true);
   assert.equal(
     RELAY_AUTHENTICATED_ROUTES.has('GET /v1/notifications/recovery-v2/capabilities'),

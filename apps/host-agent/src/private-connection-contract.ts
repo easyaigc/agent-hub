@@ -1,5 +1,6 @@
 import type {
   HostAccessGrantAgent,
+  HostAccessGrantDirection,
   HostAccessGrantType,
   RuntimeTarget,
 } from '@codex-manage/protocol';
@@ -28,10 +29,13 @@ export interface CodexPrivateConnectionStatus {
   hostKeyAuthorized: boolean;
   grantId?: string;
   grantType?: HostAccessGrantType;
+  grantDirection?: HostAccessGrantDirection;
   grantLabel?: string;
   allowedAgents?: readonly HostAccessGrantAgent[];
   expiresAt?: string | null;
   expired?: boolean;
+  reciprocalPeerId?: string;
+  reciprocalOrigin?: 'issued_via_reciprocal';
 }
 export interface CodexPrivateConnectionSelector {
   target: CodexPrivateMachineTarget;

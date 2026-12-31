@@ -26,6 +26,7 @@ import {
   parseCodexPrivateConnectionClaim,
   type CodexPrivateConnectionReply,
   type HostAccessGrantAgent,
+  type HostAccessGrantDirection,
   type HostAccessGrantType,
   type RuntimeTarget,
 } from '@codex-manage/protocol';
@@ -56,17 +57,41 @@ type Binding = {
   hostKeyAuthorized?: boolean;
   grantId?: string;
   grantType?: HostAccessGrantType;
+  grantDirection?: HostAccessGrantDirection;
   grantLabel?: string;
   allowedAgents?: HostAccessGrantAgent[];
   expiresAt?: string;
+  reciprocalPeerId?: string;
+  reciprocalOrigin?: 'issued_via_reciprocal';
+  reciprocalOperationId?: string;
 };
 
 export interface PrivateConnectionGrantContext {
-  grantId: string;
+  grantId?: string;
   grantType: HostAccessGrantType;
+  grantDirection?: HostAccessGrantDirection;
   grantLabel?: string;
   allowedAgents: readonly HostAccessGrantAgent[];
   expiresAt: string | null;
+  reciprocalPeerId?: string;
+  reciprocalOrigin?: 'issued_via_reciprocal';
+  reciprocalOperationId?: string;
+}
+
+export interface IssueReciprocalBindingInput {
+  clientOperationId: string;
+  peerPublicKey: string;
+  reciprocalPeerId: string;
+  grantType: HostAccessGrantType;
+  allowedAgents: readonly HostAccessGrantAgent[];
+  expiresAt: string | null;
+  label?: string;
+}
+
+export interface IssueReciprocalBindingOutcome {
+  reply: CodexPrivateConnectionReply;
+  binding: CodexPrivateConnectionStatus;
+  createdNewBinding: boolean;
 }
 
 export type PrivateConnectionAuthResult =
@@ -75,9 +100,12 @@ export type PrivateConnectionAuthResult =
       publicKeySha256: string;
       grantId?: string;
       grantType: HostAccessGrantType;
+      grantDirection: HostAccessGrantDirection;
       grantLabel?: string;
       allowedAgents: readonly HostAccessGrantAgent[];
       expiresAt: string | null;
+      reciprocalPeerId?: string;
+      reciprocalOrigin?: 'issued_via_reciprocal';
     }
   | {
       ok: false;
@@ -106,6 +134,10 @@ export class PrivateConnections {
   private readonly revokeListeners = new Set<(publicKeySha256: string) => void>();
   private expiryTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly evictedExpiredShas = new Set<string>();
+  private readonly reciprocalOpCache = new Map<
+    string,
+    { inputSha256: string; outcome: IssueReciprocalBindingOutcome }
+  >();
   private static readonly maximumBytes = 1024 * 1024;
   private static readonly maximumOperations = 1024;
   constructor(directory: string) {
@@ -182,19 +214,25 @@ export class PrivateConnections {
     const hasGrantMeta =
       binding.grantId !== undefined ||
       binding.grantType !== undefined ||
+      binding.grantDirection !== undefined ||
       binding.grantLabel !== undefined ||
       binding.allowedAgents !== undefined ||
-      binding.expiresAt !== undefined;
+      binding.expiresAt !== undefined ||
+      binding.reciprocalPeerId !== undefined ||
+      binding.reciprocalOrigin !== undefined;
     if (!hasGrantMeta) return base;
     const expired = Boolean(binding.expiresAt && Date.parse(binding.expiresAt) <= Date.now());
     return {
       ...base,
       ...(binding.grantId ? { grantId: binding.grantId } : {}),
       grantType: binding.grantType ?? 'permanent',
+      ...(binding.grantDirection ? { grantDirection: binding.grantDirection } : {}),
       ...(binding.grantLabel ? { grantLabel: binding.grantLabel } : {}),
       allowedAgents: binding.allowedAgents ? [...binding.allowedAgents] : [...ALL_AGENTS],
       expiresAt: binding.expiresAt ?? null,
       expired,
+      ...(binding.reciprocalPeerId ? { reciprocalPeerId: binding.reciprocalPeerId } : {}),
+      ...(binding.reciprocalOrigin ? { reciprocalOrigin: binding.reciprocalOrigin } : {}),
     };
   }
   private current(input: RuntimeTarget, actual: RuntimeTarget): void {
@@ -384,6 +422,227 @@ export class PrivateConnections {
     }
     return revokedShas.length;
   }
+  markReciprocalPeer(
+    publicKeySha256: string,
+    reciprocalPeerId: string,
+    target: RuntimeTarget,
+  ): void {
+    this.certain();
+    const binding = this.selected(publicKeySha256, target);
+    if (binding.revoked) {
+      throw new RuntimeError(403, '此设备已撤销', 'DEVICE_REVOKED');
+    }
+    if (binding.reciprocalPeerId === reciprocalPeerId) return;
+    if (binding.reciprocalPeerId && binding.reciprocalPeerId !== reciprocalPeerId) {
+      throw new RuntimeError(409, '该入站绑定已关联其他反向节点', 'RECIPROCAL_ALREADY_BOUND');
+    }
+    const updated: Binding = { ...binding, reciprocalPeerId };
+    const next = this.bindings.map((value) => (value === binding ? updated : value));
+    this.save(next, this.operations);
+  }
+  /**
+   * Dedicated reciprocal binding issuance path with explicit operation-ID idempotency,
+   * strict ownership tracking (`createdNewBinding`), derived-origin tagging (never eligible
+   * to initiate further reciprocal exchanges), and automatic superseding of stale active
+   * reciprocal bindings for the same remote peer.
+   */
+  issueReciprocalBinding(
+    input: IssueReciprocalBindingInput,
+    target: RuntimeTarget,
+  ): IssueReciprocalBindingOutcome {
+    this.certain();
+    const normalizedTarget = codexPrivateMachineTarget(target);
+    let publicKeySha256: string;
+    try {
+      publicKeySha256 = this.keySha(input.peerPublicKey);
+    } catch {
+      throw new RuntimeError(400, '无效设备公钥');
+    }
+    if (input.grantType === 'temporary') {
+      if (!input.expiresAt || !Number.isFinite(Date.parse(input.expiresAt))) {
+        throw new RuntimeError(400, '临时反向授权缺少有效到期时间', 'INVALID_GRANT_EXPIRY');
+      }
+      if (Date.parse(input.expiresAt) <= Date.now() + 1_000) {
+        throw new RuntimeError(400, '临时反向授权已到期', 'INVALID_GRANT_EXPIRY');
+      }
+    }
+    const normalizedAllowed = [...new Set(input.allowedAgents)].filter(
+      (a): a is HostAccessGrantAgent => a === 'codex' || a === 'antigravity',
+    );
+    if (normalizedAllowed.length === 0) {
+      throw new RuntimeError(400, '请至少选择一个允许访问的客户端范围', 'INVALID_GRANT_SCOPE');
+    }
+    const normalizedExpiresAt =
+      input.grantType === 'temporary' && input.expiresAt
+        ? new Date(Date.parse(input.expiresAt)).toISOString()
+        : null;
+    const inputSha256 = createHash('sha256')
+      .update(
+        JSON.stringify({
+          target: normalizedTarget,
+          peerPublicKey: input.peerPublicKey,
+          reciprocalPeerId: input.reciprocalPeerId,
+          grantType: input.grantType,
+          allowedAgents: [...normalizedAllowed].sort(),
+          expiresAt: normalizedExpiresAt,
+          label: input.label ?? null,
+        }),
+      )
+      .digest('hex');
+
+    const cached = this.reciprocalOpCache.get(input.clientOperationId);
+    if (cached) {
+      if (cached.inputSha256 !== inputSha256) {
+        throw new RuntimeError(409, '原反向签发操作标识的输入已改变', 'OPERATION_INPUT_MISMATCH');
+      }
+      return structuredClone(cached.outcome);
+    }
+
+    // Check persisted bindings for duplicate operationId across restart
+    const persistedByOp = this.bindings.find(
+      (b) => b.reciprocalOperationId === input.clientOperationId,
+    );
+    if (persistedByOp) {
+      if (
+        this.keySha(persistedByOp.publicKey) !== publicKeySha256 ||
+        persistedByOp.reciprocalPeerId !== input.reciprocalPeerId
+      ) {
+        throw new RuntimeError(409, '原反向签发操作标识的输入已改变', 'OPERATION_INPUT_MISMATCH');
+      }
+      if (persistedByOp.revoked) {
+        throw new RuntimeError(403, '此反向绑定已撤销', 'DEVICE_REVOKED');
+      }
+    }
+
+    const matches = this.bindings.filter(
+      (binding) => this.keySha(binding.publicKey) === publicKeySha256,
+    );
+    if (matches.length > 1) throw new RuntimeError(409, '设备绑定不唯一，请保留原状态');
+    const existing = matches[0];
+    if (existing?.revoked) throw new RuntimeError(403, '此设备已撤销', 'DEVICE_REVOKED');
+    if (existing && machineRuntimeTargetKey(existing.target) !== machineRuntimeTargetKey(target)) {
+      throw new RuntimeError(409, '设备属于其他运行时身份');
+    }
+    if (
+      existing &&
+      (existing.reciprocalOrigin !== 'issued_via_reciprocal' ||
+        existing.reciprocalPeerId !== input.reciprocalPeerId)
+    ) {
+      throw new RuntimeError(
+        409,
+        '该设备公钥已属于其他独立绑定，禁止反向签发就地改写',
+        'BINDING_OWNERSHIP_CONFLICT',
+      );
+    }
+    if (!existing && this.bindings.length >= 128) {
+      throw new RuntimeError(429, '设备连接数量已满');
+    }
+
+    const existingExpired = Boolean(
+      existing?.expiresAt && Date.parse(existing.expiresAt) <= Date.now(),
+    );
+    const createdNewBinding = !existing;
+    const binding: Binding = {
+      target: normalizedTarget,
+      publicKey: input.peerPublicKey,
+      token: !existing || existingExpired ? randomBytes(32).toString('base64url') : existing.token,
+      revoked: false,
+      hostKeyAuthorized: true,
+      grantType: input.grantType,
+      grantDirection: 'bidirectional',
+      ...(input.label ? { grantLabel: input.label.trim().slice(0, 80) } : {}),
+      allowedAgents: normalizedAllowed,
+      ...(normalizedExpiresAt ? { expiresAt: normalizedExpiresAt } : {}),
+      reciprocalPeerId: input.reciprocalPeerId,
+      reciprocalOrigin: 'issued_via_reciprocal',
+      reciprocalOperationId: input.clientOperationId,
+    };
+
+    const reply = this.encryptReplyForBinding(normalizedTarget, input.peerPublicKey, binding.token);
+
+    // Supersede any older active reciprocal binding for the exact same remote peer (different pubkey)
+    const supersededShas: string[] = [];
+    const targetKey = machineRuntimeTargetKey(target);
+    let next = this.bindings.map((value) => {
+      if (existing && value === existing) return binding;
+      if (
+        !value.revoked &&
+        value.reciprocalOrigin === 'issued_via_reciprocal' &&
+        value.reciprocalPeerId === input.reciprocalPeerId &&
+        machineRuntimeTargetKey(value.target) === targetKey &&
+        this.keySha(value.publicKey) !== publicKeySha256
+      ) {
+        supersededShas.push(this.keySha(value.publicKey));
+        return { ...value, revoked: true };
+      }
+      return value;
+    });
+    if (!existing) {
+      next = [...next, binding];
+    }
+
+    this.save(next, this.operations);
+    this.evictedExpiredShas.delete(publicKeySha256);
+    for (const sha of supersededShas) {
+      this.notifyRevoked(sha);
+    }
+    this.scheduleNextExpiry();
+
+    const outcome: IssueReciprocalBindingOutcome = {
+      reply,
+      binding: this.projection(binding),
+      createdNewBinding,
+    };
+    if (this.reciprocalOpCache.size >= 64) {
+      const oldestKey = this.reciprocalOpCache.keys().next().value;
+      if (oldestKey) this.reciprocalOpCache.delete(oldestKey);
+    }
+    this.reciprocalOpCache.set(input.clientOperationId, { inputSha256, outcome });
+    return structuredClone(outcome);
+  }
+  private encryptReplyForBinding(
+    target: RuntimeTarget,
+    publicKey: string,
+    tokenValue: string,
+  ): CodexPrivateConnectionReply {
+    const context = Buffer.from(codexPrivateConnectionContext(target, publicKey));
+    const ephemeral = generateKeyPairSync('x25519');
+    let secret: Buffer;
+    try {
+      const raw = Buffer.from(publicKey, 'base64url');
+      if (raw.length !== 32 || raw.toString('base64url') !== publicKey) throw Error('Invalid key');
+      secret = diffieHellman({
+        privateKey: ephemeral.privateKey,
+        publicKey: createPublicKey({
+          key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), raw]),
+          format: 'der',
+          type: 'spki',
+        }),
+      });
+    } catch {
+      throw new RuntimeError(400, '无效设备公钥');
+    }
+    const key = Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), context, 32));
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    cipher.setAAD(context);
+    const ciphertext = Buffer.concat([
+      cipher.update(tokenValue),
+      cipher.final(),
+      cipher.getAuthTag(),
+    ]);
+    return {
+      version: 1,
+      target,
+      publicKey,
+      ephemeralPublicKey: ephemeral.publicKey
+        .export({ format: 'der', type: 'spki' })
+        .subarray(-32)
+        .toString('base64url'),
+      nonce: nonce.toString('base64url'),
+      ciphertext: ciphertext.toString('base64url'),
+    };
+  }
   private load(sync = false): void {
     let before;
     try {
@@ -489,13 +748,21 @@ export class PrivateConnections {
         (binding.grantType !== undefined &&
           binding.grantType !== 'permanent' &&
           binding.grantType !== 'temporary') ||
+        (binding.grantDirection !== undefined &&
+          binding.grantDirection !== 'bidirectional' &&
+          binding.grantDirection !== 'unidirectional') ||
         (binding.grantLabel !== undefined && typeof binding.grantLabel !== 'string') ||
         (binding.allowedAgents !== undefined &&
           (!Array.isArray(binding.allowedAgents) ||
             binding.allowedAgents.some((a) => a !== 'codex' && a !== 'antigravity'))) ||
         (binding.expiresAt !== undefined &&
           (typeof binding.expiresAt !== 'string' ||
-            !Number.isFinite(Date.parse(binding.expiresAt))))
+            !Number.isFinite(Date.parse(binding.expiresAt)))) ||
+        (binding.reciprocalPeerId !== undefined && typeof binding.reciprocalPeerId !== 'string') ||
+        (binding.reciprocalOrigin !== undefined &&
+          binding.reciprocalOrigin !== 'issued_via_reciprocal') ||
+        (binding.reciprocalOperationId !== undefined &&
+          typeof binding.reciprocalOperationId !== 'string')
       )
         throw Error('Invalid private connection credential');
     }
@@ -621,9 +888,12 @@ export class PrivateConnections {
           publicKeySha256: sha,
           ...(binding.grantId ? { grantId: binding.grantId } : {}),
           grantType: binding.grantType ?? 'permanent',
+          grantDirection: binding.grantDirection ?? 'unidirectional',
           ...(binding.grantLabel ? { grantLabel: binding.grantLabel } : {}),
           allowedAgents: binding.allowedAgents ? [...binding.allowedAgents] : [...ALL_AGENTS],
           expiresAt: binding.expiresAt ?? null,
+          ...(binding.reciprocalPeerId ? { reciprocalPeerId: binding.reciprocalPeerId } : {}),
+          ...(binding.reciprocalOrigin ? { reciprocalOrigin: binding.reciprocalOrigin } : {}),
         };
       }
     }
@@ -671,7 +941,7 @@ export class PrivateConnections {
 
     const applyGrantMetadata = (base: Binding): Binding => {
       if (!grantContext) {
-        // Master Host Key claim grants full permanent access (clears any prior temporary expiry)
+        // Master Host Key claim grants full permanent unidirectional access (clears any prior grant metadata)
         const next: Binding = {
           target: base.target,
           publicKey: base.publicKey,
@@ -681,30 +951,60 @@ export class PrivateConnections {
         };
         return next;
       }
+      const nextDirection: HostAccessGrantDirection =
+        grantContext.grantDirection ?? 'unidirectional';
+      const preservedReciprocalPeerId =
+        grantContext.reciprocalPeerId ??
+        (nextDirection === 'bidirectional' ? base.reciprocalPeerId : undefined);
       return {
         target: base.target,
         publicKey: base.publicKey,
         token: base.token,
         revoked: false,
         hostKeyAuthorized: true,
-        grantId: grantContext.grantId,
+        ...(grantContext.grantId ? { grantId: grantContext.grantId } : {}),
         grantType: grantContext.grantType,
+        grantDirection: nextDirection,
         ...(grantContext.grantLabel ? { grantLabel: grantContext.grantLabel } : {}),
         allowedAgents: [...grantContext.allowedAgents],
         ...(grantContext.expiresAt ? { expiresAt: grantContext.expiresAt } : {}),
+        ...(preservedReciprocalPeerId ? { reciprocalPeerId: preservedReciprocalPeerId } : {}),
+        ...(grantContext.reciprocalOrigin
+          ? { reciprocalOrigin: grantContext.reciprocalOrigin }
+          : {}),
+        ...(grantContext.reciprocalOperationId
+          ? { reciprocalOperationId: grantContext.reciprocalOperationId }
+          : {}),
       };
     };
 
     const existingExpired = Boolean(
       existing?.expiresAt && Date.parse(existing.expiresAt) <= Date.now(),
     );
+    const sameAgents = (
+      a: readonly HostAccessGrantAgent[] | undefined,
+      b: readonly HostAccessGrantAgent[] | undefined,
+    ): boolean => {
+      const sa = [...(a ?? ALL_AGENTS)].sort().join(',');
+      const sb = [...(b ?? ALL_AGENTS)].sort().join(',');
+      return sa === sb;
+    };
     const grantChanged = Boolean(
       existing &&
       (existingExpired ||
         (grantContext &&
           (existing.grantId !== grantContext.grantId ||
+            (existing.grantDirection ?? 'unidirectional') !==
+              (grantContext.grantDirection ?? 'unidirectional') ||
+            !sameAgents(existing.allowedAgents, grantContext.allowedAgents) ||
             existing.expiresAt !== (grantContext.expiresAt ?? undefined))) ||
-        (!grantContext && Boolean(existing.expiresAt))),
+        (!grantContext &&
+          Boolean(
+            existing.grantId ||
+            existing.grantDirection ||
+            existing.expiresAt ||
+            existing.reciprocalOrigin,
+          ))),
     );
     const binding: Binding = existing
       ? applyGrantMetadata({

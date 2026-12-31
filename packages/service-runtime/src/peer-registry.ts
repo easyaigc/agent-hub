@@ -1,9 +1,22 @@
 import { createHash, X509Certificate } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
   machineRuntimeTargetKey,
+  type HostAccessGrantAgent,
+  type HostAccessGrantDirection,
+  type HostAccessGrantType,
   type RelayPeerRoute,
   type RuntimeTarget,
 } from '@codex-manage/protocol';
@@ -62,6 +75,15 @@ export interface EasyWorkBindingRecord {
   confirmedAt?: string;
 }
 
+export interface UnifiedPeerAuthorizationMeta {
+  grantType?: HostAccessGrantType;
+  grantId?: string;
+  grantLabel?: string;
+  direction?: HostAccessGrantDirection;
+  allowedAgents?: readonly HostAccessGrantAgent[];
+  expiresAt?: string | null;
+}
+
 export interface UnifiedPeerEntry {
   id: string;
   agentId: 'codex' | 'easywork';
@@ -78,6 +100,7 @@ export interface UnifiedPeerEntry {
   relayRoute?: RelayPeerRoute;
   supportsAntigravity?: boolean;
   antigravity?: UnifiedAntigravitySummary;
+  authorizationMeta?: UnifiedPeerAuthorizationMeta;
   capabilities: string[];
   authorizationStatus: UnifiedAuthorizationStatus;
   authKind: UnifiedAuthKind;
@@ -220,6 +243,8 @@ export class UnifiedPeerRegistry {
   readonly certsDir: string;
   readonly operationsDir: string;
   readonly legacyHostsPath: string;
+  readonly lockPath: string;
+  private lockDepth = 0;
 
   constructor(explicitDir?: string) {
     this.configDir = resolveAgentHubConfigDir(explicitDir);
@@ -228,6 +253,99 @@ export class UnifiedPeerRegistry {
     this.certsDir = join(this.configDir, 'certs');
     this.operationsDir = join(this.configDir, 'operations');
     this.legacyHostsPath = join(this.configDir, 'hosts.json');
+    this.lockPath = join(this.configDir, '.registry.lock');
+  }
+
+  /**
+   * Cross-process advisory exclusive lock protecting read-modify-write sequences
+   * across `peers-v2.json` and `credentials-v2.json` (Host Agent, Desktop Manager, CLI).
+   * Re-reads authoritative disk state inside the lock; recovers stale locks from dead PIDs.
+   */
+  withRegistryLock<T>(fn: () => T, timeoutMs = 3_000): T {
+    if (this.lockDepth > 0) {
+      return fn();
+    }
+    ensurePrivateDirectory(this.configDir);
+    const deadline = Date.now() + timeoutMs;
+    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    let acquired = false;
+    while (!acquired) {
+      try {
+        const fd = openSync(
+          this.lockPath,
+          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+          0o600,
+        );
+        try {
+          writeSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }) + '\n');
+        } finally {
+          closeSync(fd);
+        }
+        acquired = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST') throw err;
+        // Reclaim stale lock if holder PID no longer exists or lock is older than 15s.
+        try {
+          const stat = lstatSync(this.lockPath);
+          let stale = Date.now() - stat.mtimeMs > 15_000;
+          if (!stale) {
+            try {
+              const info = JSON.parse(readFileSync(this.lockPath, 'utf8')) as { pid?: unknown };
+              if (typeof info.pid === 'number' && info.pid > 0 && info.pid !== process.pid) {
+                try {
+                  process.kill(info.pid, 0);
+                } catch (killErr) {
+                  if ((killErr as NodeJS.ErrnoException).code === 'ESRCH') {
+                    stale = true;
+                  }
+                }
+              }
+            } catch {
+              if (Date.now() - stat.mtimeMs > 2_000) stale = true;
+            }
+          }
+          if (stale) {
+            try {
+              unlinkSync(this.lockPath);
+              continue;
+            } catch {
+              /* Another contender may have cleaned it up. */
+            }
+          }
+        } catch {
+          /* Lock disappeared between attempts; retry immediately. */
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw Object.assign(new Error('UNIFIED_REGISTRY_LOCK_TIMEOUT'), {
+            code: 'REGISTRY_LOCK_TIMEOUT',
+          });
+        }
+        Atomics.wait(waitBuf, 0, 0, 20 + Math.floor(Math.random() * 25));
+      }
+    }
+    this.lockDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.lockDepth -= 1;
+      if (this.lockDepth === 0) {
+        try {
+          unlinkSync(this.lockPath);
+        } catch {
+          /* Already removed. */
+        }
+      }
+    }
+  }
+
+  /**
+   * Returns the raw v2 credential record (including `updatedAt` timestamp) for generation reconciliation.
+   */
+  resolveCredentialRecord(peerId: string): UnifiedPeerCredential | null {
+    const creds = this.readV2Credentials();
+    return creds.credentials[peerId] ?? null;
   }
 
   private readV2Peers(): PersistedPeerRegistryV2 {
@@ -602,149 +720,162 @@ export class UnifiedPeerRegistry {
       easyWorkPrivateKeyBase64Url?: string;
       easyWorkPublicKeyBase64Url?: string;
       clearCredential?: boolean;
+      replaceRoutes?: boolean;
     },
   ): UnifiedPeerEntry {
-    ensurePrivateDirectory(this.configDir);
-    const now = new Date().toISOString();
-    const v2 = this.readV2Peers();
-    const existing = v2.peers[peer.id];
+    return this.withRegistryLock(() => {
+      ensurePrivateDirectory(this.configDir);
+      const now = new Date().toISOString();
+      const v2 = this.readV2Peers();
+      const existing = v2.peers[peer.id];
 
-    const normalized: UnifiedPeerEntry = {
-      ...existing,
-      ...peer,
-      routes: mergeRoutes(peer.routes, existing?.routes ?? []),
-      updatedAt: peer.updatedAt ?? now,
-      source: 'unified-v2',
-    };
+      const nextRoutes = credentialUpdate?.replaceRoutes
+        ? peer.routes.map((r) => ({ ...r }))
+        : mergeRoutes(peer.routes, existing?.routes ?? []);
 
-    if (credentialUpdate) {
-      const creds = this.readV2Credentials();
-      if (credentialUpdate.clearCredential) {
-        delete creds.credentials[peer.id];
-      } else {
-        const prev = creds.credentials[peer.id];
-        const nextDeviceToken = credentialUpdate.deviceToken ?? prev?.deviceToken;
-        const nextPriv = credentialUpdate.x25519PrivateKeyPem ?? prev?.x25519PrivateKeyPem;
-        const nextPub = credentialUpdate.x25519PublicKeyBase64Url ?? prev?.x25519PublicKeyBase64Url;
-        const nextEwBinding = credentialUpdate.easyWorkBinding ?? prev?.easyWorkBinding;
-        const nextEwPriv =
-          credentialUpdate.easyWorkPrivateKeyBase64Url ?? prev?.easyWorkPrivateKeyBase64Url;
-        const nextEwPub =
-          credentialUpdate.easyWorkPublicKeyBase64Url ?? prev?.easyWorkPublicKeyBase64Url;
-        if (nextEwBinding && nextEwPriv && nextEwPub) {
-          creds.credentials[peer.id] = {
-            peerId: peer.id,
-            hostId: peer.target.hostId,
-            authKind: 'easywork-binding-v1',
-            easyWorkBinding: nextEwBinding,
-            easyWorkPrivateKeyBase64Url: nextEwPriv,
-            easyWorkPublicKeyBase64Url: nextEwPub,
-            updatedAt: now,
-          };
-          normalized.authKind = 'easywork-binding-v1';
-        } else if (nextDeviceToken || nextPriv) {
-          creds.credentials[peer.id] = {
-            peerId: peer.id,
-            hostId: peer.target.hostId,
-            authKind: 'device-token-v1',
-            ...(nextDeviceToken ? { deviceToken: nextDeviceToken } : {}),
-            ...(nextPriv ? { x25519PrivateKeyPem: nextPriv } : {}),
-            ...(nextPub ? { x25519PublicKeyBase64Url: nextPub } : {}),
-            updatedAt: now,
-          };
-          if (nextDeviceToken) {
-            normalized.authKind = 'device-token-v1';
+      const normalized: UnifiedPeerEntry = {
+        ...existing,
+        ...peer,
+        routes: nextRoutes,
+        updatedAt: peer.updatedAt ?? now,
+        source: 'unified-v2',
+      };
+
+      if (credentialUpdate) {
+        const creds = this.readV2Credentials();
+        if (credentialUpdate.clearCredential) {
+          delete creds.credentials[peer.id];
+        } else {
+          const prev = creds.credentials[peer.id];
+          const nextDeviceToken = credentialUpdate.deviceToken ?? prev?.deviceToken;
+          const nextPriv = credentialUpdate.x25519PrivateKeyPem ?? prev?.x25519PrivateKeyPem;
+          const nextPub =
+            credentialUpdate.x25519PublicKeyBase64Url ?? prev?.x25519PublicKeyBase64Url;
+          const nextEwBinding = credentialUpdate.easyWorkBinding ?? prev?.easyWorkBinding;
+          const nextEwPriv =
+            credentialUpdate.easyWorkPrivateKeyBase64Url ?? prev?.easyWorkPrivateKeyBase64Url;
+          const nextEwPub =
+            credentialUpdate.easyWorkPublicKeyBase64Url ?? prev?.easyWorkPublicKeyBase64Url;
+          if (nextEwBinding && nextEwPriv && nextEwPub) {
+            creds.credentials[peer.id] = {
+              peerId: peer.id,
+              hostId: peer.target.hostId,
+              authKind: 'easywork-binding-v1',
+              easyWorkBinding: nextEwBinding,
+              easyWorkPrivateKeyBase64Url: nextEwPriv,
+              easyWorkPublicKeyBase64Url: nextEwPub,
+              updatedAt: now,
+            };
+            normalized.authKind = 'easywork-binding-v1';
+          } else if (nextDeviceToken || nextPriv) {
+            creds.credentials[peer.id] = {
+              peerId: peer.id,
+              hostId: peer.target.hostId,
+              authKind: 'device-token-v1',
+              ...(nextDeviceToken ? { deviceToken: nextDeviceToken } : {}),
+              ...(nextPriv ? { x25519PrivateKeyPem: nextPriv } : {}),
+              ...(nextPub ? { x25519PublicKeyBase64Url: nextPub } : {}),
+              updatedAt: now,
+            };
+            if (nextDeviceToken) {
+              normalized.authKind = 'device-token-v1';
+            }
           }
         }
+        creds.updatedAt = now;
+        writeAtomicPrivateFile(this.credentialsPath, JSON.stringify(creds, null, 2) + '\n');
       }
-      creds.updatedAt = now;
-      writeAtomicPrivateFile(this.credentialsPath, JSON.stringify(creds, null, 2) + '\n');
-    }
 
-    v2.peers[peer.id] = normalized;
-    if (v2.dismissedLegacyHostIds?.includes(peer.target.hostId)) {
-      const remaining = v2.dismissedLegacyHostIds.filter((id) => id !== peer.target.hostId);
-      if (remaining.length > 0) v2.dismissedLegacyHostIds = remaining;
-      else delete v2.dismissedLegacyHostIds;
-    }
-    v2.updatedAt = now;
-    writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
-    return normalized;
+      v2.peers[peer.id] = normalized;
+      if (v2.dismissedLegacyHostIds?.includes(peer.target.hostId)) {
+        const remaining = v2.dismissedLegacyHostIds.filter((id) => id !== peer.target.hostId);
+        if (remaining.length > 0) v2.dismissedLegacyHostIds = remaining;
+        else delete v2.dismissedLegacyHostIds;
+      }
+      v2.updatedAt = now;
+      writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
+      return normalized;
+    });
   }
 
   removePeer(peerId: string): boolean {
-    let removed = false;
-    const now = new Date().toISOString();
-    let matchedHostId: string | undefined;
+    return this.withRegistryLock(() => {
+      let removed = false;
+      const now = new Date().toISOString();
+      let matchedHostId: string | undefined;
 
-    const v2 = this.readV2Peers();
-    let v2Dirty = false;
-    let targetKey: string | undefined;
-    if (v2.peers[peerId]) {
-      targetKey = peerId;
-    } else {
-      const hostMatches = Object.keys(v2.peers).filter(
-        (k) => v2.peers[k]?.target.hostId === peerId,
-      );
-      if (hostMatches.length > 1) {
-        throw Object.assign(
-          new Error(`AMBIGUOUS_PEER_SELECTOR: ${peerId} matched multiple targets`),
-          { code: 'AMBIGUOUS_PEER_SELECTOR' },
+      const v2 = this.readV2Peers();
+      let v2Dirty = false;
+      let targetKey: string | undefined;
+      if (v2.peers[peerId]) {
+        targetKey = peerId;
+      } else {
+        const hostMatches = Object.keys(v2.peers).filter(
+          (k) => v2.peers[k]?.target.hostId === peerId,
         );
-      }
-      targetKey = hostMatches[0];
-    }
-    if (targetKey) {
-      const target = v2.peers[targetKey]!;
-      matchedHostId = target.target.hostId;
-      delete v2.peers[targetKey];
-      v2Dirty = true;
-      removed = true;
-      // Only remove certificate file when no remaining peer still references the same cert path.
-      if (target.certificatePath?.startsWith(this.certsDir) && existsSync(target.certificatePath)) {
-        const stillReferenced = Object.values(v2.peers).some(
-          (other) => other.certificatePath === target.certificatePath,
-        );
-        if (!stillReferenced) {
-          rmSync(target.certificatePath, { force: true });
+        if (hostMatches.length > 1) {
+          throw Object.assign(
+            new Error(`AMBIGUOUS_PEER_SELECTOR: ${peerId} matched multiple targets`),
+            { code: 'AMBIGUOUS_PEER_SELECTOR' },
+          );
         }
+        targetKey = hostMatches[0];
       }
-    }
-
-    const legacyMatch = this.readLegacyHosts().find(
-      (item) =>
-        item.peer.id === peerId ||
-        (!targetKey && item.peer.target.hostId === peerId) ||
-        (matchedHostId !== undefined &&
-          item.peer.target.hostId === matchedHostId &&
-          !Object.values(v2.peers).some((other) => other.target.hostId === matchedHostId)),
-    );
-    if (legacyMatch) {
-      const dismissed = new Set(v2.dismissedLegacyHostIds ?? []);
-      if (!dismissed.has(legacyMatch.peer.target.hostId)) {
-        dismissed.add(legacyMatch.peer.target.hostId);
-        v2.dismissedLegacyHostIds = [...dismissed];
+      if (targetKey) {
+        const target = v2.peers[targetKey]!;
+        matchedHostId = target.target.hostId;
+        delete v2.peers[targetKey];
         v2Dirty = true;
         removed = true;
+        // Only remove certificate file when no remaining peer still references the same cert path.
+        if (
+          target.certificatePath?.startsWith(this.certsDir) &&
+          existsSync(target.certificatePath)
+        ) {
+          const stillReferenced = Object.values(v2.peers).some(
+            (other) => other.certificatePath === target.certificatePath,
+          );
+          if (!stillReferenced) {
+            rmSync(target.certificatePath, { force: true });
+          }
+        }
       }
-    }
 
-    if (v2Dirty) {
-      ensurePrivateDirectory(this.configDir);
-      v2.updatedAt = now;
-      writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
-    }
-
-    if (existsSync(this.credentialsPath)) {
-      const creds = this.readV2Credentials();
-      const credKey = targetKey ?? (creds.credentials[peerId] ? peerId : undefined);
-      if (credKey && creds.credentials[credKey]) {
-        delete creds.credentials[credKey];
-        creds.updatedAt = now;
-        writeAtomicPrivateFile(this.credentialsPath, JSON.stringify(creds, null, 2) + '\n');
-        removed = true;
+      const legacyMatch = this.readLegacyHosts().find(
+        (item) =>
+          item.peer.id === peerId ||
+          (!targetKey && item.peer.target.hostId === peerId) ||
+          (matchedHostId !== undefined &&
+            item.peer.target.hostId === matchedHostId &&
+            !Object.values(v2.peers).some((other) => other.target.hostId === matchedHostId)),
+      );
+      if (legacyMatch) {
+        const dismissed = new Set(v2.dismissedLegacyHostIds ?? []);
+        if (!dismissed.has(legacyMatch.peer.target.hostId)) {
+          dismissed.add(legacyMatch.peer.target.hostId);
+          v2.dismissedLegacyHostIds = [...dismissed];
+          v2Dirty = true;
+          removed = true;
+        }
       }
-    }
-    return removed;
+
+      if (v2Dirty) {
+        ensurePrivateDirectory(this.configDir);
+        v2.updatedAt = now;
+        writeAtomicPrivateFile(this.peersPath, JSON.stringify(v2, null, 2) + '\n');
+      }
+
+      if (existsSync(this.credentialsPath)) {
+        const creds = this.readV2Credentials();
+        const credKey = targetKey ?? (creds.credentials[peerId] ? peerId : undefined);
+        if (credKey && creds.credentials[credKey]) {
+          delete creds.credentials[credKey];
+          creds.updatedAt = now;
+          writeAtomicPrivateFile(this.credentialsPath, JSON.stringify(creds, null, 2) + '\n');
+          removed = true;
+        }
+      }
+      return removed;
+    });
   }
 }

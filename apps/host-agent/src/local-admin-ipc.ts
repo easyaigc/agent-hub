@@ -8,10 +8,15 @@ import {
   HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
   machineRuntimeTargetKey,
   parseHostLocalAdminRequest,
+  RECIPROCAL_PAIRING_CAPABILITY,
   SCHEDULED_TASKS_CAPABILITY,
+  type HostAccessGrantAgent,
+  type HostAccessGrantType,
   type HostLocalAdminHealthResult,
+  type HostLocalAdminMachineTarget,
   type HostLocalAdminRequest,
   type HostLocalAdminResponse,
+  type HostReciprocalBindingIssuedResult,
   type RelayRuntimeConfigSummary,
   type RelayRuntimeStatus,
   type RuntimeTarget,
@@ -32,6 +37,7 @@ export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   'private-connections:list:v1',
   'private-connections:revoke:v1',
   'access-grants:v1',
+  RECIPROCAL_PAIRING_CAPABILITY,
   'relay-config:v1',
   SCHEDULED_TASKS_CAPABILITY,
 ] as const;
@@ -96,6 +102,21 @@ export interface HostLocalAdminRelayController {
   getStatus: () => RelayRuntimeStatus;
 }
 
+export interface HostLocalAdminReciprocalIssuer {
+  issueReciprocalBinding: (input: {
+    clientOperationId: string;
+    peerTarget: HostLocalAdminMachineTarget;
+    peerPublicKey: string;
+    challengeId: string;
+    challengeNonce: string;
+    grantType: HostAccessGrantType;
+    allowedAgents: readonly HostAccessGrantAgent[];
+    expiresAt: string | null;
+    label?: string;
+    peerName?: string;
+  }) => Promise<HostReciprocalBindingIssuedResult>;
+}
+
 /**
  * Authoritative same-process local admin IPC server for Host Desktop Manager.
  * macOS/POSIX binds a 0600 Unix socket inside the 0700 private state dir.
@@ -105,6 +126,7 @@ export async function startHostLocalAdminServer(options: {
   directory: string;
   connections: PrivateConnections;
   grants?: AccessGrantStore;
+  reciprocal?: HostLocalAdminReciprocalIssuer;
   relay?: HostLocalAdminRelayController;
   scheduledTasks?: ScheduledTaskEngine;
   target: () => RuntimeTarget;
@@ -152,6 +174,7 @@ export async function startHostLocalAdminServer(options: {
       if (req.operation === 'health') {
         const caps = HOST_LOCAL_ADMIN_CAPABILITIES.filter((c) => {
           if (c === 'access-grants:v1' && !options.grants) return false;
+          if (c === RECIPROCAL_PAIRING_CAPABILITY && !options.reciprocal) return false;
           if (c === 'relay-config:v1' && !options.relay) return false;
           if (c === SCHEDULED_TASKS_CAPABILITY && !options.scheduledTasks) return false;
           return true;
@@ -341,6 +364,32 @@ export async function startHostLocalAdminServer(options: {
           }),
         };
       }
+      if (req.operation === 'issueReciprocalBinding') {
+        if (!options.reciprocal) {
+          throw new RuntimeError(501, '当前 Host 未启用双向互配能力', 'RECIPROCAL_UNSUPPORTED');
+        }
+        if (req.peerTarget.hostId === currentTarget.hostId) {
+          throw new RuntimeError(400, '不可向本机自身签发反向绑定', 'SELF_RECIPROCAL_FORBIDDEN');
+        }
+        const issued = await options.reciprocal.issueReciprocalBinding({
+          clientOperationId: req.clientOperationId,
+          peerTarget: req.peerTarget,
+          peerPublicKey: req.peerPublicKey,
+          challengeId: req.challengeId,
+          challengeNonce: req.challengeNonce,
+          grantType: req.grantType,
+          allowedAgents: req.allowedAgents,
+          expiresAt: req.expiresAt ?? null,
+          ...(req.label ? { label: req.label } : {}),
+          ...(req.peerName ? { peerName: req.peerName } : {}),
+        });
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: issued,
+        };
+      }
       if (!options.grants) {
         throw new RuntimeError(501, '当前 Host 未启用授权码管理能力', 'ACCESS_GRANTS_UNSUPPORTED');
       }
@@ -353,6 +402,7 @@ export async function startHostLocalAdminServer(options: {
             {
               grantType: req.grantType,
               allowedAgents: req.allowedAgents,
+              ...(req.direction !== undefined ? { direction: req.direction } : {}),
               ...(req.label ? { label: req.label } : {}),
               ...(req.accessExpiresAt !== undefined
                 ? { accessExpiresAt: req.accessExpiresAt }

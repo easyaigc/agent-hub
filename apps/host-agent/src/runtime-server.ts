@@ -57,8 +57,10 @@ import { HostRelayConfigStore } from './relay-config.js';
 import { HostRelayConnector } from './relay-connector.js';
 import { PrivateConnections } from './private-connections.js';
 import { AccessGrantStore } from './access-grants.js';
+import { ReciprocalPairingController } from './reciprocal-pairing.js';
 import {
   parseCodexPrivateConnectionClaim,
+  RECIPROCAL_PAIRING_CAPABILITY,
   SCHEDULED_TASKS_CAPABILITY,
   type NetworkMode,
 } from '@codex-manage/protocol';
@@ -734,6 +736,7 @@ export async function startRuntimeServer() {
         : []),
       ...(process.platform === 'darwin' && transport === 'direct' ? DEV_PREVIEW_CAPABILITIES : []),
       'commands:target-bound:v1',
+      RECIPROCAL_PAIRING_CAPABILITY,
       SCHEDULED_TASKS_CAPABILITY,
       ...(projectGitAvailable ? [PROJECT_GIT_CAPABILITY, PROJECT_GIT_FILES_CAPABILITY] : []),
     ]),
@@ -1134,6 +1137,57 @@ export async function startRuntimeServer() {
           authenticatedDevice.allowedAgents,
           parsedQueryTarget?.agentId,
         );
+      }
+      if (
+        request.method === 'POST' &&
+        (url.pathname === '/v1/private-connections/reciprocal/prepare' ||
+          url.pathname === '/v1/private-connections/reciprocal/complete')
+      ) {
+        if (!authenticatedDevice) {
+          throw new RuntimeError(
+            403,
+            '双向反向交换仅允许使用设备授权凭据调用',
+            'RECIPROCAL_DEVICE_AUTH_REQUIRED',
+          );
+        }
+        if (
+          url.searchParams.get('hostId') !== session.hostId ||
+          [...url.searchParams.keys()].some((k) => k !== 'hostId') ||
+          url.searchParams.getAll('hostId').length !== 1
+        ) {
+          throw new RuntimeError(400, '双向反向交换必须指定当前电脑 hostId');
+        }
+        const limitBytes =
+          url.pathname === '/v1/private-connections/reciprocal/prepare' ? 4096 : 24_576;
+        let payload: unknown;
+        try {
+          payload = JSON.parse((await body(request, limitBytes)).toString('utf8'));
+        } catch (error) {
+          if (error instanceof RuntimeError) throw error;
+          throw new RuntimeError(400, '无效 JSON');
+        }
+        const currentTarget = session.readingTarget();
+        if (url.pathname === '/v1/private-connections/reciprocal/prepare') {
+          json(
+            response,
+            200,
+            reciprocalPairing.prepare(authenticatedDevice, payload, currentTarget),
+          );
+          return;
+        }
+        const completed = await reciprocalPairing.complete(
+          authenticatedDevice,
+          payload,
+          currentTarget,
+          {
+            transport: dispatchContext.transport,
+            ...(request.socket.remoteAddress
+              ? { remoteAddress: request.socket.remoteAddress }
+              : {}),
+          },
+        );
+        json(response, 200, completed);
+        return;
       }
       if (isAntigravityPath) {
         if (!antigravity) throw new RuntimeError(404, 'Antigravity desktop is not configured');
@@ -1696,9 +1750,13 @@ export async function startRuntimeServer() {
               ...(antigravity ? { readTarget: antigravity.target } : {}),
               authorization: {
                 grantType: authenticatedDevice.grantType,
+                direction: authenticatedDevice.grantDirection,
                 ...(authenticatedDevice.grantId ? { grantId: authenticatedDevice.grantId } : {}),
                 ...(authenticatedDevice.grantLabel
                   ? { grantLabel: authenticatedDevice.grantLabel }
+                  : {}),
+                ...(authenticatedDevice.reciprocalPeerId
+                  ? { reciprocalPeerId: authenticatedDevice.reciprocalPeerId }
                   : {}),
                 allowedAgents: authenticatedDevice.allowedAgents,
                 expiresAt: authenticatedDevice.expiresAt,
@@ -1750,9 +1808,13 @@ export async function startRuntimeServer() {
                 ...projected,
                 authorization: {
                   grantType: authenticatedDevice.grantType,
+                  direction: authenticatedDevice.grantDirection,
                   ...(authenticatedDevice.grantId ? { grantId: authenticatedDevice.grantId } : {}),
                   ...(authenticatedDevice.grantLabel
                     ? { grantLabel: authenticatedDevice.grantLabel }
+                    : {}),
+                  ...(authenticatedDevice.reciprocalPeerId
+                    ? { reciprocalPeerId: authenticatedDevice.reciprocalPeerId }
                     : {}),
                   allowedAgents: authenticatedDevice.allowedAgents,
                   expiresAt: authenticatedDevice.expiresAt,
@@ -3033,6 +3095,7 @@ export async function startRuntimeServer() {
     const reply = privateConnections.claim(input, target, {
       grantId: grant.grantId,
       grantType: grant.grantType,
+      grantDirection: grant.direction ?? 'unidirectional',
       ...(grant.label ? { grantLabel: grant.label } : {}),
       allowedAgents: grant.allowedAgents,
       expiresAt: grant.accessExpiresAt,
@@ -3044,14 +3107,38 @@ export async function startRuntimeServer() {
   };
   const relayConfigStore = new HostRelayConfigStore({ stateDirectory: directory });
   let cachedTlsIdentity: HostTlsIdentity | undefined;
+  const loadTlsIdentity = async (): Promise<HostTlsIdentity> => {
+    cachedTlsIdentity ??= await loadOrCreateHostTlsIdentity(directory);
+    return cachedTlsIdentity;
+  };
+  const reciprocalPairing = new ReciprocalPairingController({
+    directory,
+    hostName: () => process.env.HOST_AGENT_NAME ?? 'Codex Host',
+    target: () => session.readingTarget(),
+    privateConnections,
+    loadTlsIdentity,
+    getDirectEndpoints: () => direct?.descriptor().endpoints ?? [],
+    getRelayConfig: () => {
+      const cfg = relayConfigStore.read();
+      return {
+        networkMode: cfg.networkMode,
+        relayUrl: cfg.relayUrl,
+        roomId: cfg.roomId,
+        configRevision: cfg.configRevision,
+      };
+    },
+    supportsAntigravity: () => Boolean(antigravity),
+    getUnifiedRegistry: () => new UnifiedPeerRegistry(),
+    allowLoopbackEndpoints: process.env.HOST_AGENT_ALLOW_LOOPBACK_RECIPROCAL === '1',
+  });
   let relayConnector: HostRelayConnector | undefined;
   const ensureRelayConnector = async () => {
     if (relayConnector) return relayConnector;
-    cachedTlsIdentity ??= await loadOrCreateHostTlsIdentity(directory);
+    const tlsIdentity = await loadTlsIdentity();
     relayConnector = new HostRelayConnector(
       {
         name: process.env.HOST_AGENT_NAME ?? 'Codex Host',
-        tlsIdentity: cachedTlsIdentity,
+        tlsIdentity,
         target: () => session.readingTarget(),
         supportsAntigravity: () => Boolean(antigravity),
         authenticateDevice: (suppliedToken, target) =>
@@ -3120,6 +3207,9 @@ export async function startRuntimeServer() {
         directory,
         connections: privateConnections,
         grants: accessGrants,
+        reciprocal: {
+          issueReciprocalBinding: (input) => reciprocalPairing.issueLocalBinding(input),
+        },
         relay: relayAdminController,
         scheduledTasks,
         target: () => session.readingTarget(),

@@ -4223,10 +4223,12 @@ async function requestPeerScheduledTasksJson<T>(
 export async function fetchPeerScheduledTasks(
   registry: UnifiedPeerRegistry,
   selector: string,
+  options?: { timeoutMs?: number },
 ): Promise<ScheduledTasksListResult> {
   return await requestPeerScheduledTasksJson<ScheduledTasksListResult>(registry, selector, {
     path: '/v1/scheduled-tasks',
     method: 'GET',
+    ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
 }
 
@@ -4234,6 +4236,7 @@ export async function fetchPeerScheduledTaskCalendar(
   registry: UnifiedPeerRegistry,
   selector: string,
   params: { range: 'day' | 'week' | 'month'; date?: string; includePaused?: boolean },
+  options?: { timeoutMs?: number },
 ): Promise<ScheduledTasksCalendarResult> {
   const qs = new URLSearchParams({ range: params.range });
   if (params.date) qs.set('date', params.date);
@@ -4241,6 +4244,7 @@ export async function fetchPeerScheduledTaskCalendar(
   return await requestPeerScheduledTasksJson<ScheduledTasksCalendarResult>(registry, selector, {
     path: `/v1/scheduled-tasks/calendar?${qs.toString()}`,
     method: 'GET',
+    ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
 }
 

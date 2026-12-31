@@ -1626,7 +1626,7 @@ STAGE="$5"
 TX_PATH="$6"
 TX_ID="$7"
 LAUNCH_MODE="\${8:-open}"
-WAIT_TICKS="\${9:-150}"
+WAIT_TICKS="\${9:-300}"
 TARGET_VERSION="\${10:-}"
 STAGED_ZIP="\${11:-}"
 LOCK_FILE="\${TX_PATH}${SWAP_LOCK_FILENAME_SUFFIX}"
@@ -4595,7 +4595,7 @@ export class HostDesktopUpdater {
             this.transactionPath,
             transactionId,
             'open',
-            '150',
+            '300',
             targetVersion,
             zipPath,
           ],
@@ -4629,13 +4629,17 @@ export class HostDesktopUpdater {
     void this.checkAndDownloadUpdate().catch(() => {});
   }
 
-  startBackgroundChecks(intervalMs = 6 * 60 * 60 * 1000): void {
+  startBackgroundChecks(intervalMs = 6 * 60 * 60 * 1000, initialDelayMs = 0): void {
     this.stopBackgroundChecks();
     if (!this.state.feedConfigured) return;
-    this.initialTimer = setTimeout(() => {
+    if (initialDelayMs <= 0) {
       void this.checkAndDownloadUpdate().catch(() => {});
-    }, 15_000);
-    this.initialTimer.unref();
+    } else {
+      this.initialTimer = setTimeout(() => {
+        void this.checkAndDownloadUpdate().catch(() => {});
+      }, initialDelayMs);
+      this.initialTimer.unref();
+    }
     this.backgroundTimer = setInterval(() => {
       void this.checkAndDownloadUpdate().catch(() => {});
     }, intervalMs);

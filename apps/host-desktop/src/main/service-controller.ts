@@ -123,6 +123,9 @@ import type { DesktopManagerStore } from './store.js';
 import { runManagedProgram } from './managed-runtime.js';
 import { HostDesktopUpdater } from './updater.js';
 
+/** Bounded per-peer timeout for multi-host scheduled-task aggregation reads so offline peers fail fast. */
+const REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS = 5_000;
+
 export interface LocalEasyWorkProbeResult {
   peerId?: string;
   fingerprint?: string;
@@ -594,8 +597,8 @@ export class HostDesktopServiceController {
     return PRODUCTION_TRUST_ANCHORS;
   }
 
-  startBackgroundUpdateChecks(): void {
-    this.updater.startBackgroundChecks();
+  startBackgroundUpdateChecks(options?: { intervalMs?: number; initialDelayMs?: number }): void {
+    this.updater.startBackgroundChecks(options?.intervalMs, options?.initialDelayMs);
   }
 
   resumeBackgroundUpdateChecks(): void {
@@ -3736,7 +3739,9 @@ export class HostDesktopServiceController {
       const reg = this.unifiedRegistry;
       const results = await Promise.allSettled(
         remotePeers.map(async (peer) => {
-          const res = await fetchPeerScheduledTasks(reg, peer.id);
+          const res = await fetchPeerScheduledTasks(reg, peer.id, {
+            timeoutMs: REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS,
+          });
           return { peer, res };
         }),
       );
@@ -3869,7 +3874,9 @@ export class HostDesktopServiceController {
       const reg = this.unifiedRegistry;
       const results = await Promise.allSettled(
         remotePeers.map(async (peer) => {
-          const res = await fetchPeerScheduledTaskCalendar(reg, peer.id, calParams);
+          const res = await fetchPeerScheduledTaskCalendar(reg, peer.id, calParams, {
+            timeoutMs: REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS,
+          });
           return { peer, res };
         }),
       );

@@ -24,6 +24,7 @@ import { AgentSetupModal } from './components/AgentSetupModal.js';
 import { AuthorizationPage } from './components/AuthorizationPage.js';
 import { CreateGrantModal } from './components/CreateGrantModal.js';
 import { DiscoveryPage } from './components/DiscoveryPage.js';
+import { EarlyStartupUpdatePrompt } from './components/EarlyStartupUpdatePrompt.js';
 import { HostDetailDrawer } from './components/HostDetailDrawer.js';
 import { HostInstallRecovery } from './components/HostInstallRecovery.js';
 import { LocalNetworkPermissionModal } from './components/LocalNetworkPermissionModal.js';
@@ -97,6 +98,9 @@ export function App() {
   const [copiedRecoveryPrompt, setCopiedRecoveryPrompt] = useState(false);
   const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null);
   const [dismissedNoticeAt, setDismissedNoticeAt] = useState<string | null>(null);
+  const [dismissedEarlyUpdateVersion, setDismissedEarlyUpdateVersion] = useState<string | null>(
+    null,
+  );
   const [focusUpdateRequest, setFocusUpdateRequest] = useState(0);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
   const [selectedPeerFocus, setSelectedPeerFocus] = useState<PeerAgentKind>('codex');
@@ -129,6 +133,15 @@ export function App() {
     [],
   );
 
+  const refreshScheduledTaskCount = useCallback(async () => {
+    try {
+      const sched = await window.hostDesktop.listScheduledTasks();
+      setScheduledTaskCount(sched.tasks.length);
+    } catch {
+      /* Non-blocking background badge refresh; never gate startup readiness on remote peers. */
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     const read = ++installationRead.current;
     const safe = <T,>(fn: () => Promise<T>): Promise<T> => {
@@ -138,6 +151,9 @@ export function App() {
         return Promise.reject(err);
       }
     };
+    // Kick off remote-inclusive scheduled-task count asynchronously so offline peers never block
+    // initial render or confirmRendererReady() during post-update swap verification.
+    void refreshScheduledTaskCount();
     const [
       instRes,
       peersRes,
@@ -147,7 +163,6 @@ export function App() {
       agentInstallsRes,
       companionRes,
       networkRes,
-      schedRes,
     ] = await Promise.allSettled([
       safe(() => window.hostDesktop.inspectInstallation()),
       safe(() => window.hostDesktop.getPeersSnapshot()),
@@ -157,7 +172,6 @@ export function App() {
       safe(() => window.hostDesktop.getAgentInstallStates()),
       safe(() => window.hostDesktop.getCompanionStatus()),
       safe(() => window.hostDesktop.getNetworkModeSnapshot()),
-      safe(() => window.hostDesktop.listScheduledTasks()),
     ]);
     if (instRes.status === 'fulfilled' && read === installationRead.current) {
       setInstallation(instRes.value);
@@ -173,9 +187,8 @@ export function App() {
     if (agentInstallsRes.status === 'fulfilled') setAgentInstallStates(agentInstallsRes.value);
     if (companionRes.status === 'fulfilled') setCompanion(companionRes.value);
     if (networkRes.status === 'fulfilled') setNetworkSnapshot(networkRes.value);
-    if (schedRes.status === 'fulfilled') setScheduledTaskCount(schedRes.value.tasks.length);
     setInitialLoading(false);
-  }, []);
+  }, [refreshScheduledTaskCount]);
 
   useEffect(() => {
     let acceptInitialSnapshot = true;
@@ -759,6 +772,22 @@ export function App() {
     }
   };
 
+  const handleEarlyDownloadAndInstall = async () => {
+    if (installUpdateInFlight.current) return;
+    setToast(null);
+    try {
+      const downloaded = await window.hostDesktop.downloadUpdate();
+      setUpdateState(downloaded);
+      if (downloaded.status === 'downloaded' && downloaded.installReady) {
+        await handleInstallUpdate();
+      } else if (downloaded.status === 'error') {
+        showToast(downloaded.errorMessage ?? '下载更新失败，请重试或手动下载', 'danger');
+      }
+    } catch (err) {
+      showToast(formatUserVisibleError(err, '下载更新失败'), 'danger');
+    }
+  };
+
   useEffect(() => {
     setUpdateRecoveryFeedback(null);
     setCopiedRecoveryPrompt(false);
@@ -1134,6 +1163,21 @@ export function App() {
           </div>
           <div className="header-actions">{pageHeader.actions}</div>
         </header>
+
+        <EarlyStartupUpdatePrompt
+          updateState={updateState}
+          dismissedVersion={dismissedEarlyUpdateVersion}
+          installPending={installUpdatePending}
+          hasActiveReconciledNotice={Boolean(
+            updateState?.reconciledNotice &&
+            dismissedNoticeAt !== updateState.reconciledNotice.observedAt,
+          )}
+          onDownloadAndInstall={handleEarlyDownloadAndInstall}
+          onInstallUpdate={handleInstallUpdate}
+          onCancelUpdate={handleCancelUpdate}
+          onOpenManualUrl={handleOpenReleaseUrl}
+          onDismissVersion={setDismissedEarlyUpdateVersion}
+        />
 
         <div
           className={`main-surface${contentScrolled ? ' is-scrolled' : ''}${tab === 'schedules' ? ' main-surface-fullbleed' : ''}`}

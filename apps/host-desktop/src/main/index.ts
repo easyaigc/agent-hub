@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   ipcMain,
   Menu,
   MenuItem,
@@ -41,6 +42,11 @@ import {
   type UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
 import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
+import {
+  createStandaloneRescueUpdater,
+  runMainProcessRescueUpdateFlow,
+  type RescueUpdateReason,
+} from './rescue-update.js';
 import { HostDesktopServiceController } from './service-controller.js';
 import { handleWindowsSquirrelEvents } from './squirrel-events.js';
 import { DesktopManagerStore, type SecretProtector } from './store.js';
@@ -1263,279 +1269,389 @@ if (!squirrelEvent.handled) {
     });
 
     void app.whenReady().then(async () => {
-      const storeDir =
-        prereleaseE2eConfig?.storeDir ??
-        (allowTestOverrides ? process.env.HOST_DESKTOP_STORE_DIR : undefined) ??
-        join(app.getPath('userData'), 'manager-state');
-      const store = new DesktopManagerStore(
-        storeDir,
-        prereleaseE2eConfig
-          ? { isAvailable: () => false, encrypt: (s) => s, decrypt: (s) => s }
-          : createPrivateFileSecretProtector(storeDir),
-      );
-      if (detectWindowsProcessElevated(() => app.getAppMetrics()) === true) {
-        store.addDiagnostic({
-          scope: 'lifecycle',
-          stage: 'windows-elevation',
-          level: 'warn',
-          message:
-            '当前桌面管理器正以 Windows 管理员权限运行，建议以普通用户身份启动以避免文件归属与计划任务权限异常',
-        });
-      }
-      const unifiedConfigDir =
-        prereleaseE2eConfig || acceptanceCaptureDir
-          ? join(storeDir, 'unified-config')
-          : allowTestOverrides && process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
-            ? process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
-            : resolveAgentHubConfigDir();
-      let lastTrayUpdateReady = false;
-      let stateChangeTimer: ReturnType<typeof setTimeout> | null = null;
-      const scheduleStateChangedBroadcast = () => {
-        if (stateChangeTimer) return;
-        stateChangeTimer = setTimeout(() => {
-          stateChangeTimer = null;
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send(IPC_CHANNELS.onStateChanged);
-          }
-          void updateTrayMenu(controller).catch(() => {});
-        }, 120);
-      };
-      app.once('before-quit', () => {
-        if (stateChangeTimer) {
-          clearTimeout(stateChangeTimer);
-          stateChangeTimer = null;
+      const appBundlePath =
+        process.platform === 'darwin' && app.isPackaged
+          ? resolve(process.execPath, '../../..')
+          : undefined;
+      let rescueDialogInFlight = false;
+      const triggerRescueUpdate = (
+        reason: RescueUpdateReason,
+        errorDetail: string | undefined,
+        updater: {
+          getState(): Promise<DesktopUpdateStateDto> | DesktopUpdateStateDto;
+          checkForUpdates(): Promise<DesktopUpdateStateDto>;
+          downloadUpdate(): Promise<DesktopUpdateStateDto>;
+          installDownloadedUpdate(): Promise<{ accepted: boolean; state: DesktopUpdateStateDto }>;
+        },
+        reloadWindow?: () => void,
+      ) => {
+        if (acceptanceCaptureDir || prereleaseE2eConfig || isQuitting || rescueDialogInFlight) {
+          return;
         }
-      });
-      const controller = new HostDesktopServiceController(store, {
-        appVersion: app.getVersion(),
-        unifiedConfigDir,
-        allowTestOverrides,
-        requireSignedUpdateBundle: prereleaseE2eConfig ? false : app.isPackaged,
-        ...(app.isPackaged && !acceptanceCaptureDir && !prereleaseE2eConfig
-          ? { managedRuntimeSource: join(process.resourcesPath, 'host-runtime') }
-          : {}),
-        deferUpdateReconciliation: true,
-        ...(process.platform === 'darwin' && app.isPackaged
-          ? { appBundlePath: resolve(process.execPath, '../../..') }
-          : {}),
-        ...(prereleaseE2eConfig
-          ? {
-              hostStateDir: prereleaseE2eConfig.hostStateDir,
-              localAdminEndpointOverride: prereleaseE2eConfig.localAdminEndpoint,
-              updateFeedUrl: prereleaseE2eConfig.feedUrl,
-              updateAllowedHostnames: prereleaseE2eConfig.allowedHostnames,
-              trustAnchors: prereleaseE2eConfig.trustAnchors,
-              updateTestCaCertPem: prereleaseE2eConfig.testCaCertPem,
-              allowLoopbackDiscovery: true,
+        rescueDialogInFlight = true;
+        void runMainProcessRescueUpdateFlow({
+          reason,
+          ...(errorDetail ? { errorDetail } : {}),
+          currentVersion: app.getVersion(),
+          updater,
+          showDialog: async (req) => {
+            const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+            const res = parent
+              ? await dialog.showMessageBox(parent, req)
+              : await dialog.showMessageBox(req);
+            return { response: res.response };
+          },
+          openExternalUrl: async (url) => {
+            await shell.openExternal(url);
+          },
+          ...(reloadWindow ? { reloadWindow } : {}),
+          quitApp: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        })
+          .catch(() => {})
+          .finally(() => {
+            rescueDialogInFlight = false;
+          });
+      };
+
+      let controller: HostDesktopServiceController;
+      try {
+        const storeDir =
+          prereleaseE2eConfig?.storeDir ??
+          (allowTestOverrides ? process.env.HOST_DESKTOP_STORE_DIR : undefined) ??
+          join(app.getPath('userData'), 'manager-state');
+        const store = new DesktopManagerStore(
+          storeDir,
+          prereleaseE2eConfig
+            ? { isAvailable: () => false, encrypt: (s) => s, decrypt: (s) => s }
+            : createPrivateFileSecretProtector(storeDir),
+        );
+        if (detectWindowsProcessElevated(() => app.getAppMetrics()) === true) {
+          store.addDiagnostic({
+            scope: 'lifecycle',
+            stage: 'windows-elevation',
+            level: 'warn',
+            message:
+              '当前桌面管理器正以 Windows 管理员权限运行，建议以普通用户身份启动以避免文件归属与计划任务权限异常',
+          });
+        }
+        const unifiedConfigDir =
+          prereleaseE2eConfig || acceptanceCaptureDir
+            ? join(storeDir, 'unified-config')
+            : allowTestOverrides && process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
+              ? process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
+              : resolveAgentHubConfigDir();
+        let lastTrayUpdateReady = false;
+        let stateChangeTimer: ReturnType<typeof setTimeout> | null = null;
+        const scheduleStateChangedBroadcast = () => {
+          if (stateChangeTimer) return;
+          stateChangeTimer = setTimeout(() => {
+            stateChangeTimer = null;
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.onStateChanged);
             }
-          : {
-              ...(allowTestOverrides && process.env.HOST_DESKTOP_STATE_DIR
-                ? { hostStateDir: process.env.HOST_DESKTOP_STATE_DIR }
-                : {}),
-              ...(allowTestOverrides && process.env.HOST_DESKTOP_LOCAL_ADMIN_ENDPOINT
-                ? { localAdminEndpointOverride: process.env.HOST_DESKTOP_LOCAL_ADMIN_ENDPOINT }
-                : {}),
-              allowLoopbackDiscovery:
-                allowTestOverrides && process.env.HOST_DESKTOP_ALLOW_LOOPBACK === '1',
-            }),
-        openExternalUrl: async (url) => {
-          if (acceptanceCaptureDir) {
-            acceptanceOpenedUrls.push(url);
-            return;
+            void updateTrayMenu(controller).catch(() => {});
+          }, 120);
+        };
+        app.once('before-quit', () => {
+          if (stateChangeTimer) {
+            clearTimeout(stateChangeTimer);
+            stateChangeTimer = null;
           }
-          await shell.openExternal(url);
-        },
-        openInstallerPath: async (filePath) => {
-          if (acceptanceCaptureDir) return;
-          const errMsg = await shell.openPath(filePath);
-          if (errMsg) throw new Error(errMsg);
-        },
-        openDirectoryPath: async (dirPath) => {
-          if (acceptanceCaptureDir) return;
-          mkdirSync(dirPath, { recursive: true });
-          const errMsg = await shell.openPath(dirPath);
-          if (errMsg) throw new Error(errMsg);
-        },
-        requestAppQuit: () => {
-          isQuitting = true;
-          app.quit();
-        },
-        openEasyWorkApp: async () => {
-          if (process.platform === 'darwin' && existsSync('/Applications/EasyWork.app')) {
-            execFile('/usr/bin/open', ['-a', '/Applications/EasyWork.app']);
-            return { opened: true, message: '已打开 EasyWork 原桌面端' };
-          }
-          if (process.platform === 'win32') {
-            const localAppData = process.env.LOCALAPPDATA ?? '';
-            const winPaths = [
-              join(localAppData, 'Programs', 'EasyWork', 'EasyWork.exe'),
-              join(localAppData, 'EasyWork', 'EasyWork.exe'),
-            ];
-            const found = winPaths.find((p) => localAppData && existsSync(p));
-            if (found) {
-              const errMsg = await shell.openPath(found);
-              if (!errMsg) return { opened: true, message: '已打开 EasyWork 原桌面端' };
+        });
+        controller = new HostDesktopServiceController(store, {
+          appVersion: app.getVersion(),
+          unifiedConfigDir,
+          allowTestOverrides,
+          requireSignedUpdateBundle: prereleaseE2eConfig ? false : app.isPackaged,
+          ...(app.isPackaged && !acceptanceCaptureDir && !prereleaseE2eConfig
+            ? { managedRuntimeSource: join(process.resourcesPath, 'host-runtime') }
+            : {}),
+          deferUpdateReconciliation: true,
+          ...(process.platform === 'darwin' && app.isPackaged
+            ? { appBundlePath: resolve(process.execPath, '../../..') }
+            : {}),
+          ...(prereleaseE2eConfig
+            ? {
+                hostStateDir: prereleaseE2eConfig.hostStateDir,
+                localAdminEndpointOverride: prereleaseE2eConfig.localAdminEndpoint,
+                updateFeedUrl: prereleaseE2eConfig.feedUrl,
+                updateAllowedHostnames: prereleaseE2eConfig.allowedHostnames,
+                trustAnchors: prereleaseE2eConfig.trustAnchors,
+                updateTestCaCertPem: prereleaseE2eConfig.testCaCertPem,
+                allowLoopbackDiscovery: true,
+              }
+            : {
+                ...(allowTestOverrides && process.env.HOST_DESKTOP_STATE_DIR
+                  ? { hostStateDir: process.env.HOST_DESKTOP_STATE_DIR }
+                  : {}),
+                ...(allowTestOverrides && process.env.HOST_DESKTOP_LOCAL_ADMIN_ENDPOINT
+                  ? { localAdminEndpointOverride: process.env.HOST_DESKTOP_LOCAL_ADMIN_ENDPOINT }
+                  : {}),
+                allowLoopbackDiscovery:
+                  allowTestOverrides && process.env.HOST_DESKTOP_ALLOW_LOOPBACK === '1',
+              }),
+          openExternalUrl: async (url) => {
+            if (acceptanceCaptureDir) {
+              acceptanceOpenedUrls.push(url);
+              return;
             }
-          }
-          return {
-            opened: false,
-            message: '未在本机找到 EasyWork，请安装或手动打开 EasyWork 进行原配对授权',
-          };
-        },
-        openAntigravityApp: async () => {
-          if (process.platform === 'darwin') {
-            const appPaths = [
-              '/Applications/Antigravity.app',
-              join(app.getPath('home'), 'Applications', 'Antigravity.app'),
-            ];
-            const found = appPaths.find((p) => existsSync(p));
-            if (found) {
-              execFile('/usr/bin/open', ['-a', found]);
-              return {
-                opened: true,
-                message: '已打开 Antigravity，直接粘贴提示词发送即可自动配置',
-              };
+            await shell.openExternal(url);
+          },
+          openInstallerPath: async (filePath) => {
+            if (acceptanceCaptureDir) return;
+            const errMsg = await shell.openPath(filePath);
+            if (errMsg) throw new Error(errMsg);
+          },
+          openDirectoryPath: async (dirPath) => {
+            if (acceptanceCaptureDir) return;
+            mkdirSync(dirPath, { recursive: true });
+            const errMsg = await shell.openPath(dirPath);
+            if (errMsg) throw new Error(errMsg);
+          },
+          requestAppQuit: () => {
+            isQuitting = true;
+            app.quit();
+          },
+          openEasyWorkApp: async () => {
+            if (process.platform === 'darwin' && existsSync('/Applications/EasyWork.app')) {
+              execFile('/usr/bin/open', ['-a', '/Applications/EasyWork.app']);
+              return { opened: true, message: '已打开 EasyWork 原桌面端' };
             }
-          }
-          if (process.platform === 'win32') {
-            const localAppData = process.env.LOCALAPPDATA ?? '';
-            const winPaths = [
-              join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
-              join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
-            ];
-            const found = winPaths.find((p) => localAppData && existsSync(p));
-            if (found) {
-              const errMsg = await shell.openPath(found);
-              if (!errMsg) {
+            if (process.platform === 'win32') {
+              const localAppData = process.env.LOCALAPPDATA ?? '';
+              const winPaths = [
+                join(localAppData, 'Programs', 'EasyWork', 'EasyWork.exe'),
+                join(localAppData, 'EasyWork', 'EasyWork.exe'),
+              ];
+              const found = winPaths.find((p) => localAppData && existsSync(p));
+              if (found) {
+                const errMsg = await shell.openPath(found);
+                if (!errMsg) return { opened: true, message: '已打开 EasyWork 原桌面端' };
+              }
+            }
+            return {
+              opened: false,
+              message: '未在本机找到 EasyWork，请安装或手动打开 EasyWork 进行原配对授权',
+            };
+          },
+          openAntigravityApp: async () => {
+            if (process.platform === 'darwin') {
+              const appPaths = [
+                '/Applications/Antigravity.app',
+                join(app.getPath('home'), 'Applications', 'Antigravity.app'),
+              ];
+              const found = appPaths.find((p) => existsSync(p));
+              if (found) {
+                execFile('/usr/bin/open', ['-a', found]);
                 return {
                   opened: true,
                   message: '已打开 Antigravity，直接粘贴提示词发送即可自动配置',
                 };
               }
             }
-          }
-          return {
-            opened: false,
-            message:
-              '未在本机找到 Antigravity 客户端，已保留复制好的配置提示词，可粘贴给 Codex 或安装后使用',
-          };
-        },
-        openInstalledAgentApp: async (agentId) => {
-          if (process.platform === 'darwin') {
-            const homeApps = join(app.getPath('home'), 'Applications');
-            const candidates: Record<InstallableAgentId, string[]> = {
-              codex: [
-                '/Applications/Codex.app',
-                join(homeApps, 'Codex.app'),
-                '/Applications/ChatGPT.app',
-                join(homeApps, 'ChatGPT.app'),
-              ],
-              antigravity: ['/Applications/Antigravity.app', join(homeApps, 'Antigravity.app')],
-              easywork: ['/Applications/EasyWork.app', join(homeApps, 'EasyWork.app')],
-            };
-            const found = candidates[agentId].find((p) => existsSync(p));
-            if (found) {
-              await new Promise<void>((resolveOpen, rejectOpen) => {
-                execFile('/usr/bin/open', ['-a', found], (err) => {
-                  if (err) rejectOpen(err);
-                  else resolveOpen();
-                });
-              });
-              return { opened: true };
-            }
-            return { opened: false, message: `未在本机找到已安装的 ${agentId} 应用` };
-          }
-          if (process.platform === 'win32') {
-            const localAppData = process.env.LOCALAPPDATA ?? '';
-            const candidates: Record<InstallableAgentId, string[]> = {
-              codex: [
-                join(localAppData, 'Programs', 'Codex', 'Codex.exe'),
-                join(localAppData, 'Programs', 'ChatGPT', 'ChatGPT.exe'),
-              ],
-              antigravity: [
+            if (process.platform === 'win32') {
+              const localAppData = process.env.LOCALAPPDATA ?? '';
+              const winPaths = [
                 join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
                 join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
-              ],
-              easywork: [
-                join(localAppData, 'Programs', 'EasyWork', 'EasyWork.exe'),
-                join(localAppData, 'EasyWork', 'EasyWork.exe'),
-              ],
-            };
-            const found = candidates[agentId].find((p) => localAppData && existsSync(p));
-            if (found) {
-              const errMsg = await shell.openPath(found);
-              if (errMsg) return { opened: false, message: errMsg };
-              return { opened: true };
-            }
-            if (agentId === 'codex' && localAppData) {
-              const packagesDir = join(localAppData, 'Packages');
-              if (existsSync(packagesDir)) {
-                try {
-                  const codexFamily = readdirSync(packagesDir).find((entry) =>
-                    /^OpenAI\.Codex_/i.test(entry),
-                  );
-                  if (codexFamily) {
-                    execFile('explorer.exe', [`shell:AppsFolder\\${codexFamily}!App`]);
-                    return { opened: true };
-                  }
-                } catch {
-                  /* Fall through if Packages cannot be enumerated. */
+              ];
+              const found = winPaths.find((p) => localAppData && existsSync(p));
+              if (found) {
+                const errMsg = await shell.openPath(found);
+                if (!errMsg) {
+                  return {
+                    opened: true,
+                    message: '已打开 Antigravity，直接粘贴提示词发送即可自动配置',
+                  };
                 }
               }
             }
-          }
-          return { opened: false, message: `未在本机找到已安装的 ${agentId} 应用` };
-        },
-        openLocalNetworkSettings: async () => {
-          if (process.platform === 'darwin') {
-            try {
-              await shell.openExternal(
-                'x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork',
-              );
-              return {
-                opened: true,
-                message: '已打开 macOS「本地网络」权限设置，请开启开关后点击重新扫描',
+            return {
+              opened: false,
+              message:
+                '未在本机找到 Antigravity 客户端，已保留复制好的配置提示词，可粘贴给 Codex 或安装后使用',
+            };
+          },
+          openInstalledAgentApp: async (agentId) => {
+            if (process.platform === 'darwin') {
+              const homeApps = join(app.getPath('home'), 'Applications');
+              const candidates: Record<InstallableAgentId, string[]> = {
+                codex: [
+                  '/Applications/Codex.app',
+                  join(homeApps, 'Codex.app'),
+                  '/Applications/ChatGPT.app',
+                  join(homeApps, 'ChatGPT.app'),
+                ],
+                antigravity: ['/Applications/Antigravity.app', join(homeApps, 'Antigravity.app')],
+                easywork: ['/Applications/EasyWork.app', join(homeApps, 'EasyWork.app')],
               };
-            } catch {
-              try {
-                await shell.openExternal('x-apple.systempreferences:com.apple.preference.security');
-                return {
-                  opened: true,
-                  message: '已打开「隐私与安全性」，请进入「本地网络」开启权限',
-                };
-              } catch {
-                /* Fall through to manual guidance. */
+              const found = candidates[agentId].find((p) => existsSync(p));
+              if (found) {
+                await new Promise<void>((resolveOpen, rejectOpen) => {
+                  execFile('/usr/bin/open', ['-a', found], (err) => {
+                    if (err) rejectOpen(err);
+                    else resolveOpen();
+                  });
+                });
+                return { opened: true };
+              }
+              return { opened: false, message: `未在本机找到已安装的 ${agentId} 应用` };
+            }
+            if (process.platform === 'win32') {
+              const localAppData = process.env.LOCALAPPDATA ?? '';
+              const candidates: Record<InstallableAgentId, string[]> = {
+                codex: [
+                  join(localAppData, 'Programs', 'Codex', 'Codex.exe'),
+                  join(localAppData, 'Programs', 'ChatGPT', 'ChatGPT.exe'),
+                ],
+                antigravity: [
+                  join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
+                  join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+                ],
+                easywork: [
+                  join(localAppData, 'Programs', 'EasyWork', 'EasyWork.exe'),
+                  join(localAppData, 'EasyWork', 'EasyWork.exe'),
+                ],
+              };
+              const found = candidates[agentId].find((p) => localAppData && existsSync(p));
+              if (found) {
+                const errMsg = await shell.openPath(found);
+                if (errMsg) return { opened: false, message: errMsg };
+                return { opened: true };
+              }
+              if (agentId === 'codex' && localAppData) {
+                const packagesDir = join(localAppData, 'Packages');
+                if (existsSync(packagesDir)) {
+                  try {
+                    const codexFamily = readdirSync(packagesDir).find((entry) =>
+                      /^OpenAI\.Codex_/i.test(entry),
+                    );
+                    if (codexFamily) {
+                      execFile('explorer.exe', [`shell:AppsFolder\\${codexFamily}!App`]);
+                      return { opened: true };
+                    }
+                  } catch {
+                    /* Fall through if Packages cannot be enumerated. */
+                  }
+                }
               }
             }
-          }
-          return {
-            opened: false,
-            message: '请手动打开「系统设置 → 隐私与安全性 → 本地网络」开启权限',
-          };
-        },
-        onUpdateStateChanged: (updateState) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send(IPC_CHANNELS.onUpdateStateChanged, updateState);
-          }
-          const updateReady = updateState.status === 'downloaded' && updateState.installReady;
-          if (updateReady !== lastTrayUpdateReady) {
-            lastTrayUpdateReady = updateReady;
-            void updateTrayMenu(controller, updateState);
-          }
-        },
-        onAgentInstallStateChanged: (installState) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send(IPC_CHANNELS.onAgentInstallStateChanged, installState);
-          }
-        },
-        onStateChanged: () => {
-          scheduleStateChangedBroadcast();
-        },
-      });
+            return { opened: false, message: `未在本机找到已安装的 ${agentId} 应用` };
+          },
+          openLocalNetworkSettings: async () => {
+            if (process.platform === 'darwin') {
+              try {
+                await shell.openExternal(
+                  'x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork',
+                );
+                return {
+                  opened: true,
+                  message: '已打开 macOS「本地网络」权限设置，请开启开关后点击重新扫描',
+                };
+              } catch {
+                try {
+                  await shell.openExternal(
+                    'x-apple.systempreferences:com.apple.preference.security',
+                  );
+                  return {
+                    opened: true,
+                    message: '已打开「隐私与安全性」，请进入「本地网络」开启权限',
+                  };
+                } catch {
+                  /* Fall through to manual guidance. */
+                }
+              }
+            }
+            return {
+              opened: false,
+              message: '请手动打开「系统设置 → 隐私与安全性 → 本地网络」开启权限',
+            };
+          },
+          onUpdateStateChanged: (updateState) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.onUpdateStateChanged, updateState);
+            }
+            const updateReady = updateState.status === 'downloaded' && updateState.installReady;
+            if (updateReady !== lastTrayUpdateReady) {
+              lastTrayUpdateReady = updateReady;
+              void updateTrayMenu(controller, updateState);
+            }
+          },
+          onAgentInstallStateChanged: (installState) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.onAgentInstallStateChanged, installState);
+            }
+          },
+          onStateChanged: () => {
+            scheduleStateChangedBroadcast();
+          },
+        });
+      } catch (startupError) {
+        const rescueUpdater = createStandaloneRescueUpdater({
+          currentVersion: app.getVersion(),
+          requireSignedBundle: app.isPackaged,
+          ...(appBundlePath ? { appBundlePath } : {}),
+          requestAppQuit: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        });
+        const errorDetail =
+          startupError instanceof Error ? startupError.message : String(startupError);
+        triggerRescueUpdate('startup-error', errorDetail, rescueUpdater);
+        return;
+      }
+
+      // Start early update check & verified background download IMMEDIATELY on startup (before
+      // heavy Host reconciliation / LAN discovery / companion sync) so fixes surface as early as possible.
+      if (!acceptanceCaptureDir && !prereleaseE2eConfig) {
+        controller.startBackgroundUpdateChecks({ initialDelayMs: 0 });
+        const onResume = () => controller.resumeBackgroundUpdateChecks();
+        powerMonitor.on('resume', onResume);
+        app.once('before-quit', () => {
+          powerMonitor.removeListener('resume', onResume);
+          controller.stopBackgroundUpdateChecks();
+        });
+      }
 
       registerSecureIpc(controller);
       if (process.platform === 'win32') configureWindowsTitlebarMenu(controller);
       mainWindow = createMainWindow();
+      const controllerRescueAdapter = {
+        getState: () => controller.getUpdateState(),
+        checkForUpdates: () => controller.checkForUpdates(),
+        downloadUpdate: () => controller.downloadUpdate(),
+        installDownloadedUpdate: () => controller.installDownloadedUpdate(),
+      };
+      const reloadMainWindow = () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.reloadIgnoringCache();
+        }
+      };
+      mainWindow.webContents.on('render-process-gone', (_event, details) => {
+        if (details.reason === 'clean-exit') return;
+        triggerRescueUpdate(
+          'renderer-gone',
+          `reason=${details.reason} (exitCode=${details.exitCode})`,
+          controllerRescueAdapter,
+          reloadMainWindow,
+        );
+      });
+      mainWindow.webContents.on(
+        'did-fail-load',
+        (_event, errorCode, errorDescription, _validatedUrl, isMainFrame) => {
+          if (!isMainFrame || errorCode === -3) return;
+          triggerRescueUpdate(
+            'load-failed',
+            `${errorDescription} (${errorCode})`,
+            controllerRescueAdapter,
+            reloadMainWindow,
+          );
+        },
+      );
       mainWindow.webContents.once('did-finish-load', () => {
         if (acceptanceCaptureDir) {
           void runVisualAcceptanceCapture(mainWindow!, acceptanceCaptureDir);
@@ -1557,13 +1673,6 @@ if (!squirrelEvent.handled) {
           .catch(() => {
             /* Reported in Overview & Local Service. */
           });
-        controller.startBackgroundUpdateChecks();
-        const onResume = () => controller.resumeBackgroundUpdateChecks();
-        powerMonitor.on('resume', onResume);
-        app.once('before-quit', () => {
-          powerMonitor.removeListener('resume', onResume);
-          controller.stopBackgroundUpdateChecks();
-        });
         if (process.platform !== 'win32') {
           const applicationMenu = Menu.getApplicationMenu() ?? new Menu();
           applicationMenu.append(

@@ -109,7 +109,7 @@ import com.agenthub.core.AntigravityPolicy
                 }
             }
             Text(t.tr("发送记录"))
-            value.operations.forEach { receipt ->
+            value.operations.filter { it.conversationId == activeConversationId }.forEach { receipt ->
                 Column(Modifier.testTag("antigravity-receipt")) {
                     Text(
                         t.tr(
@@ -118,10 +118,13 @@ import com.agenthub.core.AntigravityPolicy
                                 "uncertain" -> "结果未知"
                                 "failed" -> "失败"
                                 "interrupted" -> "已中断"
+                                "cancelled" -> "已取消"
+                                "queued" -> "排队中"
                                 else -> "运行中"
                             },
                         ),
                     )
+                    receipt.failure?.let { Text(it, color = androidx.compose.material3.MaterialTheme.colorScheme.error) }
                     receipt.reply?.takeIf { it.isNotEmpty() }?.let { Text(it) }
                 }
             }

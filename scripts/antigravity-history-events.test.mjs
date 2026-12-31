@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -12,7 +20,9 @@ import {
   readSubagentConversationHistory,
 } from '../apps/host-agent/dist/antigravity/bridge.js';
 import { antigravityDesktop } from '../apps/host-agent/dist/antigravity/routes.js';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { failureText, terminalFailure } from '../apps/host-agent/dist/antigravity/run-errors.js';
 
 function writePrivateJson(file, value) {
   writeFileSync(file, JSON.stringify(value, null, 2), { mode: 0o600 });
@@ -573,8 +583,9 @@ test('Antigravity history folds internal runtime SYSTEM_MESSAGE notifications, u
     assert.ok(boardNotice?.text.startsWith('[协作通知]'));
 
     const quotaNotice = history.messages.find((m) => m.id === 'agy-rt-7');
-    assert.equal(quotaNotice?.role, 'tool');
-    assert.ok(quotaNotice?.text.startsWith('[配额提示]'));
+    assert.equal(quotaNotice?.role, 'assistant');
+    assert.equal(quotaNotice?.kind, 'systemMessage');
+    assert.match(quotaNotice.text, /gemini-4-neon-high.*15%/);
 
     // 4. Embedded <SYSTEM_MESSAGE> spliced inside PLANNER_RESPONSE split cleanly
     const assistantMsg = history.messages.find((m) => m.id === 'agy-msg-9');
@@ -954,4 +965,292 @@ test('a failed later page keeps the last complete sidebar while a changed transc
   assert.equal(current.title, 'Previous title');
   assert.equal(lists, 2);
   assert.equal(gets, 1);
+});
+
+function quotaTrajectory(conversationId, operationId) {
+  const trajectoryId = randomUUID();
+  const metadata = (stepIndex) => ({
+    createdAt: '2026-01-01T10:00:00Z',
+    sourceTrajectoryStepInfo: { cascadeId: conversationId, trajectoryId, stepIndex },
+  });
+  return {
+    steps: [
+      {
+        type: 'CORTEX_STEP_TYPE_USER_INPUT',
+        metadata: metadata(4),
+        userInput: { userResponse: 'hello\n\n[Agent Hub operation ' + operationId + ']' },
+      },
+      {
+        type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        metadata: metadata(5),
+        errorMessage: {
+          effect: 'ERROR_EFFECT_TERMINAL',
+          shouldShowUser: true,
+          error: {
+            userErrorMessage: 'Individual quota reached. Resets in 21m7s.',
+            fullError: 'Headers: private-debug-data',
+            errorCode: 429,
+            rpcErrorDetails: [
+              JSON.stringify({
+                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                reason: 'QUOTA_EXHAUSTED',
+                metadata: { model: 'gemini-test', quotaResetTimeStamp: '2026-01-01T10:21:09Z' },
+              }),
+            ],
+          },
+        },
+      },
+    ],
+  };
+}
+
+test('a bare failed Stop becomes a single turn failure and original receipt update, without replaying or replacing the completion', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-failed-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const directory = join(root, 'bridge'),
+    dataRoot = join(root, 'data'),
+    file = join(root, 'binding.json');
+  const conversationId = randomUUID(),
+    operationId = randomUUID();
+  writePrivateJson(file, { mode: 'machine-v2', directory, dataRoot });
+  const binding = localBinding(file);
+  const published = [];
+  const router = antigravityDesktop(
+    file,
+    { agentId: 'codex', hostId: 'h', workspaceId: 'w', runtimeId: 'r' },
+    { hasSubscribers: true, observe: (events) => published.push(...events) },
+  );
+  t.after(() => router.close());
+  const get = (suffix) =>
+    router.respond(
+      { method: 'GET', headers: {} },
+      new URL('http://localhost/v1/antigravity' + suffix),
+      async () => Buffer.alloc(0),
+    );
+  const history = () => get('/history?hostId=h&conversationId=' + conversationId);
+  const query = async () => (await get('?hostId=h&operationId=' + operationId)).operations[0];
+  const events = '/events?hostId=h&conversationId=' + conversationId;
+  const dir = join(directory, 'operations', operationId);
+  mkdirSync(join(dir, 'claim'), { recursive: true });
+  writePrivateJson(join(dir, 'command.json'), {
+    operationId,
+    conversationId,
+    text: 'hello',
+    asUser: true,
+    acceptedAt: new Date().toISOString(),
+  });
+  const logs = join(dataRoot, 'brain', conversationId, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const transcriptPath = join(logs, 'transcript.jsonl');
+  const native = quotaTrajectory(conversationId, operationId);
+  const input = {
+    step_index: 4,
+    type: 'USER_INPUT',
+    content: native.steps[0].userInput.userResponse,
+  };
+  writeJsonl(transcriptPath, [input]);
+  execFileSync(process.execPath, ['apps/host-agent/dist/antigravity/hook-entry.js', file], {
+    input: JSON.stringify({
+      hookEventName: 'Stop',
+      conversationId,
+      transcriptPath,
+      fullyIdle: true,
+      terminationReason: 'ERROR',
+    }),
+  });
+  const original = readFileSync(join(dir, 'completion.json'), 'utf8');
+  assert.equal((await query()).state, 'failed');
+  const before = (await history()).messages.at(-1);
+  assert.equal(before.kind, 'turnFailure');
+  assert.match(before.text, /任务失败/);
+  const initial = await get(events);
+  const reads = [];
+  const server = createHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.url.endsWith('/GetCascadeTrajectorySteps')) {
+      reads.push(JSON.parse(Buffer.concat(chunks)));
+      // A new, very long turn was appended after the failed one.
+      res.write(JSON.stringify(native).slice(0, -2));
+      res.end(
+        ',{"type":"CORTEX_STEP_TYPE_USER_INPUT","later":"' + 'x'.repeat(3 * 1024 * 1024) + '"}]}',
+      );
+      return;
+    }
+    res.end(req.url.endsWith('/ListConversations') ? '{"conversations":[]}' : '{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const child = spawn(
+    process.execPath,
+    ['apps/host-agent/dist/antigravity/sidecar-entry.js', file],
+    {
+      env: {
+        ...process.env,
+        ANTIGRAVITY_DISABLE_AUTO_HOOK: '1',
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:' + server.address().port,
+        ANTIGRAVITY_CSRF_TOKEN: 'fixture',
+      },
+      stdio: 'ignore',
+    },
+  );
+  try {
+    await waitFor(() =>
+      readConversationHistory(binding, conversationId).messages.at(-1)?.text.includes('额度已用尽'),
+    );
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGTERM');
+      await exit;
+    }
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  const update = await get(events + '&after=' + encodeURIComponent(initial.cursor));
+  assert.equal(update.events[0].type, 'history.updated');
+  const after = (await history()).messages;
+  assert.equal(after.length, 2);
+  assert.equal(after[1].id, before.id);
+  assert.match(after[1].text, /gemini-test.*额度已用尽.*:09.*重置/);
+  assert.doesNotMatch(JSON.stringify(after), /private-debug-data|Headers|5 小时/);
+  assert.equal((await query()).completion.error, after[1].text);
+  assert.equal(readFileSync(join(dir, 'completion.json'), 'utf8'), original);
+  writeJsonl(transcriptPath, [
+    input,
+    { type: 'USER_INPUT', step_index: 6, content: 'new' },
+    {
+      type: 'ERROR_MESSAGE',
+      step_index: 7,
+      status: 'DONE',
+      error: 'stream reading error: unexpected EOF private-debug-data',
+      error_code: 2,
+    },
+    { type: 'PLANNER_RESPONSE', step_index: 8, content: 'recovered' },
+  ]);
+  const recovered = await history();
+  assert.deepEqual(
+    recovered.messages.map((m) => m.kind),
+    ['userMessage', 'turnFailure', 'userMessage', 'error', 'agentMessage'],
+  );
+  assert.match(recovered.messages[3].text, /连接异常/);
+  assert.doesNotMatch(JSON.stringify(recovered), /private-debug-data/);
+  assert.deepEqual(readdirSync(join(directory, 'failure-lookups')), []);
+  assert.deepEqual(reads, [{ cascadeId: conversationId, stepOffset: 4 }]);
+  writeJsonl(transcriptPath, [
+    input,
+    { step_index: 6, type: 'USER_INPUT', content: 'stop this turn' },
+    {
+      step_index: 7,
+      type: 'SYSTEM_MESSAGE',
+      content: '[Agent Hub] The user explicitly stopped the previous turn.',
+    },
+    { step_index: 8, type: 'ERROR_MESSAGE', source: 'SYSTEM_SDK', status: 'DONE', content: '' },
+  ]);
+  const stopped = await history();
+  assert.deepEqual(
+    stopped.messages.map((m) => m.kind),
+    ['userMessage', 'turnFailure', 'userMessage', 'systemMessage'],
+  );
+  assert.match(stopped.messages.at(-1).text, /停止/);
+  await waitFor(() => published.length === 1);
+  assert.equal(published[0].kind, 'failed');
+  assert.equal(published[0].taskSummary, after[1].text);
+});
+
+async function* nativeSteps(value) {
+  yield Buffer.from(JSON.stringify(value));
+}
+
+test('an old turn failure survives a multi-megabyte trajectory and stops before the next input', async () => {
+  const anchor = { conversationId: randomUUID(), operationId: randomUUID(), stepIndex: 4 };
+  const native = quotaTrajectory(anchor.conversationId, anchor.operationId);
+  native.steps[0].userInput.userResponse =
+    '测试 } ] { " \\ ' + native.steps[0].userInput.userResponse;
+  const head = Buffer.from(JSON.stringify(native).slice(0, -2));
+  let readTail = false;
+  async function* body() {
+    for (const byte of head) yield Uint8Array.of(byte);
+    readTail = true;
+    yield Buffer.from(',{"later":"' + 'x'.repeat(3 * 1024 * 1024) + '"}]}');
+  }
+  assert.match(await terminalFailure(body(), anchor), /额度已用尽/);
+  assert.equal(readTail, false);
+  assert.equal(await terminalFailure(nativeSteps({ other: native }), anchor), undefined);
+  const middle = {
+    ...native.steps[1],
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    content: 'x'.repeat(1100000),
+  };
+  native.steps.splice(1, 0, middle, middle);
+  assert.match(await terminalFailure(nativeSteps(native), anchor), /额度已用尽/);
+});
+
+test('terminal diagnostics reject a different conversation, operation, trajectory, new input, hidden or recoverable error', async () => {
+  const anchor = { conversationId: randomUUID(), operationId: randomUUID(), stepIndex: 4 };
+  const native = () => quotaTrajectory(anchor.conversationId, anchor.operationId);
+  for (const change of [
+    (v) => {
+      v.steps[1].metadata.sourceTrajectoryStepInfo.cascadeId = randomUUID();
+    },
+    (v) => {
+      v.steps[0].userInput.userResponse = 'unrelated';
+    },
+    (v) => {
+      v.steps[1].metadata.sourceTrajectoryStepInfo.trajectoryId = randomUUID();
+    },
+    (v) =>
+      v.steps.splice(1, 0, {
+        ...v.steps[0],
+        metadata: v.steps[1].metadata,
+        userInput: { userResponse: 'new' },
+      }),
+    (v) => {
+      v.steps[1].errorMessage.shouldShowUser = false;
+    },
+    (v) => {
+      v.steps[1].errorMessage.effect = 'ERROR_EFFECT_RETRY';
+    },
+  ]) {
+    const v = native();
+    change(v);
+    assert.equal(await terminalFailure(nativeSteps(v), anchor), undefined);
+  }
+});
+
+test('quota windows, throttling, capacity, login, permissions, input and network errors remain distinct', () => {
+  const quota = failureText('5-hour quota exceeded. Resets in 21m7s.', 429, '2026-01-01T10:00:00Z');
+  assert.match(quota, /5 小时额度已用尽.*:07.*重置/);
+  assert.match(failureText('已达到五小时上限'), /5 小时额度已用尽/);
+  assert.match(
+    failureText(
+      '5-hour usage limit reached. Resets in 21 minutes 7 seconds.',
+      429,
+      '2026-01-01T10:00:00Z',
+    ),
+    /5 小时额度已用尽.*:07.*重置/,
+  );
+  const delayOnly = failureText(
+    'Individual quota reached. Resets in 5 hours.',
+    429,
+    '2026-01-01T10:00:00Z',
+  );
+  assert.match(delayOnly, /额度已用尽.*重置/);
+  assert.doesNotMatch(delayOnly, /5 小时额度/);
+  for (const [message, code, expected] of [
+    ['Too many requests', 429, /请求受限/],
+    ['capacity exhausted', 429, /繁忙/],
+    ['', 401, /登录/],
+    ['', 403, /权限/],
+    ['', 413, /过大/],
+    ['context length exceeded', 400, /上下文/],
+    ['TLS handshake timeout', 2, /超时/],
+    ['unexpected EOF', 2, /网络/],
+    ['', 503, /服务暂时异常/],
+    ['unclassified', 2, /电脑端查看/],
+  ]) {
+    const text = failureText(message + ' private-debug-data', code);
+    assert.match(text, expected);
+    assert.doesNotMatch(text, /额度已用尽|private-debug-data/);
+  }
 });

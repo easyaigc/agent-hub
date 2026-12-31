@@ -7,6 +7,42 @@ import kotlin.test.assertTrue
 
 class AntigravityPolicyTest {
     @Test
+    fun showsOnlyTheCurrentFailedTurnAndKeepsTheOriginalReceiptReason() {
+        val reason = "额度已用尽，预计 23:24 重置"
+        assertEquals("op", AntigravityPolicy.receiptTurnId("failed", "op", reason))
+        assertEquals(null, AntigravityPolicy.receiptTurnId("failed", "op", "ANTIGRAVITY_EFFORT_UNAVAILABLE"))
+        assertEquals(null, AntigravityPolicy.receiptTurnId("uncertain", "op", null))
+        assertEquals(reason, AntigravityPolicy.receiptFailure("failed", reason))
+        assertTrue(AntigravityPolicy.receiptFailure("failed", null)!!.contains("任务失败"))
+        assertTrue(AntigravityPolicy.receiptFailure("failed", "ANTIGRAVITY_EFFORT_UNAVAILABLE")!!.contains("推理强度"))
+        for (state in listOf("completed", "cancelled", "interrupted", "uncertain", "running")) {
+            assertEquals(null, AntigravityPolicy.receiptFailure(state, reason))
+        }
+        assertEquals(reason, AntigravityPolicy.currentFailure(true, "idle", false, "turnFailure", reason))
+        assertEquals(null, AntigravityPolicy.currentFailure(false, "idle", false, "turnFailure", reason))
+        assertEquals(null, AntigravityPolicy.currentFailure(true, "running", true, "turnFailure", reason))
+        assertEquals(null, AntigravityPolicy.currentFailure(true, "idle", true, "turnFailure", reason))
+        assertEquals(null, AntigravityPolicy.currentFailure(true, "idle", false, "agentMessage", reason))
+    }
+
+    @Test
+    fun promotesOnlyRuntimeQuotaWarningsOutOfToolGroups() {
+        val notice = "[quota] model gemini-test is low on quota (4% remaining, resets at 2026-12-28T15:24:52Z)"
+        val oldTool = AntigravityPolicy.normalizeHistoryMessage("a", "tool", "tool", "[配额提示] ...", notice, "completed")
+        val embedded = AntigravityPolicy.normalizeHistoryMessage("b", "assistant", "systemMessage", "<SYSTEM_MESSAGE>\n$notice\n</SYSTEM_MESSAGE>", null, "completed")
+        for (messages in listOf(oldTool, embedded)) {
+            val item = messages.single()
+            assertEquals("assistant", item.role)
+            assertEquals("systemMessage", item.kind)
+            assertEquals("completed", item.status)
+            assertTrue(item.text.contains("4%") && item.text.contains("15:24:52") && item.text.contains("gemini-test"))
+        }
+        val user = AntigravityPolicy.normalizeHistoryMessage("c", "user", "userMessage", notice, null, "completed").single()
+        assertEquals("user", user.role)
+        assertEquals(notice, user.text)
+    }
+
+    @Test
     fun approvalsRequireAReadyMachineHandlerAndHistory() {
         val caps = listOf("antigravity:history:v1", "antigravity:approvals:v1")
         assertTrue("approvals" in AntigravityPolicy.normalizedCapabilities(caps, "machine-v2"))

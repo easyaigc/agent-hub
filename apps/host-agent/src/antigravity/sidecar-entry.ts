@@ -1,5 +1,7 @@
 import { InteractionWorker } from './interaction-worker.js';
-import { trajectoryOffset } from './bridge.js';
+import { failureAnchor, isStopNotice, trajectoryOffset } from './bridge.js';
+import { FailureObserver } from './failure-observer.js';
+import { failureText, terminalFailure, type FailureAnchor } from './run-errors.js';
 import { ConversationProbes, DirectoryRefresh, statusIntervalMs } from './conversation-sync.js';
 import { projectEffortModels, resolveVariant, type EffortModel } from './model-catalog.js';
 import { execFile } from 'node:child_process';
@@ -90,6 +92,7 @@ async function callDesktopService<T>(
     | 'UpdateConversation',
   payload: Record<string, unknown>,
   timeoutMs = 10_000,
+  readBody?: (body: AsyncIterable<Uint8Array>) => Promise<T | undefined>,
 ): Promise<T | undefined> {
   if (!lsAddress || !csrfToken) return undefined;
   const service =
@@ -118,6 +121,10 @@ async function callDesktopService<T>(
         timeout: timeoutMs,
       },
       (res) => {
+        if (readBody && res.statusCode === 200) {
+          void readBody(res).then(resolveReq, () => resolveReq(undefined));
+          return;
+        }
         res.on('error', () => resolveReq(undefined));
         const chunks: Buffer[] = [];
         let size = 0;
@@ -203,11 +210,20 @@ function refreshModels(): Promise<EffortModel[]> {
   return refreshingModels;
 }
 
+const readTrajectory = (cascadeId: string, stepOffset: number) =>
+  callDesktopService('GetCascadeTrajectorySteps', { cascadeId, stepOffset }, 3000);
+const readFailure = (anchor: FailureAnchor) =>
+  callDesktopService<string>(
+    'GetCascadeTrajectorySteps',
+    { cascadeId: anchor.conversationId, stepOffset: anchor.stepIndex },
+    3000,
+    (body) => terminalFailure(body, anchor),
+  );
+const failures = hasConversationService ? new FailureObserver(binding, readFailure) : undefined;
 const interactions =
   binding.mode === 'machine-v2' && hasConversationService
     ? new InteractionWorker(binding, startedAt, {
-        read: (cascadeId, stepOffset) =>
-          callDesktopService('GetCascadeTrajectorySteps', { cascadeId, stepOffset }, 3000),
+        read: readTrajectory,
         send: (body) => callDesktopService('HandleCascadeUserInteraction', body, 4000),
         running: async (conversationId) => {
           const raw = await callDesktopService<RawConversation>(
@@ -232,7 +248,7 @@ const heartbeat = () =>
     entryPath: fileURLToPath(import.meta.url),
     ...(effortModels.length ? { effortModels } : {}),
     handlers: hasConversationService
-      ? ['thread-creations', 'chat-actions', ...(interactions ? ['approvals'] : [])]
+      ? ['thread-creations', 'chat-actions', 'failures', ...(interactions ? ['approvals'] : [])]
       : [],
   });
 
@@ -905,7 +921,10 @@ async function reconcileActiveOperations() {
           step.content.trim().length > 0,
       );
       const reply = typeof result?.content === 'string' ? result.content.slice(0, 100_000) : '';
-      const hasError = turnSteps.some((step) => step.type === 'ERROR_MESSAGE');
+      const stopped = turnSteps.some(isStopNotice);
+      const lastError = turnSteps.findLastIndex((step) => step.type === 'ERROR_MESSAGE');
+      const lastReply = result ? turnSteps.indexOf(result) : -1;
+      const finalError = lastError > lastReply ? turnSteps[lastError] : undefined;
 
       // When a subsequent turn has already started, this operation's turn is definitively
       // over even if the conversation is currently RUN_STATE_RUNNING on the newer turn.
@@ -927,8 +946,36 @@ async function reconcileActiveOperations() {
         clearStopRequest(binding, convId);
       }
 
+      // A Stop hook normally owns settlement. On a missed hook, check a silent
+      // turn once it reaches the existing idle grace, never during live polling.
+      let failure = finalError
+        ? failureText(
+            finalError.error ?? finalError.content,
+            finalError.error_code,
+            finalError.created_at,
+          )
+        : undefined;
+      if (
+        !stopped &&
+        !failure &&
+        !reply &&
+        (nextTurnOffset >= 0 || idleConfirmed || restartedAfterClaim)
+      ) {
+        const input = steps[boundary];
+        const anchor = input && failureAnchor(convId, input, command.operationId);
+        if (anchor && anchor.stepIndex >= 0) failure = await readFailure(anchor);
+      }
       if (!readObject(join(directory, 'completion.json'))) {
-        if (reply) {
+        if (stopped || failure) {
+          putObject(join(directory, 'completion.json'), {
+            outcome: stopped ? 'interrupted' : 'failed',
+            ...(!stopped && failure ? { error: failure } : {}),
+            reply: '',
+            finishedAt: new Date().toISOString(),
+          });
+          rememberSettled(settledOperations, command.operationId);
+          lastReconcileCheck.delete(command.operationId);
+        } else if (reply) {
           putObject(join(directory, 'completion.json'), {
             outcome: 'completed',
             ...(command.effort && typeof result?.model === 'string' && result.model.trim()
@@ -938,14 +985,6 @@ async function reconcileActiveOperations() {
                 }
               : {}),
             reply,
-            finishedAt: new Date().toISOString(),
-          });
-          rememberSettled(settledOperations, command.operationId);
-          lastReconcileCheck.delete(command.operationId);
-        } else if (hasError) {
-          putObject(join(directory, 'completion.json'), {
-            outcome: 'interrupted',
-            reply: '',
             finishedAt: new Date().toISOString(),
           });
           rememberSettled(settledOperations, command.operationId);
@@ -1142,6 +1181,12 @@ setInterval(() => void refreshModels().catch(() => {}), 60_000);
 refreshDirectory(true);
 if (hasConversationService) void refreshBackgroundTasks().catch(() => {});
 setInterval(heartbeat, 4000);
+if (failures)
+  setInterval(
+    () =>
+      void failures.tick().catch(() => console.warn('Antigravity failure observation unavailable')),
+    500,
+  );
 if (interactions)
   setInterval(
     () =>

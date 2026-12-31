@@ -29,6 +29,26 @@ object AntigravityPolicy {
         else -> "uncertain"
     }
 
+    // The desktop rejects a stale effort selection before submission. A failed
+    // execution, like a running one, belongs to the original operation's turn.
+    fun receiptTurnId(state: String, operationId: String, error: String?): String? = when {
+        state == "running" -> operationId
+        state == "failed" && error != "ANTIGRAVITY_EFFORT_UNAVAILABLE" -> operationId
+        else -> null
+    }
+
+    fun receiptFailure(state: String, error: String?): String? {
+        if (state != "failed") return null
+        return when (val reason = error?.trim()) {
+            null, "" -> "Antigravity 任务失败。请在电脑端查看错误详情。"
+            "ANTIGRAVITY_EFFORT_UNAVAILABLE" -> "所选模型的推理强度已不可用，请刷新模型列表后重新选择。"
+            else -> reason
+        }
+    }
+
+    fun currentFailure(latestPage: Boolean, state: String, inProgress: Boolean, kind: String?, text: String?): String? =
+        text?.takeIf { latestPage && state == "idle" && !inProgress && kind == "turnFailure" && it.isNotBlank() }
+
     fun normalizedCapabilities(capabilities: List<String>, connectionMode: String?): List<String> {
         val result = ArrayList<String>(capabilities.size + 8)
         fun appendUnique(cap: String) {
@@ -176,6 +196,23 @@ object AntigravityPolicy {
         return if (slash >= 0) trimmed.substring(slash + 1) else trimmed
     }
 
+    // Older Hosts send quota warnings as collapsed tool output, or embedded in an
+    // assistant message. Neither form represents a failed turn or a model reply.
+    private fun quotaNotice(id: String, body: String): AntigravityNormalizedMessage {
+        val model = Regex("""^\[quota]\s+model\s+([\w.-]+)""", RegexOption.IGNORE_CASE)
+            .find(body)?.groupValues?.get(1)
+        val remaining = Regex("""(\d{1,3}(?:\.\d+)?%) remaining""", RegexOption.IGNORE_CASE)
+            .find(body)?.groupValues?.get(1)
+        val reset = Regex("""resets at (\d{4}-\d\d-\d\dT[\d:.]+Z)""", RegexOption.IGNORE_CASE)
+            .find(body)?.groupValues?.get(1)
+        val notice = buildString {
+            append(model ?: "Antigravity")
+            append(if (remaining == null) " 额度提醒" else " 额度仅剩 $remaining")
+            if (reset != null) append("，预计 $reset 重置")
+        }
+        return AntigravityNormalizedMessage(id, "assistant", "systemMessage", notice, null, "completed", false)
+    }
+
     private fun buildRuntimeToolMessage(
         id: String,
         body: String,
@@ -294,17 +331,7 @@ object AntigravityPolicy {
                 preservesSourceExtras = false,
             )
         }
-        if (QUOTA_REGEX.containsMatchIn(body)) {
-            return AntigravityNormalizedMessage(
-                id = id,
-                role = "tool",
-                kind = "tool",
-                text = "[配额提示] ${firstLinePreview(body, 80)}",
-                detail = detail,
-                status = "completed",
-                preservesSourceExtras = false,
-            )
-        }
+        if (QUOTA_REGEX.containsMatchIn(body)) return quotaNotice(id, body)
         if (MODEL_SWITCH_REGEX.containsMatchIn(body)) {
             return AntigravityNormalizedMessage(
                 id = id,
@@ -353,6 +380,10 @@ object AntigravityPolicy {
         status: String?,
         isLiveTail: Boolean = false,
     ): List<AntigravityNormalizedMessage> {
+        if (role == "tool" && kind == "tool" && text.startsWith("[配额提示]")) {
+            val body = detail ?: text.removePrefix("[配额提示]").trim()
+            if (QUOTA_REGEX.containsMatchIn(body)) return listOf(quotaNotice(id, body))
+        }
         if (role == "assistant" && kind == "systemMessage") {
             if (text.contains(STOP_NOTICE_MARKER)) {
                 return listOf(

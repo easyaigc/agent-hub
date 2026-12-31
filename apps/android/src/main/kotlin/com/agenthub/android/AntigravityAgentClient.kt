@@ -181,7 +181,11 @@ data class AntigravityDesktopReceipt(
     val canExecuteNow: Boolean? = null,
     val text: String? = null,
     val attachmentIds: List<String> = emptyList(),
+    val error: String? = null,
 ) {
+    val receiptTurnId: String? get() = AntigravityPolicy.receiptTurnId(state, operationId, error)
+    val failure: String? get() = AntigravityPolicy.receiptFailure(state, error)
+
     companion object {
         fun decode(value: JSONObject, expectedConversationId: String? = null): AntigravityDesktopReceipt {
             val id = value.getString("operationId")
@@ -199,6 +203,7 @@ data class AntigravityDesktopReceipt(
                 state = value.getString("state"),
                 conversationId = convId,
                 reply = reply,
+                error = value.optJSONObject("completion")?.optional("error"),
                 queueSource = value.optional("queueSource"),
                 queuePresent = value.booleanOrNull("queuePresent"),
                 canExecuteNow = value.booleanOrNull("canExecuteNow"),
@@ -747,7 +752,10 @@ class AntigravityAgentClient(
                 .put("state", runtimeState)
                 .put("turnId", remote.activeTurnId ?: JSONObject.NULL)
                 .put("plan", remote.plan ?: JSONArray())
-                .put("error", JSONObject.NULL)
+                .put("error", AntigravityPolicy.currentFailure(
+                    cursor == null, runtimeState, remote.turnInProgress,
+                    remote.messages.lastOrNull()?.kind, remote.messages.lastOrNull()?.text,
+                ) ?: JSONObject.NULL)
                 .put("approvals", approvals)
                 .put("receipts", remote.receipts ?: JSONArray())
                 .put("canControl", JSONObject.NULL)
@@ -787,7 +795,7 @@ class AntigravityAgentClient(
             val snapshot = reads.antigravitySnapshot(client)
             val seq = state.currentSequence(client.id, threadId)
             val matchingOps = snapshot.operations.filter {
-                it.conversationId == null || it.conversationId == threadId
+                it.conversationId == threadId || (it.conversationId == null && snapshot.conversationId == threadId)
             }
             val messages = mutableListOf(
                 MobileMessage(
@@ -799,8 +807,8 @@ class AntigravityAgentClient(
                 ),
             )
             for (op in matchingOps.asReversed()) {
-                val reply = op.reply?.takeIf { it.isNotEmpty() } ?: continue
-                messages.add(
+                val reply = op.reply?.takeIf { it.isNotEmpty() }
+                if (reply != null) messages.add(
                     MobileMessage(
                         id = "agy-legacy-reply-${op.operationId}",
                         role = "assistant",
@@ -809,6 +817,9 @@ class AntigravityAgentClient(
                         kind = "agentMessage",
                     ),
                 )
+                op.failure?.let {
+                    messages.add(MobileMessage("agy-failure-${op.operationId}", "tool", it, "failed", "turnFailure"))
+                }
             }
             val runtimeState = mapPhase(snapshot.phase)
             val runtimeJson = JSONObject()
@@ -970,13 +981,16 @@ class AntigravityAgentClient(
             strictV3 = useStrictV3,
         )
         val receipt = writes.antigravitySend(client, operation)
+        if (!receipt.operationId.equals(intent.operationId, ignoreCase = true) ||
+            (receipt.conversationId != null && receipt.conversationId != intent.threadId)
+        ) throw CodexCommandError("操作回执不属于当前对话", appOwnedCopy = true)
         return DeliveryReceipt(
             hostId = client.id,
             threadId = receipt.conversationId ?: intent.threadId,
             operationId = intent.operationId,
             state = mapReceiptState(receipt.state),
-            turnId = if (receipt.state == "running") receipt.operationId else null,
-            error = null,
+            turnId = receipt.receiptTurnId,
+            error = receipt.failure,
             supersededByTurnId = null,
             text = receipt.text ?: intent.text,
             attachmentIds = receipt.attachmentIds.ifEmpty { intent.attachmentIds },
@@ -1009,8 +1023,8 @@ class AntigravityAgentClient(
             threadId = op.conversationId ?: threadId,
             operationId = operationId,
             state = mapReceiptState(op.state),
-            turnId = if (op.state == "running") op.operationId else null,
-            error = null,
+            turnId = op.receiptTurnId,
+            error = op.failure,
             supersededByTurnId = null,
             text = op.text,
             attachmentIds = op.attachmentIds,

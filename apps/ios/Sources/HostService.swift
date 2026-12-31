@@ -583,7 +583,16 @@ enum AntigravityDesktopMode: String, Codable {
 }
 
 struct AntigravityDesktopReceipt: Decodable, Identifiable {
-  struct Completion: Decodable { let reply: String }
+  struct Completion: Decodable {
+    let reply: String
+    let error: String?
+  }
+  var receiptTurnId: String? {
+    AntigravityPolicy.shared.receiptTurnId(state: state, operationId: operationId, error: completion?.error)
+  }
+  var failure: String? {
+    AntigravityPolicy.shared.receiptFailure(state: state, error: completion?.error)
+  }
   let operationId: String
   let conversationId: String?
   let state: String

@@ -276,7 +276,9 @@ struct AntigravityAgentClient: AgentClient {
         state: runtimeState,
         turnId: remote.activeTurnId,
         plan: remote.plan ?? [],
-        error: nil,
+        error: AntigravityPolicy.shared.currentFailure(
+          latestPage: cursor == nil, state: runtimeState, inProgress: remote.turnInProgress,
+          kind: remote.messages.last?.kind, text: remote.messages.last?.text),
         approvals: approvals,
         receipts: remote.receipts ?? [],
         canControl: nil,
@@ -316,7 +318,7 @@ struct AntigravityAgentClient: AgentClient {
       let snapshot = try await HostService.antigravitySnapshot(client)
       let seq = await state.currentSequence(hostId: client.id, conversationId: threadId)
       let matchingOps = snapshot.operations.filter {
-        $0.conversationId == nil || $0.conversationId == threadId
+        $0.conversationId == threadId || ($0.conversationId == nil && snapshot.conversationId == threadId)
       }
       var messages: [ChatMessage] = [
         ChatMessage(
@@ -334,6 +336,11 @@ struct AntigravityAgentClient: AgentClient {
             text: completion.reply,
             kind: "agentMessage",
             status: "completed"))
+        }
+        if let failure = op.failure {
+          messages.append(ChatMessage(
+            id: "agy-failure-" + op.operationId, role: "tool", text: failure,
+            kind: "turnFailure", status: "failed"))
         }
       }
       let runtime = ThreadRuntime(
@@ -448,13 +455,16 @@ struct AntigravityAgentClient: AgentClient {
       strictV3: snapshot.connectionMode == .machine && caps.contains("antigravity:write:v3"))
     let receipt: AntigravityDesktopReceipt = try await HostService.post(
       client, "v1/antigravity", try operation.payload())
+    guard receipt.operationId.lowercased() == operation.operationId,
+      receipt.conversationId == nil || receipt.conversationId == reply.threadId
+    else { throw HostServiceError.wrongHost }
     return DeliveryReceipt(
       clientMessageId: reply.clientMessageId,
       hostId: client.id,
       threadId: receipt.conversationId ?? reply.threadId,
       state: Self.mapReceiptState(receipt.state),
-      turnId: receipt.state == "running" ? receipt.operationId : nil,
-      error: nil,
+      turnId: receipt.receiptTurnId,
+      error: receipt.failure,
       text: receipt.text ?? reply.text,
       attachmentIds: receipt.attachmentIds ?? reply.attachmentIds,
       queueSource: receipt.queueSource,
@@ -482,8 +492,8 @@ struct AntigravityAgentClient: AgentClient {
       hostId: client.id,
       threadId: op.conversationId ?? threadId,
       state: Self.mapReceiptState(op.state),
-      turnId: op.state == "running" ? op.operationId : nil,
-      error: nil,
+      turnId: op.receiptTurnId,
+      error: op.failure,
       text: op.text,
       attachmentIds: op.attachmentIds,
       queueSource: op.queueSource,

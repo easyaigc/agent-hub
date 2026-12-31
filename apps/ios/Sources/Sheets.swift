@@ -1896,7 +1896,10 @@ struct AntigravityDesktopView: View {
                 Text(receipt.state == "completed" ? L10n.tr("已完成") :
                       receipt.state == "uncertain" ? L10n.tr("结果未知") :
                       receipt.state == "failed" ? L10n.tr("失败") :
-                      receipt.state == "interrupted" ? L10n.tr("已中断") : L10n.tr("运行中"))
+                      receipt.state == "interrupted" ? L10n.tr("已中断") :
+                      receipt.state == "cancelled" ? L10n.tr("已取消") :
+                      receipt.state == "queued" ? L10n.tr("排队中") : L10n.tr("运行中"))
+                if let failure = receipt.failure { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
                 if let reply = receipt.completion?.reply, !reply.isEmpty { Text(reply).textSelection(.enabled) }
               }.accessibilityIdentifier("antigravity-receipt")
             }

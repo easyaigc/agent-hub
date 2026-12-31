@@ -39,6 +39,7 @@ import {
   chatActionRecords,
   commands,
   findConversationMessageById,
+  friendlyFailure,
   isAntigravityHookConfigured,
   localBinding,
   observation,
@@ -131,7 +132,19 @@ export function antigravityDesktop(
       const convId = current.conversationId ?? binding.conversationId ?? 'machine-v2';
       const conv = convById.get(convId);
       const threadTitle = conv?.title?.trim() || conv?.summary?.trim() || 'Antigravity';
-      const taskSummary = completed.reply.trim().replace(/\s+/g, ' ').slice(0, 120) || threadTitle;
+      // Let an asynchronous desktop diagnostic arrive before publishing one
+      // failure notification. Never issue a second notification on enrichment.
+      if (
+        completed.outcome === 'failed' &&
+        !completed.error &&
+        Date.now() - Date.parse(completed.finishedAt) < 3500
+      )
+        continue;
+      const summary =
+        completed.outcome === 'failed'
+          ? (friendlyFailure(completed.error) ?? 'Antigravity 任务失败，请在电脑端查看详情。')
+          : completed.reply;
+      const taskSummary = summary.trim().replace(/\s+/g, ' ').slice(0, 120) || threadTitle;
       const id = hash(
         'antigravity-v2',
         machineRuntimeTargetKey(target),

@@ -1,5 +1,7 @@
 import { resolveVariant, type EffortModel } from './model-catalog.js';
 import { randomUUID } from 'node:crypto';
+import { failureText, quotaWarning, unknownFailure, type FailureAnchor } from './run-errors.js';
+import { failureKey, reports, reportsPath, requestFailure } from './failure-observer.js';
 import {
   closeSync,
   existsSync,
@@ -300,6 +302,8 @@ export function localBinding(configPath: string): Binding {
     'stop-requests',
     'approvals',
     'approval-queue',
+    'failure-lookups',
+    'failures',
   ]) {
     makePrivateDirectorySync(join(directory, sub));
     if (!lstatSync(join(directory, sub)).isDirectory())
@@ -773,13 +777,17 @@ export function resolvedCommandConversationId(
 
 export function receipt(binding: Binding, command: Command) {
   const directory = operationPath(binding, command.operationId);
-  const completion = readObject<Completion>(join(directory, 'completion.json'));
+  let completion = readObject<Completion>(join(directory, 'completion.json'));
   const cancelled = isCommandCancelled(binding, command.operationId);
   const started = readObject<{ at: number }>(join(directory, 'started.json'));
   const result = readObject<{ ok: boolean; conversationId?: string }>(
     join(directory, 'dispatch.json'),
   );
   const resolvedConv = resolvedCommandConversationId(binding, command) ?? result?.conversationId;
+  if (completion?.outcome === 'failed' && !completion.error && resolvedConv) {
+    const text = reports(binding, resolvedConv)[command.operationId]?.text;
+    if (text) completion = { ...completion, error: text };
+  }
   const claim = join(directory, 'claim');
   const claimed = existsSync(claim);
   const observationExpired =
@@ -962,6 +970,8 @@ export interface TranscriptToolCall {
 
 export interface TranscriptStep {
   step_index?: number;
+  error?: string;
+  error_code?: number | string;
   type?: string;
   content?: string;
   thinking?: string;
@@ -1491,10 +1501,9 @@ function projectInternalRuntimeNotification(
   if (/^\[quota\]/i.test(body)) {
     return {
       id,
-      role: 'tool',
-      kind: 'tool',
-      text: `[配额提示] ${firstLinePreview(body, 80)}`,
-      ...(detail ? { detail } : {}),
+      role: 'assistant',
+      kind: 'systemMessage',
+      text: quotaWarning(body),
       files: [],
       status: 'completed',
     };
@@ -1585,6 +1594,51 @@ function stripOperationTag(raw: string): { text: string; operationId?: string } 
     text: unwrapped.slice(0, match.index).trimEnd(),
     ...(match[1] ? { operationId: match[1] } : {}),
   };
+}
+
+export function failureAnchor(
+  conversationId: string,
+  step: TranscriptStep,
+  operationId?: string,
+): FailureAnchor | undefined {
+  // Older logs can omit the index. Keep the original operation's generic
+  // failure visible, but do not issue a native lookup with a guessed offset.
+  const stepIndex = step.step_index ?? (operationId ? -1 : undefined);
+  if (typeof stepIndex !== 'number' || !Number.isSafeInteger(stepIndex)) return;
+  return {
+    conversationId,
+    stepIndex,
+    ...(operationId ? { operationId } : {}),
+    ...(step.created_at ? { createdAt: step.created_at } : {}),
+  };
+}
+
+export function isStopNotice(step?: TranscriptStep) {
+  return (
+    step?.type === 'SYSTEM_MESSAGE' &&
+    typeof step.content === 'string' &&
+    unwrapSystemMessageEnvelope(step.content).body.startsWith(stopNoticeMarker)
+  );
+}
+
+export function latestFailureAnchor(conversationId: string, steps: TranscriptStep[]) {
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (!step || typeof step.content !== 'string') continue;
+    if (step.type === 'USER_INPUT')
+      return failureAnchor(conversationId, step, stripOperationTag(step.content).operationId);
+    if (step.type === 'SYSTEM_MESSAGE') {
+      const op = stripOperationTag(unwrapSystemMessageEnvelope(step.content).body).operationId;
+      if (op) return failureAnchor(conversationId, step, op);
+    }
+  }
+  return undefined;
+}
+
+export function friendlyFailure(error?: string) {
+  return error === 'ANTIGRAVITY_EFFORT_UNAVAILABLE'
+    ? '所选模型的推理强度已不可用，请刷新模型列表后重新选择。'
+    : error;
 }
 
 function stripVerifiedAttachmentBlock(text: string, command: Command | undefined): string {
@@ -1730,8 +1784,9 @@ export function transcriptSignature(binding: Binding, conversationId: string): s
     .join(',');
   const stopReq = readStopRequest(binding, conversationId);
   const stopSig = stopReq ? `${stopReq.turnId}:${stopReq.consumed ? '1' : '0'}` : '';
+  const diagnostic = statSync(reportsPath(binding, conversationId), { throwIfNoEntry: false });
   const activity = [conv?.backgroundTaskCount, conv?.lastActivityAt].join(':');
-  return `${fileSig}|${conv?.runState ?? 'UNKNOWN'}|${conv?.updateTime ?? ''}|${activeOps}|${stopSig}|${activity}`;
+  return `${fileSig}|${diagnostic?.mtimeMs ?? 0}|${conv?.runState ?? 'UNKNOWN'}|${conv?.updateTime ?? ''}|${activeOps}|${stopSig}|${activity}`;
 }
 
 const BG_TASK_LAUNCH_ID_REGEX =
@@ -1792,6 +1847,52 @@ function projectTranscriptMessages(
   }
   const messages: AntigravityChatMessage[] = [];
   const seenOpIds = new Set<string>();
+  const observations = reports(binding, conversationId);
+  const receipts = new Map<string, ReturnType<typeof receipt>>();
+  for (const cmd of convCommands) {
+    if (cmd.conversationId && cmd.conversationId !== conversationId) continue;
+    const rec = receipt(binding, cmd);
+    if (rec.conversationId === conversationId) receipts.set(cmd.operationId, rec);
+  }
+  let anchor: FailureAnchor | undefined;
+  let stepError: AntigravityChatMessage | undefined;
+  // A recovered API attempt remains an error record, never a failed receipt.
+  // Insert a terminal notice before the next input, even when the failed turn
+  // had partial replies or the native error did not reach transcript.jsonl.
+  const finishTurn = () => {
+    const current = anchor;
+    anchor = undefined;
+    const attempt = stepError;
+    stepError = undefined;
+    if (!current) return;
+    const op = current.operationId;
+    const rec = op ? receipts.get(op) : undefined;
+    const completion = rec?.completion;
+    const cached = observations[failureKey(current)];
+    if (rec && rec.state !== 'failed') return;
+    if (!completion && !cached?.text) return;
+    if (
+      rec &&
+      !completion?.error &&
+      !cached?.text &&
+      readHeartbeat(binding)?.handlers?.includes('failures')
+    ) {
+      requestFailure(binding, current, cached);
+    }
+    const text =
+      cached?.text ?? friendlyFailure(completion?.error) ?? attempt?.text ?? unknownFailure;
+    if (attempt && messages.at(-1) === attempt) messages.pop();
+    const createdAt = normalizeIsoTimestamp(completion?.finishedAt) ?? attempt?.createdAt;
+    messages.push({
+      id: 'agy-failure-' + (op ?? current.stepIndex),
+      role: 'tool',
+      kind: 'turnFailure',
+      text,
+      files: [],
+      status: 'failed',
+      ...(createdAt ? { createdAt } : {}),
+    });
+  };
   const subagentLinks = new Map<string, AntigravitySubagentChildRef[]>();
   const subagentByChildId = new Map<string, { msgIndex: number; msgId: string; title: string }>();
   const subagentByWorkerName = new Map<
@@ -1963,6 +2064,24 @@ function projectTranscriptMessages(
     const stepId = typeof step.step_index === 'number' ? step.step_index : idx;
     const stepCreatedAt = normalizeIsoTimestamp(step.created_at);
 
+    if (step.type === 'ERROR_MESSAGE') {
+      // The soft stop hook injects a synthetic error immediately after its
+      // explicit stop notice. It is already visible as a user-requested stop.
+      if (isStopNotice(steps[idx - 1])) continue;
+      const reason = failureText(step.error ?? step.content, step.error_code, stepCreatedAt);
+      stepError = {
+        id: `agy-error-${stepId}`,
+        role: 'tool',
+        kind: 'error',
+        text: reason === unknownFailure ? '模型请求出现异常，请查看电脑端记录。' : reason,
+        files: [],
+        status: 'failed',
+        ...(stepCreatedAt ? { createdAt: stepCreatedAt } : {}),
+      };
+      messages.push(stepError);
+      continue;
+    }
+
     if (step.type === 'CHECKPOINT') {
       messages.push({
         id: `agy-compact-${stepId}`,
@@ -1979,6 +2098,8 @@ function projectTranscriptMessages(
     if (step.type === 'USER_INPUT' && typeof step.content === 'string') {
       lastTurnBoundaryStepId = stepId;
       const stripped = stripOperationTag(step.content);
+      finishTurn();
+      anchor = failureAnchor(conversationId, step, stripped.operationId);
       if (stripped.operationId) seenOpIds.add(stripped.operationId);
       const matchedCmd = stripped.operationId
         ? commandsByOpId.get(stripped.operationId)
@@ -2004,12 +2125,26 @@ function projectTranscriptMessages(
 
     if (step.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string') {
       const isLastStep = idx === steps.length - 1;
-      const isStopNotice = step.content.includes(stopNoticeMarker);
+      const stopped = isStopNotice(step);
       const unwrapped = unwrapSystemMessageEnvelope(step.content);
       const stripped = stripOperationTag(unwrapped.body);
-      const isExplicitAgentHubSystemMessage = isStopNotice || Boolean(stripped.operationId);
+      const isExplicitAgentHubSystemMessage = stopped || Boolean(stripped.operationId);
 
+      if (!isExplicitAgentHubSystemMessage && /^\[quota\]/i.test(unwrapped.body)) {
+        applyInternalRuntimeNotification(
+          `agy-rt-${stepId}`,
+          unwrapped.body,
+          undefined,
+          false,
+          stepCreatedAt,
+        );
+        continue;
+      }
       if (isExplicitAgentHubSystemMessage || !unwrapped.wrapped) {
+        if (stripped.operationId || stopped) {
+          finishTurn();
+          anchor = failureAnchor(conversationId, step, stripped.operationId);
+        }
         lastTurnBoundaryStepId = stepId;
         if (stripped.operationId) seenOpIds.add(stripped.operationId);
         const matchedCmd = stripped.operationId
@@ -2326,6 +2461,8 @@ function projectTranscriptMessages(
     }
   }
 
+  finishTurn();
+
   // Final lifecycle reconciliation: align subAgent and background commandExecution
   // statuses with live conversations.json runStates so running children genuinely show
   // inProgress while finished historical chats never stay spinning.
@@ -2365,8 +2502,30 @@ function projectTranscriptMessages(
 
   let activeCommand: { operationId: string; state: ReceiptState } | undefined;
   for (const command of convCommands) {
-    const rec = receipt(binding, command);
-    if (rec.conversationId !== conversationId || rec.completion) continue;
+    const rec = receipts.get(command.operationId);
+    if (!rec) continue;
+    if (rec.completion) {
+      // Rejection before dispatch (e.g. a retired effort selection) has no input
+      // in the transcript. Keep it at its own time, never on a newer answer.
+      if (rec.state === 'failed' && !seenOpIds.has(command.operationId)) {
+        const createdAt = normalizeIsoTimestamp(rec.completion.finishedAt);
+        const before = createdAt
+          ? messages.findIndex((m) => m.createdAt && m.createdAt > createdAt)
+          : -1;
+        if (before !== 0 || !steps[0]?.step_index) {
+          messages.splice(before < 0 ? messages.length : before, 0, {
+            id: 'agy-failure-' + command.operationId,
+            role: 'tool',
+            kind: 'turnFailure',
+            text: friendlyFailure(rec.completion.error) ?? unknownFailure,
+            files: [],
+            status: 'failed',
+            ...(createdAt ? { createdAt } : {}),
+          });
+        }
+      }
+      continue;
+    }
     // Unclaimed queued or cancelled commands stay in runtime.receipts (queued panel),
     // never injected as fake already-sent chat bubbles in messages[].
     if (rec.state === 'queued' || rec.state === 'cancelled') continue;

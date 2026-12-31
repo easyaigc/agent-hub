@@ -8,12 +8,15 @@ import {
   existsSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { requestFailure } from './failure-observer.js';
 import {
   claimNextHookInjection,
   clearStopRequest,
   commands,
   consumeStopRequest,
   localBinding,
+  latestFailureAnchor,
+  type TranscriptStep,
   operationPath,
   prompt,
   putObject,
@@ -23,12 +26,6 @@ import {
   type Completion,
 } from './bridge.js';
 
-interface TranscriptStep {
-  type?: string;
-  content?: string;
-  source?: string;
-  status?: string;
-}
 function readSteps(path: string, expectedDirectory: string): TranscriptStep[] {
   if (
     !['transcript.jsonl', 'transcript_full.jsonl'].some(
@@ -221,6 +218,27 @@ if (
           }
         }
       }
+    }
+    if (
+      isStop &&
+      input.fullyIdle === true &&
+      input.terminationReason === 'ERROR' &&
+      uuid(input.conversationId) &&
+      input.transcriptPath &&
+      (binding.mode === 'machine-v2' || input.conversationId === binding.conversationId)
+    ) {
+      const logs = join(
+        binding.dataRoot,
+        'brain',
+        input.conversationId,
+        '.system_generated',
+        'logs',
+      );
+      const anchor = latestFailureAnchor(
+        input.conversationId,
+        readSteps(input.transcriptPath, logs),
+      );
+      if (anchor) requestFailure(binding, anchor);
     }
   } catch {
     // Integration failures must not block or change the original desktop task.

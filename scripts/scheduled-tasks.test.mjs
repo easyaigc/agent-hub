@@ -9,6 +9,7 @@ import {
   SCHEDULED_TASK_DEFAULT_SLOT_MINUTES,
   SCHEDULED_TASKS_CAPABILITY,
   computeNextScheduledRunAt,
+  normalizeScheduleSpec,
   parseCreateScheduledTaskInput,
   parseIntervalStringToMinutes,
   parseReportScheduledTaskRunInput,
@@ -25,6 +26,13 @@ import {
   updateCronStartTime,
   updateDatetimeLocalTime,
 } from '../apps/host-desktop/dist/shared/scheduled-task-timeline.js';
+import {
+  frequencyDraft,
+  previewSchedule,
+  scheduleChanged,
+  scheduleFromDraft,
+  scheduleLabel,
+} from '../apps/host-desktop/dist/shared/scheduled-task-frequency.js';
 import { ScheduledTaskEngine } from '../apps/host-agent/dist/scheduled-tasks.js';
 import { startHostLocalAdminServer } from '../apps/host-agent/dist/local-admin-ipc.js';
 import { PrivateConnections } from '../apps/host-agent/dist/private-connections.js';
@@ -36,6 +44,51 @@ const CLI_ENTRY = resolve('apps/host-desktop/dist/companion/cli/agent-hub.mjs');
 function createTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
+
+test('desktop presets round-trip through the Host and preview the next eligible day', () => {
+  const friday = new Date(2027, 0, 8, 9, 30);
+  const draft = frequencyDraft(friday);
+  assert.equal(previewSchedule(draft, friday), new Date(2027, 0, 9, 9).toISOString());
+  const work = { ...draft, frequency: 'weekdays', time: '09:30' };
+  assert.equal(previewSchedule(work, friday), new Date(2027, 0, 11, 9, 30).toISOString());
+  const weekly = { ...work, frequency: 'weekly', weekdays: [1, 3, 0] };
+  const spec = normalizeScheduleSpec(scheduleFromDraft(weekly));
+  assert.equal(spec.cron, '30 9 * * 1,3,0');
+  assert.equal(scheduleLabel(spec), '每周一、三、日 09:30');
+  assert.deepEqual(frequencyDraft(friday, spec).weekdays, [1, 3, 0]);
+  assert.equal(previewSchedule(weekly, friday), new Date(2027, 0, 10, 9, 30).toISOString());
+  assert.equal(normalizeScheduleSpec(scheduleFromDraft({ ...weekly, weekdays: [0] })).weekday, 0);
+  assert.throws(() => scheduleFromDraft({ ...weekly, weekdays: [] }), /执行日/);
+});
+
+test('desktop editing keeps existing custom rules, one-shot precision and interval anchor', () => {
+  const now = new Date(2027, 0, 8, 10, 16);
+  for (const [raw, frequency] of [
+    [{ kind: 'cron', cron: '0 7 * * *' }, 'daily'],
+    [{ kind: 'cron', cron: '45 18 * * 1-5' }, 'weekdays'],
+    [{ kind: 'cron', cron: '15 4 * * 7' }, 'weekly'],
+    [{ kind: 'cron', cron: '*/15 8-18 * * 1-5' }, 'custom'],
+    [{ kind: 'monthly', dayOfMonth: 2, timeHHMM: '18:00' }, 'custom'],
+    [{ kind: 'once', onceAt: '2027-02-02T11:30:59.234Z' }, 'once'],
+    [{ kind: 'interval', intervalMinutes: 40 }, 'custom'],
+  ]) {
+    const spec = normalizeScheduleSpec({ ...raw, timezone: 'Europe/London' });
+    const draft = frequencyDraft(now, spec);
+    assert.equal(draft.frequency, frequency);
+    assert.equal(scheduleChanged(draft, { ...draft }), false);
+    assert.equal(scheduleFromDraft(draft).timezone, spec.timezone);
+    if (spec.kind === 'interval')
+      assert.equal(
+        previewSchedule(draft, now, new Date(2027, 0, 8, 10).toISOString()),
+        new Date(2027, 0, 8, 10, 40).toISOString(),
+      );
+    else if (frequency === 'custom') assert.equal(scheduleFromDraft(draft).cron, spec.cron);
+    else assert.equal(scheduleChanged(draft, { ...draft, time: '22:52' }), true);
+  }
+  const slot = frequencyDraft(now, undefined, true);
+  assert.equal(scheduleFromDraft(slot).onceAt, now.toISOString());
+  assert.equal(previewSchedule(slot, now), null);
+});
 
 test('protocol: cron, interval parsing, and strict prompt budget validation', () => {
   assert.equal(parseIntervalStringToMinutes('30m'), 30);

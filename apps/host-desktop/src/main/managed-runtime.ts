@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { HostLifecycleOperationReceipt } from '@codex-manage/protocol';
@@ -50,6 +51,25 @@ export async function stageManagerProgram(source: string, version: string, root:
   return { program, windowsRuntimeSha256: manifest.windowsRuntimeSha256 as string | undefined };
 }
 
+const windowsStages = {
+  verify: '正在校验 Host 运行包',
+  publish: '正在写入并核对 Host 文件，磁盘较慢时可能需要数分钟',
+  reconcile: '正在核对上一次 Host 同步的记录',
+  prepare: '正在核对文件权限、启动器签名和计划任务',
+  apply: '正在复核 Host 切换条件',
+  switch: '正在切换 Host 服务，请勿重复安装',
+  health: '正在确认新 Host 进程和本机连接',
+  confirm: '正在确认 Host 版本和服务状态',
+};
+
+export function windowsSyncProgress(line: string) {
+  if (!line.startsWith('AH_SYNC:')) return;
+  const stage = line.slice(8);
+  return Object.hasOwn(windowsStages, stage)
+    ? windowsStages[stage as keyof typeof windowsStages]
+    : undefined;
+}
+
 export async function runManagedProgram(
   source: string,
   version: string,
@@ -57,7 +77,13 @@ export async function runManagedProgram(
   nodePath: string | null,
   action: ManagedAction,
   onReopenCodex: () => void,
+  onProgress?: (message: string) => void,
 ) {
+  const reporting =
+    process.platform === 'win32' &&
+    (action.action === 'sync' || action.action === 'install') &&
+    onProgress;
+  if (reporting) reporting('正在解包并核对管理器附带的 Host 程序');
   const { program, windowsRuntimeSha256 } = await stageManagerProgram(
     source,
     version,
@@ -112,6 +138,13 @@ export async function runManagedProgram(
         resolve(result.receipt);
       },
     );
+    if (reporting && child.stderr) {
+      const lines = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      lines.on('line', (line) => {
+        const message = windowsSyncProgress(line);
+        if (message) reporting(message);
+      });
+    }
     child.stdin?.on('error', () => reject(new Error('无法提交 Host 程序同步请求')));
     child.stdin?.end(JSON.stringify({ ...action, stateDir, windowsRuntimeSha256 }));
   });

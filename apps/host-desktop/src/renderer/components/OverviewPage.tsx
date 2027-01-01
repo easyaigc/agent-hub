@@ -201,6 +201,11 @@ export function OverviewPage({
                           ? installation.warnings[installation.warnings.length - 1]
                           : '本机 Host 尚未安装，点击右侧即可自动初始化并启动。'}
               </div>
+              {installation?.programSyncNotice && (
+                <div role="status" className="card-subtitle" style={{ marginTop: 6 }}>
+                  {installation.programSyncNotice}
+                </div>
+              )}
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>

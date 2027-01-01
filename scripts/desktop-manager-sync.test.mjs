@@ -1047,3 +1047,42 @@ test('private helper EOF is distinguishable without exporting paths or native me
     'WINDOWS_PRIVATE_STATE_UNAVAILABLE',
   );
 });
+
+test('protected sync drains slow upgrade progress and waits for a final receipt, even after noisy stderr', async (t) => {
+  const { defaultRunProtectedUpgrade } = await import('./desktop-manager-sync.mjs');
+  const { spawn } = await import('node:child_process');
+  const root = mkdtempSync(join(tmpdir(), 'slow-host-sync-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'bin'));
+  mkdirSync(join(root, 'scripts'));
+  writeFileSync(join(root, 'bin/node.exe'), 'dummy');
+  const script = join(root, 'scripts/windows-host-regular-upgrade.mjs');
+  writeFileSync(
+    script,
+    String.raw`
+    process.stderr.write('AH_SYNC:switch\n');
+    process.stderr.write('x'.repeat(1050000)+'\n');
+    process.stderr.write('AH_SYNC:arbitrary\nAH_SYNC:hea');
+    await new Promise(resolve=>setTimeout(resolve,80));
+    process.stderr.write('lth\n');
+    console.log(JSON.stringify({ok:true,phase:process.argv[2]}));
+  `,
+  );
+  const stages = [];
+  const launch = (_node, args, opts) => {
+    assert.equal(opts.timeout, undefined);
+    assert.equal(opts.killSignal, undefined);
+    if (args[1] === 'prepare') assert.equal(args.at(-1), '--managed');
+    return spawn(process.execPath, args, opts);
+  };
+  for (const phase of ['reconcile', 'prepare', 'apply']) {
+    const result = await defaultRunProtectedUpgrade(root, [phase], (s) => stages.push(s), launch);
+    assert.deepEqual(result, { ok: true, phase });
+  }
+  assert.deepEqual(stages, ['switch', 'health', 'switch', 'health', 'switch', 'health']);
+  writeFileSync(script, "console.error('HOST_UPGRADE_PREPARE_TIMEOUT');process.exitCode=1");
+  await assert.rejects(
+    defaultRunProtectedUpgrade(root, ['prepare'], () => {}, launch),
+    (e) => syncFailure(e).code === 'HOST_UPGRADE_PREPARE_TIMEOUT',
+  );
+});

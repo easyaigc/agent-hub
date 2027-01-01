@@ -9,6 +9,12 @@ fn run_windows(args: &[String]) -> i32 {
     use agent_hub_windows_native_helper::{win_authenticode, win_private_state, win_task_scheduler};
 
     match args.first().map(String::as_str) {
+        Some("update-handoff") if args.len() == 1 => {
+            agent_hub_windows_native_helper::update_handoff::serve()
+        }
+        Some("--test-update-handoff") if args.len() == 1 => {
+            agent_hub_windows_native_helper::update_handoff::self_test()
+        }
         Some("--version") => {
             println!("{HELPER_VERSION}");
             0

@@ -52,7 +52,9 @@ export function SidebarUpdateControl({
             {installPending ? '正在准备更新…' : `重启并更新至 v${ready.version}`}
           </button>
         )}
-        {status === 'installing' && <div className="sidebar-update-status">正在重启更新…</div>}
+        {status === 'installing' && (
+          <div className="sidebar-update-status">正在交接更新，退出后安装…</div>
+        )}
         {showDownloadProgress && status === 'verifying' && (
           <div className="sidebar-update-status">正在校验更新…</div>
         )}

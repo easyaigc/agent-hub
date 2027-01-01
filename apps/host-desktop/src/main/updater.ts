@@ -61,6 +61,7 @@ import type {
   DesktopUpdateStateDto,
   DesktopUpdateTransactionNoticeDto,
 } from '../shared/ipc-contract.js';
+import { handoffFailure, handoffWindowsUpdate } from './windows-update-handoff.js';
 import { redactDiagnosticText } from '../shared/redaction.js';
 import {
   buildTrustedReleasePageUrl,
@@ -74,7 +75,6 @@ const MAX_REDIRECTS = 3;
 const MAX_DIAGNOSTIC_LOG_BYTES = 256 * 1024;
 const DIAGNOSTIC_TAIL_BYTES = 64 * 1024;
 const DEFAULT_CLEANUP_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
-const DEFAULT_WIN_INSTALLER_EARLY_EXIT_OBSERVE_MS = 600;
 const DEFAULT_GC_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_GC_ARCHIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_GC_KEEP_RECENT_ARCHIVES = 3;
@@ -520,8 +520,6 @@ export interface HostDesktopUpdaterOptions {
   requestAppQuit?: () => void;
   /** Override bounded backoff delays (ms) for auto-retrying transient Windows post-update cleanup locks. */
   cleanupRetryDelaysMs?: readonly number[];
-  /** Override early-exit observation window (ms) after spawning Windows Setup.exe (default 600ms). */
-  windowsInstallerEarlyExitObserveMs?: number;
   /** Override LOCALAPPDATA path for Windows target-volume disk preflight & Squirrel log diagnostics. */
   windowsLocalAppDataDir?: string;
 }
@@ -2667,7 +2665,11 @@ export class HostDesktopUpdater {
             const succeeded =
               this.options.currentVersion === validTx.targetVersion && targetVerified;
             const isActiveSwapHelper =
-              lockOwner.phase === 'swapping' || lockOwner.phase === 'handoff';
+              lockOwner.phase === 'swapping' ||
+              lockOwner.phase === 'handoff' ||
+              (this.platform === 'win32' &&
+                lockOwner.phase === 'init' &&
+                lockOwner.lockToken.startsWith('windows-handoff-'));
             if (
               succeeded &&
               isActiveSwapHelper &&
@@ -2768,6 +2770,23 @@ export class HostDesktopUpdater {
         return undefined;
       }
       if (result.notice) {
+        if (
+          this.platform === 'win32' &&
+          result.notice.outcome === 'failed' &&
+          result.notice.recoveryKind === 'retry-update'
+        ) {
+          try {
+            const checked = validatePersistedTransactionRecord(
+              JSON.parse(readFileSync(this.transactionPath, 'utf8')),
+            );
+            if (checked.ok && checked.tx.stage === 'failed') {
+              const detail = handoffFailure(this.updatesDir, checked.tx.transactionId);
+              if (detail) Object.assign(result.notice, detail);
+            }
+          } catch {
+            /* A missing receipt retains the ordinary retry notice. */
+          }
+        }
         this.reconcileDeadlineMs = null;
         this.reconcileTrackedTxId = null;
         this.log(
@@ -4201,7 +4220,7 @@ export class HostDesktopUpdater {
     const swapLockFile = `${this.transactionPath}${SWAP_LOCK_FILENAME_SUFFIX}`;
     const swapMutexFile = `${this.transactionPath}${SWAP_MUTEX_FILENAME_SUFFIX}`;
     const commitIncompleteMarker = `${this.transactionPath}.commit-incomplete`;
-    const installLockToken = `install-${process.pid}-${randomUUID()}`;
+    const installLockToken = `${this.platform === 'win32' ? 'windows-handoff' : 'install'}-${process.pid}-${randomUUID()}`;
     const releaseInstallLock = () => {
       if (acquiredInstallLock) {
         acquiredInstallLock = false;
@@ -4435,15 +4454,54 @@ export class HostDesktopUpdater {
         acquiredInstallLock = false;
       } else if (this.platform === 'win32') {
         await this.verifyWindowsAuthenticodeSignature(pinnedStagedFilePath, pinnedAsset);
-        // Final expiry check right after Authenticode verification before launching Setup.exe
-        this.assertCandidateNotExpired();
-        await this.launchWindowsInstallerConfirmed(pinnedStagedFilePath, tx.transactionId);
-        releaseInstallLock();
+        const pe = inspectWindowsPeExecutable(pinnedStagedFilePath);
+        if (!pe.ok)
+          throw Object.assign(new Error('Windows 安装器文件损坏，请重新下载'), {
+            code: 'WIN_INSTALLER_CORRUPTED',
+          });
+        const helper = resolveWindowsManagerHelper([
+          join(import.meta.dirname, '..', 'windows-native'),
+        ]);
+        if (
+          !helper ||
+          !this.options.requestAppQuit ||
+          dirname(pinnedStagedFilePath) !== this.cacheDir ||
+          basename(pinnedStagedFilePath) !== pinnedAsset.filename ||
+          pathsOverlapStrict(
+            realpathSync(this.updatesDir),
+            dirname(dirname(process.execPath)),
+            true,
+          )
+        ) {
+          throw Object.assign(
+            new Error('无法在安装目录外交接更新。请从托盘退出后，从受信发布页手动安装。'),
+            { code: 'WIN_HANDOFF_UNAVAILABLE' },
+          );
+        }
+        await handoffWindowsUpdate({
+          helper,
+          updatesDir: this.updatesDir,
+          lockPath: swapLockFile,
+          lockToken: installLockToken,
+          transactionId: txId,
+          asset: pinnedAsset,
+          expiresMs: Date.parse(pinnedPayload.expiresAt),
+          verifyHelper: (path) => this.verifyWindowsAuthenticodeSignature(path, pinnedAsset),
+          checkPolicy: () => {
+            this.assertCandidateNotExpired();
+            const floor = this.getCurrentMinSecurityVersion();
+            if (floor && compareSemver(pinnedPayload.appVersion, floor) < 0)
+              throw Object.assign(new Error('安全版本已变化，请重新检查更新'), {
+                code: 'CANDIDATE_EXPIRED',
+              });
+          },
+        });
+        acquiredInstallLock = false;
       }
       this.log(
         'info',
         'install',
-        `[tx=${tx.transactionId.slice(0, 8)}] 已确认更新安装进程启动，准备退出桌面窗口升级至 v${targetVersion}（独立 Host 保持运行）`,
+        `[tx=${tx.transactionId.slice(0, 8)}] 已交接 v${targetVersion} 更新，正在退出管理器。文件释放后才开始安装，独立 Host 保持运行。`,
       );
       this.options.requestAppQuit?.();
       return { accepted: true, state: this.getState() };
@@ -4468,7 +4526,11 @@ export class HostDesktopUpdater {
         'install',
         `[tx=${tx.transactionId.slice(0, 8)}] 启动更新安装失败（${code}）：${err.message || '未知错误'}`,
       );
-      if (txWritten) {
+      if (
+        txWritten &&
+        (this.platform !== 'win32' ||
+          readSwapLockOwner(swapLockFile)?.lockToken === installLockToken)
+      ) {
         try {
           writeAtomicPrivateFile(
             this.transactionPath,
@@ -4501,89 +4563,6 @@ export class HostDesktopUpdater {
       mutexHandle?.release();
       this.installInProgress = false;
     }
-  }
-
-  private async launchWindowsInstallerConfirmed(
-    setupExePath: string,
-    transactionId?: string,
-  ): Promise<void> {
-    const txTag = transactionId ? `[tx=${transactionId.slice(0, 8)}] ` : '';
-    const peCheck = inspectWindowsPeExecutable(setupExePath);
-    if (!peCheck.ok) {
-      throw Object.assign(
-        new Error(
-          `${txTag}Windows 更新安装器文件不完整或已损坏（${peCheck.reason ?? 'unknown'}），请重新下载更新`,
-        ),
-        { code: 'WIN_INSTALLER_CORRUPTED' },
-      );
-    }
-    const observeMs = Math.max(
-      0,
-      this.options.windowsInstallerEarlyExitObserveMs ??
-        DEFAULT_WIN_INSTALLER_EARLY_EXIT_OBSERVE_MS,
-    );
-    await new Promise<void>((resolveSpawn, rejectSpawn) => {
-      let settled = false;
-      let observeTimer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        if (observeTimer) {
-          clearTimeout(observeTimer);
-          observeTimer = null;
-        }
-        if (err) rejectSpawn(err);
-        else resolveSpawn();
-      };
-      const child = spawn(setupExePath, [], {
-        cwd: this.updatesDir,
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: false,
-      });
-      child.once('error', (err) => {
-        const errCode = (err as NodeJS.ErrnoException).code ?? 'WIN_SPAWN_FAILED';
-        const hint = classifyWindowsOsErrorHint(errCode);
-        finish(
-          Object.assign(
-            new Error(
-              `${txTag}无法启动 Windows 更新安装器（${errCode}${hint ? `：${hint}` : ''}）：${err.message}`,
-            ),
-            {
-              code: errCode,
-            },
-          ),
-        );
-      });
-      child.once('exit', (code, signal) => {
-        if (settled) return;
-        if (code === 0) {
-          finish();
-          return;
-        }
-        const detail = signal ? `信号 ${signal}` : `退出码 ${code ?? 'unknown'}`;
-        finish(
-          Object.assign(
-            new Error(
-              `${txTag}Windows 更新安装器启动后立即异常退出（${detail}），可能是安全软件拦截或权限不足，原版本保持不变`,
-            ),
-            { code: 'WIN_INSTALLER_EARLY_EXIT' },
-          ),
-        );
-      });
-      child.once('spawn', () => {
-        if (observeMs === 0) {
-          child.unref();
-          finish();
-          return;
-        }
-        observeTimer = setTimeout(() => {
-          child.unref();
-          finish();
-        }, observeMs);
-        observeTimer.unref();
-      });
-    });
   }
 
   /**

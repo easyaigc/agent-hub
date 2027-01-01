@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -544,26 +544,63 @@ function protectedChildEnvironment() {
   };
 }
 
-function defaultRunProtectedUpgrade(programDir, args) {
+// Stream only fixed progress identifiers. Bound captured diagnostics without
+// execFile's timeout or maxBuffer kill while a transaction owns a live Host.
+export async function defaultRunProtectedUpgrade(
+  programDir,
+  args,
+  progress = () => {},
+  launch = spawn,
+) {
   const node = join(programDir, 'bin/node.exe');
   const script = join(programDir, 'scripts/windows-host-regular-upgrade.mjs');
   if (!existsSync(node) || !existsSync(script))
     throw new Error('WINDOWS_PROTECTED_UPGRADER_MISSING');
-  const output = execFileSync(node, [script, ...args], {
+  const extra = args[0] === 'prepare' ? ['--managed'] : [];
+  const child = launch(node, [script, ...args, ...extra], {
     cwd: programDir,
-    encoding: 'utf8',
     windowsHide: true,
-    timeout: 240_000,
-    maxBuffer: 1024 * 1024,
-    stdio: 'pipe',
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: protectedChildEnvironment(),
   });
-  const lines = output
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (!lines.length) throw new Error('HOST_UPGRADE_NO_OUTPUT');
-  return JSON.parse(lines.at(-1));
+  return new Promise((resolveResult, reject) => {
+    let stdout = '',
+      stderr = '',
+      pending = '',
+      overflow = false;
+    const limit = 1024 * 1024;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length + chunk.length > limit) overflow = true;
+      else if (!overflow) stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk).slice(-limit);
+      const parts = (pending + chunk).split(/\r?\n/);
+      pending = parts.pop().slice(-128);
+      for (const line of parts) {
+        const match = /^AH_SYNC:(switch|health)$/.exec(line);
+        if (match) progress(match[1]);
+      }
+    });
+    child.once('error', reject);
+    child.once('close', (status) => {
+      if (status !== 0) {
+        const code = extractSyncErrorCode({ stderr });
+        reject(Object.assign(new Error(code), { status, stderr }));
+        return;
+      }
+      try {
+        if (overflow) throw new Error('HOST_UPGRADE_OUTPUT_INVALID');
+        const line = stdout.trim().split(/\r?\n/).at(-1);
+        if (!line) throw new Error('HOST_UPGRADE_NO_OUTPUT');
+        resolveResult(JSON.parse(line));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
 }
 
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -1234,6 +1271,7 @@ export async function windowsSync(
     hashFile = digest,
     publishProgram = publishProtectedWindowsProgram,
     runProtectedUpgrade = defaultRunProtectedUpgrade,
+    progress = () => {},
     bootstrapDirs = bootstrapProtectedDirs,
     runProtectedSelf = defaultRunProtectedSelf,
     loadSharedDesktopEnvironment,
@@ -1244,6 +1282,7 @@ export async function windowsSync(
 ) {
   const verify =
     verifyRuntime ?? (await import('./windows-host-regular-runtime.mjs')).verifyManagerRuntime;
+  progress('verify');
   const manifest = verify(source, options.windowsRuntimeSha256);
   const readRouteFn =
     readRoute ?? (await import('./windows-host-regular-installed.mjs')).readRegularServiceRoute;
@@ -1330,6 +1369,7 @@ export async function windowsSync(
     // Publish the verified staged source into ~/.config/agent-hub/windows-host-v1/programs/<newSha>
     // first so reconcile/prepare/apply run from the new protected program (satisfying profile-v1
     // Assert-HostBootstrapSource while healing interrupted locks left by older Host versions).
+    progress('publish');
     await publishProgram(
       source,
       { ...(manifest ?? {}), expectedSha: options.windowsRuntimeSha256 },
@@ -1337,23 +1377,26 @@ export async function windowsSync(
       verify,
       { privateFsProgram: current.program },
     );
-    await runProtectedUpgrade(targetProgram, ['reconcile']);
-    const plan = await runProtectedUpgrade(targetProgram, [
-      'prepare',
-      source,
-      options.windowsRuntimeSha256,
-      launcherPath,
-      hashFile(launcherPath),
-    ]);
+    progress('reconcile');
+    await runProtectedUpgrade(targetProgram, ['reconcile'], progress);
+    progress('prepare');
+    const plan = await runProtectedUpgrade(
+      targetProgram,
+      ['prepare', source, options.windowsRuntimeSha256, launcherPath, hashFile(launcherPath)],
+      progress,
+    );
     if (!plan?.directory || plan.runtimeSha256 !== options.windowsRuntimeSha256)
       throw new Error('HOST_UPGRADE_PLAN_INVALID');
-    await runProtectedUpgrade(targetProgram, ['apply', plan.directory]);
+    progress('apply');
+    await runProtectedUpgrade(targetProgram, ['apply', plan.directory], progress);
   } else {
     const upgradesLockPath = join(dirname(dirname(current.program)), 'upgrades', 'active.json');
     if (existsSync(upgradesLockPath)) {
-      await runProtectedUpgrade(current.program, ['reconcile']);
+      progress('reconcile');
+      await runProtectedUpgrade(current.program, ['reconcile'], progress);
     }
   }
+  progress('confirm');
   const active = readCurrent();
   if (active.runtimeSha256 !== options.windowsRuntimeSha256 || active.hostId !== current.hostId)
     throw new Error('HOST_PROGRAM_NOT_CONFIRMED');
@@ -1396,6 +1439,7 @@ export async function windowsSync(
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const program = realpathSync(join(import.meta.dirname, '..'));
+  process.stderr.on('error', () => {}); // progress is best effort when the Manager exits
   try {
     const options = JSON.parse(readFileSync(0, 'utf8'));
     if (process.platform === 'win32' && options.action === 'windows-bootstrap-activate') {
@@ -1414,7 +1458,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       let reopenCodex = false;
       const receipt =
         process.platform === 'win32'
-          ? await windowsSync(options, program, snap)
+          ? await windowsSync(options, program, snap, {
+              progress: (stage) => process.stderr.write('AH_SYNC:' + stage + '\n'),
+            })
           : await macSync(options, program, snap, {
               reportShared: (status) => {
                 reopenCodex = status.normalDesktopReopenRequired === true;

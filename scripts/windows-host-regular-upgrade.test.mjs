@@ -459,3 +459,32 @@ test('only the exact installed launcher gets the signed inventory check, never s
     /NOT_PRIVATE/,
   );
 });
+
+test('slow upgrades use independent cooperative checkpoints before mutation, never a switch timer', async () => {
+  const { upgradeCheckpoint, upgradeScriptTimeout } =
+    await import('./windows-host-regular-upgrade.mjs');
+  let now = 0;
+  for (const phase of ['prepare', 'apply', 'reconcile']) {
+    const check = upgradeCheckpoint(phase, () => now);
+    now += 10 * 60_000;
+    assert.doesNotThrow(check);
+    now += 10 * 60_000;
+    assert.throws(check, new RegExp('HOST_UPGRADE_' + phase.toUpperCase() + '_TIMEOUT'));
+  }
+  for (const action of ['stop', 'apply', 'restore', 'start', 'start-old']) {
+    assert.equal(
+      upgradeScriptTimeout('scripts/windows-host-regular-upgrade-task.ps1', ['-Action', action]),
+      0,
+    );
+  }
+  assert.equal(
+    upgradeScriptTimeout('packages/codex-adapter/windows/response-config-replace.ps1', []),
+    0,
+  );
+  for (const action of ['snapshot', 'status', 'verify-runtime']) {
+    assert(
+      upgradeScriptTimeout('scripts/windows-host-regular-upgrade-task.ps1', ['-Action', action]) >
+        60_000,
+    );
+  }
+});

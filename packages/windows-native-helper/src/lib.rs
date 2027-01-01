@@ -11,6 +11,8 @@ pub const MAX_FRAME_CHARACTERS: usize = 2 * (MAX_PATH_BYTES.div_ceil(3) * 4) + 6
 
 pub const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(any(windows, test))]
+pub mod update_handoff;
 #[cfg(windows)]
 pub mod win_authenticode;
 #[cfg(windows)]

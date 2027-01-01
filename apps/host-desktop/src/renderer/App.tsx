@@ -1282,13 +1282,15 @@ export function App() {
                     ? failureCode
                       ? '本机 Host 安装未完成，请在本机 Host 卡片中重试安装。'
                       : notice.message
-                    : effectiveKind === 'cleanup-pending'
-                      ? '旧版本备份或暂存文件清理未完成，清理完成前暂无法继续后续更新。点击右侧「立即清理」即可自动处理。'
-                      : effectiveKind === 'metadata-invalid'
-                        ? `检测到更新记录损坏或路径校验未通过${notice.reasonCode ? `（${notice.reasonCode}）` : ''}，为保护本机文件未自动删除旧备份。点击右侧「重置更新记录」归档异常记录即可恢复正常更新。`
-                        : effectiveKind === 'interrupted-recovery'
-                          ? `上次从 v${notice.fromVersion} 更新至 v${notice.targetVersion} 中断或未完成终态确认，已保留原版本备份与状态。点击右侧「一键修复」自动核对并恢复。`
-                          : `上次从 v${notice.fromVersion} 更新至 v${notice.targetVersion} 未完成，当前仍稳定运行 v${updateState.currentVersion}。点击右侧「重新检查更新」重试，或前往发布页手动安装。`;
+                    : notice.reasonCode?.startsWith('WIN_')
+                      ? notice.message
+                      : effectiveKind === 'cleanup-pending'
+                        ? '旧版本备份或暂存文件清理未完成，清理完成前暂无法继续后续更新。点击右侧「立即清理」即可自动处理。'
+                        : effectiveKind === 'metadata-invalid'
+                          ? `检测到更新记录损坏或路径校验未通过${notice.reasonCode ? `（${notice.reasonCode}）` : ''}，为保护本机文件未自动删除旧备份。点击右侧「重置更新记录」归档异常记录即可恢复正常更新。`
+                          : effectiveKind === 'interrupted-recovery'
+                            ? `上次从 v${notice.fromVersion} 更新至 v${notice.targetVersion} 中断或未完成终态确认，已保留原版本备份与状态。点击右侧「一键修复」自动核对并恢复。`
+                            : `上次从 v${notice.fromVersion} 更新至 v${notice.targetVersion} 未完成，当前仍稳定运行 v${updateState.currentVersion}。点击右侧「重新检查更新」重试，或前往发布页手动安装。`;
                   const manualUrl =
                     updateState.available?.releasePageUrl ??
                     updateState.releasePageUrl ??

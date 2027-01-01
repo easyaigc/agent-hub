@@ -81,9 +81,9 @@ export function EarlyStartupUpdatePrompt({
       <div className="early-update-copy">
         <div className="early-update-title">
           {isInstalling
-            ? `正在重启并更新至 v${available.version}…`
+            ? `正在交接 v${available.version} 更新…`
             : isReadyToInstall
-              ? `新版本 v${available.version} 已就绪，可立即重启更新`
+              ? `v${available.version} 已下载并校验，可重启更新`
               : isVerifying
                 ? `正在校验新版本 v${available.version} 签名与完整性…`
                 : isDownloading
@@ -97,7 +97,7 @@ export function EarlyStartupUpdatePrompt({
         <div className="early-update-subtitle">
           {isManualOnly
             ? '前往受信发布页下载最新安装包覆盖安装，独立 Host 后台服务与已配对授权不受影响。'
-            : '建议尽早升级以获取最新修复；更新仅替换桌面管理器窗口，独立 Host 后台服务保持运行。'}
+            : '管理器会从托盘退出，文件释放后开始安装。新版启动后确认升级结果，Host 切换进度请看总览。'}
         </div>
         {isDownloading && (
           <div

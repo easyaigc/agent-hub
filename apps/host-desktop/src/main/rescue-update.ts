@@ -162,6 +162,9 @@ export async function runMainProcessRescueUpdateFlow(
   const reasonSummary = describeReason(options.reason);
   const detailLines = [
     `当前版本：v${options.currentVersion}`,
+    options.platform === 'win32' && canInAppUpdate
+      ? '管理器会完全退出，助手等文件释放后再启动安装器。请等待新版启动，勿重复运行安装包。'
+      : undefined,
     options.errorDetail ? `故障摘要：${options.errorDetail}` : undefined,
     available
       ? `已检测到新版本 v${available.version}（独立运行的本机 Host 后台服务与设备授权在更新期间保持不变）。`

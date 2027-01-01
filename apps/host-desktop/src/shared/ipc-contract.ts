@@ -363,6 +363,7 @@ export interface DiscoverySessionDto {
 }
 
 export interface LocalInstallationDto {
+  programSyncNotice?: string;
   installFailureCode?: string;
   platform: string;
   arch: string;

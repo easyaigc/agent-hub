@@ -87,6 +87,25 @@ export function assertUpgradeRuntimeIdentity(file, hostId) {
   const state = JSON.parse(readPrivate(file, 64 * 1024 * 1024));
   if (!state || state.hostId !== hostId) fail('HOST_UPGRADE_HOST_CHANGED');
 }
+// One budget per child, checked only at read-only boundaries. Do not put a
+// wall-clock kill timer around the process that owns the stop/switch receipts.
+export function upgradeCheckpoint(phase, now = () => performance.now(), budgetMs = 20 * 60_000) {
+  const deadline = now() + budgetMs;
+  return () => {
+    if (now() >= deadline) fail('HOST_UPGRADE_' + phase.toUpperCase() + '_TIMEOUT');
+  };
+}
+
+export function upgradeScriptTimeout(script, args) {
+  // Task mutation and atomic file replacement must return their own outcome.
+  if (
+    script.endsWith('response-config-replace.ps1') ||
+    (args[0] === '-Action' && ['stop', 'apply', 'start', 'start-old', 'restore'].includes(args[1]))
+  )
+    return 0;
+  return 180_000;
+}
+
 function ps(script, args, root = repository, environment = {}) {
   return execFileSync(
     join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe'),
@@ -95,7 +114,7 @@ function ps(script, args, root = repository, environment = {}) {
       encoding: 'utf8',
       stdio: 'pipe',
       windowsHide: true,
-      timeout: args.includes('verify-runtime') ? 45000 : 60000,
+      timeout: upgradeScriptTimeout(script, args),
       maxBuffer: 16384,
       env: { ...regularPowerShellEnvironment(process.env), ...environment },
     },
@@ -191,7 +210,18 @@ export function replaceUpgradeFile({ target, bytes, expected, directory, name },
   return hash(bytes);
 }
 export function publishUpgradeRuntime(source, expected, destination, staging) {
-  const manifest = verifyRegularRuntime(source, expected);
+  return publishVerifiedSource(
+    source,
+    expected,
+    destination,
+    staging,
+    verifyRegularRuntime(source, expected),
+  );
+}
+
+// Only callers in this module can reuse a just-verified source. The destination
+// inventory, bytes and each private file still require independent verification.
+function publishVerifiedSource(source, expected, destination, staging, manifest) {
   if (existsSync(destination)) {
     verifyRegularRuntime(destination, expected);
     for (const name of [...Object.keys(manifest.files), 'runtime-manifest.json'])
@@ -364,7 +394,14 @@ export function inspectUpgradePreparation(abandon = false) {
   }
   return result;
 }
-export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, launcherSha256 }) {
+export function prepareRegularUpgrade({
+  source,
+  runtimeSha256,
+  launcherPath,
+  launcherSha256,
+  managed = false,
+}) {
+  const checkpoint = upgradeCheckpoint('prepare');
   if (process.platform !== 'win32') fail('HOST_UPGRADE_WINDOWS_ONLY');
   // Official read-only route checks profile owner/DACL/source namespace before use.
   const route = JSON.parse(ps('scripts/windows-host-regular-route.ps1', []));
@@ -375,7 +412,8 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
   const configuration = JSON.parse(configurationBytes);
   assertUpgradeRuntimeIdentity(join(current.state, 'runtime.json'), current.hostId);
   const manifest = verifyRegularRuntime(source, runtimeSha256);
-  verifyRegularRuntime(current.program, current.runtimeSha256);
+  const installed = verifyRegularRuntime(current.program, current.runtimeSha256);
+  checkpoint();
   // Legacy, locally compiled launchers retain their original source contract.
   for (const name of [
     'host-launcher.cs',
@@ -404,13 +442,23 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
     desiredLauncherSha256,
   });
   if (bundled)
-    publishUpgradeRuntime(
+    publishVerifiedSource(
       source,
       runtimeSha256,
       plan.newRoute.program,
       join(dirname(plan.newRoute.program), '.upgrade-' + operationId),
+      manifest,
     );
-  verifyUpgradeLaunchers(plan);
+  // Both roots were fully checked in this synchronous preparation. Recheck
+  // exact launcher bytes, signatures, owner and ACLs against those inventories.
+  verifyUpgradeLaunchers(plan, {
+    verify: (program, digest) => {
+      if (program === current.program && digest === current.runtimeSha256) return installed;
+      if (program === plan.newRoute.program && digest === runtimeSha256) return manifest;
+      fail('HOST_UPGRADE_LAUNCHER_PATH_CHANGED');
+    },
+  });
+  checkpoint();
   plan.expectedConfigurationSha256 = hash(configurationBytes);
   plan.taskHelperSources = Object.fromEntries(
     ['private-state.cs', 'private-state-compilation.cs', 'private-state-recovery.cs'].map(
@@ -434,7 +482,9 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
         pointerSha256: hash(currentBytes),
         configuration: current.configuration,
         configurationSha256: hash(configurationBytes),
-        pid: process.pid,
+        // The manager's sync runner spans prepare AND apply. A second manager
+        // may not abandon the lock in the gap between the two children.
+        pid: managed ? process.ppid : process.pid,
         at: new Date().toISOString(),
       }),
       { flush: true },
@@ -450,11 +500,12 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
     flag: 'wx',
   });
   if (!bundled)
-    publishUpgradeRuntime(
+    publishVerifiedSource(
       source,
       runtimeSha256,
       plan.newRoute.program,
       join(dirname(plan.newRoute.program), '.upgrade-' + operationId),
+      manifest,
     );
   const snapshot = task('snapshot', directory);
   receipt(directory, 'snapshot', snapshot);
@@ -481,7 +532,7 @@ export async function probeUpgradeHealth(
   {
     fetchImpl = fetch,
     readToken = () => readPrivate(join(plan.oldRoute.state, 'access-token')).toString().trim(),
-    deadlineMs = 60000,
+    deadlineMs = 180_000,
     workspaceTimeoutMs = 8000,
     routesTimeoutMs = 5000,
     pollIntervalMs = 1000,
@@ -614,6 +665,7 @@ export function configurationMatchesUpgradedPlan(currentConfigBytes, plannedNewC
 }
 
 export async function reconcileRegularUpgrade(deps = {}) {
+  const checkpoint = upgradeCheckpoint('reconcile');
   const {
     lockPath = lock,
     operationsDir = operations,
@@ -675,6 +727,7 @@ export async function reconcileRegularUpgrade(deps = {}) {
     fail('HOST_UPGRADE_RECONCILE_REQUIRED');
   }
   verifyRuntime(plan.newRoute.program, plan.newRoute.runtimeSha256);
+  checkpoint();
   const status = runTask('status', directory);
   if (status?.route !== 'new' || !status.enabled || !status.running) {
     fail('HOST_UPGRADE_RECONCILE_REQUIRED');
@@ -689,7 +742,8 @@ export async function reconcileRegularUpgrade(deps = {}) {
   }
   return { ...releaseLock(directory, plan), status: 'reconciled-healthy', ...result };
 }
-export async function applyRegularUpgrade(operation) {
+export async function applyRegularUpgrade(operation, progress = () => {}) {
+  const checkpoint = upgradeCheckpoint('apply');
   const { directory, plan } = load(operation);
   if (
     !existsSync(join(directory, 'prepared.json')) ||
@@ -704,7 +758,9 @@ export async function applyRegularUpgrade(operation) {
   const observed = task('status', directory);
   if (observed.route !== 'old' || !observed.enabled || !observed.running)
     fail('HOST_UPGRADE_TASK_CHANGED');
+  checkpoint();
   await retireWindowsResponsesUrl(plan.oldConfiguration.environment);
+  progress('switch');
   receipt(directory, 'stop-intent');
   try {
     stop(plan.oldAction);
@@ -730,6 +786,7 @@ export async function applyRegularUpgrade(operation) {
     receipt(directory, 'run-intent');
     const started = task('start', directory);
     receipt(directory, 'started', { task: started });
+    progress('health');
     const result = await health(plan);
     const runtime = task('verify-runtime', directory);
     receipt(directory, 'runtime-verified', runtime);
@@ -803,18 +860,25 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const [action, ...args] = process.argv.slice(2);
     let result;
-    if (action === 'prepare' && args.length === 4) {
+    process.stderr.on('error', () => {}); // Manager may close while the independent operation completes.
+    const progress = (stage) => process.stderr.write('AH_SYNC:' + stage + '\n');
+    if (
+      action === 'prepare' &&
+      (args.length === 4 || (args.length === 5 && args[4] === '--managed'))
+    ) {
       result = prepareRegularUpgrade({
         source: resolve(args[0]),
         runtimeSha256: args[1],
         launcherPath: args[2],
         launcherSha256: args[3],
+        managed: args[4] === '--managed',
       });
     } else if (action === 'inspect' && args.length === 0) result = inspectUpgradePreparation();
     else if (action === 'abandon-preparation' && args.length === 0)
       result = inspectUpgradePreparation(true);
     else if (action === 'reconcile' && args.length === 0) result = await reconcileRegularUpgrade();
-    else if (action === 'apply' && args.length === 1) result = await applyRegularUpgrade(args[0]);
+    else if (action === 'apply' && args.length === 1)
+      result = await applyRegularUpgrade(args[0], progress);
     else if (action === 'rollback' && args.length === 1)
       result = await rollbackRegularUpgrade(args[0]);
     else if (action === 'status' && args.length === 1) {
@@ -826,6 +890,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       };
     } else fail('HOST_UPGRADE_ARGUMENTS_REJECTED');
     console.log(json(result));
+  } catch (error) {
+    if (error?.code === 'ETIMEDOUT') {
+      const phase = process.argv[2];
+      if (['prepare', 'reconcile', 'apply'].includes(phase))
+        fail('HOST_UPGRADE_' + phase.toUpperCase() + '_TIMEOUT');
+    }
+    throw error;
   } finally {
     closeWindowsPrivateStateBackend();
   }

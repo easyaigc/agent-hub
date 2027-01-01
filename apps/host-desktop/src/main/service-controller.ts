@@ -1011,6 +1011,8 @@ export class HostDesktopServiceController {
       return dto;
     })()
       .then((dto) => {
+        const syncNotice = this.programProgress ?? this.programWarning;
+        if (syncNotice) dto.programSyncNotice = syncNotice;
         if (this.installSnapshotInFlight !== task) return dto;
         if (dto.localAdminAvailable && this.installFailureCode) {
           this.programWarning = undefined;
@@ -1030,6 +1032,7 @@ export class HostDesktopServiceController {
 
   private programSync: Promise<HostLifecycleOperationReceipt | undefined> | undefined;
   private programWarning: string | undefined;
+  private programProgress: string | undefined;
   private installFailureCode: string | undefined;
   private lastProgramSyncCompletedAt = 0;
   private autoInstalling = false;
@@ -1145,6 +1148,11 @@ export class HostDesktopServiceController {
     const runner = this.options.runManagedProgram ?? runManagedProgram;
     let reopenCodex = false;
     let checkIncompleteInstall = false;
+    const report = (message: string) => {
+      this.programProgress = message;
+      this.invalidateInstallationCache();
+      this.options.onStateChanged?.();
+    };
     const task = (async () => {
       if (action.action === 'install') this.refreshDetectedHostStateDir();
       const snap = await this.inspectRawAsync(true);
@@ -1173,6 +1181,7 @@ export class HostDesktopServiceController {
           () => {
             reopenCodex = true;
           },
+          report,
         );
         this.refreshDetectedHostStateDir();
         const after = await this.inspectRawAsync(true);
@@ -1188,9 +1197,17 @@ export class HostDesktopServiceController {
       }
       if (snap.hostId && (process.platform === 'darwin' || process.platform === 'win32'))
         this.store.rememberHostStateDir(this.hostStateDir);
-      return runner(source, this.appVersion, this.hostStateDir, snap.nodePath, action, () => {
-        reopenCodex = true;
-      });
+      return runner(
+        source,
+        this.appVersion,
+        this.hostStateDir,
+        snap.nodePath,
+        action,
+        () => {
+          reopenCodex = true;
+        },
+        report,
+      );
     })();
     this.programSync = task;
     let receipt: HostLifecycleOperationReceipt | undefined;
@@ -1204,7 +1221,19 @@ export class HostDesktopServiceController {
     } catch (error) {
       const code = hostInstallErrorCode(error);
       this.programWarning = error instanceof Error ? error.message : 'Host 运行包同步失败';
-      if (
+      if (code === 'ETIMEDOUT' || code.endsWith('_TIMEOUT')) {
+        const stage = this.programProgress ?? '正在同步 Host';
+        this.programWarning =
+          stage +
+          '时超时（' +
+          code +
+          '）。请保留服务、配对和升级记录，稍后重试同步。系统会先核对上一次切换结果。';
+      } else if (code === 'HOST_UPGRADE_RECONCILE_REQUIRED') {
+        this.programWarning =
+          '上次 Host 切换未完成，已保留现场。请核对计划任务和升级记录，请勿删除服务或重复安装。';
+      } else if (code === 'HOST_UPGRADE_LOCK_BUSY' || code === 'HOST_UPGRADE_LOCK_EXISTS') {
+        this.programWarning = '已有 Host 同步任务，请等待完成后刷新，勿重复安装。';
+      } else if (
         code.includes('LAUNCHER') ||
         code === 'HOST_UPGRADE_TASK_CHANGED' ||
         code === 'UPGRADE_PRINCIPAL_REJECTED'
@@ -1245,6 +1274,7 @@ export class HostDesktopServiceController {
         this.lastProgramSyncCompletedAt = Date.now();
       }
       this.autoInstalling = false;
+      this.programProgress = undefined;
       this.programSync = undefined;
       this.invalidateInstallationCache();
       this.options.onStateChanged?.();
@@ -3203,8 +3233,9 @@ export class HostDesktopServiceController {
   }
 
   async listAccessGrants(): Promise<AccessGrantsSnapshotDto> {
+    const syncNotice = this.programProgress ?? this.programWarning;
     const syncInfo = {
-      ...(this.programWarning ? { syncNotice: this.programWarning } : {}),
+      ...(syncNotice ? { syncNotice } : {}),
       canRetrySync: Boolean(this.options.managedRuntimeSource && !this.programSync),
     };
     try {

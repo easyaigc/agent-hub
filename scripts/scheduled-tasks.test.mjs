@@ -33,6 +33,10 @@ import {
   scheduleFromDraft,
   scheduleLabel,
 } from '../apps/host-desktop/dist/shared/scheduled-task-frequency.js';
+import {
+  scheduledTaskHostLabel,
+  shouldShowScheduledTaskHostNotice,
+} from '../apps/host-desktop/dist/shared/scheduled-task-host.js';
 import { ScheduledTaskEngine } from '../apps/host-agent/dist/scheduled-tasks.js';
 import { startHostLocalAdminServer } from '../apps/host-agent/dist/local-admin-ipc.js';
 import { PrivateConnections } from '../apps/host-agent/dist/private-connections.js';
@@ -44,6 +48,20 @@ const CLI_ENTRY = resolve('apps/host-desktop/dist/companion/cli/agent-hub.mjs');
 function createTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
+
+test('desktop shows disconnected peers only in selectors and keeps actionable Host notices', () => {
+  const peer = { hostName: 'Laptop', isLocal: false, reachable: true, supported: true };
+  const offline = { ...peer, reachable: false, error: 'connect ETIMEDOUT' };
+  const older = { ...peer, hostName: 'Legacy', supported: false };
+  const stopped = { ...offline, hostName: 'Desktop', isLocal: true, supported: false };
+  const hosts = [peer, offline, { ...offline, supported: false }, older, stopped];
+
+  assert.deepEqual(hosts.filter(shouldShowScheduledTaskHostNotice), [older, stopped]);
+  assert.equal(scheduledTaskHostLabel(offline), 'Laptop（未连接）');
+  assert.equal(scheduledTaskHostLabel({ ...offline, supported: false }), 'Laptop（未连接）');
+  assert.equal(scheduledTaskHostLabel(older), 'Legacy（版本较旧）');
+  assert.equal(scheduledTaskHostLabel(peer), 'Laptop');
+});
 
 test('desktop presets round-trip through the Host and preview the next eligible day', () => {
   const friday = new Date(2027, 0, 8, 9, 30);

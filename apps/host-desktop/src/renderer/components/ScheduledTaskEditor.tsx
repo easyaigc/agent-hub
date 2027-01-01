@@ -12,6 +12,7 @@ import type {
   AgentModelCatalogsSnapshotDto,
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
+import { scheduledTaskHostLabel } from '../../shared/scheduled-task-host.js';
 import {
   MAX_ESTIMATED_DURATION_MINUTES,
   relaxTimeoutForEstimatedDuration,
@@ -460,8 +461,7 @@ export function ScheduledTaskEditor({
                   ) : (
                     hosts.map((h) => (
                       <option key={h.hostKey} value={h.hostKey} disabled={!h.supported}>
-                        {h.isLocal ? `${h.hostName}（本机）` : h.hostName}
-                        {!h.supported ? '（版本较旧）' : !h.reachable ? '（离线）' : ''}
+                        {scheduledTaskHostLabel(h)}
                       </option>
                     ))
                   )}

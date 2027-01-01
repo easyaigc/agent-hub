@@ -23,6 +23,10 @@ import type {
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import {
+  scheduledTaskHostLabel,
+  shouldShowScheduledTaskHostNotice,
+} from '../../shared/scheduled-task-host.js';
+import {
   buildShiftedSchedulePatch,
   canShiftScheduleStartTime,
   computeTimelineDragRange,
@@ -1152,7 +1156,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     );
   };
 
-  const unsupportedHosts = hosts.filter((h) => !h.supported || !h.reachable);
+  const hostsWithNotice = hosts.filter(shouldShowScheduledTaskHostNotice);
   const renderInspectorPanel = (isDrawer: boolean) => {
     const activeEntry = selectedEntry;
     const task = activeEntry?.task;
@@ -1548,18 +1552,18 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
             <option value="all">全部电脑 ({hosts.length || 1})</option>
             {hosts.map((h) => (
               <option key={h.hostKey} value={h.hostKey}>
-                {h.isLocal ? `${h.hostName}（本机）` : h.hostName}
+                {scheduledTaskHostLabel(h)}
               </option>
             ))}
           </select>
         </div>
 
-        {unsupportedHosts.length > 0 && (
+        {hostsWithNotice.length > 0 && (
           <NoticeDialog
             title="部分电脑无法使用定时任务"
-            key={unsupportedHosts.map((h) => h.hostKey).join('|')}
+            key={hostsWithNotice.map((h) => h.hostKey).join('|')}
           >
-            {unsupportedHosts.map((h) => (
+            {hostsWithNotice.map((h) => (
               <div key={h.hostKey}>
                 <strong>{h.hostName}</strong> · {h.error || '暂不支持定时任务'}
               </div>

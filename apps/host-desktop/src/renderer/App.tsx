@@ -1239,12 +1239,16 @@ export function App() {
       </aside>
 
       <main className="main-area">
-        <header className="page-header main-header" data-testid="main-header">
-          <div className="main-header-copy">
-            <h1 className="page-title">{pageHeader.title}</h1>
-          </div>
-          <div className="header-actions">{pageHeader.actions}</div>
-        </header>
+        {windowsChrome ? (
+          <h1 className="sr-only">{pageHeader.title}</h1>
+        ) : (
+          <header className="page-header main-header" data-testid="main-header">
+            <div className="main-header-copy">
+              <h1 className="page-title">{pageHeader.title}</h1>
+            </div>
+            <div className="header-actions">{pageHeader.actions}</div>
+          </header>
+        )}
 
         <EarlyStartupUpdatePrompt
           updateState={updateState}
@@ -1275,7 +1279,14 @@ export function App() {
                 setContentScrolled((prev) => (prev === scrolled ? prev : scrolled));
               }}
             >
-              <p className="page-intro">{pageHeader.subtitle}</p>
+              {windowsChrome && pageHeader.actions ? (
+                <div className="page-intro-bar" data-testid="windows-page-intro-bar">
+                  <p className="page-intro">{pageHeader.subtitle}</p>
+                  <div className="header-actions">{pageHeader.actions}</div>
+                </div>
+              ) : (
+                <p className="page-intro">{pageHeader.subtitle}</p>
+              )}
               {updateState?.reconciledNotice &&
                 dismissedNoticeAt !== updateState.reconciledNotice.observedAt &&
                 (() => {

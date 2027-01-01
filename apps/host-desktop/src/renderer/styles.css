@@ -352,11 +352,6 @@ body,
   pointer-events: none;
 }
 
-.app-shell-windows .main-header::before {
-  top: 11px;
-  bottom: 11px;
-}
-
 .main-header .pill-neutral {
   background: rgba(0, 0, 0, 0.065);
   color: var(--text-secondary);
@@ -371,10 +366,16 @@ body,
   -webkit-app-region: no-drag;
 }
 
-.app-shell-windows .main-header {
-  height: 46px;
-  padding: 0 var(--content-gutter);
-  -webkit-app-region: no-drag;
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 .main-header-copy {
@@ -445,6 +446,25 @@ body,
   margin: 0 0 12px;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.page-intro-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 12px;
+}
+
+.page-intro-bar .page-intro {
+  margin: 0;
+  min-width: 0;
+  flex: 1;
+}
+
+.page-intro-bar .pill-neutral {
+  background: rgba(0, 0, 0, 0.065);
+  color: var(--text-secondary);
 }
 
 .page-header {
@@ -872,6 +892,10 @@ body,
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.app-shell-windows .early-update-bar {
+  margin-top: 4px;
 }
 
 .early-update-copy {

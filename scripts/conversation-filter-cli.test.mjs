@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   canonicalizeConversationState,
+  detectConversationAttentionSignals,
   filterConversations,
   fitItemsWithinByteBudget,
   normalizeConversationFilters,
@@ -105,7 +106,36 @@ test('conversation-filter parses durations, dates, ISO timestamps, states, and r
     /earlier than or equal/,
   );
   assert.throws(() => normalizeConversationFilters({ archived: 'deleted' }), /Invalid --archived/);
+  assert.throws(() => normalizeConversationFilters({ pinned: 'maybe' }), /Invalid --pinned/);
   assert.throws(() => normalizeConversationFilters({ state: 'bogus' }), /Invalid --state/);
+
+  assert.equal(normalizeConversationFilters({}).pinned, 'all');
+  assert.equal(normalizeConversationFilters({ pinned: 'pinned' }).pinned, 'pinned');
+  assert.equal(normalizeConversationFilters({ pinned: 'unpinned' }).pinned, 'unpinned');
+  assert.equal(normalizeConversationFilters({ pinned: 'true' }).pinned, 'pinned');
+  assert.equal(normalizeConversationFilters({ pinned: 'false' }).pinned, 'unpinned');
+  assert.equal(normalizeConversationFilters({}).sort, 'source');
+  assert.equal(normalizeConversationFilters({ within: '24h', nowMs }).sort, 'updated');
+  assert.equal(
+    normalizeConversationFilters({ within: '24h', timeField: 'created', nowMs }).sort,
+    'created',
+  );
+  assert.equal(normalizeConversationFilters({ sort: 'updated' }).sort, 'updated');
+  assert.throws(() => normalizeConversationFilters({ sort: 'title' }), /Invalid --sort/);
+
+  assert.deepEqual(
+    detectConversationAttentionSignals('<decision>NOTIFY</decision> 免费额度为 0，即将到期'),
+    ['notify_decision', 'auth_or_quota'],
+  );
+  assert.deepEqual(detectConversationAttentionSignals('主站每日发布进入 hold，401 认证失败'), [
+    'hold_or_blocked',
+    'auth_or_quota',
+    'error_or_failed',
+  ]);
+  assert.deepEqual(
+    detectConversationAttentionSignals('All 15 tests passed, 0 failed, 0 errors, 无异常'),
+    [],
+  );
 
   assert.equal(canonicalizeConversationState('RUN_STATE_RUNNING'), 'running');
   assert.equal(canonicalizeConversationState('RUN_STATE_RUNNING', true), 'waiting-for-approval');
@@ -120,6 +150,7 @@ test('filterConversations enforces default non-archived, time windows, project/s
       title: 'PM Control Running',
       projectId: 'p-pm',
       archived: false,
+      pinned: true,
       state: 'RUN_STATE_RUNNING',
       updatedAt: '2027-01-01T10:00:00Z',
       createdAt: '2026-12-30T08:00:00Z',
@@ -170,6 +201,32 @@ test('filterConversations enforces default non-archived, time windows, project/s
   assert.equal(activeOnly.summary.runningCount, 1);
   assert.equal(activeOnly.summary.waitingForApprovalCount, 1);
   assert.equal(activeOnly.summary.idleCount, 1);
+  assert.equal(activeOnly.summary.pinnedCount, 1);
+
+  // Pinned / unpinned filter
+  const pinnedOnly = filterConversations(
+    rows,
+    (r) => r,
+    normalizeConversationFilters({ pinned: 'pinned', nowMs }),
+  );
+  assert.deepEqual(
+    pinnedOnly.items.map((r) => r.id),
+    ['c1'],
+  );
+  assert.equal(pinnedOnly.summary.pinnedCount, 1);
+  assert.equal(pinnedOnly.appliedFilters.pinned, 'pinned');
+
+  const unpinnedOnly = filterConversations(
+    rows,
+    (r) => r,
+    normalizeConversationFilters({ pinned: 'unpinned', nowMs }),
+  );
+  assert.deepEqual(
+    unpinnedOnly.items.map((r) => r.id),
+    ['c2', 'c4', 'c5'],
+  );
+  assert.equal(unpinnedOnly.summary.pinnedCount, 0);
+  assert.equal(unpinnedOnly.appliedFilters.pinned, 'unpinned');
 
   // Archived only
   const archivedOnly = filterConversations(
@@ -298,6 +355,7 @@ test('agent-hub CLI filters codex workspace & antigravity list by archived, time
       summary: 'Global patrol',
       projectId: 'proj-pm',
       runState: 'RUN_STATE_RUNNING',
+      pinned: true,
       updateTime: isoAgo(2),
       createTime: isoAgo(20),
       backgroundTaskCount: 1,
@@ -334,6 +392,7 @@ test('agent-hub CLI filters codex workspace & antigravity list by archived, time
 
   let agyPageRequests = 0;
   let codexLegacyNoTimestamps = false;
+  let codexLegacyNoSidebar = false;
 
   const server = createHttpsServer({ cert, key }, (req, res) => {
     const url = new URL(req.url ?? '/', 'https://127.0.0.1');
@@ -388,6 +447,20 @@ test('agent-hub CLI filters codex workspace & antigravity list by archived, time
             { id: 'p1', name: 'agent-hub-app' },
             { id: 'p2', name: 'easyai-backend' },
           ],
+          ...(codexLegacyNoSidebar
+            ? {}
+            : {
+                sidebar: {
+                  version: 1,
+                  pinned: [
+                    { kind: 'thread', id: 'codex-1' },
+                    { kind: 'project', id: 'p1' },
+                  ],
+                  recentThreadIds: ['codex-4', 'codex-3'],
+                  projectIds: ['p2'],
+                  projectThreadIds: {},
+                },
+              }),
           threads,
         }),
       );
@@ -412,6 +485,13 @@ test('agent-hub CLI filters codex workspace & antigravity list by archived, time
             { id: 'proj-pm', name: 'projects-manage' },
             { id: 'proj-ew', name: 'easyai-desktop' },
           ],
+          sidebar: {
+            version: 1,
+            pinned: [
+              { kind: 'thread', id: '11111111-1111-4111-8111-111111111111' },
+              { kind: 'thread', id: '33333333-3333-4333-8333-333333333333' },
+            ],
+          },
           conversations: page,
           ...(nextCursor ? { nextCursor } : {}),
         }),
@@ -461,9 +541,51 @@ test('agent-hub CLI filters codex workspace & antigravity list by archived, time
       ['codex-1', 'codex-3', 'codex-4'],
     );
     assert.equal(codexDefault.json.threads[0].projectName, 'agent-hub-app');
+    assert.equal(codexDefault.json.threads[0].pinned, true);
+    assert.equal(codexDefault.json.threads[1].pinned, undefined);
+    assert.equal(codexDefault.json.projects[0].pinned, true);
+    assert.equal(codexDefault.json.projects[1].pinned, undefined);
     assert.equal(codexDefault.json.summary.runningCount, 1);
     assert.equal(codexDefault.json.summary.failedCount, 1);
+    assert.equal(codexDefault.json.summary.pinnedCount, 1);
     assert.equal(codexDefault.json.appliedFilters.archived, 'active');
+
+    // 1b. Codex --pinned pinned / unpinned
+    const codexPinned = await runCliJson(
+      ['codex', 'workspace', '--peer', 'Filter Host', '--pinned', 'pinned', '--threads-only'],
+      configDir,
+    );
+    assert.equal(codexPinned.exitCode, 0);
+    assert.deepEqual(
+      codexPinned.json.threads.map((t) => t.id),
+      ['codex-1'],
+    );
+    assert.equal(codexPinned.json.threads[0].pinned, true);
+    assert.equal(codexPinned.json.summary.pinnedCount, 1);
+    assert.equal(codexPinned.json.appliedFilters.pinned, 'pinned');
+
+    const codexUnpinned = await runCliJson(
+      ['codex', 'workspace', '--peer', 'Filter Host', '--pinned', 'unpinned', '--threads-only'],
+      configDir,
+    );
+    assert.equal(codexUnpinned.exitCode, 0);
+    assert.deepEqual(
+      codexUnpinned.json.threads.map((t) => t.id),
+      ['codex-3', 'codex-4'],
+    );
+    assert.equal(codexUnpinned.json.summary.pinnedCount, 0);
+
+    // 1c. Legacy Codex Host omitting sidebar reports pinnedSupportedBySource: false honestly
+    codexLegacyNoSidebar = true;
+    const codexNoSidebar = await runCliJson(
+      ['codex', 'workspace', '--peer', 'Filter Host', '--pinned', 'pinned'],
+      configDir,
+    );
+    assert.equal(codexNoSidebar.exitCode, 0);
+    assert.equal(codexNoSidebar.json.threads.length, 0);
+    assert.equal(codexNoSidebar.json.pinnedSupportedBySource, false);
+    assert.match(codexNoSidebar.json.note, /sidebar\.pinned/);
+    codexLegacyNoSidebar = false;
 
     // 2. Codex --archived archived
     const codexArchived = await runCliJson(
@@ -547,6 +669,349 @@ test('agent-hub CLI filters codex workspace & antigravity list by archived, time
     assert.equal(agyArch.exitCode, 0);
     assert.equal(agyArch.json.archivedSupportedBySource, false);
     assert.match(agyArch.json.note, /includeArchived: false/);
+
+    // 8. Antigravity --pinned pinned / unpinned combines row.pinned + sidebar.pinned across pages
+    const agyPinned = await runCliJson(
+      ['antigravity', 'list', '--peer', 'Filter Host', '--pinned', 'pinned'],
+      configDir,
+    );
+    assert.equal(agyPinned.exitCode, 0);
+    assert.deepEqual(
+      agyPinned.json.conversations.map((c) => c.id),
+      ['11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333333'],
+    );
+    assert.equal(agyPinned.json.summary.pinnedCount, 2);
+    assert.equal(agyPinned.json.appliedFilters.pinned, 'pinned');
+
+    const agyUnpinned = await runCliJson(
+      ['antigravity', 'list', '--peer', 'Filter Host', '--pinned', 'unpinned'],
+      configDir,
+    );
+    assert.equal(agyUnpinned.exitCode, 0);
+    assert.deepEqual(
+      agyUnpinned.json.conversations.map((c) => c.id),
+      ['22222222-2222-4222-8222-222222222222'],
+    );
+    assert.equal(agyUnpinned.json.summary.pinnedCount, 0);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(certDir, { recursive: true, force: true });
+    rmSync(configDir, { recursive: true, force: true });
+  }
+});
+
+test('agent-hub audit sorts newest updates past top-20, penetrates idle NOTIFY/hold threads, checks schedules, and stays under 16 KiB', async () => {
+  const certDir = makeTempDir('audit-cli-cert-');
+  const configDir = makeTempDir('audit-cli-cfg-');
+  const { cert, key, fingerprint } = makeSelfSignedCert(certDir, 'Audit-CLI-Host');
+  const hostKey = randomBytes(24).toString('base64url');
+  const hostId = 'audit-host-1';
+  const now = Date.now();
+  const isoAgo = (minutes) => new Date(now - minutes * 60_000).toISOString();
+
+  // Put 22 older idle threads BEFORE the 3 recently-updated threads to prove source-order top-20 truncation is defeated!
+  const oldFillerThreads = Array.from({ length: 22 }, (_, i) => ({
+    id: `codex-old-${i}`,
+    title: `Old Thread ${i}`,
+    projectId: 'p-main',
+    state: 'idle',
+    archived: false,
+    updatedAt: isoAgo(60 * 24 * (5 + i)),
+    createdAt: isoAgo(60 * 24 * (6 + i)),
+  }));
+  const codexThreads = [
+    ...oldFillerThreads,
+    {
+      id: 'codex-notify-cdn',
+      title: '添加阿里云证书自动续签',
+      projectId: 'p-devops',
+      state: 'idle',
+      archived: false,
+      updatedAt: isoAgo(45),
+      createdAt: isoAgo(60 * 24 * 90),
+    },
+    {
+      id: 'codex-hold-release',
+      title: 'EasyAI 每日生产发布',
+      projectId: 'p-main',
+      state: 'idle',
+      archived: false,
+      updatedAt: isoAgo(180),
+      createdAt: isoAgo(60 * 24 * 30),
+    },
+    {
+      id: 'codex-clean-recent',
+      title: '七牛 CDN SSL 证书续签检查',
+      projectId: 'p-devops',
+      state: 'idle',
+      archived: false,
+      updatedAt: isoAgo(30),
+      createdAt: isoAgo(60 * 24 * 10),
+    },
+  ];
+
+  const codexHistories = {
+    'codex-notify-cdn': [
+      {
+        role: 'assistant',
+        text: '<decision>NOTIFY</decision> aigc-cdn 证书即将到期，阿里云个人免费额度为 0，需要人工干预。',
+      },
+    ],
+    'codex-hold-release': [
+      {
+        role: 'assistant',
+        text: '今日主站发布进入 hold 状态：easyai-git-auth 返回 401，暂未发版。',
+      },
+    ],
+    'codex-clean-recent': [
+      {
+        role: 'assistant',
+        text: '七牛 CDN 4 个域名检查通过，0 failed，无异常。',
+      },
+    ],
+  };
+
+  const server = createHttpsServer({ cert, key }, (req, res) => {
+    const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+    if (req.headers.authorization !== `Bearer ${hostKey}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/workspace') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          hostId,
+          name: 'Audit Host',
+          projects: [
+            { id: 'p-main', name: 'easyai-main' },
+            { id: 'p-devops', name: 'dev-ops' },
+          ],
+          sidebar: {
+            version: 1,
+            pinned: [{ kind: 'thread', id: 'codex-notify-cdn' }],
+            recentThreadIds: [],
+            projectIds: [],
+            projectThreadIds: {},
+          },
+          threads: codexThreads,
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/history') {
+      const threadId = url.searchParams.get('threadId') ?? '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ready: true,
+          state: 'idle',
+          turnId: null,
+          messages: codexHistories[threadId] ?? [],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/antigravity/conversations') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          version: 2,
+          hostId,
+          mode: 'machine-v2',
+          ready: true,
+          updatedAt: new Date(now).toISOString(),
+          conversations: [
+            {
+              id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+              title: 'Running Build Task',
+              runState: 'RUN_STATE_RUNNING',
+              updateTime: isoAgo(5),
+              createTime: isoAgo(60),
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/scheduled-tasks') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          hostId,
+          hostName: 'Audit Host',
+          engineState: 'running',
+          unattendedMode: true,
+          checkedAt: new Date(now).toISOString(),
+          summary: {
+            total: 2,
+            enabled: 2,
+            running: 0,
+            waiting: 0,
+            paused: 0,
+            failed: 0,
+            idleUnreported: 1,
+          },
+          tasks: [
+            {
+              id: 'sched-1',
+              hostId,
+              hostName: 'Audit Host',
+              name: '阿里云 CDN 续签',
+              agent: 'codex',
+              projectId: 'p-devops',
+              sessionMode: 'reuse',
+              threadId: 'codex-notify-cdn',
+              schedule: { kind: 'daily', humanSummary: '每日 17:00' },
+              prompt: 'check',
+              onBusy: 'queue',
+              onMissed: 'skip',
+              completionMode: 'explicit',
+              idleWarnMinutes: 15,
+              timeoutMinutes: 60,
+              enabled: true,
+              createdAt: isoAgo(6000),
+              updatedAt: isoAgo(45),
+              nextRunAt: isoAgo(-600),
+              averageDurationMs: 12000,
+              lastRun: {
+                runId: 'run-1',
+                scheduleId: 'sched-1',
+                operationId: 'op-1',
+                hostId,
+                agent: 'codex',
+                triggerSource: 'schedule',
+                completionMode: 'explicit',
+                status: 'idle_unreported',
+                scheduledAt: isoAgo(46),
+                updatedAt: isoAgo(45),
+                threadId: 'codex-notify-cdn',
+                summary: '额度为 0，续签受阻',
+              },
+            },
+            {
+              id: 'sched-2',
+              hostId,
+              hostName: 'Audit Host',
+              name: '日常巡检',
+              agent: 'codex',
+              projectId: 'p-devops',
+              sessionMode: 'reuse',
+              threadId: 'codex-clean-recent',
+              schedule: { kind: 'daily', humanSummary: '每日 09:00' },
+              prompt: 'check',
+              onBusy: 'queue',
+              onMissed: 'skip',
+              completionMode: 'auto',
+              idleWarnMinutes: 15,
+              timeoutMinutes: 60,
+              enabled: true,
+              createdAt: isoAgo(6000),
+              updatedAt: isoAgo(30),
+              nextRunAt: isoAgo(-600),
+              averageDurationMs: 8000,
+              lastRun: {
+                runId: 'run-2',
+                scheduleId: 'sched-2',
+                operationId: 'op-2',
+                hostId,
+                agent: 'codex',
+                triggerSource: 'schedule',
+                completionMode: 'auto',
+                status: 'succeeded',
+                scheduledAt: isoAgo(31),
+                updatedAt: isoAgo(30),
+                threadId: 'codex-clean-recent',
+                summary: '全部正常，0 failed',
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const registry = new UnifiedPeerRegistry(configDir);
+    const target = { agentId: 'codex', hostId, workspaceId: hostId, runtimeId: 'desktop-runtime' };
+    registry.upsertPeer(
+      {
+        id: JSON.stringify(['codex', hostId, hostId, 'desktop-runtime']),
+        hostId,
+        name: 'Audit Host',
+        agentId: 'codex',
+        fingerprint,
+        target,
+        routes: [{ kind: 'lan', endpoint: `https://127.0.0.1:${port}`, active: true }],
+        authKind: 'device-token-v1',
+        authorizationStatus: 'authorized',
+        supportsAntigravity: true,
+        antigravity: {
+          mode: 'machine-v2',
+          ready: true,
+          phase: 'running',
+          conversationCount: 1,
+        },
+      },
+      { deviceToken: hostKey },
+    );
+
+    // 1. Verify --within 24h auto-sorts updatedAt desc even when buried past index 20!
+    const sortedRes = await runCliJson(
+      ['codex', 'workspace', '--peer', 'Audit Host', '--within', '24h', '--threads-only'],
+      configDir,
+    );
+    assert.equal(sortedRes.exitCode, 0);
+    assert.deepEqual(
+      sortedRes.json.threads.map((t) => t.id),
+      ['codex-clean-recent', 'codex-notify-cdn', 'codex-hold-release'],
+    );
+    assert.equal(sortedRes.json.appliedFilters.sort, 'updated');
+
+    // 2. Verify agent-hub audit catches both hidden idle blockers + running AGY + attention schedule
+    const auditRes = await runCliJson(
+      ['audit', '--peer', 'Audit Host', '--within', '24h'],
+      configDir,
+    );
+    assert.equal(auditRes.exitCode, 0);
+    assert.equal(auditRes.json.operation, 'audit');
+    assert.ok(Buffer.byteLength(auditRes.raw, 'utf8') <= 16 * 1024);
+
+    const attnById = new Map(auditRes.json.attentionItems.map((item) => [item.id, item]));
+    assert.equal(auditRes.json.attentionCount, 3);
+    assert.equal(attnById.get('codex-notify-cdn')?.severity, 'high');
+    assert.equal(attnById.get('codex-notify-cdn')?.pinned, true);
+    assert.ok(attnById.get('codex-notify-cdn')?.reasons.includes('notify_decision'));
+    assert.ok(attnById.get('codex-notify-cdn')?.reasons.includes('auth_or_quota'));
+    assert.equal(attnById.get('codex-hold-release')?.severity, 'high');
+    assert.ok(attnById.get('codex-hold-release')?.reasons.includes('hold_or_blocked'));
+    assert.equal(attnById.get('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')?.severity, 'active');
+
+    // Clean recent idle thread goes to recentChecked, not attentionItems
+    assert.equal(attnById.has('codex-clean-recent'), false);
+    assert.deepEqual(
+      auditRes.json.recentChecked.map((r) => r.id),
+      ['codex-clean-recent'],
+    );
+
+    // Schedules check flags sched-1 only
+    assert.equal(auditRes.json.schedules.checked, true);
+    assert.equal(auditRes.json.schedules.attentionCount, 1);
+    assert.equal(auditRes.json.schedules.attentionTasks[0].id, 'sched-1');
+
+    // Coverage is completely honest
+    assert.equal(auditRes.json.coverage.codex.totalCatalog, 25);
+    assert.equal(auditRes.json.coverage.codex.recentMatched, 3);
+    assert.equal(auditRes.json.coverage.codex.inspectedIdleCount, 3);
+    assert.equal(auditRes.json.coverage.codex.uninspectedIdleCount, 0);
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));

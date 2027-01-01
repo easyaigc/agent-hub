@@ -16,6 +16,42 @@
 
 新建或发送遇到 `LEGACY_AUTHORIZATION_FIELD` 时，请检查旧模板。新请求在持久化和投递前拒绝，不自动修改正文。已提交的原操作仍按原 ID 查询。
 
+> **版本与调用边界**：本参考描述随最新版本发布的 CLI 契约。实际调用前若不确定本机已安装版本支持哪些参数，先执行 `agent-hub version` 与 `agent-hub --help` 核对；若本机 CLI 尚未升级或某能力未开放，**直接如实报告当前 `cliVersion` 与缺口，禁止翻看仓库源码或 import 内部 `dist` 模块绕过 CLI**。
+
+## 会话列表返回字段与能力边界（Codex / Antigravity / EasyWork）
+
+三条列表命令（`codex workspace`、`antigravity list`、`easywork workspace`）共享统一的筛选参数、汇总统计与 16 KiB 自适应分页结构：
+
+- **通用筛选参数**：
+  - `--archived active|archived|all`（默认 `active`，仅未归档）
+  - `--pinned all|pinned|unpinned`（默认 `all`；兼容 `true`=`pinned`、`false`=`unpinned`）
+  - `--within <dur>`（相对时间窗如 `30m`/`24h`/`3d`/`1w`，与 `--since` 互斥）
+  - `--since <ISO|YYYY-MM-DD>` / `--until <ISO|YYYY-MM-DD>`、`--time-field updated|created`（默认 `updated`）
+  - `--sort source|updated|created`（未传时间窗时默认 `source`；传入 `--within`/`--since`/`--until` 时默认按 `--time-field` 严格倒序，避免老项目分桶顺序把最新变动挤出首页）
+  - `--project-id <projectId|none>`（`none` 匹配无项目会话）
+  - `--state <csv>`（支持 `active,running,idle,cancelling,waiting-for-approval,failed,paused,interrupted,cancelled,unknown`）
+  - `--query <关键词>`（不区分大小写匹配标题、摘要与 ID）
+  - `--limit <n>` / `--offset <n>`（超过 16 KiB 预算时自动截断当页并置 `budgetCapped: true`、`hasMore: true`、`nextOffset`）
+- **通用顶层返回字段**：
+  - `hostId`、`name`、`endpointUsed`、`offset`、`hasMore`、`nextOffset?`、`budgetCapped?`
+  - `summary`：`{ totalMatched, runningCount, idleCount, waitingForApprovalCount, failedCount, archivedCount, pinnedCount, backgroundTaskThreadsCount }`
+  - `appliedFilters`：`{ archived, pinned?, timeField?, within?, since?, until?, projectId?, state?, query? }`
+  - `timestampCoverage`（`full` | `partial` | `unavailable`）、`missingTimestampCount`
+  - 能力降级提示字段（仅源端缺失时返回）：`pinnedSupportedBySource: false`、`archivedSupportedBySource: false`、`note`
+- **各端条目字段清单**：
+  - `codex workspace`：`projects[]`（含 `id`、`name`、`pinned?`，传 `--threads-only` 时省略）、`threads[]`（含 `id`、`title`、`projectId`、`projectName?`、`state`、`archived?`、`pinned?`、`updatedAt?`、`createdAt?`、`lastTurnStatus?`、`lastTurnCompletedAt?`、`pendingAsyncQuestionCount?`）。其中 `pinned: true` 仅在置顶项输出，来源于对端 `/v1/workspace` 的 `sidebar.pinned`。
+  - `antigravity list`：`conversations[]`（含 `id`、`title`、`summary?`、`projectId?`、`projectName?`、`runState`、`updateTime?`、`createTime?`、`lastActivityAt?`、`archived?`、`pinned?`、`starred?`、`backgroundTaskCount?`、`waitingForApproval?`）；传 `--include-projects` 时额外返回 `projects[]`（含 `id`、`name`、`workspacePath?`）。
+  - `easywork workspace`：`projects[]`（含 `id`、`name`、`workspacePath?`，传 `--threads-only` 时省略）、`threads[]`（含 `id`、`title`、`projectId`、`projectName?`、`state`、`activeTurnId?`、`archived`、`pinned?`、`updatedAt?`、`createdAt?`、`lastTurnStatus?`、`lastTurnCompletedAt?`、`pendingAsyncQuestionCount?`）。
+- **三端能力边界对照表**：
+
+| 能力 / 字段                                    | `codex`                                                                                                     | `antigravity`                                                                                                     | `easywork`                                                                                                              |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| 列表返回 `pinned: true` 与 `--pinned` 过滤     | 支持（来自 `/v1/workspace` `sidebar.pinned`；旧 Host 缺失时返回 `pinnedSupportedBySource: false` + `note`） | 支持（合并条目 `pinned` 与 `sidebar.pinned`，自动跨页扫描）                                                       | 若上游 `thread/list` 返回 `pinned`/`isPinned`/`pinnedAt` 则支持；未提供时返回 `pinnedSupportedBySource: false` + `note` |
+| 远程置顶 / 取消置顶（`pin` / `unpin`）         | **暂不支持**（CLI 无此命令，需由用户或桌面端操作）                                                          | **暂不支持**（CLI 无此命令，需由用户或桌面端操作）                                                                | **暂不支持**（CLI 无此命令）                                                                                            |
+| `--archived archived\|all` 查询已归档          | 支持                                                                                                        | 源端 sidecar 当前仅同步未归档（`includeArchived: false`），请求时返回 `archivedSupportedBySource: false` + `note` | 支持（对端声明 `threads:manage` 时透传 `status`）                                                                       |
+| 远程归档 / 取消归档（`archive` / `unarchive`） | 支持（需对端声明 `threads:manage`）                                                                         | 支持（需对端 v2 且声明 `threads:manage`）                                                                         | 支持                                                                                                                    |
+| `--within` / `--since` / `--until` 时间窗      | 支持（旧 Host 缺时间戳时 `timestampCoverage` 如实报 `partial`/`unavailable`）                               | 支持（自动跨页并在按 `updated` 排序时提前止扫）                                                                   | 支持（上游缺时间戳时如实报覆盖度）                                                                                      |
+
 ## 1. 版本与节点发现
 
 ```bash
@@ -27,7 +63,20 @@ agent-hub peers
 
 # 实时探测节点 HTTPS/TLS Pin、能力列表及运行状态（同名多 Agent 时可用 --agent codex|easywork 区分）
 agent-hub probe --peer <peer> [--agent codex|easywork]
+
+# 单机全量巡检（自动跨页按 updatedAt 倒序聚合活跃会话 + 近窗内最新会话 + 定时任务，并穿透抽查最新 idle 会话末尾回复捕获 NOTIFY/hold/401/配额/到期等隐性受阻信号）
+agent-hub audit --peer <peer> [--agents codex,antigravity,easywork] \
+  [--within 24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
+  [--pinned all|pinned|unpinned] [--project-id <projectId|none>] [--query <关键词>] \
+  [--inspect-idle 8] [--no-schedules]
 ```
+
+`agent-hub audit` 返回核心结构（严格控制在 16 KiB 内）：
+
+- `attentionItems[]`：按严重度（`high` > `medium` > `active`）与 `updatedAt` 倒序排列的需关注会话，含 `agent`、`id`、`title`、`projectName?`、`state`、`pinned?`、`updatedAt?`、`reasons[]`（如 `notify_decision`、`hold_or_blocked`、`auth_or_quota`、`needs_user_action`、`error_or_failed`、`state:running`、`waiting_for_approval`）及 `latestReplyPreview`。
+- `schedules`：`{ checked, total?, enabled?, attentionCount, attentionTasks[] }`，覆盖 `failed` / `idle_unreported` / `timed_out` / `waiting` / `running` 及摘要含告警信号的定时任务。
+- `recentChecked[]`：已穿透核查且无告警的近期 `idle` 会话简表。
+- `coverage.<agent>`：诚实统计 `{ checked, totalCatalog?, recentMatched, activeCount, pinnedCount, inspectedIdleCount, uninspectedIdleCount, timestampCoverage?, pinnedSupportedBySource?, note? }`（若 `uninspectedIdleCount > 0`，可提高 `--inspect-idle` 最高至 `20` 或缩小 `--within` / `--project-id` 继续穿透）。
 
 当 Codex 工作区返回 503 或探测超时时，只有同一主机上已授权的 Antigravity 实时返回 `ready: true`，节点探测才会以退出码 0 返回 `status: "degraded"` 和 `workspace.available: false`。此时可检查 `workspace.reason` 和 `workspace.diagnosticId`。`codex workspace` 仍报告原错误，不能据此向 Codex 发任务。
 
@@ -39,10 +88,12 @@ EasyWork 内置 Host 运行在 `:4319`，使用 `GET /host` + `POST /connections
 # 配对 EasyWork 局域网直连节点（或传 --pairing-uri <easywork-host://pair?...> / --code <6位码>）
 agent-hub easywork pair --endpoint https://<ip>:4319 [--alias <别名>] [--allow-loopback] [--timeout-ms 10000]
 
-# 查询 EasyWork 项目与会话列表（默认仅未归档 active；支持时间窗、状态、项目、关键词过滤与 16 KiB 自适应分页）
+# 查询 EasyWork 项目与会话列表（默认仅未归档 active；支持置顶、时间窗、排序、状态、项目、关键词过滤与 16 KiB 自适应分页；返回字段见上文对照表）
 agent-hub easywork workspace --peer <peer> [--limit 30] [--offset 0] [--cursor <cursor>] \
-  [--archived active|archived|all] [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
-  [--time-field updated|created] [--project-id <projectId|none>] [--state active|running|idle|failed|...] \
+  [--archived active|archived|all] [--pinned all|pinned|unpinned] \
+  [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
+  [--time-field updated|created] [--sort source|updated|created] \
+  [--project-id <projectId|none>] [--state active|running|idle|failed|...] \
   [--query <关键词>] [--threads-only]
 
 # 查询 EasyWork 可用模型与推理档位列表
@@ -108,10 +159,12 @@ agent-hub easywork unarchive --peer <peer> --thread-id <threadId> [--operation-i
 - 轮次不符、能力缺失、等待审批或响应丢失时，核对原回执、队列和当前会话。不要换模式、换 ID 或再发一次来补救。仅收到 `queued` 时报告已排队，不能宣称已介入当前轮。
 
 ```bash
-# 查询项目列表与会话（默认仅未归档 active；支持归档过滤、时间窗、项目、状态、关键词、--threads-only 与 16 KiB 自适应分页；返回 summary/projectName/updatedAt/createdAt/hasMore/nextOffset）
+# 查询项目列表与会话（默认仅未归档 active；支持归档、置顶、时间窗、排序、项目、状态、关键词、--threads-only 与 16 KiB 自适应分页；返回 summary/pinned/projectName/updatedAt/createdAt/hasMore/nextOffset）
 agent-hub codex workspace --peer <peer> [--limit 20] [--offset 0] \
-  [--archived active|archived|all] [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
-  [--time-field updated|created] [--project-id <projectId|none>] [--state active|running|idle|failed|...] \
+  [--archived active|archived|all] [--pinned all|pinned|unpinned] \
+  [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
+  [--time-field updated|created] [--sort source|updated|created] \
+  [--project-id <projectId|none>] [--state active|running|idle|failed|...] \
   [--query <关键词>] [--threads-only]
 
 # 查询目标电脑 Codex 实时可用模型与推理强度目录（自动按 16 KiB 预算分页，支持 --limit / --offset）
@@ -166,10 +219,12 @@ Antigravity v2 直接对接对端桌面本机服务，无需在目标机新建�
 # 查看目标电脑可选的模型与推理强度
 agent-hub antigravity models --peer <peer>
 
-# 列出现有会话（默认仅未归档 active，返回 50 条最大 100；支持时间窗、项目、状态、关键词、自动跨页扫描、--include-projects 与 16 KiB 自适应分页；每条附带 projectName 与汇总 summary）
+# 列出现有会话（默认仅未归档 active，返回 50 条最大 100；支持置顶、时间窗、排序、项目、状态、关键词、自动跨页扫描、--include-projects 与 16 KiB 自适应分页；每条附带 pinned/starred/projectName 与汇总 summary）
 agent-hub antigravity list --peer <peer> [--limit 50] [--offset 0] \
-  [--archived active|archived|all] [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
-  [--time-field updated|created] [--project-id <projectId|none>] [--state active|running|idle|waiting-for-approval|...] \
+  [--archived active|archived|all] [--pinned all|pinned|unpinned] \
+  [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
+  [--time-field updated|created] [--sort source|updated|created] \
+  [--project-id <projectId|none>] [--state active|running|idle|waiting-for-approval|...] \
   [--query <关键词>] [--include-projects]
 
 # 读取指定会话实时运行状态、当前 activeTurnId、排队计数与最近消息（limit 1..20 默认 5，支持 --cursor 向前翻页）

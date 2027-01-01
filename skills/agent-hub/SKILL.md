@@ -11,6 +11,8 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
 
 日常协作使用本技能的统一 CLI 和下方消息头。旧的 `codex-host-connect` 入口已退役，不读取历史包中的模板。Host 新建、续聊、分支和恢复均沿用目标速度设置。用户未明确指定速度时，省略 `speed`、`serviceTier` 和 `service_tier`，不覆盖已有设置，不因速度重放。
 
+> **调用纪律（禁止绕过 CLI 翻源码）**：所有跨机查询与控制一律通过本机已安装的 `agent-hub` CLI 完成。若不确定当前本机安装版本支持的参数，先执行 `agent-hub version` 或 `agent-hub --help` 核对；遇到已安装版本缺少某参数、字段或能力时（如旧版 CLI 尚未随桌面端更新，或某端暂未提供远程 `pin/unpin`），**直接如实向用户汇报当前 `cliVersion` 与能力边界，严禁去翻项目源码、import 内部 `service-runtime/dist` 模块硬拼请求，也严禁手动覆盖刷新本机 CLI**。各命令的完整参数、返回字段清单与能力边界表见 [CLI 命令参考](references/cli-reference.md)。
+
 ## 常用工作流
 
 ### 已有对话的消息何时执行
@@ -26,13 +28,15 @@ Codex、EasyWork 与 Antigravity（v2 对端声明 `antigravity:queue:v1` 时）
 
 ### 常用命令
 
-1. **查看已配对节点并核验可达性**
+1. **查看已配对节点、核验可达性与一键全景巡检**
    ```bash
    agent-hub peers
    agent-hub probe --peer <名称|别名|hostId>
+   agent-hub audit --peer <名称|别名|hostId> [--within 24h] [--inspect-idle 8]
    ```
+   - `agent-hub audit` 单次聚合目标机所有已授权 Agent（Codex / Antigravity / EasyWork）的活跃任务 + 近窗内按 `updatedAt` 倒序最新会话 + 定时任务（`schedule list`），并自动穿透读取最近 `idle` 会话末尾消息以捕获 `<decision>NOTIFY</decision>`、`hold`、`401`/配额耗尽等隐性受阻信号（16 KiB 内完整返回覆盖度 `coverage`）。
 2. **与对端 Codex 协作（默认异步派发）**
-   - 先只读查询项目、未归档会话与可用模型：`agent-hub codex workspace --peer <peer>`、`agent-hub codex models --peer <peer>`
+   - 先只读查询项目、会话与可用模型：`agent-hub codex workspace --peer <peer>`（默认仅返回未归档会话，每条含 `pinned` / `updatedAt` / `projectName`，支持 `--pinned`、`--archived`、`--within`、`--state`、`--project-id`、`--query`、`--threads-only`）、`agent-hub codex models --peer <peer>`
    - 独立新任务优先新建专用会话：`agent-hub codex create --peer <peer> [--project-id <id>] [--model <id>] [--effort <level>] --text "..."`（省略 `--model` 时自动读取本机 `~/.config/agent-hub/user-settings-v1.json` 中为 Codex 配置的默认模型与推理强度；未配置则沿用目标终端默认）
    - 续聊或回传先用 `agent-hub codex history --peer <peer> --thread-id <id>` 核对当前任务、状态和 `turnId`，按[消息时机](#已有对话的消息何时执行)选择模式。
    - 当前轮需要澄清或纠正时用 `agent-hub codex send --peer <peer> --thread-id <id> --operation-id <uuid> --mode steer --expected-turn-id <turnId> --text-file <消息文件>`。排队或开启新轮时将模式参数和轮次参数一起换成 `--mode queue` 或 `--mode next-turn`（对已有会话 `send` 省略 `--model` 时绝不注入设置页默认模型，保持原会话模型；仅在显式传 `--model` 时切换）。
@@ -48,7 +52,7 @@ Codex、EasyWork 与 Antigravity（v2 对端声明 `antigravity:queue:v1` 时）
    - 按需查历史 / 队列 / 回执 / 取消运行轮 / 归档收尾：`agent-hub easywork history` / `queue` / `receipt` / `stop` / `archive` / `unarchive`
 4. **与对端 Antigravity 协作（原生 v2，默认异步派发）**
    - 指定模型和推理强度时，先用 `agent-hub antigravity models --peer <peer>` 核对目标返回的 `id` 和 `supportedEfforts`。例如目录确认 Gemini Carbon 有 High 时，新建或用户续聊（非 `steer`）加 `--model gemini-4-carbon --effort high`。不可用时报告具体限制，禁止改发默认模型、把档位写进提示词代替参数或重放原操作。回执的 `resolvedModel` 是投递目标，实际模型看 `completion.observedModel` 与 `completion.modelMatched`，缺失时仍未确认。
-   - 列出现有会话：`agent-hub antigravity list --peer <peer>`
+   - 列出现有会话：`agent-hub antigravity list --peer <peer>`（默认仅未归档，每条含 `pinned` / `starred` / `projectName` / `runState`，支持 `--pinned`、`--within`、`--state`、`--project-id`、`--query`、`--include-projects`）
    - 按需查看整体能力（含 `antigravity:queue:v1` / `antigravity:steer:v1` / `antigravity:stop:v1`）或单次操作回执：`agent-hub antigravity status --peer <peer> [--operation-id <uuid>]`
    - 续聊或回传先用 `agent-hub antigravity history --peer <peer> --conversation-id <uuid> [--limit 5]` 读取最近消息、`runState`、`turnInProgress` 与 `activeTurnId`，按[消息时机](#已有对话的消息何时执行)选择模式：
      - **当前运行轮立即插入（`steer`）**：确认支持 `antigravity:steer:v1` 且 `turnInProgress: true`，执行 `agent-hub antigravity send --peer <peer> --conversation-id <uuid> --operation-id <uuid> --mode steer [--expected-turn-id <activeTurnId>] --text-file <消息文件>`（沿用当前轮设置，禁止传 `--model`/`--effort`/`--title`/`--as-system`；初始回执 `state: "accepted"`，钩子注入后转为 `"running"`）。

@@ -37,6 +37,7 @@ import {
   fitItemsWithinByteBudget,
   type ConversationListFilterOptions,
 } from './conversation-filter.js';
+import { auditPeerHost } from './peer-audit.js';
 import {
   cancelPeerAntigravityQueuedMessage,
   createPeerCodexThread,
@@ -73,7 +74,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.4.6';
+export const AGENT_HUB_CLI_VERSION = '0.4.7';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function extractConversationListOptions(
@@ -95,10 +96,12 @@ function extractConversationListOptions(
     ...(limitRaw !== undefined ? { limit: limitRaw } : {}),
     ...(offsetRaw !== undefined ? { offset: offsetRaw } : {}),
     ...(typeof values.archived === 'string' ? { archived: values.archived } : {}),
+    ...(typeof values.pinned === 'string' ? { pinned: values.pinned } : {}),
     ...(typeof values.within === 'string' ? { within: values.within } : {}),
     ...(typeof values.since === 'string' ? { since: values.since } : {}),
     ...(typeof values.until === 'string' ? { until: values.until } : {}),
     ...(typeof values['time-field'] === 'string' ? { timeField: values['time-field'] } : {}),
+    ...(typeof values.sort === 'string' ? { sort: values.sort } : {}),
     ...(typeof values['project-id'] === 'string' ? { projectId: values['project-id'] } : {}),
     ...(typeof values.state === 'string' ? { state: values.state } : {}),
     ...(typeof values.query === 'string' ? { query: values.query } : {}),
@@ -237,8 +240,9 @@ const USAGE = [
   '  agent-hub relay discover [--timeout-ms <ms>]',
   '  agent-hub peers',
   '  agent-hub probe --peer <name|alias|hostId> [--agent codex|easywork] [--network-mode direct|relay|hybrid]',
+  '  agent-hub audit --peer <name|alias|hostId> [--agents codex,antigravity,easywork] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--pinned all|pinned|unpinned] [--project-id <id|none>] [--query <str>] [--inspect-idle <n>] [--no-schedules]',
   '  agent-hub easywork pair (--endpoint <https://host:4319> | --pairing-uri <easywork-host://pair?...>) [--code <6-digit>] [--alias <name>] [--allow-loopback] [--timeout-ms <ms>]',
-  '  agent-hub easywork workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--cursor <str>] [--archived active|archived|all] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--threads-only]',
+  '  agent-hub easywork workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--cursor <str>] [--archived active|archived|all] [--pinned all|pinned|unpinned] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--sort source|updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--threads-only]',
   '  agent-hub easywork models --peer <name|alias|hostId>',
   '  agent-hub easywork history --peer <name|alias|hostId> --thread-id <id> [--limit <n>] [--before <cursor>]',
   '  agent-hub easywork approvals --peer <name|alias|hostId> --thread-id <id>',
@@ -253,7 +257,7 @@ const USAGE = [
   '  agent-hub easywork unarchive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
   '  agent-hub antigravity models --peer <name|alias|hostId>  (see supportedEfforts for each model)',
-  '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--archived active|archived|all] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--include-projects]',
+  '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--archived active|archived|all] [--pinned all|pinned|unpinned] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--sort source|updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--include-projects]',
   '  agent-hub antigravity history --peer <name|alias|hostId> --conversation-id <uuid> [--limit <n>] [--cursor <cursor>]',
   '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id> [--effort <level>]] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
   '  agent-hub antigravity send --peer <name|alias|hostId> [--mode auto|queue|next-turn|steer] [--expected-turn-id <id>] [--conversation-id <uuid>] [--title <str>] [--model <id> [--effort <level>]] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]  (steer forbids --model/--effort/--title/--as-system)',
@@ -263,7 +267,7 @@ const USAGE = [
   '  agent-hub antigravity stop --peer <name|alias|hostId> --conversation-id <uuid> --turn-id <id>',
   '  agent-hub antigravity archive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub antigravity unarchive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
-  '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--archived active|archived|all] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--threads-only]',
+  '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--archived active|archived|all] [--pinned all|pinned|unpinned] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--sort source|updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--threads-only]',
   '  agent-hub codex models --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
   '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--model <id>] [--effort <level>]',
@@ -311,6 +315,7 @@ export async function runAgentHubCli(
       options: {
         peer: { type: 'string' },
         agent: { type: 'string' },
+        agents: { type: 'string' },
         'host-id': { type: 'string' },
         endpoint: { type: 'string' },
         'pairing-uri': { type: 'string' },
@@ -346,10 +351,14 @@ export async function runAgentHubCli(
         cursor: { type: 'string' },
         before: { type: 'string' },
         archived: { type: 'string' },
+        pinned: { type: 'string' },
         within: { type: 'string' },
         since: { type: 'string' },
         until: { type: 'string' },
         'time-field': { type: 'string' },
+        sort: { type: 'string' },
+        'inspect-idle': { type: 'string' },
+        'no-schedules': { type: 'boolean', default: false },
         state: { type: 'string' },
         query: { type: 'string' },
         'threads-only': { type: 'boolean', default: false },
@@ -483,6 +492,68 @@ export async function runAgentHubCli(
         activeSecrets,
         stdout,
       );
+      return 0;
+    }
+
+    if (cmd === 'audit') {
+      if (!peerSelector)
+        throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
+      const agentsList =
+        typeof values.agents === 'string' && values.agents.trim()
+          ? values.agents
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+      const inspectIdleRaw =
+        typeof values['inspect-idle'] === 'string' ? Number(values['inspect-idle']) : undefined;
+      const auditRes = await auditPeerHost(activeRegistry, peerSelector, {
+        ...(agentsList ? { agents: agentsList } : {}),
+        ...(typeof values.within === 'string' ? { within: values.within } : {}),
+        ...(typeof values.since === 'string' ? { since: values.since } : {}),
+        ...(typeof values.until === 'string' ? { until: values.until } : {}),
+        ...(typeof values['time-field'] === 'string' ? { timeField: values['time-field'] } : {}),
+        ...(typeof values.pinned === 'string' ? { pinned: values.pinned } : {}),
+        ...(typeof values['project-id'] === 'string' ? { projectId: values['project-id'] } : {}),
+        ...(typeof values.query === 'string' ? { query: values.query } : {}),
+        ...(inspectIdleRaw !== undefined ? { inspectIdle: inspectIdleRaw } : {}),
+        ...(values['no-schedules'] ? { includeSchedules: false } : {}),
+      });
+      const basePayload = {
+        operation: 'audit',
+        ...auditRes,
+      };
+      if (Buffer.byteLength(JSON.stringify(basePayload), 'utf8') <= MAX_CLI_OUTPUT_BYTES - 512) {
+        printBoundedJson(basePayload, activeSecrets, stdout);
+        return 0;
+      }
+      const { payload: trimmedChecked } = fitItemsWithinByteBudget(
+        auditRes.recentChecked,
+        (pageChecked, capped) => ({
+          operation: 'audit',
+          ...auditRes,
+          recentChecked: pageChecked,
+          ...(capped ? { recentCheckedCapped: true } : {}),
+        }),
+        MAX_CLI_OUTPUT_BYTES - 512,
+      );
+      if (Buffer.byteLength(JSON.stringify(trimmedChecked), 'utf8') <= MAX_CLI_OUTPUT_BYTES - 512) {
+        printBoundedJson(trimmedChecked, activeSecrets, stdout);
+        return 0;
+      }
+      const { payload: trimmedAttention } = fitItemsWithinByteBudget(
+        auditRes.attentionItems,
+        (pageAttention, capped) => ({
+          operation: 'audit',
+          ...auditRes,
+          recentChecked: [],
+          recentCheckedCapped: auditRes.recentChecked.length > 0,
+          attentionItems: pageAttention,
+          ...(capped ? { attentionItemsCapped: true } : {}),
+        }),
+        MAX_CLI_OUTPUT_BYTES - 512,
+      );
+      printBoundedJson(trimmedAttention, activeSecrets, stdout);
       return 0;
     }
 

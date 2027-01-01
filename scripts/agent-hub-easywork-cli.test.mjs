@@ -1266,6 +1266,16 @@ test('agent-hub easywork workspace defaults to non-archived and supports --archi
       host.rpcCalls.filter((c) => c.method === 'thread/list').at(-1).params.status,
       'archived',
     );
+
+    // --pinned pinned when EasyWork thread/list omits pinned metadata reports pinnedSupportedBySource: false honestly
+    const pinnedUnsupported = await runCliJson(
+      ['easywork', 'workspace', '--peer', 'ew-filter', '--pinned', 'pinned'],
+      configDir,
+    );
+    assert.equal(pinnedUnsupported.exitCode, 0);
+    assert.equal(pinnedUnsupported.json.threads.length, 0);
+    assert.equal(pinnedUnsupported.json.pinnedSupportedBySource, false);
+    assert.match(pinnedUnsupported.json.note, /pinned metadata/);
   } finally {
     await host.close();
     rmSync(dir, { recursive: true, force: true });

@@ -1441,6 +1441,13 @@ export async function fetchEasyWorkWorkspace(
         cursor = upstreamNextCursor;
       }
 
+      const hasPinnedMetadata = rawThreads.some(
+        (t) =>
+          typeof t.pinned === 'boolean' ||
+          typeof t.isPinned === 'boolean' ||
+          (t.pinnedAt !== undefined && t.pinnedAt !== null),
+      );
+
       const mapped = rawThreads.map((t) => {
         const activeRun = isObjectRecord(t.activeRun) ? t.activeRun : null;
         const latestRun = isObjectRecord(t.latestRun) ? t.latestRun : null;
@@ -1449,6 +1456,10 @@ export async function fetchEasyWorkWorkspace(
         const archived = Boolean(
           t.archived ?? (t.archivedAt !== undefined && t.archivedAt !== null),
         );
+        const pinned =
+          t.pinned === true ||
+          t.isPinned === true ||
+          (typeof t.pinnedAt === 'string' && t.pinnedAt.length > 0);
         const lastTurnCompletedAt = normalizeIsoTimestamp(
           t.lastTurnCompletedAt ?? latestRun?.completedAt ?? latestRun?.finishedAt,
         );
@@ -1473,6 +1484,7 @@ export async function fetchEasyWorkWorkspace(
           state: activeRun && typeof activeRun.status === 'string' ? activeRun.status : 'idle',
           ...(activeRun && typeof activeRun.id === 'string' ? { activeTurnId: activeRun.id } : {}),
           archived,
+          ...(pinned ? { pinned: true } : {}),
           ...(updatedAt ? { updatedAt } : {}),
           ...(createdAt ? { createdAt } : {}),
           ...(lastTurnStatus ? { lastTurnStatus } : {}),
@@ -1488,6 +1500,7 @@ export async function fetchEasyWorkWorkspace(
           title: t.title,
           projectId: t.projectId,
           archived: t.archived,
+          pinned: t.pinned === true,
           state: t.state,
           updatedAt: t.updatedAt ?? t.lastTurnCompletedAt,
           createdAt: t.createdAt,
@@ -1501,10 +1514,17 @@ export async function fetchEasyWorkWorkspace(
       const hasMore = useScanPagination
         ? offset + pageThreads.length < filtered.totalMatched || Boolean(upstreamNextCursor)
         : Boolean(upstreamNextCursor);
-      const note =
-        filters.hasTimeFilter && filtered.timestampCoverage !== 'full'
-          ? `EasyWork omitted updatedAt/createdAt on ${filtered.missingTimestampCount} thread(s) (coverage: ${filtered.timestampCoverage}).`
-          : undefined;
+      const notes: string[] = [];
+      if (filters.hasTimeFilter && filtered.timestampCoverage !== 'full') {
+        notes.push(
+          `EasyWork omitted updatedAt/createdAt on ${filtered.missingTimestampCount} thread(s) (coverage: ${filtered.timestampCoverage}).`,
+        );
+      }
+      const pinnedMissing = filters.pinned !== 'all' && !hasPinnedMetadata;
+      if (pinnedMissing) {
+        notes.push('EasyWork thread/list did not report pinned metadata.');
+      }
+      const note = notes.length > 0 ? notes.join(' ') : undefined;
 
       return {
         operation: 'easywork:workspace',
@@ -1517,6 +1537,7 @@ export async function fetchEasyWorkWorkspace(
         totalMatched: filtered.totalMatched,
         offset: useScanPagination ? offset : 0,
         hasMore,
+        ...(pinnedMissing ? { pinnedSupportedBySource: false } : {}),
         ...(useScanPagination && offset + pageThreads.length < filtered.totalMatched
           ? { nextOffset: offset + pageThreads.length }
           : {}),

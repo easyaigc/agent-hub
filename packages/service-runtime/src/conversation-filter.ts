@@ -1,12 +1,16 @@
 export type ArchivedFilterMode = 'active' | 'archived' | 'all';
+export type PinnedFilterMode = 'all' | 'pinned' | 'unpinned';
 export type TimeFilterField = 'updated' | 'created';
+export type ConversationSortMode = 'source' | 'updated' | 'created';
 
 export interface ConversationListFilterOptions {
   archived?: ArchivedFilterMode | string | undefined;
+  pinned?: PinnedFilterMode | string | undefined;
   within?: string | undefined;
   since?: string | undefined;
   until?: string | undefined;
   timeField?: TimeFilterField | string | undefined;
+  sort?: ConversationSortMode | string | undefined;
   projectId?: string | undefined;
   state?: string | undefined;
   query?: string | undefined;
@@ -19,7 +23,9 @@ export interface ConversationListFilterOptions {
 
 export interface NormalizedConversationFilters {
   archived: ArchivedFilterMode;
+  pinned: PinnedFilterMode;
   timeField: TimeFilterField;
+  sort: ConversationSortMode;
   within?: string;
   since?: string;
   until?: string;
@@ -38,6 +44,7 @@ export interface ConversationFilterCandidate {
   summary?: string | undefined;
   projectId?: string | null | undefined;
   archived?: boolean | undefined;
+  pinned?: boolean | undefined;
   state?: string | undefined;
   waitingForApproval?: boolean | undefined;
   backgroundTaskCount?: number | undefined;
@@ -52,6 +59,7 @@ export interface ConversationSummaryCounts {
   waitingForApprovalCount: number;
   failedCount: number;
   archivedCount: number;
+  pinnedCount: number;
   backgroundTaskThreadsCount: number;
 }
 
@@ -65,6 +73,8 @@ export interface ConversationFilterResult<T> {
   summary: ConversationSummaryCounts;
   appliedFilters: {
     archived: ArchivedFilterMode;
+    pinned?: PinnedFilterMode;
+    sort?: ConversationSortMode;
     timeField?: TimeFilterField;
     within?: string;
     since?: string;
@@ -83,7 +93,9 @@ const DURATION_UNIT_MS: Record<string, number> = {
 };
 
 const VALID_ARCHIVED_MODES = new Set<ArchivedFilterMode>(['active', 'archived', 'all']);
+const VALID_PINNED_MODES = new Set<PinnedFilterMode>(['all', 'pinned', 'unpinned']);
 const VALID_TIME_FIELDS = new Set<TimeFilterField>(['updated', 'created']);
+const VALID_SORT_MODES = new Set<ConversationSortMode>(['source', 'updated', 'created']);
 const VALID_STATE_FILTERS = new Set([
   'active',
   'running',
@@ -227,6 +239,16 @@ export function normalizeConversationFilters(
     );
   }
 
+  const pinnedInput = (options.pinned ?? 'all').trim().toLowerCase();
+  const pinnedRaw = (
+    pinnedInput === 'true' ? 'pinned' : pinnedInput === 'false' ? 'unpinned' : pinnedInput
+  ) as PinnedFilterMode;
+  if (!VALID_PINNED_MODES.has(pinnedRaw)) {
+    throw invalidArgument(
+      `Invalid --pinned value "${options.pinned}": expected all, pinned, or unpinned`,
+    );
+  }
+
   const timeFieldRaw = (options.timeField ?? 'updated').trim().toLowerCase() as TimeFilterField;
   if (!VALID_TIME_FIELDS.has(timeFieldRaw)) {
     throw invalidArgument(
@@ -290,8 +312,23 @@ export function normalizeConversationFilters(
   }
 
   const hasTimeFilter = sinceMs !== undefined || untilMs !== undefined;
+  let sortMode: ConversationSortMode;
+  if (options.sort !== undefined) {
+    const sortRaw = options.sort.trim().toLowerCase() as ConversationSortMode;
+    if (!VALID_SORT_MODES.has(sortRaw)) {
+      throw invalidArgument(
+        `Invalid --sort value "${options.sort}": expected source, updated, or created`,
+      );
+    }
+    sortMode = sortRaw;
+  } else {
+    sortMode = hasTimeFilter ? timeFieldRaw : 'source';
+  }
+
   const hasNonDefaultFilter =
     archivedRaw !== 'active' ||
+    pinnedRaw !== 'all' ||
+    sortMode !== 'source' ||
     hasTimeFilter ||
     projectId !== undefined ||
     states !== undefined ||
@@ -299,7 +336,9 @@ export function normalizeConversationFilters(
 
   return {
     archived: archivedRaw,
+    pinned: pinnedRaw,
     timeField: timeFieldRaw,
+    sort: sortMode,
     ...(withinNormalized ? { within: withinNormalized } : {}),
     ...(sinceMs !== undefined ? { since: new Date(sinceMs).toISOString(), sinceMs } : {}),
     ...(untilMs !== undefined ? { until: new Date(untilMs).toISOString(), untilMs } : {}),
@@ -369,6 +408,12 @@ export function filterConversations<T>(
 
   const queryLower = filters.query?.toLowerCase();
   const afterMetadata = afterArchive.filter(({ candidate }) => {
+    if (filters.pinned === 'pinned' && candidate.pinned !== true) {
+      return false;
+    }
+    if (filters.pinned === 'unpinned' && candidate.pinned === true) {
+      return false;
+    }
     if (filters.projectId && !matchesProjectFilter(candidate.projectId, filters.projectId)) {
       return false;
     }
@@ -405,6 +450,18 @@ export function filterConversations<T>(
     matched.push(entry);
   }
 
+  if (filters.sort !== 'source' && matched.length > 1) {
+    const getSortMs = (candidate: ConversationFilterCandidate): number => {
+      const rawTs =
+        filters.sort === 'created'
+          ? candidate.createdAt
+          : (candidate.updatedAt ?? candidate.createdAt);
+      const parsed = rawTs ? Date.parse(rawTs) : Number.NaN;
+      return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+    };
+    matched.sort((a, b) => getSortMs(b.candidate) - getSortMs(a.candidate));
+  }
+
   const timestampCoverage: 'full' | 'partial' | 'unavailable' =
     afterMetadata.length === 0 || missingTimestampCount === 0
       ? 'full'
@@ -419,10 +476,12 @@ export function filterConversations<T>(
     waitingForApprovalCount: 0,
     failedCount: 0,
     archivedCount: 0,
+    pinnedCount: 0,
     backgroundTaskThreadsCount: 0,
   };
   for (const { candidate } of matched) {
     if (candidate.archived === true) summary.archivedCount += 1;
+    if (candidate.pinned === true) summary.pinnedCount += 1;
     if ((candidate.backgroundTaskCount ?? 0) > 0) summary.backgroundTaskThreadsCount += 1;
     const st = canonicalizeConversationState(candidate.state, candidate.waitingForApproval);
     if (st === 'waiting-for-approval') summary.waitingForApprovalCount += 1;
@@ -441,6 +500,8 @@ export function filterConversations<T>(
     summary,
     appliedFilters: {
       archived: filters.archived,
+      ...(filters.pinned !== 'all' ? { pinned: filters.pinned } : {}),
+      ...(filters.sort !== 'source' ? { sort: filters.sort } : {}),
       ...(filters.hasTimeFilter ? { timeField: filters.timeField } : {}),
       ...(filters.within ? { within: filters.within } : {}),
       ...(filters.since ? { since: filters.since } : {}),
@@ -476,4 +537,45 @@ export function fitItemsWithinByteBudget<T>(
     budgetCapped: capped,
     payload: buildPayload(fitted, capped),
   };
+}
+
+const ATTENTION_SIGNAL_RULES: ReadonlyArray<{ signal: string; pattern: RegExp }> = [
+  {
+    signal: 'notify_decision',
+    pattern: /<decision>\s*NOTIFY\s*<\/decision>|inbox[-_ ]?item/i,
+  },
+  {
+    signal: 'hold_or_blocked',
+    pattern: /\b(?:hold|blocked|stalled|on hold)\b|受阻|阻塞|卡点|暂停发布|未发版|挂起/i,
+  },
+  {
+    signal: 'auth_or_quota',
+    pattern:
+      /\b(?:401|403|unauthorized|quota|rate[- ]?limit)\b|额度为\s*0|免费额度|配额不足|配额耗尽|认证失败|授权失败|续签失败|续签受阻|即将到期|已到期|token.{0,12}(?:失效|过期)/i,
+  },
+  {
+    signal: 'needs_user_action',
+    pattern:
+      /请拍板|人工干预|需人工|需要你|请登录|请确认|手动领取|manual\s+(?:action|login|intervention)/i,
+  },
+  {
+    signal: 'error_or_failed',
+    pattern: /\b(?:failed|exception|fatal|timeout|timed out)\b|执行失败|失败|报错|异常|超时/i,
+  },
+];
+
+const BENIGN_NEGATION_PATTERN =
+  /\b(?:0\s*(?:failed|errors?|exceptions?)|fail(?:ed)?\s*[:=]?\s*0|errors?\s*[:=]?\s*0|no\s+(?:errors?|failures?))\b|无异常|未失败|无失败|0\s*失败|0\s*异常|0\s*报错/gi;
+
+export function detectConversationAttentionSignals(text: string): string[] {
+  if (!text || !text.trim()) return [];
+  const signals: string[] = [];
+  const sanitizedForError = text.replace(BENIGN_NEGATION_PATTERN, ' ');
+  for (const rule of ATTENTION_SIGNAL_RULES) {
+    const target = rule.signal === 'error_or_failed' ? sanitizedForError : text;
+    if (rule.pattern.test(target)) {
+      signals.push(rule.signal);
+    }
+  }
+  return signals;
 }

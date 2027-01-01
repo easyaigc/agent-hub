@@ -12,6 +12,7 @@
 
 - **Gitea `origin/main` 为唯一开发主线**：所有开发分支、PR 创建与合并均在 Gitea（`BCAI/agent-hub-app`）完成，禁止推开发/PR 分支到 GitHub（`easyaigc/agent-hub` 由工作流同步）。
 - **桌面管理器稳定版**：同一冻结源码交付已签名公证 macOS DMG/ZIP 与已签名 Windows x64 Setup.exe，双端验签后同步更新 README 平台矩阵并经 Gitea 同步 GitHub。
+- **严禁手动刷新本机 CLI**：禁止手工复制或脚本覆盖本机 `agent-hub` CLI 及配套 SKILL；CLI、SKILL 与桌面端改动一律须经桌面端正式发版并由桌面端更新同步。
 
 ## Implementation boundaries
 

@@ -1244,6 +1244,9 @@ export interface AntigravityConversationsResponse {
   conversations: RawAntigravityConversationItem[];
   nextCursor?: string | null;
   projects?: Array<{ id?: unknown; name?: unknown; workspacePath?: unknown }>;
+  sidebar?: {
+    pinned?: Array<{ kind?: unknown; id?: unknown }>;
+  };
 }
 
 export interface AntigravityStatusResponse {
@@ -1697,6 +1700,7 @@ export async function listPeerAntigravityConversations(
 
   const collected: RawAntigravityConversationItem[] = [];
   const seenIds = new Set<string>();
+  const sidebarPinnedThreadIds = new Set<string>();
   const projectMap = new Map<string, AntigravityProjectBrief>();
   let cursor: string | undefined;
   let lastData: AntigravityConversationsResponse | undefined;
@@ -1719,6 +1723,13 @@ export async function listPeerAntigravityConversations(
     const data = JSON.parse(result.bodyText) as AntigravityConversationsResponse;
     lastData = data;
     lastEndpointUsed = result.endpointUsed;
+    if (Array.isArray(data.sidebar?.pinned)) {
+      for (const item of data.sidebar.pinned) {
+        if (item?.kind === 'thread' && typeof item.id === 'string' && item.id) {
+          sidebarPinnedThreadIds.add(item.id);
+        }
+      }
+    }
     if (Array.isArray(data.projects)) {
       for (const p of data.projects) {
         if (typeof p.id === 'string' && p.id) {
@@ -1764,6 +1775,7 @@ export async function listPeerAntigravityConversations(
       typeof row.summary === 'string' && row.summary.length > 160
         ? `${row.summary.slice(0, 160)}...`
         : row.summary;
+    const isPinned = row.pinned === true || sidebarPinnedThreadIds.has(row.id);
     return {
       id: row.id,
       title: typeof row.title === 'string' ? row.title : '',
@@ -1775,7 +1787,7 @@ export async function listPeerAntigravityConversations(
       ...(row.createTime ? { createTime: row.createTime } : {}),
       ...(row.lastActivityAt ? { lastActivityAt: row.lastActivityAt } : {}),
       ...(row.archived === true ? { archived: true } : {}),
-      ...(row.pinned === true ? { pinned: true } : {}),
+      ...(isPinned ? { pinned: true } : {}),
       ...(row.starred === true ? { starred: true } : {}),
       ...(typeof row.backgroundTaskCount === 'number' && row.backgroundTaskCount > 0
         ? { backgroundTaskCount: row.backgroundTaskCount }
@@ -1792,6 +1804,7 @@ export async function listPeerAntigravityConversations(
       summary: conv.summary,
       projectId: conv.projectId ?? null,
       archived: conv.archived === true,
+      pinned: conv.pinned === true,
       state: conv.runState,
       waitingForApproval: conv.waitingForApproval === true,
       backgroundTaskCount: conv.backgroundTaskCount,
@@ -2374,6 +2387,7 @@ export interface CodexWorkspaceThreadBrief {
   projectName?: string;
   state: string;
   archived?: boolean;
+  pinned?: boolean;
   updatedAt?: string;
   createdAt?: string;
   lastTurnStatus?: string;
@@ -2399,8 +2413,9 @@ export async function fetchPeerCodexWorkspace(
   appliedFilters: ConversationFilterResult<CodexWorkspaceThreadBrief>['appliedFilters'];
   timestampCoverage: ConversationFilterResult<CodexWorkspaceThreadBrief>['timestampCoverage'];
   missingTimestampCount: number;
+  pinnedSupportedBySource?: boolean;
   note?: string;
-  projects?: Array<{ id: string; name: string }>;
+  projects?: Array<{ id: string; name: string; pinned?: boolean }>;
   threads: CodexWorkspaceThreadBrief[];
 }> {
   const filters = normalizeConversationFilters(options);
@@ -2413,12 +2428,17 @@ export async function fetchPeerCodexWorkspace(
   if (result.statusCode !== 200) throw workspaceHttpError(result);
   const data = JSON.parse(result.bodyText) as {
     projects?: Array<{ id?: unknown; name?: unknown }>;
+    sidebar?: {
+      pinned?: Array<{ kind?: unknown; id?: unknown }>;
+    };
+    pinnedThreadIds?: unknown[];
     threads?: Array<{
       id?: unknown;
       title?: unknown;
       projectId?: unknown;
       state?: unknown;
       archived?: unknown;
+      pinned?: unknown;
       updatedAt?: unknown;
       createdAt?: unknown;
       lastTurnStatus?: unknown;
@@ -2428,17 +2448,44 @@ export async function fetchPeerCodexWorkspace(
   };
   const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 20) || 20));
   const offset = Math.max(0, Math.floor(options.offset ?? 0) || 0);
+  const pinnedThreadIds = new Set<string>();
+  const pinnedProjectIds = new Set<string>();
+  const hasSidebarPinned = Boolean(data.sidebar && Array.isArray(data.sidebar.pinned));
+  if (hasSidebarPinned) {
+    for (const entry of data.sidebar!.pinned!) {
+      if (entry?.kind === 'thread' && typeof entry.id === 'string' && entry.id) {
+        pinnedThreadIds.add(entry.id);
+      } else if (entry?.kind === 'project' && typeof entry.id === 'string' && entry.id) {
+        pinnedProjectIds.add(entry.id);
+      }
+    }
+  }
+  const hasLegacyPinnedThreadIds = Array.isArray(data.pinnedThreadIds);
+  if (hasLegacyPinnedThreadIds) {
+    for (const id of data.pinnedThreadIds!) {
+      if (typeof id === 'string' && id) pinnedThreadIds.add(id);
+    }
+  }
+  const hasThreadLevelPinned = (data.threads ?? []).some((t) => typeof t.pinned === 'boolean');
+  const hasPinnedMetadata = hasSidebarPinned || hasLegacyPinnedThreadIds || hasThreadLevelPinned;
+
   const projects = (data.projects ?? [])
     .filter((p) => typeof p.id === 'string' && typeof p.name === 'string')
-    .map((p) => ({ id: p.id as string, name: p.name as string }));
+    .map((p) => ({
+      id: p.id as string,
+      name: p.name as string,
+      ...(pinnedProjectIds.has(p.id as string) ? { pinned: true } : {}),
+    }));
   const projectNames = new Map(projects.map((p) => [p.id, p.name]));
 
   const catalogThreads: CodexWorkspaceThreadBrief[] = (data.threads ?? [])
     .filter((t) => typeof t.id === 'string')
     .map((t) => {
+      const id = t.id as string;
       const projectId = typeof t.projectId === 'string' ? t.projectId : null;
       const projectName = projectId ? projectNames.get(projectId) : undefined;
       const archived = t.archived === true;
+      const pinned = t.pinned === true || pinnedThreadIds.has(id);
       const lastTurnCompletedAt = normalizeIsoTimestamp(t.lastTurnCompletedAt);
       const updatedAt = normalizeIsoTimestamp(t.updatedAt) ?? lastTurnCompletedAt;
       const createdAt = normalizeIsoTimestamp(t.createdAt);
@@ -2447,12 +2494,13 @@ export async function fetchPeerCodexWorkspace(
           ? t.pendingAsyncQuestionCount
           : undefined;
       return {
-        id: t.id as string,
+        id,
         title: typeof t.title === 'string' ? t.title : '',
         projectId,
         ...(projectName ? { projectName } : {}),
         state: typeof t.state === 'string' ? t.state : 'unknown',
         ...(archived || filters.archived !== 'active' ? { archived } : {}),
+        ...(pinned ? { pinned: true } : {}),
         ...(updatedAt ? { updatedAt } : {}),
         ...(createdAt ? { createdAt } : {}),
         ...(typeof t.lastTurnStatus === 'string' && t.lastTurnStatus
@@ -2470,6 +2518,7 @@ export async function fetchPeerCodexWorkspace(
       title: thread.title,
       projectId: thread.projectId,
       archived: thread.archived === true,
+      pinned: thread.pinned === true,
       state: thread.state,
       updatedAt: thread.updatedAt ?? thread.lastTurnCompletedAt,
       createdAt: thread.createdAt,
@@ -2479,10 +2528,19 @@ export async function fetchPeerCodexWorkspace(
 
   const pageThreads = filtered.items.slice(offset, offset + limit);
   const hasMore = offset + pageThreads.length < filtered.totalMatched;
-  const note =
-    filters.hasTimeFilter && filtered.timestampCoverage !== 'full'
-      ? `Remote Codex Host omitted updatedAt/createdAt on ${filtered.missingTimestampCount} thread(s) (coverage: ${filtered.timestampCoverage}); upgrade target Host to enable full time-range filtering.`
-      : undefined;
+  const notes: string[] = [];
+  if (filters.hasTimeFilter && filtered.timestampCoverage !== 'full') {
+    notes.push(
+      `Remote Codex Host omitted updatedAt/createdAt on ${filtered.missingTimestampCount} thread(s) (coverage: ${filtered.timestampCoverage}); upgrade target Host to enable full time-range filtering.`,
+    );
+  }
+  const pinnedMissing = filters.pinned !== 'all' && !hasPinnedMetadata;
+  if (pinnedMissing) {
+    notes.push(
+      'Remote Codex Host omitted sidebar.pinned metadata; upgrade target Host to enable accurate --pinned filtering.',
+    );
+  }
+  const note = notes.length > 0 ? notes.join(' ') : undefined;
 
   return {
     hostId: peer.target.hostId,
@@ -2498,6 +2556,7 @@ export async function fetchPeerCodexWorkspace(
     appliedFilters: filtered.appliedFilters,
     timestampCoverage: filtered.timestampCoverage,
     missingTimestampCount: filtered.missingTimestampCount,
+    ...(pinnedMissing ? { pinnedSupportedBySource: false } : {}),
     ...(note ? { note } : {}),
     ...(options.threadsOnly === true ? {} : { projects: projects.slice(offset, offset + limit) }),
     threads: pageThreads,

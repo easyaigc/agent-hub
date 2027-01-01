@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import {
   canonicalRelayOrigin,
   formatRelayInviteUri,
+  HOST_LOCAL_ADMIN_MODELS_CAPABILITY,
   machineRuntimeTargetKey,
   parseRelayInviteUri,
   SCHEDULED_TASKS_CAPABILITY,
@@ -28,7 +29,10 @@ import {
   deriveRelayRoomKeys,
   detectExistingWindowsHostStateDir,
   discoverRelayRoomPeers,
+  fetchEasyWorkModels,
+  fetchPeerAntigravityModels,
   fetchPeerAntigravityStatus,
+  fetchPeerCodexModels,
   fetchPeerScheduledTaskCalendar,
   fetchPeerScheduledTaskRuns,
   fetchPeerScheduledTasks,
@@ -52,6 +56,8 @@ import {
   UnifiedPeerRegistry,
   uninstallMacOsHostLifecycle,
   updatePeerScheduledTask,
+  USER_SETTINGS_FILENAME,
+  UserSettingsStore,
   verifySignedReleaseManifest,
   writeHostLifecycleIntent,
   type HostInstallationSnapshot,
@@ -64,11 +70,15 @@ import {
 import type {
   AccessGrantsSnapshotDto,
   AgentInstallStateDto,
+  AgentModelCatalogDto,
+  AgentModelCatalogsSnapshotDto,
+  AgentModelOptionDto,
   AgentSetupCheckDto,
   AgentSetupGuideDto,
   CompanionInstallResultDto,
   CompanionStatusDto,
   CreateAccessGrantInputDto,
+  DefaultModelAgentId,
   DesktopScheduledTaskCalendarBlockDto,
   DesktopScheduledTaskCalendarQueryDto,
   DesktopScheduledTaskCalendarSnapshotDto,
@@ -104,6 +114,8 @@ import type {
   RelayInviteUriResultDto,
   ScheduledTaskHostSummaryDto,
   UpdateNetworkModeInputDto,
+  UpdateUserSettingsInputDto,
+  UserSettingsSnapshotDto,
 } from '../shared/ipc-contract.js';
 import { isWorkspaceUnavailable } from '../shared/peer-status.js';
 import { hostInstallErrorCode } from '../shared/host-install.js';
@@ -415,6 +427,7 @@ export class HostDesktopServiceController {
   private readonly peers: PeerConnectionManager;
   private readonly unifiedRegistry?: UnifiedPeerRegistry;
   private readonly networkConfigStore: SharedNetworkConfigStore;
+  private readonly userSettingsStore: UserSettingsStore;
   private relayCandidates: PeerComputerDto[] = [];
   private relayDiscoveryError: string | null = null;
   private relayDiscoveryGeneration = 0;
@@ -485,6 +498,9 @@ export class HostDesktopServiceController {
       this.unifiedRegistry = new UnifiedPeerRegistry(options.unifiedConfigDir);
     }
     this.networkConfigStore = new SharedNetworkConfigStore({
+      ...(options.unifiedConfigDir !== undefined ? { configDir: options.unifiedConfigDir } : {}),
+    });
+    this.userSettingsStore = new UserSettingsStore({
       ...(options.unifiedConfigDir !== undefined ? { configDir: options.unifiedConfigDir } : {}),
     });
     try {
@@ -4437,5 +4453,307 @@ export class HostDesktopServiceController {
     const run = await reportPeerScheduledTaskRun(reg, peer.id, req.report);
     this.options.onStateChanged?.();
     return run;
+  }
+
+  async getUserSettings(): Promise<UserSettingsSnapshotDto> {
+    const settings = this.userSettingsStore.read();
+    return {
+      settings,
+      settingsFileLabel:
+        process.platform === 'win32'
+          ? `%USERPROFILE%\\.config\\agent-hub\\${USER_SETTINGS_FILENAME}`
+          : `~/.config/agent-hub/${USER_SETTINGS_FILENAME}`,
+    };
+  }
+
+  async updateUserSettings(input: UpdateUserSettingsInputDto): Promise<UserSettingsSnapshotDto> {
+    const settings = this.userSettingsStore.update(input);
+    this.options.onStateChanged?.();
+    return {
+      settings,
+      settingsFileLabel:
+        process.platform === 'win32'
+          ? `%USERPROFILE%\\.config\\agent-hub\\${USER_SETTINGS_FILENAME}`
+          : `~/.config/agent-hub/${USER_SETTINGS_FILENAME}`,
+    };
+  }
+
+  async listAgentModelCatalogs(options?: {
+    agent?: DefaultModelAgentId;
+  }): Promise<AgentModelCatalogsSnapshotDto> {
+    const checkedAt = new Date().toISOString();
+    const targetAgent = options?.agent;
+    const reg = this.unifiedRegistry ?? new UnifiedPeerRegistry();
+
+    const makeEmptyCatalog = (
+      agent: DefaultModelAgentId,
+      error?: string,
+    ): AgentModelCatalogDto => ({
+      agent,
+      available: false,
+      sourceLabel: null,
+      sourceHostId: null,
+      models: [],
+      checkedAt,
+      ...(error ? { error } : {}),
+    });
+
+    // Try local Host admin IPC once for both Codex and Antigravity if needed.
+    let localSnap: HostInstallationSnapshot | null = null;
+    let localModelsResult: Awaited<ReturnType<HostLocalAdminClient['listModels']>> | null = null;
+    if (!targetAgent || targetAgent === 'codex' || targetAgent === 'antigravity') {
+      try {
+        localSnap = await this.inspectRawAsync();
+        if (localSnap.localAdminEndpoint) {
+          const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+          if (capabilities.includes(HOST_LOCAL_ADMIN_MODELS_CAPABILITY)) {
+            localModelsResult = await client.listModels(target);
+          }
+        }
+      } catch {
+        /* Local Host may be stopped, older version, or unavailable; fall through to paired peers. */
+      }
+    }
+
+    const localLabel = localSnap?.hostName ? `${localSnap.hostName}（本机）` : '本机 Host';
+    const localHostId = localSnap?.hostId ?? null;
+
+    const authorizedPeers = reg.listPeers().filter((p) => p.authorizationStatus === 'authorized');
+
+    const sortPeersByPreference = (peers: readonly UnifiedPeerEntry[]): UnifiedPeerEntry[] => {
+      return [...peers].sort((a, b) => {
+        const score = (p: UnifiedPeerEntry): number => {
+          const isLocal =
+            this.isLocalCodexPeerRecord(p) ||
+            p.routes.some(
+              (r) => r.endpoint.includes('127.0.0.1') || r.endpoint.includes('localhost'),
+            );
+          const live = this.unifiedLiveState.get(p.id);
+          const connected = live?.connectionStatus === 'connected';
+          return (isLocal ? 4 : 0) + (connected ? 2 : 0);
+        };
+        return score(b) - score(a);
+      });
+    };
+
+    const resolveCodexCatalog = async (): Promise<AgentModelCatalogDto> => {
+      if (localModelsResult?.codex.ready && localModelsResult.codex.models.length > 0) {
+        return {
+          agent: 'codex',
+          available: true,
+          sourceLabel: localLabel,
+          sourceHostId: localHostId,
+          models: localModelsResult.codex.models.map((m) => ({
+            id: m.id,
+            name: m.name,
+            isDefault: m.isDefault,
+            defaultEffort: m.defaultEffort,
+            supportedEfforts: [...m.supportedEfforts],
+          })),
+          checkedAt,
+        };
+      }
+      const codexPeers = sortPeersByPreference(
+        authorizedPeers.filter((p) => p.agentId === 'codex'),
+      );
+      let lastError = localModelsResult?.codex.error;
+      for (const peer of codexPeers) {
+        try {
+          const res = await fetchPeerCodexModels(reg, peer.id);
+          if (res.models.length > 0) {
+            return {
+              agent: 'codex',
+              available: true,
+              sourceLabel: peer.alias || peer.name,
+              sourceHostId: res.hostId,
+              models: res.models.map((m) => ({
+                id: m.id,
+                name: m.name,
+                isDefault: m.isDefault,
+                defaultEffort: m.defaultEffort,
+                supportedEfforts: [...m.supportedEfforts],
+              })),
+              checkedAt,
+            };
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : '拉取 Codex 模型目录失败';
+        }
+      }
+      return makeEmptyCatalog(
+        'codex',
+        lastError || '未检测到在线的 Codex 终端，已保留当前已保存配置',
+      );
+    };
+
+    const normalizeAntigravityModels = (
+      rawModels: readonly {
+        id: string;
+        name?: string;
+        isDefault?: boolean;
+        defaultEffort?: string | null;
+        supportedEfforts?: readonly string[];
+      }[],
+    ): AgentModelOptionDto[] => {
+      const withEffort: AgentModelOptionDto[] = [];
+      const aliases: AgentModelOptionDto[] = [];
+      const seen = new Set<string>();
+      for (const m of rawModels) {
+        const id = typeof m.id === 'string' ? m.id.trim() : '';
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const efforts = Array.isArray(m.supportedEfforts)
+          ? m.supportedEfforts.filter(
+              (e): e is string => typeof e === 'string' && Boolean(e.trim()),
+            )
+          : [];
+        const opt: AgentModelOptionDto = {
+          id,
+          name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : id,
+          isDefault: m.isDefault === true,
+          defaultEffort:
+            typeof m.defaultEffort === 'string' && m.defaultEffort.trim()
+              ? m.defaultEffort.trim()
+              : null,
+          supportedEfforts: efforts,
+        };
+        if (efforts.length > 0) withEffort.push(opt);
+        else aliases.push(opt);
+      }
+      return [...withEffort, ...aliases];
+    };
+
+    const resolveAntigravityCatalog = async (): Promise<AgentModelCatalogDto> => {
+      if (
+        localModelsResult?.antigravity.ready &&
+        localModelsResult.antigravity.mode === 'machine-v2' &&
+        localModelsResult.antigravity.models.length > 0
+      ) {
+        return {
+          agent: 'antigravity',
+          available: true,
+          sourceLabel: localLabel,
+          sourceHostId: localHostId,
+          models: normalizeAntigravityModels(localModelsResult.antigravity.models),
+          checkedAt,
+        };
+      }
+      const agyPeers = sortPeersByPreference(
+        authorizedPeers.filter((p) => p.agentId === 'codex' && p.supportsAntigravity !== false),
+      );
+      let lastError =
+        localModelsResult?.antigravity.mode === 'bound-v1'
+          ? '本机 Antigravity 当前为固定会话 v1 模式（不支持新建会话选模型）'
+          : localModelsResult?.antigravity.error;
+      for (const peer of agyPeers) {
+        try {
+          const res = await fetchPeerAntigravityModels(reg, peer.id);
+          if (res.ready && res.mode === 'machine-v2' && res.models.length > 0) {
+            return {
+              agent: 'antigravity',
+              available: true,
+              sourceLabel: peer.alias || peer.name,
+              sourceHostId: res.hostId,
+              models: normalizeAntigravityModels(res.models),
+              checkedAt,
+            };
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : '拉取 Antigravity 模型目录失败';
+        }
+      }
+      return makeEmptyCatalog(
+        'antigravity',
+        lastError || '未检测到在线的 Antigravity v2 终端，已保留当前已保存配置',
+      );
+    };
+
+    const resolveEasyWorkCatalog = async (): Promise<AgentModelCatalogDto> => {
+      const ewPeers = sortPeersByPreference(
+        authorizedPeers.filter((p) => p.agentId === 'easywork'),
+      );
+      let lastError: string | undefined;
+      for (const peer of ewPeers) {
+        try {
+          const res = await fetchEasyWorkModels(reg, peer.id, { limit: 500 });
+          if (res.models.length > 0) {
+            const defaultModelId = typeof res.defaultModel === 'string' ? res.defaultModel : null;
+            const normalized: AgentModelOptionDto[] = [];
+            const seen = new Set<string>();
+            for (const m of res.models) {
+              const id = typeof m.id === 'string' ? m.id.trim() : '';
+              if (!id || seen.has(id)) continue;
+              seen.add(id);
+              const rawEfforts = Array.isArray(m.supportedReasoningEfforts)
+                ? m.supportedReasoningEfforts
+                : [];
+              const supportedEfforts: string[] = [];
+              for (const item of rawEfforts) {
+                if (typeof item === 'string' && item.trim()) {
+                  supportedEfforts.push(item.trim());
+                } else if (item && typeof item === 'object') {
+                  const rec = item as Record<string, unknown>;
+                  const candidate =
+                    typeof rec.reasoningEffort === 'string'
+                      ? rec.reasoningEffort
+                      : typeof rec.id === 'string'
+                        ? rec.id
+                        : '';
+                  if (candidate.trim()) supportedEfforts.push(candidate.trim());
+                }
+              }
+              normalized.push({
+                id,
+                name:
+                  (typeof m.displayName === 'string' && m.displayName.trim()) ||
+                  (typeof m.label === 'string' && m.label.trim()) ||
+                  id,
+                isDefault: defaultModelId !== null && id === defaultModelId,
+                defaultEffort: null,
+                supportedEfforts: [...new Set(supportedEfforts)],
+                ...(typeof m.providerId === 'string' && m.providerId.trim()
+                  ? { providerId: m.providerId.trim() }
+                  : {}),
+              });
+            }
+            if (normalized.length > 0) {
+              return {
+                agent: 'easywork',
+                available: true,
+                sourceLabel: peer.alias || peer.name,
+                sourceHostId: res.hostId,
+                models: normalized,
+                checkedAt,
+              };
+            }
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : '拉取 EasyWork 模型目录失败';
+        }
+      }
+      return makeEmptyCatalog(
+        'easywork',
+        lastError || '未检测到在线的 EasyWork 终端，已保留当前已保存配置',
+      );
+    };
+
+    const [antigravity, codex, easywork] = await Promise.all([
+      !targetAgent || targetAgent === 'antigravity'
+        ? resolveAntigravityCatalog()
+        : Promise.resolve(makeEmptyCatalog('antigravity')),
+      !targetAgent || targetAgent === 'codex'
+        ? resolveCodexCatalog()
+        : Promise.resolve(makeEmptyCatalog('codex')),
+      !targetAgent || targetAgent === 'easywork'
+        ? resolveEasyWorkCatalog()
+        : Promise.resolve(makeEmptyCatalog('easywork')),
+    ]);
+
+    return {
+      checkedAt,
+      antigravity,
+      codex,
+      easywork,
+    };
   }
 }

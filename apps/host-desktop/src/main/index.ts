@@ -28,6 +28,7 @@ import {
   IPC_CHANNELS,
   WINDOWS_TITLEBAR_MENUS,
   type CreateAccessGrantInputDto,
+  type DefaultModelAgentId,
   type DesktopScheduledTaskCalendarQueryDto,
   type DesktopScheduledTaskCreateRequestDto,
   type DesktopScheduledTaskReportRequestDto,
@@ -43,6 +44,7 @@ import {
   type PeerAntigravitySendInput,
   type RelayConnectionTestInputDto,
   type UpdateNetworkModeInputDto,
+  type UpdateUserSettingsInputDto,
 } from '../shared/ipc-contract.js';
 import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
 import {
@@ -647,6 +649,22 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.reportScheduledTaskRun, (req: DesktopScheduledTaskReportRequestDto) =>
     controller.reportScheduledTaskRun(req),
   );
+  handle(IPC_CHANNELS.getUserSettings, () => controller.getUserSettings());
+  handle(IPC_CHANNELS.updateUserSettings, (input: UpdateUserSettingsInputDto) =>
+    controller.updateUserSettings(input),
+  );
+  handle(IPC_CHANNELS.listAgentModelCatalogs, (options?: { agent?: DefaultModelAgentId }) => {
+    const agent = options?.agent;
+    if (
+      agent !== undefined &&
+      agent !== 'antigravity' &&
+      agent !== 'codex' &&
+      agent !== 'easywork'
+    ) {
+      throw new Error('Unsupported agent for model catalog');
+    }
+    return controller.listAgentModelCatalogs(agent ? { agent } : undefined);
+  });
 }
 
 function configureWindowsTitlebarMenu(controller: HostDesktopServiceController): void {

@@ -15,6 +15,7 @@ import {
 import { inspectHostInstallationAsync, resolveDefaultHostStateDir } from './host-lifecycle.js';
 import { HostLocalAdminClient } from './host-local-admin-client.js';
 import { SharedNetworkConfigStore, summarizeNetworkConfig } from './network-config.js';
+import { resolveEffectiveModelAndEffort, UserSettingsStore } from './user-settings.js';
 import { UnifiedPeerRegistry } from './peer-registry.js';
 import { discoverRelayRoomPeers } from './relay-client.js';
 import {
@@ -45,6 +46,7 @@ import {
   fetchPeerAntigravityStatus,
   fetchPeerCodexCreationStatus,
   fetchPeerCodexHistory,
+  fetchPeerCodexModels,
   fetchPeerCodexQueue,
   fetchPeerCodexReceipt,
   fetchPeerCodexWorkspace,
@@ -227,12 +229,13 @@ const USAGE = [
   '  agent-hub antigravity archive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub antigravity unarchive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
+  '  agent-hub codex models --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
-  '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--effort <level>]',
+  '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--model <id>] [--effort <level>]',
   '  agent-hub codex create-status --peer <name|alias|hostId> --operation-id <uuid>',
-  '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--effort <level>]  (steer forbids --effort)',
+  '  agent-hub codex send --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>] (--text <str> | --text-file <path>) [--mode auto|next-turn|queue|steer] [--expected-turn-id <id>] [--model <id>] [--effort <level>]  (steer forbids --model/--effort)',
   '  agent-hub codex queue --peer <name|alias|hostId> --thread-id <id>',
-  '  agent-hub codex queue-execute --peer <name|alias|hostId> --thread-id <id> --queued-message-id <uuid> [--expected-turn-id <id>]  (reuses original item; forbids --effort)',
+  '  agent-hub codex queue-execute --peer <name|alias|hostId> --thread-id <id> --queued-message-id <uuid> [--expected-turn-id <id>]  (reuses original item; forbids --model/--effort)',
   '  agent-hub codex receipt --peer <name|alias|hostId> --operation-id <uuid>',
   '  agent-hub codex archive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub codex unarchive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
@@ -344,6 +347,7 @@ export async function runAgentHubCli(
       ? new UnifiedPeerRegistry(values['config-dir'])
       : registry;
     const netStore = new SharedNetworkConfigStore({ configDir: activeRegistry.configDir });
+    const userSettingsStore = new UserSettingsStore({ configDir: activeRegistry.configDir });
     activeSecrets = [
       ...new Set([...activeRegistry.collectKnownSecrets(), ...netStore.collectKnownSecrets()]),
     ];
@@ -595,6 +599,13 @@ export async function runAgentHubCli(
       if (sub === 'create') {
         const hasText = values.text !== undefined || values['text-file'] !== undefined;
         const text = hasText ? readMessageInput(values.text, values['text-file']) : undefined;
+        const resolvedGen = resolveEffectiveModelAndEffort(
+          userSettingsStore.read().defaultModels.easywork,
+          {
+            ...(values.model !== undefined ? { model: values.model } : {}),
+            ...(values.effort !== undefined ? { effort: values.effort } : {}),
+          },
+        );
         const res = await createEasyWorkThread(activeRegistry, peerSelector, {
           ...(values['project-id'] ? { projectId: values['project-id'] } : {}),
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
@@ -602,8 +613,8 @@ export async function runAgentHubCli(
           ...(values['permission-mode'] !== undefined
             ? { permissionMode: values['permission-mode'] }
             : {}),
-          ...(values.model ? { model: values.model } : {}),
-          ...(values.effort ? { effort: values.effort } : {}),
+          ...(resolvedGen.model !== undefined ? { model: resolvedGen.model } : {}),
+          ...(resolvedGen.effort !== undefined ? { effort: resolvedGen.effort } : {}),
         });
         if (!res.deliveryConfirmed) {
           printBoundedJson(
@@ -637,8 +648,8 @@ export async function runAgentHubCli(
           ...(values['permission-mode'] !== undefined
             ? { permissionMode: values['permission-mode'] }
             : {}),
-          ...(values.model ? { model: values.model } : {}),
-          ...(values.effort ? { effort: values.effort } : {}),
+          ...(values.model !== undefined ? { model: values.model } : {}),
+          ...(values.effort !== undefined ? { effort: values.effort } : {}),
         });
         if (!res.deliveryConfirmed) {
           printBoundedJson(
@@ -808,8 +819,9 @@ export async function runAgentHubCli(
           action: 'create',
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           ...(values.title ? { title: values.title } : {}),
-          ...(values.model ? { model: values.model } : {}),
+          ...(values.model !== undefined ? { model: values.model } : {}),
           ...(values.effort !== undefined ? { effort: values.effort } : {}),
+          resolveDefaultModelConfig: () => userSettingsStore.read().defaultModels.antigravity,
           ...(values['project-id'] ? { projectId: values['project-id'] } : {}),
           text,
           waitForCompletion: values.wait === true,
@@ -853,7 +865,7 @@ export async function runAgentHubCli(
           ...(values['conversation-id'] ? { conversationId: values['conversation-id'] } : {}),
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           ...(values.title ? { title: values.title } : {}),
-          ...(values.model ? { model: values.model } : {}),
+          ...(values.model !== undefined ? { model: values.model } : {}),
           ...(values.effort !== undefined ? { effort: values.effort } : {}),
           ...(values['expected-turn-id'] !== undefined
             ? { expectedTurnId: values['expected-turn-id'] }
@@ -999,6 +1011,63 @@ export async function runAgentHubCli(
         printBoundedJson({ operation: 'codex:workspace', ...res }, activeSecrets, stdout);
         return 0;
       }
+      if (sub === 'models') {
+        const res = await fetchPeerCodexModels(activeRegistry, peerSelector);
+        const totalModels = res.models.length;
+        const offset = Math.max(0, Math.floor(Number(values.offset ?? 0) || 0));
+        const requestedLimit =
+          values.limit !== undefined
+            ? Math.max(1, Math.min(200, Math.floor(Number(values.limit) || 1)))
+            : undefined;
+        const candidates = res.models.slice(
+          offset,
+          requestedLimit !== undefined ? offset + requestedLimit : undefined,
+        );
+        // Adaptively cap page size to stay within the 16 KiB CLI output budget.
+        const pageModels: typeof res.models = [];
+        for (const item of candidates) {
+          const tentative = [...pageModels, item];
+          const probePayload = {
+            operation: 'codex:models',
+            hostId: res.hostId,
+            name: res.name,
+            endpointUsed: res.endpointUsed,
+            totalModels,
+            returnedModels: tentative.length,
+            offset,
+            hasMore: offset + tentative.length < totalModels,
+            ...(offset + tentative.length < totalModels
+              ? { nextOffset: offset + tentative.length }
+              : {}),
+            models: tentative,
+          };
+          if (
+            pageModels.length > 0 &&
+            Buffer.byteLength(JSON.stringify(probePayload), 'utf8') > MAX_CLI_OUTPUT_BYTES - 512
+          ) {
+            break;
+          }
+          pageModels.push(item);
+        }
+        const hasMore = offset + pageModels.length < totalModels;
+        printBoundedJson(
+          {
+            operation: 'codex:models',
+            hostId: res.hostId,
+            name: res.name,
+            endpointUsed: res.endpointUsed,
+            totalModels,
+            returnedModels: pageModels.length,
+            offset,
+            hasMore,
+            ...(hasMore ? { nextOffset: offset + pageModels.length } : {}),
+            models: pageModels,
+          },
+          activeSecrets,
+          stdout,
+        );
+        return 0;
+      }
       if (sub === 'history') {
         if (!values['thread-id']) {
           throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
@@ -1016,7 +1085,9 @@ export async function runAgentHubCli(
           ...(values['project-id'] ? { projectId: values['project-id'] } : {}),
           ...(values['operation-id'] ? { operationId: values['operation-id'] } : {}),
           text,
-          ...(values.effort ? { effort: values.effort } : {}),
+          ...(values.model !== undefined ? { model: values.model } : {}),
+          ...(values.effort !== undefined ? { effort: values.effort } : {}),
+          resolveDefaultModelConfig: () => userSettingsStore.read().defaultModels.codex,
           ...(values['permission-mode'] !== undefined
             ? { permissionMode: values['permission-mode'] }
             : {}),
@@ -1062,6 +1133,7 @@ export async function runAgentHubCli(
           text,
           mode,
           ...(values['expected-turn-id'] ? { expectedTurnId: values['expected-turn-id'] } : {}),
+          ...(values.model !== undefined ? { model: values.model } : {}),
           ...(values.effort ? { effort: values.effort } : {}),
           ...(values['permission-mode'] !== undefined
             ? { permissionMode: values['permission-mode'] }
@@ -1108,6 +1180,7 @@ export async function runAgentHubCli(
         if (
           values.text !== undefined ||
           values['text-file'] !== undefined ||
+          values.model !== undefined ||
           values.effort !== undefined ||
           values['permission-mode'] !== undefined
         ) {
@@ -1149,7 +1222,7 @@ export async function runAgentHubCli(
       }
       throw Object.assign(
         new Error(
-          'Expected codex subcommand: workspace | history | create | create-status | send | queue | queue-execute | receipt | archive | unarchive',
+          'Expected codex subcommand: workspace | models | history | create | create-status | send | queue | queue-execute | receipt | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',
@@ -1299,6 +1372,20 @@ export async function runAgentHubCli(
         const sessionMode: ScheduledTaskSessionMode =
           rawSessionMode ?? (values['auto-archive-session'] ? 'new-archive' : 'new-archive');
         const threadId = values['thread-id'] ?? values['conversation-id'] ?? null;
+        const resolvedScheduleGen =
+          sessionMode === 'reuse'
+            ? {
+                ...(values.model ? { model: values.model } : {}),
+                ...(values.effort ? { effort: values.effort } : {}),
+              }
+            : resolveEffectiveModelAndEffort(
+                userSettingsStore.read().defaultModels[agent],
+                {
+                  ...(values.model !== undefined ? { model: values.model } : {}),
+                  ...(values.effort !== undefined ? { effort: values.effort } : {}),
+                },
+                { requireModelForEffort: agent === 'antigravity' },
+              );
         const input: CreateScheduledTaskInput = {
           ...(values['operation-id'] ? { clientOperationId: values['operation-id'] } : {}),
           name: values.name,
@@ -1306,8 +1393,8 @@ export async function runAgentHubCli(
           projectId: values['project-id'] ?? null,
           sessionMode,
           threadId,
-          ...(values.model ? { model: values.model } : {}),
-          ...(values.effort ? { effort: values.effort } : {}),
+          ...(resolvedScheduleGen.model ? { model: resolvedScheduleGen.model } : {}),
+          ...(resolvedScheduleGen.effort ? { effort: resolvedScheduleGen.effort } : {}),
           schedule,
           prompt,
           ...(values['on-busy'] ? { onBusy: values['on-busy'] as ScheduledTaskBusyPolicy } : {}),
@@ -1359,6 +1446,43 @@ export async function runAgentHubCli(
                 values['prompt-file'] ?? values['text-file'],
               )
             : undefined;
+        // Check existing task before deciding whether to clear inherited model/effort for legacy Host compat,
+        // so re-stating `--session-mode reuse` on an already-reuse task never wipes its explicit model/effort.
+        const needsTransitionCheck =
+          (values['session-mode'] === 'reuse' &&
+            (values.model === undefined || values.effort === undefined)) ||
+          (values.agent !== undefined &&
+            (values.model === undefined || values.effort === undefined)) ||
+          (values.model !== undefined && values.effort === undefined);
+        let existingTask: { sessionMode?: string; agent?: string; model?: string | null } | null =
+          null;
+        if (needsTransitionCheck) {
+          try {
+            existingTask = peerSelector
+              ? await getPeerScheduledTask(activeRegistry, peerSelector, values.id)
+              : await (async () => {
+                  const { client, target } = await resolveLocalAdmin();
+                  return await client.getScheduledTask(target, values.id!);
+                })();
+          } catch {
+            /* Let updateScheduledTask surface authoritative error if task does not exist. */
+          }
+        }
+        const enteringReuse =
+          values['session-mode'] === 'reuse' &&
+          existingTask !== null &&
+          existingTask.sessionMode !== 'reuse';
+        const agentChanged =
+          values.agent !== undefined &&
+          existingTask !== null &&
+          values.agent !== existingTask.agent;
+        const explicitNextModel =
+          values.model !== undefined ? values.model.trim() || null : undefined;
+        const modelChanged =
+          explicitNextModel !== undefined &&
+          existingTask !== null &&
+          explicitNextModel !== (existingTask.model ?? null);
+
         const patch: UpdateScheduledTaskInput = {
           ...(values.name ? { name: values.name } : {}),
           ...(values.agent ? { agent: values.agent as ScheduledTaskAgent } : {}),
@@ -1369,6 +1493,16 @@ export async function runAgentHubCli(
           ...(values['thread-id'] || values['conversation-id']
             ? { threadId: values['thread-id'] ?? values['conversation-id'] ?? null }
             : {}),
+          ...(explicitNextModel !== undefined
+            ? { model: explicitNextModel }
+            : enteringReuse || agentChanged
+              ? { model: null }
+              : {}),
+          ...(values.effort !== undefined
+            ? { effort: values.effort.trim() || null }
+            : enteringReuse || agentChanged || modelChanged
+              ? { effort: null }
+              : {}),
           ...(schedule ? { schedule } : {}),
           ...(prompt !== undefined ? { prompt } : {}),
           ...(values['on-busy'] ? { onBusy: values['on-busy'] as ScheduledTaskBusyPolicy } : {}),

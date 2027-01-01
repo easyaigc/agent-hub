@@ -39,6 +39,30 @@ export type HostAccessGrantDirection = 'bidirectional' | 'unidirectional';
 export type HostAccessGrantStatus = 'pending' | 'active' | 'expired' | 'revoked';
 
 export const RECIPROCAL_PAIRING_CAPABILITY = 'private-connections:reciprocal:v1' as const;
+export const HOST_LOCAL_ADMIN_MODELS_CAPABILITY = 'models:read:v1' as const;
+
+export interface HostLocalAdminModelOption {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  defaultEffort: string | null;
+  supportedEfforts: readonly string[];
+}
+
+export interface HostLocalAdminModelsResult {
+  checkedAt: string;
+  codex: {
+    ready: boolean;
+    models: readonly HostLocalAdminModelOption[];
+    error?: string;
+  };
+  antigravity: {
+    ready: boolean;
+    mode?: 'machine-v2' | 'bound-v1';
+    models: readonly HostLocalAdminModelOption[];
+    error?: string;
+  };
+}
 
 export interface HostAccessGrantSummary {
   grantId: string;
@@ -323,6 +347,12 @@ export type HostLocalAdminRequest =
       range: 'day' | 'week' | 'month';
       date?: string;
       includePaused?: boolean;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'listModels';
+      target: HostLocalAdminMachineTarget;
     };
 
 export type HostLocalAdminResponse =
@@ -361,7 +391,8 @@ export type HostLocalAdminResponse =
         | ScheduledTaskRunRecord
         | ScheduledTasksCalendarResult
         | { deleted: boolean; scheduleId: string }
-        | { scheduleId: string; runs: readonly ScheduledTaskRunRecord[] };
+        | { scheduleId: string; runs: readonly ScheduledTaskRunRecord[] }
+        | HostLocalAdminModelsResult;
     }
   | {
       version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
@@ -976,6 +1007,15 @@ export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminReques
       range,
       ...(typeof raw.date === 'string' && raw.date.trim() ? { date: raw.date.trim() } : {}),
       ...(typeof raw.includePaused === 'boolean' ? { includePaused: raw.includePaused } : {}),
+    };
+  }
+  if (operation === 'listModels') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'listModels',
+      target: parseHostLocalAdminMachineTarget(raw.target),
     };
   }
   throw new Error('Unsupported local admin operation');

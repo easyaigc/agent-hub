@@ -12,11 +12,23 @@ import type {
   UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
 import type {
+  AgentModelCatalogsSnapshotDto,
+  DefaultModelsSettingsDto,
   DesktopScheduledTaskCalendarBlockDto,
   DesktopScheduledTaskDto,
   ScheduledTaskHostSummaryDto,
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
+import {
+  backfillScheduledTaskModelState,
+  createScheduledTaskModelState,
+  handleScheduledTaskAgentChange,
+  handleScheduledTaskEffortInput,
+  handleScheduledTaskModelInput,
+  handleScheduledTaskSessionModeChange,
+  validateScheduledTaskModel,
+  type ScheduledTaskFieldSource,
+} from '../../shared/settings-helpers.js';
 
 type CalendarMode = 'day' | 'week' | 'month' | 'list';
 type ListStatusFilter = 'all' | 'enabled' | 'active' | 'paused' | 'attention';
@@ -460,6 +472,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const [creating, setCreating] = useState<boolean>(false);
   const [draftSlot, setDraftSlot] = useState<{ date: Date; hour: number } | null>(null);
   const [form, setForm] = useState<TaskFormState>(() => makeDefaultForm('local'));
+  const [defaultModels, setDefaultModels] = useState<DefaultModelsSettingsDto | null>(null);
+  const [modelCatalogs, setModelCatalogs] = useState<AgentModelCatalogsSnapshotDto | null>(null);
+  const [modelSource, setModelSource] = useState<ScheduledTaskFieldSource>('prefill');
+  const [effortSource, setEffortSource] = useState<ScheduledTaskFieldSource>('prefill');
   const [runs, setRuns] = useState<readonly ScheduledTaskRunRecord[]>([]);
   const [runsLoading, setRunsLoading] = useState<boolean>(false);
   const [hoveredCard, setHoveredCard] = useState<{
@@ -499,6 +515,41 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   useEffect(() => {
     void refreshData();
   }, [refreshData]);
+
+  useEffect(() => {
+    void window.hostDesktop
+      .getUserSettings()
+      .then((snap) => setDefaultModels(snap.settings.defaultModels))
+      .catch(() => {
+        /* Non-blocking default model prefill load. */
+      });
+    void window.hostDesktop
+      .listAgentModelCatalogs()
+      .then((cats) => setModelCatalogs(cats))
+      .catch(() => {
+        /* Non-blocking live model catalog load for scheduled task validation. */
+      });
+  }, []);
+
+  // If user clicked Create before getUserSettings() finished, backfill untouched prefill fields.
+  useEffect(() => {
+    if (!creating || !defaultModels) return;
+    setForm((prev) => {
+      const next = backfillScheduledTaskModelState(
+        {
+          model: prev.model,
+          effort: prev.effort,
+          modelSource,
+          effortSource,
+        },
+        prev.agent,
+        prev.sessionMode,
+        defaultModels,
+      );
+      if (next.model === prev.model && next.effort === prev.effort) return prev;
+      return { ...prev, model: next.model, effort: next.effort };
+    });
+  }, [creating, defaultModels, effortSource, modelSource]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -617,7 +668,19 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     setSelectedTaskRef(null);
     setSlotPeerBlocks([]);
     setDraftSlot({ date: targetDate, hour: targetHour });
-    setForm(makeDefaultForm(defaultCreateHostKey, targetDate, targetHour));
+    const baseForm = makeDefaultForm(defaultCreateHostKey, targetDate, targetHour);
+    const modelState = createScheduledTaskModelState(
+      baseForm.agent,
+      baseForm.sessionMode,
+      defaultModels,
+    );
+    setForm({
+      ...baseForm,
+      model: modelState.model,
+      effort: modelState.effort,
+    });
+    setModelSource(modelState.modelSource);
+    setEffortSource(modelState.effortSource);
     setInspectorTab('config');
     if (mode !== 'day') setDrawerOpen(true);
   };
@@ -629,6 +692,8 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   ) => {
     setCreating(false);
     setDraftSlot(null);
+    setModelSource('saved');
+    setEffortSource('saved');
     setSelectedTaskRef({ hostKey, scheduleId });
     setSlotPeerBlocks(peersInSlot);
     setInspectorTab('config');
@@ -642,6 +707,16 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     }
     if (!form.prompt.trim()) {
       onToast('请填写发送给 Agent 的提示词', 'danger');
+      return;
+    }
+    const modelError = validateScheduledTaskModel(
+      form.agent,
+      form.model,
+      form.effort,
+      modelCatalogs?.[form.agent],
+    );
+    if (modelError) {
+      onToast(modelError, 'danger');
       return;
     }
     setSaving(true);
@@ -1152,7 +1227,23 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           ? { borderColor: AGENT_META[ak].color, color: AGENT_META[ak].color }
                           : undefined
                       }
-                      onClick={() => setForm((prev) => ({ ...prev, agent: ak }))}
+                      onClick={() => {
+                        if (form.agent === ak) return;
+                        const nextState = handleScheduledTaskAgentChange(
+                          ak,
+                          form.sessionMode,
+                          creating,
+                          defaultModels,
+                        );
+                        setModelSource(nextState.modelSource);
+                        setEffortSource(nextState.effortSource);
+                        setForm((prev) => ({
+                          ...prev,
+                          agent: ak,
+                          model: nextState.model,
+                          effort: nextState.effort,
+                        }));
+                      }}
                     >
                       <span
                         className="sched-dot"
@@ -1249,12 +1340,30 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                   <label>会话策略</label>
                   <select
                     value={form.sessionMode}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextMode = e.target.value as ScheduledTaskSessionMode;
+                      const nextState = handleScheduledTaskSessionModeChange(
+                        {
+                          model: form.model,
+                          effort: form.effort,
+                          modelSource,
+                          effortSource,
+                        },
+                        form.agent,
+                        form.sessionMode,
+                        nextMode,
+                        creating,
+                        defaultModels,
+                      );
+                      setModelSource(nextState.modelSource);
+                      setEffortSource(nextState.effortSource);
                       setForm((prev) => ({
                         ...prev,
-                        sessionMode: e.target.value as ScheduledTaskSessionMode,
-                      }))
-                    }
+                        sessionMode: nextMode,
+                        model: nextState.model,
+                        effort: nextState.effort,
+                      }));
+                    }}
                   >
                     <option value="new-archive">每次新建并完结归档</option>
                     <option value="new-keep">每次新建并保留</option>
@@ -1321,6 +1430,67 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                         timeoutMinutes: Math.max(1, Number(e.target.value) || 60),
                       }))
                     }
+                  />
+                </div>
+              </div>
+
+              <div className="sched-field-grid2">
+                <div className="sched-field">
+                  <label>模型（可选，留空跟随终端默认）</label>
+                  <input
+                    type="text"
+                    className="mono"
+                    data-field="sched-model"
+                    placeholder="跟随目标终端默认"
+                    value={form.model}
+                    onChange={(e) => {
+                      const nextState = handleScheduledTaskModelInput(
+                        {
+                          model: form.model,
+                          effort: form.effort,
+                          modelSource,
+                          effortSource,
+                        },
+                        form.agent,
+                        e.target.value,
+                        defaultModels,
+                        {
+                          creating,
+                          sessionMode: form.sessionMode,
+                          catalog: modelCatalogs?.[form.agent] ?? null,
+                        },
+                      );
+                      setModelSource(nextState.modelSource);
+                      setEffortSource(nextState.effortSource);
+                      setForm((prev) => ({
+                        ...prev,
+                        model: nextState.model,
+                        effort: nextState.effort,
+                      }));
+                    }}
+                  />
+                </div>
+                <div className="sched-field">
+                  <label>推理强度（可选）</label>
+                  <input
+                    type="text"
+                    className="mono"
+                    data-field="sched-effort"
+                    placeholder="跟随模型默认"
+                    value={form.effort}
+                    onChange={(e) => {
+                      const nextState = handleScheduledTaskEffortInput(
+                        {
+                          model: form.model,
+                          effort: form.effort,
+                          modelSource,
+                          effortSource,
+                        },
+                        e.target.value,
+                      );
+                      setEffortSource(nextState.effortSource);
+                      setForm((prev) => ({ ...prev, effort: nextState.effort }));
+                    }}
                   />
                 </div>
               </div>

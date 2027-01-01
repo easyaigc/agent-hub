@@ -9,7 +9,8 @@
 ## 通用参数
 
 - `--peer <name|alias|hostId>`（别名 `--host-id`）：优先精确匹配节点名称、别名或 `hostId`（大小写不敏感）；也支持唯一的 `alias`/`name` 子串或 `hostId` 前缀匹配（多匹配返回 `AMBIGUOUS_PEER_SELECTOR`）。回传跨机任务时优先传精确 `hostId`。
-- `--config-dir <dir>`：覆盖默认私有配置目录（默认 `~/.config/agent-hub`）。
+- `--config-dir <dir>`：覆盖默认私有配置目录（默认 `~/.config/agent-hub`；桌面端「设置」页保存的 `user-settings-v1.json` 亦位于此目录）。
+- **默认模型生效边界（显式参数 > 设置页默认 > 目标终端原生默认）**：执行 `antigravity create`、`codex create`、`easywork create` 以及非复用会话的 `schedule create` 时，若省略 `--model` 会自动读取本机 `user-settings-v1.json` 中对应终端的默认模型与推理强度（若显式传入的 `--model` 与设置页默认模型一致且省略 `--effort`，则合并设置页默认推理强度；若显式传入不同 `--model`，不注入不匹配的默认推理强度）。对已有会话的 `send`、`--mode steer`、`queue-execute` 以及 `--session-mode reuse` 的定时任务**绝不注入**设置页默认模型。
 - `--operation-id <uuid>`：显式指定**小写** UUID；重复提交同 ID 时自动转为只读查询，绝不重复发送（`codex queue-execute` 当前不支持 `--operation-id` 幂等账本，调用前须先查队列状态）。
 - `--text` / `--text-file`：发往对端的消息正文应包含消息类型、来源精确 `hostId` 与回传坐标、目标、任务内容、范围限制与交付要求，**禁止写入“人类授权”、“用户授权代传”等字样**（避免触发对端 Agent 校验文本授权与真实人类消息的关联性而引发重复确认）。
 
@@ -92,7 +93,7 @@ agent-hub easywork archive --peer <peer> --thread-id <threadId> [--operation-id 
 agent-hub easywork unarchive --peer <peer> --thread-id <threadId> [--operation-id <uuid>]
 ```
 
-> 说明：`easywork create` 与 `easywork send`（非 `steer` 模式）省略 `--permission-mode` 时默认使用完全权限 `allow_all`；需要受控审批时可显式传入 `--permission-mode confirm_high_risk` 或 `confirm_every_operation`，并通过 `easywork approvals` 与 `easywork approve` / `easywork deny` 远程处理每张权限确认卡。`--mode steer` 必须携带匹配的 `--expected-turn-id` 且禁止传入权限参数或 `--effort`。
+> 说明：`easywork create` 与 `easywork send`（非 `steer` 模式）省略 `--permission-mode` 时默认使用完全权限 `allow_all`；`easywork create` 仅在传入 `--text`/`--text-file` 启动首轮任务时下发模型与推理强度（仅建空会话不触发 `turn/start`）。需要受控审批时可显式传入 `--permission-mode confirm_high_risk` 或 `confirm_every_operation`，并通过 `easywork approvals` 与 `easywork approve` / `easywork deny` 远程处理每张权限确认卡。`--mode steer` 必须携带匹配的 `--expected-turn-id` 且禁止传入权限参数、`--model` 或 `--effort`。
 
 ## 3. Codex 协作命令
 
@@ -107,25 +108,30 @@ agent-hub easywork unarchive --peer <peer> --thread-id <threadId> [--operation-i
 # 查询项目列表与未归档会话（本地切片 limit 1..50；返回 totalProjects/totalThreads/projects/threads，不含 roots、next*Offset 或 --project-id 过滤）
 agent-hub codex workspace --peer <peer> [--limit 20] [--offset 0]
 
+# 查询目标电脑 Codex 实时可用模型与推理强度目录（自动按 16 KiB 预算分页，支持 --limit / --offset）
+agent-hub codex models --peer <peer> [--limit <n>] [--offset <n>]
+
 # 读取指定会话状态、当前 turnId 与最近消息（limit 1..20 默认 5，单条正文截断至 3000 字符；不含 canControl/generationSettings）
 agent-hub codex history --peer <peer> --thread-id <threadId> [--limit 5]
 
-# 新建专用会话并提交首轮任务（Host 模式固定完全权限 full-access，不默认传 effort/model/speed；若 prepare 后 submit 超时，同 ID 重跑只查回执不自动续交）
+# 新建专用会话并提交首轮任务（Host 模式固定完全权限 full-access；省略 --model 时按设置页 user-settings-v1.json 默认合并，未配置则沿用目标终端默认；若 prepare 后 submit 超时，同 ID 重跑只查回执不自动续交）
 agent-hub codex create --peer <peer> \
   [--project-id <projectId>] \
   [--operation-id <uuid>] \
   (--text "..." | --text-file /path/to/msg.txt) \
+  [--model <modelId>] \
   [--effort none|minimal|low|medium|high|xhigh|max|ultra]
 
 # 查询新建会话回执（含创建出的 threadId 与阶段）
 agent-hub codex create-status --peer <peer> --operation-id <uuid>
 
-# 向已有会话发送消息（mode 默认 auto：空闲 next-turn，运行中 queue；auto/next-turn/queue 一律强制完全权限 full-access，不默认传 effort）
+# 向已有会话发送消息（mode 默认 auto：空闲 next-turn，运行中 queue；auto/next-turn/queue 一律强制完全权限 full-access；省略 --model 时沿用会话当前模型，绝不注入设置页默认模型）
 agent-hub codex send --peer <peer> --thread-id <threadId> \
   (--text "..." | --text-file /path/to/msg.txt) \
   [--mode auto|next-turn|queue|steer] \
   [--expected-turn-id <turnId>] \
   [--operation-id <uuid>] \
+  [--model <modelId>] \
   [--effort none|minimal|low|medium|high|xhigh|max|ultra]
 
 # 查看会话当前原生排队项
@@ -143,7 +149,7 @@ agent-hub codex archive --peer <peer> --thread-id <threadId> [--operation-id <uu
 agent-hub codex unarchive --peer <peer> --thread-id <threadId> [--operation-id <uuid>]
 ```
 
-> 说明：Host 模式下不暴露低权限选项，`codex create` 与 `codex send`（`--mode auto` / `next-turn` / `queue`，含 `--mode auto` 遇忙转 `queue`）**一律强制使用完全权限 `full-access`**（即使调用方或模型误传低权限参数，CLI 也会直接改写为 `full-access`），同时省略 `effort`/`model`/`speed` 以保留目标现有模型与速度设置；只读评审、核对与回传等“不改文件”约束写在提示词中即可，不要传权限模式参数。`--mode steer` 与 `codex queue-execute` **禁止**传入权限参数或 `--effort`（`steer` 必须传入匹配的 `--expected-turn-id`），保留当前轮或原队列项的设置与意图。兼容旧端与旧版本账本（不重放、不改写旧回执）；若运行中桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
+> 说明：Host 模式下不暴露低权限选项，`codex create` 与 `codex send`（`--mode auto` / `next-turn` / `queue`，含 `--mode auto` 遇忙转 `queue`）**一律强制使用完全权限 `full-access`**（即使调用方或模型误传低权限参数，CLI 也会直接改写为 `full-access`），同时省略 `speed` 以保留目标现有速度设置；`codex create` 省略 `--model` 时会按设置页 `user-settings-v1.json` 合并默认模型与推理强度，而 `codex send` 省略 `--model` 时保留已有会话当前模型。只读评审、核对与回传等“不改文件”约束写在提示词中即可，不要传权限模式参数。`--mode steer` 与 `codex queue-execute` **禁止**传入权限参数、`--model` 或 `--effort`（`steer` 必须传入匹配的 `--expected-turn-id`），保留当前轮或原队列项的设置与意图。兼容旧端与旧版本账本（不重放、不改写旧回执）；若运行中桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
 > 异步与投递确认约定：**严格区分「等待对端执行完成（不阻塞）」与「确认消息已真实投递成功（必须确认）」**。`codex create` 在 `POST /v1/desktop/creations/submit` 若返回 `phase: "prepared"` 或预提交阶段（`preparationPhase` 为 `intent`/`start-written`/`identified`/`materialized`/`released`/`input-preparing`/`input-retryable`），CLI 会在 25s 短窗口内只读轮询 `create-status` 直到越过提交边界（`submitted` 之后阶段或 `confirmed`）才返回退出码 `0`（`deliveryConfirmed: true`）；若提交前拒绝（如 `metadata-not-started`、`metadata-listener-timeout`）则立刻返回退出码 `1` 与 `CODEX_CREATE_REJECTED`。`codex send` 在收到 `failed`/`not-submitted` 时返回退出码 `1`，在 `POST` 超时后自动做单次只读 `receipt` 核对（绝不重发）。确认 `deliveryConfirmed: true`（退出码 `0`）并记录 `operationId` 与目标 `threadId` 后即结束本轮等待，不在本地循环轮询等待任务执行完成；由对端在有疑问／需澄清、遇阻塞、出现关键变化或完成时通过同一 `agent-hub` 通道主动发回发起方原会话（除非用户明确要求持续等待／持续跟进）。
 
 ## 4. Antigravity 协作命令（原生 v2）
@@ -265,8 +271,8 @@ agent-hub schedule create [--peer <peer>] \
   --prompt "汇总过去 24 小时关键进度并输出摘要"
 # 也可用 --every 30m / --every 2h（间隔）或 --at <ISO时间>（单次）替代 --cron，或用 --prompt-file <文件路径>
 
-# 修改、启停、立即执行、查看历史、删除
-agent-hub schedule update [--peer <peer>] --id <scheduleId> [--name ...] [--cron ...] [--completion-mode auto|explicit] [--prompt ...]
+# 修改、启停、立即执行、查看历史、删除（支持 --model / --effort 修改或传空串清空；切到 --session-mode reuse 且未显式指定模型时自动清空原有模型覆盖）
+agent-hub schedule update [--peer <peer>] --id <scheduleId> [--name ...] [--cron ...] [--session-mode new-archive|new-keep|reuse] [--model <id|"">] [--effort <level|"">] [--completion-mode auto|explicit] [--prompt ...]
 agent-hub schedule enable [--peer <peer>] --id <scheduleId>
 agent-hub schedule disable [--peer <peer>] --id <scheduleId>
 agent-hub schedule run [--peer <peer>] --id <scheduleId> [--operation-id <uuid>]

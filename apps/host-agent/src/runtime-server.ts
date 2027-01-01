@@ -3229,6 +3229,99 @@ export async function startRuntimeServer() {
         },
         relay: relayAdminController,
         scheduledTasks,
+        models: {
+          listModels: async () => {
+            const checkedAt = new Date().toISOString();
+            let codex: {
+              ready: boolean;
+              models: Array<{
+                id: string;
+                name: string;
+                isDefault: boolean;
+                defaultEffort: string | null;
+                supportedEfforts: readonly string[];
+              }>;
+              error?: string;
+            };
+            try {
+              const res = await session.models();
+              codex = {
+                ready: true,
+                models: res.models.map((m) => ({
+                  id: m.id,
+                  name: m.name,
+                  isDefault: m.isDefault,
+                  defaultEffort: m.defaultEffort,
+                  supportedEfforts: [...m.supportedEfforts],
+                })),
+              };
+            } catch (err) {
+              codex = {
+                ready: false,
+                models: [],
+                error: err instanceof Error ? err.message : 'Codex 尚未就绪',
+              };
+            }
+            let agy: {
+              ready: boolean;
+              mode?: 'machine-v2' | 'bound-v1';
+              models: Array<{
+                id: string;
+                name: string;
+                isDefault: boolean;
+                defaultEffort: string | null;
+                supportedEfforts: readonly string[];
+              }>;
+              error?: string;
+            };
+            if (!antigravity) {
+              agy = {
+                ready: false,
+                models: [],
+                error: '本机尚未配置 Antigravity 桥接',
+              };
+            } else {
+              const raw = antigravity.readModels();
+              const combined = new Map<
+                string,
+                {
+                  id: string;
+                  name: string;
+                  isDefault: boolean;
+                  defaultEffort: string | null;
+                  supportedEfforts: readonly string[];
+                }
+              >();
+              for (const g of raw.effortModels) {
+                combined.set(g.id, {
+                  id: g.id,
+                  name: g.name,
+                  isDefault: g.isDefault,
+                  defaultEffort: g.defaultEffort ?? null,
+                  supportedEfforts: [...g.supportedEfforts],
+                });
+              }
+              for (const a of raw.models) {
+                if (!combined.has(a.id)) {
+                  combined.set(a.id, {
+                    id: a.id,
+                    name: a.name,
+                    isDefault: a.isDefault,
+                    defaultEffort: null,
+                    supportedEfforts: [...a.supportedEfforts],
+                  });
+                }
+              }
+              agy = {
+                ready: raw.ready,
+                mode: raw.mode,
+                models: raw.ready ? [...combined.values()] : [],
+                ...(!raw.ready ? { error: '本机 Antigravity 尚未就绪' } : {}),
+              };
+            }
+            return { checkedAt, codex, antigravity: agy };
+          },
+        },
         target: () => session.readingTarget(),
         endpoint: process.env.HOST_AGENT_LOCAL_ADMIN_ENDPOINT,
       });

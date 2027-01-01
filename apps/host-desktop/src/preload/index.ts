@@ -109,6 +109,10 @@ const api: HostDesktopApi = {
   runScheduledTask: (req) => ipcRenderer.invoke(IPC_CHANNELS.runScheduledTask, req),
   listScheduledTaskRuns: (req) => ipcRenderer.invoke(IPC_CHANNELS.listScheduledTaskRuns, req),
   reportScheduledTaskRun: (req) => ipcRenderer.invoke(IPC_CHANNELS.reportScheduledTaskRun, req),
+  getUserSettings: () => ipcRenderer.invoke(IPC_CHANNELS.getUserSettings),
+  updateUserSettings: (input) => ipcRenderer.invoke(IPC_CHANNELS.updateUserSettings, input),
+  listAgentModelCatalogs: (options) =>
+    ipcRenderer.invoke(IPC_CHANNELS.listAgentModelCatalogs, options),
   onAgentInstallStateChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
       listener(state);

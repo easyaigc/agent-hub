@@ -5042,7 +5042,7 @@ export class RuntimeSession {
       throw new RuntimeError(400, '消息不能为空');
     if (
       reply.effort &&
-      !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(reply.effort)
+      (typeof reply.effort !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(reply.effort))
     )
       throw new RuntimeError(400, '无效推理设置');
     for (const id of reply.attachmentIds)

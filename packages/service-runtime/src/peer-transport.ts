@@ -38,6 +38,7 @@ import {
 } from '@codex-manage/protocol';
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
 import { SharedNetworkConfigStore } from './network-config.js';
+import { resolveEffectiveModelAndEffort, type AgentDefaultModelConfig } from './user-settings.js';
 import { filterL3aDirectCandidates, RelayRoomClient } from './relay-client.js';
 import {
   assertSafePrivateRead,
@@ -50,16 +51,7 @@ const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const CHAT_ACTION_THREAD_ID_PATTERN = /^[a-zA-Z0-9_-]{8,100}$/;
 const CODEX_SEND_MODES = ['auto', 'next-turn', 'queue', 'steer'] as const;
 const HOST_CODEX_PERMISSION_MODE = 'full-access' as const;
-const CODEX_EFFORTS = [
-  'none',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
-] as const;
+const CODEX_EFFORT_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 
 type CodexSendMode = (typeof CODEX_SEND_MODES)[number];
 type CodexPermissionMode = typeof HOST_CODEX_PERMISSION_MODE;
@@ -82,10 +74,25 @@ function normalizeHostCodexPermissionMode(permissionMode?: string): CodexPermiss
 
 function validateEffort(effort?: string): string | undefined {
   if (effort === undefined) return undefined;
-  if (!CODEX_EFFORTS.includes(effort as (typeof CODEX_EFFORTS)[number])) {
+  if (!CODEX_EFFORT_PATTERN.test(effort)) {
     throw Object.assign(new Error('INVALID_EFFORT'), { code: 'INVALID_EFFORT' });
   }
   return effort;
+}
+
+function validateCodexModel(model?: string): string | undefined {
+  if (model === undefined) return undefined;
+  const trimmed = model.trim();
+  if (!trimmed || trimmed.length > 200) {
+    throw Object.assign(new Error('INVALID_MODEL'), { code: 'INVALID_MODEL' });
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 32 || code === 127) {
+      throw Object.assign(new Error('INVALID_MODEL'), { code: 'INVALID_MODEL' });
+    }
+  }
+  return trimmed;
 }
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_CODEX_MESSAGE_BYTES = 8 * 1024;
@@ -1698,6 +1705,10 @@ interface AntigravityLedgerRecord {
   conversationId: string | null;
   target: RuntimeTarget;
   textSha256: string;
+  explicitModel?: string;
+  explicitEffort?: string;
+  resolvedModel?: string;
+  resolvedEffort?: string;
   createdAt: string;
   submitted: boolean;
   lastState?: string;
@@ -1715,6 +1726,8 @@ export async function sendPeerAntigravityMessage(
     title?: string;
     model?: string;
     effort?: string;
+    defaultModelConfig?: AgentDefaultModelConfig;
+    resolveDefaultModelConfig?: () => AgentDefaultModelConfig | undefined;
     projectId?: string;
     asUser?: boolean;
     text: string;
@@ -1783,18 +1796,6 @@ export async function sendPeerAntigravityMessage(
       code: 'EXPECTED_TURN_ONLY_FOR_IMMEDIATE_INPUT',
     });
   }
-  const effort = options.effort?.toLowerCase();
-  if (
-    effort !== undefined &&
-    (!options.model ||
-      !/^[A-Za-z0-9._-]{1,64}$/.test(options.model) ||
-      !/^[a-z][a-z0-9_]{0,23}$/.test(effort) ||
-      options.asUser === false)
-  ) {
-    throw Object.assign(new Error('Use --model <id> --effort <level> with create or user send'), {
-      code: 'INVALID_ARGUMENT',
-    });
-  }
   const normalizedText = validateMessageText(options.text, 'antigravity');
   const textSha = sha256Hex(normalizedText);
   const peer = registry.resolvePeer(selector, { agentId: 'codex' });
@@ -1803,12 +1804,58 @@ export async function sendPeerAntigravityMessage(
   ensurePrivateDirectory(registry.operationsDir);
   const ledgerPath = join(registry.operationsDir, `antigravity-${operationId}.json`);
 
+  let ledger: AntigravityLedgerRecord | undefined;
+  let effectiveModel: string | undefined;
+  let effectiveEffortRaw: string | undefined;
+  let callerMatchesSavedExplicit = false;
+
+  if (existsSync(ledgerPath)) {
+    assertSafePrivateRead(ledgerPath);
+    ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as AntigravityLedgerRecord;
+    callerMatchesSavedExplicit =
+      options.model === ledger.explicitModel && options.effort === ledger.explicitEffort;
+    if (
+      callerMatchesSavedExplicit &&
+      (ledger.resolvedModel !== undefined || ledger.resolvedEffort !== undefined)
+    ) {
+      effectiveModel = ledger.resolvedModel;
+      effectiveEffortRaw = ledger.resolvedEffort;
+    } else {
+      // For conflict detection on explicit retries (e.g. changing only --effort on a default-resolved op),
+      // anchor omitted model to the ledger's resolvedModel so intent comparison raises OPERATION_ID_CONFLICT
+      // rather than masking a conflict behind INVALID_ARGUMENT.
+      effectiveModel = options.model !== undefined ? options.model : ledger.resolvedModel;
+      effectiveEffortRaw = options.effort;
+    }
+  } else if (options.action === 'create') {
+    const defaultModelCfg = options.defaultModelConfig ?? options.resolveDefaultModelConfig?.();
+    if (defaultModelCfg) {
+      const resolved = resolveEffectiveModelAndEffort(
+        defaultModelCfg,
+        {
+          ...(options.model !== undefined ? { model: options.model } : {}),
+          ...(options.effort !== undefined ? { effort: options.effort } : {}),
+        },
+        { requireModelForEffort: true },
+      );
+      effectiveModel = resolved.model;
+      effectiveEffortRaw = resolved.effort;
+    } else {
+      effectiveModel = options.model;
+      effectiveEffortRaw = options.effort;
+    }
+  } else {
+    effectiveModel = options.model;
+    effectiveEffortRaw = options.effort;
+  }
+
+  const effort = effectiveEffortRaw?.toLowerCase();
   const intentSha256 = sha256Hex(
     JSON.stringify([
       options.action,
       requestedConversationId,
       options.title,
-      options.model,
+      effectiveModel,
       options.projectId,
       options.action === 'send' ? (options.asUser ?? true) : options.asUser,
       mode,
@@ -1818,10 +1865,8 @@ export async function sendPeerAntigravityMessage(
       ...(expectedTurnId !== undefined ? [`turn:${expectedTurnId}`] : []),
     ]),
   );
-  let ledger: AntigravityLedgerRecord | undefined;
-  if (existsSync(ledgerPath)) {
-    assertSafePrivateRead(ledgerPath);
-    ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as AntigravityLedgerRecord;
+
+  if (ledger) {
     if (
       ledger.operationId !== operationId ||
       ((effort !== undefined || mode === 'steer' || expectedTurnId !== undefined) &&
@@ -1836,6 +1881,22 @@ export async function sendPeerAntigravityMessage(
     ) {
       throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
     }
+  }
+
+  if (
+    effort !== undefined &&
+    (!effectiveModel ||
+      !/^[A-Za-z0-9._-]{1,64}$/.test(effectiveModel) ||
+      !/^[a-z][a-z0-9_]{0,23}$/.test(effort) ||
+      options.asUser === false ||
+      (ledger !== undefined && !callerMatchesSavedExplicit && options.model === undefined))
+  ) {
+    throw Object.assign(new Error('Use --model <id> --effort <level> with create or user send'), {
+      code: 'INVALID_ARGUMENT',
+    });
+  }
+
+  if (ledger) {
     // Never blind-replay an already-recorded Antigravity operation: query its real receipt first!
     const existingStatus = await fetchPeerAntigravityStatus(registry, selector, operationId);
     const existingReceipt = existingStatus.status.operations.find(
@@ -1902,7 +1963,7 @@ export async function sendPeerAntigravityMessage(
       });
     }
     const { groups } = await readAntigravityModels(registry, peer, fresh.status);
-    const selected = groups.find((group) => group.id === options.model);
+    const selected = groups.find((group) => group.id === effectiveModel);
     if (!Array.isArray(selected?.supportedEfforts) || !selected.supportedEfforts.includes(effort)) {
       throw Object.assign(
         new Error('Choose a supported pair from agent-hub antigravity models --peer <hostId>'),
@@ -1980,7 +2041,7 @@ export async function sendPeerAntigravityMessage(
       ...(wireDeliveryMode === 'steer' && expectedTurnId ? { expectedTurnId } : {}),
       ...(targetConversationId ? { conversationId: targetConversationId } : {}),
       ...(options.title ? { title: options.title } : {}),
-      ...(options.model ? { model: options.model } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(options.projectId ? { projectId: options.projectId } : {}),
       ...(resolvedAsUser !== undefined ? { asUser: resolvedAsUser } : {}),
       operationId,
@@ -2037,6 +2098,10 @@ export async function sendPeerAntigravityMessage(
     conversationId: targetConversationId,
     target: fresh.status.target,
     textSha256: textSha,
+    ...(options.model !== undefined ? { explicitModel: options.model } : {}),
+    ...(options.effort !== undefined ? { explicitEffort: options.effort } : {}),
+    ...(effectiveModel !== undefined ? { resolvedModel: effectiveModel } : {}),
+    ...(effort !== undefined ? { resolvedEffort: effort } : {}),
     createdAt: ledger?.createdAt ?? new Date().toISOString(),
     submitted: true,
   };
@@ -2198,6 +2263,78 @@ export async function fetchPeerCodexWorkspace(
   };
 }
 
+export interface CodexModelSummary {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  defaultEffort: string | null;
+  defaultSpeed: string | null;
+  supportedSpeeds: string[];
+  supportedEfforts: string[];
+}
+
+export async function fetchPeerCodexModels(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+): Promise<{
+  hostId: string;
+  name: string;
+  endpointUsed: string;
+  models: CodexModelSummary[];
+}> {
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const qs = new URLSearchParams({ hostId: peer.target.hostId });
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: `/v1/models?${qs.toString()}`,
+    method: 'GET',
+    timeoutMs: 12_000,
+  });
+  if (result.statusCode !== 200) {
+    throw createPeerHttpError(result.statusCode, result.bodyText, `HTTP_${result.statusCode}`);
+  }
+  const data = JSON.parse(result.bodyText) as { models?: unknown };
+  const rawModels = Array.isArray(data.models) ? data.models : [];
+  const models: CodexModelSummary[] = [];
+  for (const item of rawModels) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+    if (!id) continue;
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : id;
+    const supportedEfforts = Array.isArray(rec.supportedEfforts)
+      ? rec.supportedEfforts
+          .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+          .map((v) => v.trim())
+      : [];
+    const supportedSpeeds = Array.isArray(rec.supportedSpeeds)
+      ? rec.supportedSpeeds
+          .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+          .map((v) => v.trim())
+      : [];
+    models.push({
+      id,
+      name,
+      isDefault: rec.isDefault === true,
+      defaultEffort:
+        typeof rec.defaultEffort === 'string' && rec.defaultEffort.trim()
+          ? rec.defaultEffort.trim()
+          : null,
+      defaultSpeed:
+        typeof rec.defaultSpeed === 'string' && rec.defaultSpeed.trim()
+          ? rec.defaultSpeed.trim()
+          : null,
+      supportedSpeeds,
+      supportedEfforts,
+    });
+  }
+  return {
+    hostId: peer.target.hostId,
+    name: peer.name,
+    endpointUsed: result.endpointUsed,
+    models,
+  };
+}
+
 export async function fetchPeerCodexHistory(
   registry: UnifiedPeerRegistry,
   selector: string,
@@ -2331,6 +2468,7 @@ export async function sendPeerCodexMessage(
     text: string;
     mode?: 'auto' | 'next-turn' | 'queue' | 'steer';
     expectedTurnId?: string;
+    model?: string;
     effort?: string;
     permissionMode?: string;
     confirmTimeoutMs?: number;
@@ -2352,6 +2490,7 @@ export async function sendPeerCodexMessage(
   }
   const mode = validateSendMode(options.mode);
   const hasPermissionModeArg = options.permissionMode !== undefined;
+  const explicitModel = validateCodexModel(options.model);
   const explicitEffort = validateEffort(options.effort);
   const expectedTurnId = options.expectedTurnId?.trim();
   if (mode === 'steer') {
@@ -2360,7 +2499,7 @@ export async function sendPeerCodexMessage(
         code: 'EXPECTED_TURN_ID_REQUIRED',
       });
     }
-    if (explicitEffort !== undefined || hasPermissionModeArg) {
+    if (explicitModel !== undefined || explicitEffort !== undefined || hasPermissionModeArg) {
       throw Object.assign(new Error('STEER_CANNOT_CHANGE_GENERATION_SETTINGS'), {
         code: 'STEER_CANNOT_CHANGE_GENERATION_SETTINGS',
       });
@@ -2385,6 +2524,7 @@ export async function sendPeerCodexMessage(
       textSha256: string;
       requestedMode?: string;
       permissionMode?: string;
+      model?: string;
       effort?: string;
       expectedTurnId?: string;
     };
@@ -2393,6 +2533,7 @@ export async function sendPeerCodexMessage(
       saved.threadId !== options.threadId ||
       saved.textSha256 !== textSha ||
       (saved.requestedMode !== undefined && saved.requestedMode !== mode) ||
+      (explicitModel !== undefined && saved.model !== undefined && saved.model !== explicitModel) ||
       (explicitEffort !== undefined &&
         saved.effort !== undefined &&
         saved.effort !== explicitEffort) ||
@@ -2456,6 +2597,7 @@ export async function sendPeerCodexMessage(
         requestedMode: mode,
         mode: resolvedMode,
         ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
+        ...(resolvedMode !== 'steer' && explicitModel ? { model: explicitModel } : {}),
         ...(resolvedMode !== 'steer' && explicitEffort ? { effort: explicitEffort } : {}),
         ...(resolvedMode === 'steer' && expectedTurnId ? { expectedTurnId } : {}),
         createdAt: new Date().toISOString(),
@@ -2473,6 +2615,7 @@ export async function sendPeerCodexMessage(
     attachmentIds: [],
     mode: resolvedMode,
     ...(resolvedMode === 'steer' && expectedTurnId ? { expectedTurnId } : {}),
+    ...(resolvedMode !== 'steer' && explicitModel ? { model: explicitModel } : {}),
     ...(resolvedMode !== 'steer' && explicitEffort ? { effort: explicitEffort } : {}),
     ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
   };
@@ -2574,7 +2717,10 @@ export async function createPeerCodexThread(
     projectId?: string | null;
     operationId?: string;
     text: string;
+    model?: string;
     effort?: string;
+    defaultModelConfig?: AgentDefaultModelConfig;
+    resolveDefaultModelConfig?: () => AgentDefaultModelConfig | undefined;
     permissionMode?: string;
     confirmTimeoutMs?: number;
     pollIntervalMs?: number;
@@ -2593,7 +2739,8 @@ export async function createPeerCodexThread(
   if (!UUID_PATTERN.test(operationId)) {
     throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
   }
-  const explicitEffort = validateEffort(options.effort);
+  const callerExplicitModel = validateCodexModel(options.model);
+  const callerExplicitEffort = validateEffort(options.effort);
   const normalizedText = validateMessageText(options.text, 'codex');
   const textSha = sha256Hex(normalizedText);
   const projectId = options.projectId?.trim() ? options.projectId.trim() : null;
@@ -2634,15 +2781,15 @@ export async function createPeerCodexThread(
       projectId: string | null;
       textSha256: string;
       permissionMode?: string;
+      model?: string;
       effort?: string;
     };
     if (
       saved.hostId !== peer.target.hostId ||
       saved.projectId !== projectId ||
       saved.textSha256 !== textSha ||
-      (explicitEffort !== undefined &&
-        saved.effort !== undefined &&
-        saved.effort !== explicitEffort)
+      (callerExplicitModel !== undefined && saved.model !== callerExplicitModel) ||
+      (callerExplicitEffort !== undefined && saved.effort !== callerExplicitEffort)
     ) {
       throw Object.assign(new Error('OPERATION_ID_CONFLICT'), { code: 'OPERATION_ID_CONFLICT' });
     }
@@ -2661,6 +2808,19 @@ export async function createPeerCodexThread(
     };
   }
 
+  const defaultModelCfg = options.defaultModelConfig ?? options.resolveDefaultModelConfig?.();
+  const resolvedGen = defaultModelCfg
+    ? resolveEffectiveModelAndEffort(defaultModelCfg, {
+        ...(options.model !== undefined ? { model: options.model } : {}),
+        ...(options.effort !== undefined ? { effort: options.effort } : {}),
+      })
+    : {
+        ...(options.model !== undefined ? { model: options.model } : {}),
+        ...(options.effort !== undefined ? { effort: options.effort } : {}),
+      };
+  const effectiveModel = validateCodexModel(resolvedGen.model);
+  const effectiveEffort = validateEffort(resolvedGen.effort);
+
   checkCoordinationHeader(normalizedText);
   const effectivePermissionMode = normalizeHostCodexPermissionMode(options.permissionMode);
   writeAtomicPrivateFile(
@@ -2674,7 +2834,8 @@ export async function createPeerCodexThread(
         projectId,
         textSha256: textSha,
         permissionMode: effectivePermissionMode,
-        ...(explicitEffort ? { effort: explicitEffort } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
         createdAt: new Date().toISOString(),
       },
       null,
@@ -2689,7 +2850,8 @@ export async function createPeerCodexThread(
     text: normalizedText,
     attachments: [],
     permissionMode: effectivePermissionMode,
-    ...(explicitEffort ? { effort: explicitEffort } : {}),
+    ...(effectiveModel ? { model: effectiveModel } : {}),
+    ...(effectiveEffort ? { effort: effectiveEffort } : {}),
   };
 
   const prepared = await executeAuthenticatedPeerRequest(registry, peer, {

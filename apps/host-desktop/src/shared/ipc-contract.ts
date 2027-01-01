@@ -103,6 +103,9 @@ export const IPC_CHANNELS = {
   runScheduledTask: 'hostDesktop:runScheduledTask',
   listScheduledTaskRuns: 'hostDesktop:listScheduledTaskRuns',
   reportScheduledTaskRun: 'hostDesktop:reportScheduledTaskRun',
+  getUserSettings: 'hostDesktop:getUserSettings',
+  updateUserSettings: 'hostDesktop:updateUserSettings',
+  listAgentModelCatalogs: 'hostDesktop:listAgentModelCatalogs',
   onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
@@ -736,6 +739,62 @@ export interface DesktopScheduledTaskCalendarQueryDto {
   includePaused?: boolean;
 }
 
+export type DefaultModelAgentId = 'antigravity' | 'codex' | 'easywork';
+
+export interface AgentDefaultModelConfigDto {
+  model: string | null;
+  effort: string | null;
+}
+
+export interface DefaultModelsSettingsDto {
+  antigravity: AgentDefaultModelConfigDto;
+  codex: AgentDefaultModelConfigDto;
+  easywork: AgentDefaultModelConfigDto;
+}
+
+export interface UserSettingsDto {
+  schemaVersion: 1;
+  updatedAt: string;
+  defaultModels: DefaultModelsSettingsDto;
+}
+
+export interface UserSettingsSnapshotDto {
+  settings: UserSettingsDto;
+  settingsFileLabel: string;
+}
+
+export interface UpdateUserSettingsInputDto {
+  defaultModels?: Partial<
+    Record<DefaultModelAgentId, { model?: string | null; effort?: string | null }>
+  >;
+}
+
+export interface AgentModelOptionDto {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  defaultEffort: string | null;
+  supportedEfforts: readonly string[];
+  providerId?: string;
+}
+
+export interface AgentModelCatalogDto {
+  agent: DefaultModelAgentId;
+  available: boolean;
+  sourceLabel: string | null;
+  sourceHostId: string | null;
+  models: readonly AgentModelOptionDto[];
+  checkedAt: string;
+  error?: string;
+}
+
+export interface AgentModelCatalogsSnapshotDto {
+  checkedAt: string;
+  antigravity: AgentModelCatalogDto;
+  codex: AgentModelCatalogDto;
+  easywork: AgentModelCatalogDto;
+}
+
 export interface HostDesktopApi {
   readonly platform: string;
   openWindowsTitlebarMenu: (menu: WindowsTitlebarMenu, x: number, y: number) => Promise<void>;
@@ -892,6 +951,11 @@ export interface HostDesktopApi {
   reportScheduledTaskRun: (
     req: DesktopScheduledTaskReportRequestDto,
   ) => Promise<ScheduledTaskRunRecord>;
+  getUserSettings: () => Promise<UserSettingsSnapshotDto>;
+  updateUserSettings: (input: UpdateUserSettingsInputDto) => Promise<UserSettingsSnapshotDto>;
+  listAgentModelCatalogs: (options?: {
+    agent?: DefaultModelAgentId;
+  }) => Promise<AgentModelCatalogsSnapshotDto>;
   onAgentInstallStateChanged: (listener: (state: AgentInstallStateDto) => void) => () => void;
   onStateChanged: (listener: () => void) => () => void;
 }

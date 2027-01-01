@@ -38,10 +38,11 @@ import {
 import { isPeerConfigInvalid, isWorkspaceUnavailable } from './components/peer-status.js';
 import { PairingModal } from './components/PairingModal.js';
 import { ScheduledTasksPage } from './components/ScheduledTasksPage.js';
+import { SettingsPage } from './components/SettingsPage.js';
 import { SidebarUpdateControl } from './components/SidebarUpdateControl.js';
 import { WindowsTitlebar } from './components/WindowsTitlebar.js';
 
-type NavTab = 'overview' | 'service' | 'discovery' | 'schedules' | 'authorization';
+type NavTab = 'overview' | 'service' | 'discovery' | 'schedules' | 'authorization' | 'settings';
 
 const INITIAL_DISCOVERY: DiscoverySessionDto = {
   scanning: false,
@@ -1098,6 +1099,13 @@ export function App() {
             </>
           ),
         };
+      case 'settings':
+        return {
+          title: '设置',
+          subtitle:
+            '管理全局协作偏好与各目标 Agent 终端的新建派单默认模型，配置自动同步给 agent-hub CLI 与定时任务。',
+          actions: null,
+        };
     }
   })();
 
@@ -1177,6 +1185,14 @@ export function App() {
             {inbound.bindings.filter((b) => !b.revoked).length > 0 && (
               <span className="nav-badge">{inbound.bindings.filter((b) => !b.revoked).length}</span>
             )}
+          </button>
+          <button
+            type="button"
+            data-nav="settings"
+            className={`nav-item ${tab === 'settings' ? 'active' : ''}`}
+            onClick={() => setTab('settings')}
+          >
+            <span>设置</span>
           </button>
         </nav>
 
@@ -1580,6 +1596,8 @@ export function App() {
                   onSelectPeer={handleSelectPeer}
                 />
               )}
+
+              {tab === 'settings' && <SettingsPage onToast={showToast} />}
             </div>
           )}
         </div>

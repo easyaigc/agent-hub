@@ -1429,14 +1429,22 @@ export async function fetchEasyWorkWorkspace(
   );
 }
 
-export async function fetchEasyWorkModels(registry: UnifiedPeerRegistry, peerSelector: string) {
+export async function fetchEasyWorkModels(
+  registry: UnifiedPeerRegistry,
+  peerSelector: string,
+  options: { limit?: number } = {},
+) {
   return await withEasyWorkPeerChannel(
     registry,
     peerSelector,
     async ({ peer, channel, endpointUsed }) => {
       const res = (await channel.request('model/list', {})) as Record<string, unknown>;
       const rawModels = Array.isArray(res.models) ? res.models : [];
-      const models = rawModels.slice(0, 60).map((m) => {
+      const maxReturned =
+        typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+          ? Math.floor(options.limit)
+          : 60;
+      const models = rawModels.slice(0, maxReturned).map((m) => {
         const obj = isObjectRecord(m) ? m : {};
         return {
           id: String(obj.id ?? ''),
@@ -2026,8 +2034,12 @@ export async function sendEasyWorkMessage(
         code: 'EXPECTED_TURN_ID_REQUIRED',
       });
     }
-    if (options.permissionMode !== undefined || options.effort !== undefined) {
-      throw Object.assign(new Error('STEER_FORBIDS_PERMISSION_OR_EFFORT_OVERRIDE'), {
+    if (
+      options.permissionMode !== undefined ||
+      options.model !== undefined ||
+      options.effort !== undefined
+    ) {
+      throw Object.assign(new Error('STEER_FORBIDS_PERMISSION_MODEL_OR_EFFORT_OVERRIDE'), {
         code: 'STEER_OVERRIDE_FORBIDDEN',
       });
     }

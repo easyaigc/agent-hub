@@ -391,6 +391,8 @@ export class ScheduledTaskEngine {
     const existing = this.getTask(scheduleId);
     const patch = parseUpdateScheduledTaskInput(rawPatch);
     const now = this.nowFn();
+    const nextAgent = patch.agent ?? existing.agent;
+    const agentChanged = nextAgent !== existing.agent;
     const nextSessionMode = patch.sessionMode ?? existing.sessionMode;
     const nextThreadId = patch.threadId !== undefined ? patch.threadId : existing.threadId;
     if (nextSessionMode === 'reuse' && !nextThreadId) {
@@ -398,15 +400,29 @@ export class ScheduledTaskEngine {
     }
     const nextSchedule = patch.schedule ? normalizeScheduleSpec(patch.schedule) : existing.schedule;
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
+    const enteringReuse = existing.sessionMode !== 'reuse' && nextSessionMode === 'reuse';
+    const nextModel =
+      patch.model !== undefined
+        ? patch.model
+        : enteringReuse || agentChanged
+          ? null
+          : (existing.model ?? null);
+    const modelChanged = nextModel !== (existing.model ?? null);
+    const nextEffort =
+      patch.effort !== undefined
+        ? patch.effort
+        : enteringReuse || agentChanged || modelChanged
+          ? null
+          : (existing.effort ?? null);
     const updated: ScheduledTaskRecord = {
       ...existing,
       ...(patch.name !== undefined ? { name: patch.name } : {}),
-      ...(patch.agent !== undefined ? { agent: patch.agent } : {}),
+      agent: nextAgent,
       ...(patch.projectId !== undefined ? { projectId: patch.projectId } : {}),
       sessionMode: nextSessionMode,
       threadId: nextThreadId,
-      ...(patch.model !== undefined ? { model: patch.model } : {}),
-      ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+      model: nextModel,
+      effort: nextEffort,
       schedule: nextSchedule,
       ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
       ...(patch.onBusy !== undefined ? { onBusy: patch.onBusy } : {}),

@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import {
   HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES,
   HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES,
+  HOST_LOCAL_ADMIN_MODELS_CAPABILITY,
   HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
   machineRuntimeTargetKey,
   parseHostLocalAdminRequest,
@@ -14,6 +15,7 @@ import {
   type HostAccessGrantType,
   type HostLocalAdminHealthResult,
   type HostLocalAdminMachineTarget,
+  type HostLocalAdminModelsResult,
   type HostLocalAdminRequest,
   type HostLocalAdminResponse,
   type HostReciprocalBindingIssuedResult,
@@ -40,6 +42,7 @@ export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   RECIPROCAL_PAIRING_CAPABILITY,
   'relay-config:v1',
   SCHEDULED_TASKS_CAPABILITY,
+  HOST_LOCAL_ADMIN_MODELS_CAPABILITY,
 ] as const;
 
 export function resolveHostLocalAdminEndpoint(directory: string, hostId: string): string {
@@ -117,6 +120,10 @@ export interface HostLocalAdminReciprocalIssuer {
   }) => Promise<HostReciprocalBindingIssuedResult>;
 }
 
+export interface HostLocalAdminModelsProvider {
+  listModels: () => Promise<HostLocalAdminModelsResult>;
+}
+
 /**
  * Authoritative same-process local admin IPC server for Host Desktop Manager.
  * macOS/POSIX binds a 0600 Unix socket inside the 0700 private state dir.
@@ -129,6 +136,7 @@ export async function startHostLocalAdminServer(options: {
   reciprocal?: HostLocalAdminReciprocalIssuer;
   relay?: HostLocalAdminRelayController;
   scheduledTasks?: ScheduledTaskEngine;
+  models?: HostLocalAdminModelsProvider;
   target: () => RuntimeTarget;
   endpoint?: string | undefined;
 }): Promise<HostLocalAdminServerHandle> {
@@ -177,6 +185,7 @@ export async function startHostLocalAdminServer(options: {
           if (c === RECIPROCAL_PAIRING_CAPABILITY && !options.reciprocal) return false;
           if (c === 'relay-config:v1' && !options.relay) return false;
           if (c === SCHEDULED_TASKS_CAPABILITY && !options.scheduledTasks) return false;
+          if (c === HOST_LOCAL_ADMIN_MODELS_CAPABILITY && !options.models) return false;
           return true;
         });
         const result: HostLocalAdminHealthResult = {
@@ -388,6 +397,17 @@ export async function startHostLocalAdminServer(options: {
           requestId,
           ok: true,
           result: issued,
+        };
+      }
+      if (req.operation === 'listModels') {
+        if (!options.models) {
+          throw new RuntimeError(501, '此 Host 未启用本机模型目录能力', 'MODELS_UNSUPPORTED');
+        }
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: await options.models.listModels(),
         };
       }
       if (!options.grants) {

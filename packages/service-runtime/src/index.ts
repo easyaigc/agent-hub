@@ -12,6 +12,7 @@ export * from './companion-installer.js';
 export * from './release-manifest.js';
 export * from './relay-crypto.js';
 export * from './network-config.js';
+export * from './user-settings.js';
 export * from './relay-client.js';
 
 interface ServiceOptions {

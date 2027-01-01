@@ -414,9 +414,7 @@ export class DesktopCreationBroker {
       (input.model !== undefined &&
         (typeof input.model !== 'string' || !input.model || input.model.length > 200)) ||
       (input.effort !== undefined &&
-        !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(
-          input.effort,
-        )) ||
+        (typeof input.effort !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(input.effort))) ||
       (input.permissionMode !== undefined &&
         !['read-only', 'guardian-approvals', 'full-access'].includes(input.permissionMode)) ||
       (input.speed !== undefined && !['standard', 'fast', 'ultrafast'].includes(input.speed))

@@ -32,10 +32,10 @@ Codex、EasyWork 与 Antigravity（v2 对端声明 `antigravity:queue:v1` 时）
    agent-hub probe --peer <名称|别名|hostId>
    ```
 2. **与对端 Codex 协作（默认异步派发）**
-   - 先只读查询项目与未归档会话：`agent-hub codex workspace --peer <peer>`
-   - 独立新任务优先新建专用会话：`agent-hub codex create --peer <peer> [--project-id <id>] --text "..."`
+   - 先只读查询项目、未归档会话与可用模型：`agent-hub codex workspace --peer <peer>`、`agent-hub codex models --peer <peer>`
+   - 独立新任务优先新建专用会话：`agent-hub codex create --peer <peer> [--project-id <id>] [--model <id>] [--effort <level>] --text "..."`（省略 `--model` 时自动读取本机 `~/.config/agent-hub/user-settings-v1.json` 中为 Codex 配置的默认模型与推理强度；未配置则沿用目标终端默认）
    - 续聊或回传先用 `agent-hub codex history --peer <peer> --thread-id <id>` 核对当前任务、状态和 `turnId`，按[消息时机](#已有对话的消息何时执行)选择模式。
-   - 当前轮需要澄清或纠正时用 `agent-hub codex send --peer <peer> --thread-id <id> --operation-id <uuid> --mode steer --expected-turn-id <turnId> --text-file <消息文件>`。排队或开启新轮时将模式参数和轮次参数一起换成 `--mode queue` 或 `--mode next-turn`。
+   - 当前轮需要澄清或纠正时用 `agent-hub codex send --peer <peer> --thread-id <id> --operation-id <uuid> --mode steer --expected-turn-id <turnId> --text-file <消息文件>`。排队或开启新轮时将模式参数和轮次参数一起换成 `--mode queue` 或 `--mode next-turn`（对已有会话 `send` 省略 `--model` 时绝不注入设置页默认模型，保持原会话模型；仅在显式传 `--model` 时切换）。
    - 用 `codex queue` 查队列、`codex receipt` 查回执。只有决定提升原项时才执行 `codex queue-execute`。
    - 任务完结且不再需要该分派会话时收尾归档：`agent-hub codex archive --peer <peer> --thread-id <id>`（需要恢复时用 `codex unarchive`）。
 3. **与对端 EasyWork 协作（原生 `:4319` 加密通道，默认异步派发）**
@@ -150,8 +150,8 @@ Codex、EasyWork 与 Antigravity（v2 对端声明 `antigravity:queue:v1` 时）
   - 禁止在正文中塞入 Base64、data URI、大文件、完整补丁或长日志——必须先走 `agent-hub transfer send` 并确认退出码 `0`（`status: "completed"`），正文只引用 `operationId`、远端 `destinationPath`、大小与 `sha256`（对端按只读方式读取该绝对路径并核对 `sha256`）。
 - **操作不可变与防重放**：除 Antigravity 明确受理前拒绝（`ANTIGRAVITY_REJECTED_BUSY`，按 CLI 参考核对后可原样重试）外，重复传入同一小写 UUID `--operation-id` 时只查询已有回执、不重发正文或字节；网络超时/结果未知时先查 `receipt` / `create-status` / `antigravity status` / `transfer status`，切勿盲目重放。注意 `codex queue-execute` 当前无 `--operation-id` 幂等账本（`antigravity queue-execute` / `queue-cancel` / `stop` 在服务端按原 `operationId` / `turnId` 原生幂等），调用前均应先查 `history` 或 `queue` 状态、避免盲目重复执行。
 - **权限、模型速度与推理设置说明**：
-  - **权限模式默认与显式审批边界**：Host 模式下的 Codex 自动化协作（包括只读评审、代码核对、探测与同通道回传）**一律强制完全权限 `full-access`**（隐藏低权限参数，误传也会改写为 `full-access`）。EasyWork 省略 `--permission-mode` 时**默认 `allow_all`**，仅在需要受控高风险确认或逐步审批时显式传入 `--permission-mode confirm_high_risk` / `confirm_every_operation`，并配合 `easywork approvals` / `approve` / `deny` 完成远程无抢焦点审批。只读评审等“不改仓库文件”的约束写在任务提示词中即可，同时默认省略 `model` / `effort` / `speed` / `serviceTier` 以沿用目标原有模型与速度设置。
-  - **`steer` 与队列提升不改原轮和原意图**：`--mode steer`（Codex / EasyWork 须传 `--expected-turn-id`，Antigravity 推荐传 `--expected-turn-id`）与 `codex queue-execute` / `antigravity queue-execute` 均**禁止**传入权限参数、`--effort`（Antigravity `steer` 亦禁止传 `--model`/`--title`/`--as-system`），分别沿用当前运行轮或原队列项的设置与意图；若运行中目标 Codex 桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
+  - **权限模式默认与显式审批边界**：Host 模式下的 Codex 自动化协作（包括只读评审、代码核对、探测与同通道回传）**一律强制完全权限 `full-access`**（隐藏低权限参数，误传也会改写为 `full-access`）。EasyWork 省略 `--permission-mode` 时**默认 `allow_all`**，仅在需要受控高风险确认或逐步审批时显式传入 `--permission-mode confirm_high_risk` / `confirm_every_operation`，并配合 `easywork approvals` / `approve` / `deny` 完成远程无抢焦点审批。只读评审等“不改仓库文件”的约束写在任务提示词中即可，同时默认省略 `speed` / `serviceTier` 以沿用目标原有速度设置；新建会话（`antigravity create` / `codex create` / `easywork create` 与非复用会话的 `schedule create`）按「显式 `--model`/`--effort` > 本机设置页 `~/.config/agent-hub/user-settings-v1.json` 默认 > 目标终端原生默认」生效，对已有会话的 `send`、`steer` 与 `queue-execute` 绝不注入设置页默认模型。
+  - **`steer` 与队列提升不改原轮和原意图**：`--mode steer`（Codex / EasyWork 须传 `--expected-turn-id`，Antigravity 推荐传 `--expected-turn-id`）与 `codex queue-execute` / `antigravity queue-execute` 均**禁止**传入权限参数、`--model`、`--effort`（Antigravity `steer` 亦禁止传 `--title`/`--as-system`），分别沿用当前运行轮或原队列项的设置与意图；若运行中目标 Codex 桌面会话本身非 `full-access`，`queue` 会被对端原生队列安全拒绝，不会静默降权排队。
   - **兼容旧端、不重放与安全边界**：兼容旧版 `hosts.json` / `antigravity v1` / 旧账本；已受理或结果未知的操作重入仅查原回执，不重放、不代点审批、不修改全局安全设置。
 - **绝不泄露凭据**：严禁输出或回传 `aht_` / `ahp_` 授权码、`deviceToken`、Host Key 或私钥内容。
 

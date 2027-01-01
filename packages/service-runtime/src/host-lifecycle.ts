@@ -167,7 +167,11 @@ function sleepSyncBriefMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-export function writeAtomicPrivateFile(filePath: string, content: string | Buffer): void {
+export function writeAtomicPrivateFile(
+  filePath: string,
+  content: string | Buffer,
+  options?: { beforeRename?: (tempPath: string) => void },
+): void {
   const dir = dirname(filePath);
   ensurePrivateDirectory(dir);
   const tmp = join(dir, `.${randomUUID()}.tmp`);
@@ -184,6 +188,7 @@ export function writeAtomicPrivateFile(filePath: string, content: string | Buffe
   }
   try {
     if (process.platform !== 'win32') chmodSync(tmp, 0o600);
+    options?.beforeRename?.(tmp);
     // On Windows, AV scanners or search indexers may transiently lock the target/temp file during rename.
     // Apply bounded exponential backoff retries (<1s total) before surfacing the error.
     let attempt = 0;

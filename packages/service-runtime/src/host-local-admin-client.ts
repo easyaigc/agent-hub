@@ -15,6 +15,7 @@ import {
   type HostLocalAdminBindingSummary,
   type HostLocalAdminHealthResult,
   type HostLocalAdminMachineTarget,
+  type HostLocalAdminModelsResult,
   type HostLocalAdminRequest,
   type HostLocalAdminResponse,
   type HostLocalAdminRevokeReceipt,
@@ -727,5 +728,21 @@ export class HostLocalAdminClient {
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
     return res.result as ScheduledTasksCalendarResult;
+  }
+
+  async listModels(target: HostLocalAdminMachineTarget): Promise<HostLocalAdminModelsResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listModels',
+        target,
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminModelsResult;
   }
 }

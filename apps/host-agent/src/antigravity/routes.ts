@@ -252,6 +252,17 @@ export function antigravityDesktop(
     attachments,
     mediaReads,
     ready: () => sidecarReady(binding),
+    readModels: () => {
+      const ready = sidecarReady(binding);
+      const effortModels =
+        binding.mode === 'machine-v2' ? (readHeartbeat(binding)?.effortModels ?? []) : [];
+      return {
+        ready,
+        mode: binding.mode,
+        models: [...ANTIGRAVITY_MODELS],
+        effortModels,
+      };
+    },
     get capabilities() {
       return currentCapabilities();
     },

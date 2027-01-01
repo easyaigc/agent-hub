@@ -18,6 +18,31 @@
 
 > **版本与调用边界**：本参考描述随最新版本发布的 CLI 契约。实际调用前若不确定本机已安装版本支持哪些参数，先执行 `agent-hub version` 与 `agent-hub --help` 核对；若本机 CLI 尚未升级或某能力未开放，**直接如实报告当前 `cliVersion` 与缺口，禁止翻看仓库源码或 import 内部 `dist` 模块绕过 CLI**。
 
+## 单个会话的待办与处理
+
+CLI 0.5.0 起，三个客户端都可以用 `status`、`approvals` 查看指定会话，用 `history` 同时查看消息。Antigravity 未指定会话时，`status` 仍查询节点或原消息操作。需要在列表中找待办时，用 `codex workspace`、`easywork workspace` 或 `antigravity list` 加 `--state pending`，只匹配目录已报告的等待状态或异步问题。列表无法区分的请求，请查单个会话。
+
+```bash
+agent-hub codex status --peer "$peer" --thread-id "$thread"
+agent-hub easywork status --peer "$peer" --thread-id "$thread"
+agent-hub antigravity status --peer "$peer" --conversation-id "$conversation"
+```
+
+输出的首字段会明确提示待办，例如 **🔴 需要处理 · 待审批 1 项 · 待回答 2 组问题**。`requiresAction` 为 `true` 时优先读待办，为 `false` 时当前快照无待办，为 `null` 时无法确认。`pendingApprovalCount` 按审批请求计，`pendingQuestionCount` 按问题组计，组内题数见 `questionCount`。无法确定的数量返回 `null`。异步问题标记为 `async: true`，即使当前轮已结束也可存在。历史较长时 `messagesCapped` 标明已省略较早消息。若 `pendingDetailsComplete` 为 `false`，请到原会话核对缺失详情后再决定。
+
+**逐项处理。** 从相应的 `pendingApprovals[]` 或 `pendingQuestions[]` 读取 `requestId` 和 `turnId`。用待办自身的轮次，即使顶层 `turnId` 为空或 `activeTurnId` 不同。以下命令是独立示例，每项只提交一个决定。
+
+```bash
+agent-hub codex approve --peer "$peer" --thread-id "$thread" --turn-id "$turn" --request-id "$request"
+agent-hub antigravity deny --peer "$peer" --conversation-id "$conversation" --turn-id "$turn" --request-id "$request" --operation-id "$op"
+agent-hub easywork answer --peer "$peer" --thread-id "$thread" --turn-id "$turn" --request-id "$request" --text '选项 A' --operation-id "$op"
+agent-hub codex answer --peer "$peer" --thread-id "$thread" --turn-id "$turn" --request-id "$request" --answers-json '{"color":["蓝色"],"note":["按原计划"]}'
+```
+
+- 三端均支持 `approve`、`deny`、`answer`。Codex 默认提交 `accept` 或 `decline`，授权前检查 `decisionLabels` 的范围，`approve --decision` 只能使用本项 `decisions` 提供的值。Antigravity 需要支持审批的 machine-v2，批准仅生效一次。EasyWork 的已有审批命令和授权范围见下文，仅需指定会话与审批请求 ID。
+- 单题可用 `--text` 或 `--text-file`。多题用 `--answers-json` 或 `--answers-file`，键为每道题的 `questions[].id`，值为选项标签或自填文本组成的字符串数组。按 `multiple`、`custom` 作答。敏感回答使用 `--answers-file -` 从标准输入读取 JSON，避免进入命令行或文件。请勿将凭据写入命令或日志。
+- 新增的处理命令以 `ok: true` 且 `phase: confirmed` 确认。退出码 2 表示待确认或结果未知。Antigravity 用 `agent-hub antigravity approval-status --peer "$peer" --conversation-id "$conversation" --operation-id "$op"`，EasyWork 用 `easywork receipt --peer "$peer" --operation-id "$op"` 核对。两者的 `--operation-id` 为小写 UUID，重用时只查原回执。Codex 使用原请求身份，不接收 `--operation-id`，结果未知时重新查会话并在原桌面核对。请求消失本身不能证明决定成功。EasyWork 既有审批需核对 `result.accepted` 或 `result.denied`，`stale` 表示未生效。
+
 ## 会话列表返回字段与能力边界（Codex / Antigravity / EasyWork）
 
 三条列表命令（`codex workspace`、`antigravity list`、`easywork workspace`）共享统一的筛选参数、汇总统计与 16 KiB 自适应分页结构：
@@ -29,7 +54,7 @@
   - `--since <ISO|YYYY-MM-DD>` / `--until <ISO|YYYY-MM-DD>`、`--time-field updated|created`（默认 `updated`）
   - `--sort source|updated|created`（未传时间窗时默认 `source`；传入 `--within`/`--since`/`--until` 时默认按 `--time-field` 严格倒序，避免老项目分桶顺序把最新变动挤出首页）
   - `--project-id <projectId|none>`（`none` 匹配无项目会话）
-  - `--state <csv>`（支持 `active,running,idle,cancelling,waiting-for-approval,failed,paused,interrupted,cancelled,unknown`）
+  - `--state <csv>`（支持 `active,pending,running,idle,cancelling,waiting-for-approval,failed,paused,interrupted,cancelled,unknown`）
   - `--query <关键词>`（不区分大小写匹配标题、摘要与 ID）
   - `--limit <n>` / `--offset <n>`（超过 16 KiB 预算时自动截断当页并置 `budgetCapped: true`、`hasMore: true`、`nextOffset`）
 - **通用顶层返回字段**：

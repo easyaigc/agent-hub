@@ -838,6 +838,12 @@ EasyWork 工作区迁移保留历史队列账本，但当前 Host 仅加载完�
 
 Host 的不可变操作恢复状态与可替换历史缓存分开保存：核心回执立即原子写入，正文按完整 Host／Thread 隔离并合并延迟写入。旧完整状态在缓存迁移成功后才替换；异常退出的旧缓存不能授权执行或导致未知输入重放。桌面补丁采用分支复制及版本单调校验，同 owner 的新快照核对不暂时清空已验证流，真实缺口／断线仍使状态失效。并发目录刷新合并，分页避免重复刷新 owner。实现和实际覆盖见 发送与连接性能（本地文件 `docs/acceptance/send-performance.md`）。
 
+## 统一 CLI 的会话待办
+
+CLI 0.5.0 在 `status`、`approvals` 和 `history` 共用会话待办摘要。运行状态与未决请求分开投影。Codex 使用 Host 历史快照的 `runtime.approvals`，Antigravity 使用会话历史里的 `approvals`，EasyWork 合并权限确认、当前问题和 `questionStates` 中待回答的异步请求。旧端缺少明细、原桌面不可控或历史页无当前快照时，保留状态不确定性。列表与巡检利用目录里的等待信号和异步计数，不从自然语言猜测可操作的请求。
+
+处理命令复用 Codex `/v1/approvals`、Antigravity `/v1/antigravity/approvals` 和 EasyWork 原生 `approval/respond`、`serverRequest/resolve`。新增命令按目标、会话、待办轮次和请求 ID 核对，查询不会发起审批或模型轮。Antigravity 决定和 EasyWork 问题回答在本地记操作 ID 与请求摘要，不保存回答正文，重复调用只查回执。详细参数见 [CLI 参考](../skills/agent-hub/references/cli-reference.md#单个会话的待办与处理)。
+
 ## Codex 异步问题（2026-10-11）
 
 已实现原 owner 消息问题到原生 App 的可选领域投影、选项／自由输入／跳过、同轮追加与结束后续聊。问题不阻塞运行、不进入等待审批；回答沿用原桌面的关联格式，Host 保存不可变处置与同一消息回执，未知结果不重放。旧同步问题保持兼容。实现、辅助回归和真实 DEV 结果分别记录在 异步问题验收（本地文件 `docs/acceptance/async-questions.md`），模拟器证据不扩展为正式 iPhone、其他 Host 或后台推送通过。

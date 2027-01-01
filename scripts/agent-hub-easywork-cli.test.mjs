@@ -323,6 +323,7 @@ async function startMockEasyWorkHost(dir, options = {}) {
               snapshot: {
                 activeRun: activeRunBusy ? { id: 'turn-running-1', status: 'running' } : null,
                 ...(pendingPermissionConfirmation ? { pendingPermissionConfirmation } : {}),
+                ...options.questionSnapshot,
                 messages: [
                   {
                     id: 'msg-1',
@@ -338,8 +339,11 @@ async function startMockEasyWorkHost(dir, options = {}) {
               thread: { id: params.threadId, title: 'Existing EasyWork Thread' },
               activeRun: activeRunBusy ? { runId: 'turn-running-1', status: 'running' } : null,
               ...(pendingPermissionConfirmation ? { pendingPermissionConfirmation } : {}),
+              ...options.questionSnapshot,
               messages: [],
             };
+          } else if (method === 'serverRequest/resolve') {
+            result = { accepted: true };
           } else if (method === 'approval/respond') {
             assert.equal(typeof params.threadId, 'string');
             assert.equal(typeof params.serverRequestId, 'string');
@@ -409,7 +413,7 @@ async function startMockEasyWorkHost(dir, options = {}) {
           } else if (method === 'queue/list') {
             result = { items: [{ id: 'q-1', text: 'queued prompt' }] };
           } else if (method === 'command/status') {
-            result = { commandId: params.commandId, state: 'completed' };
+            result = { commandId: params.commandId, state: 'completed', ...options.commandReceipt };
           } else if (method === 'queue/status') {
             result = { messageId: params.messageId, state: 'dispatched' };
           }
@@ -1280,4 +1284,125 @@ test('agent-hub easywork workspace defaults to non-archived and supports --archi
     await host.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('EasyWork status and history distinguish open sync/async questions and submit selected and custom answers once', async (t) => {
+  const dir = makeTempPrivateDir('ew-questions-');
+  const config = join(dir, 'config');
+  const threadId = 'thread-1',
+    runId = 'turn-1';
+  const current = {
+    threadId,
+    runId,
+    toolCallId: 'current',
+    sessionId: 'session-1',
+    questions: [
+      {
+        header: '颜色',
+        question: '选一个颜色',
+        custom: false,
+        options: [{ label: '蓝色', description: '深蓝' }],
+      },
+      { header: '备注', question: '说明原因', custom: true },
+    ],
+  };
+  const asyncQuestion = {
+    ...current,
+    toolCallId: 'async-call',
+    async: true,
+    status: 'pending',
+    questions: [current.questions[1]],
+  };
+  const questionSnapshot = {
+    pendingQuestion: current,
+    questionStates: [asyncQuestion, { ...asyncQuestion, toolCallId: 'old', status: 'answered' }],
+  };
+  const host = await startMockEasyWorkHost(dir, {
+    questionSnapshot,
+    extraCapabilities: ['serverRequest/resolve'],
+    commandReceipt: {
+      method: 'serverRequest/resolve',
+      response: { ok: true, result: { accepted: true } },
+    },
+  });
+  t.after(async () => {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const paired = await runCliJson(
+    ['easywork', 'pair', '--endpoint', host.endpoint, '--alias', 'ew', '--allow-loopback'],
+    config,
+  );
+  assert.equal(paired.exitCode, 0);
+  const run = (command, ...args) =>
+    runCliJson(['easywork', command, '--peer', 'ew', '--thread-id', threadId, ...args], config);
+  host.setPendingApproval({ threadId, runId, serverRequestId: 'approval.test', title: '请审批' });
+  for (const command of ['status', 'approvals', 'history']) {
+    const result = await run(command);
+    assert.equal(result.exitCode, 0, result.text);
+    assert.equal(Object.keys(result.json)[0], 'attention');
+    assert.match(result.json.attention, /待审批 1.*待回答 2/);
+    assert.equal(result.json.pendingQuestion.questionCount, 2);
+    assert.deepEqual(
+      result.json.pendingQuestions.map((q) => q.requestId),
+      ['current', 'async-call'],
+    );
+    assert.equal(result.json.pendingQuestions[1].async, true);
+    assert.equal(result.json.pendingQuestions[0].questions[0].id, '颜色');
+    assert.equal(result.json.pendingQuestions[0].questions[0].options[0].label, '蓝色');
+  }
+  const id = ['--request-id', 'current', '--turn-id', runId];
+  const posts = () => host.rpcCalls.filter((x) => x.method === 'serverRequest/resolve');
+  assert.equal((await run('answer', ...id, '--text', '蓝色')).exitCode, 1);
+  assert.equal(
+    (await run('answer', ...id, '--answers-json', '{"颜色":["红色"],"备注":["abc"]}')).exitCode,
+    1,
+  );
+  assert.equal(posts().length, 0);
+  const operationId = randomUUID();
+  const input = [
+    ...id,
+    '--operation-id',
+    operationId,
+    '--answers-json',
+    '{"颜色":["蓝色"],"备注":["与图标一致"]}',
+  ];
+  const ok = await run('answer', ...input);
+  assert.equal(ok.exitCode, 0, ok.text);
+  assert.equal(ok.json.ok, true);
+  assert.ok(!ok.text.includes('与图标一致'));
+  assert.deepEqual(posts()[0].params, {
+    threadId,
+    runId,
+    sessionId: current.sessionId,
+    kind: 'question',
+    action: 'answer',
+    serverRequestId: 'current',
+    answer: {
+      questions: [
+        { header: '颜色', selectedOptions: ['蓝色'] },
+        { header: '备注', customAnswer: '与图标一致' },
+      ],
+    },
+  });
+  questionSnapshot.pendingQuestion = asyncQuestion;
+  host.setPendingApproval(null);
+  const one = await run('status');
+  assert.equal(one.json.pendingQuestionCount, 1);
+  assert.equal(one.json.pendingApprovalCount, 0);
+  const older = await run('history', '--before', 'older');
+  assert.equal(older.json.pendingQuestionCount, 1);
+  assert.equal(host.rpcCalls.at(-1).method, 'thread/read');
+  assert.equal((await run('answer', ...input)).json.reusedExisting, true);
+  assert.equal(posts().length, 1);
+  assert.equal(
+    (await run('answer', '--turn-id', runId, '--request-id', 'async-call', '--text', '确认')).json
+      .ok,
+    true,
+  );
+  assert.equal(posts().length, 2);
+  questionSnapshot.questionStates = [];
+  assert.equal((await run('status')).json.requiresAction, false);
+  assert.equal((await run('answer', ...id, '--text', '过期')).json.error, 'REQUEST_NOT_PENDING');
+  assert.equal(posts().length, 2);
 });

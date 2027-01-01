@@ -47,6 +47,7 @@ export interface ConversationFilterCandidate {
   pinned?: boolean | undefined;
   state?: string | undefined;
   waitingForApproval?: boolean | undefined;
+  pendingAsyncQuestionCount?: number | undefined;
   backgroundTaskCount?: number | undefined;
   updatedAt?: string | undefined;
   createdAt?: string | undefined;
@@ -103,6 +104,7 @@ const VALID_STATE_FILTERS = new Set([
   'cancelling',
   'waiting-for-approval',
   'approval',
+  'pending',
   'failed',
   'paused',
   'interrupted',
@@ -304,7 +306,7 @@ export function normalizeConversationFilters(
         normalizedStates.push(canonicalizeConversationState(part));
       } else {
         throw invalidArgument(
-          `Invalid --state value "${part}": expected active, running, idle, cancelling, waiting-for-approval, failed, paused, interrupted, cancelled, or unknown`,
+          `Invalid --state value "${part}": expected active, pending, running, idle, cancelling, waiting-for-approval, failed, paused, interrupted, cancelled, or unknown`,
         );
       }
     }
@@ -367,7 +369,10 @@ function matchesStateFilter(
 ): boolean {
   const canonical = canonicalizeConversationState(candidate.state, candidate.waitingForApproval);
   for (const wanted of states) {
-    if (wanted === 'active') {
+    if (wanted === 'pending') {
+      if (canonical === 'waiting-for-approval' || (candidate.pendingAsyncQuestionCount ?? 0) > 0)
+        return true;
+    } else if (wanted === 'active') {
       if (
         canonical === 'running' ||
         canonical === 'cancelling' ||

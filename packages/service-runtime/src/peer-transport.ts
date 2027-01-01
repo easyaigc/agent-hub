@@ -22,6 +22,7 @@ import {
   DIRECT_UPLOAD_CHUNK_HEADER,
   interfaceDiscoveryNetworks,
   parseNetworkMode,
+  parseNotificationTarget,
   stripRelayMachineTarget,
   UPLOAD_CHUNK_BYTES,
   type CreateScheduledTaskInput,
@@ -37,6 +38,12 @@ import {
   type UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
+import {
+  actionError,
+  desktopAttention,
+  listAttention,
+  type ConversationAttention,
+} from './conversation-attention.js';
 import { SharedNetworkConfigStore } from './network-config.js';
 import { resolveEffectiveModelAndEffort, type AgentDefaultModelConfig } from './user-settings.js';
 import { filterL3aDirectCandidates, RelayRoomClient } from './relay-client.js';
@@ -1777,6 +1784,7 @@ export async function listPeerAntigravityConversations(
         : row.summary;
     const isPinned = row.pinned === true || sidebarPinnedThreadIds.has(row.id);
     return {
+      ...listAttention(row.runState, undefined, row.waitingForApproval === true),
       id: row.id,
       title: typeof row.title === 'string' ? row.title : '',
       ...(summaryText ? { summary: summaryText } : {}),
@@ -2494,6 +2502,7 @@ export async function fetchPeerCodexWorkspace(
           ? t.pendingAsyncQuestionCount
           : undefined;
       return {
+        ...listAttention(t.state, pendingAsync),
         id,
         title: typeof t.title === 'string' ? t.title : '',
         projectId,
@@ -2520,6 +2529,7 @@ export async function fetchPeerCodexWorkspace(
       archived: thread.archived === true,
       pinned: thread.pinned === true,
       state: thread.state,
+      pendingAsyncQuestionCount: thread.pendingAsyncQuestionCount,
       updatedAt: thread.updatedAt ?? thread.lastTurnCompletedAt,
       createdAt: thread.createdAt,
     }),
@@ -2639,15 +2649,18 @@ export async function fetchPeerCodexHistory(
   registry: UnifiedPeerRegistry,
   selector: string,
   options: { threadId: string; limit?: number },
-): Promise<{
-  hostId: string;
-  threadId: string;
-  endpointUsed: string;
-  ready: boolean;
-  state: string;
-  turnId: string | null;
-  messages: Array<{ role: string; text: string }>;
-}> {
+): Promise<
+  ConversationAttention & {
+    hostId: string;
+    threadId: string;
+    endpointUsed: string;
+    ready: boolean;
+    canControl?: boolean;
+    state: string;
+    turnId: string | null;
+    messages: Array<{ role: string; text: string }>;
+  }
+> {
   const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const qs = new URLSearchParams({
     hostId: peer.target.hostId,
@@ -2657,6 +2670,7 @@ export async function fetchPeerCodexHistory(
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
     path: `/v1/history?${qs.toString()}`,
     method: 'GET',
+    headers: { 'x-agent-hub-approvals': 'mcp-v1' },
     timeoutMs: 12_000,
   });
   if (result.statusCode !== 200) {
@@ -2666,9 +2680,17 @@ export async function fetchPeerCodexHistory(
   }
   const data = JSON.parse(result.bodyText) as {
     ready?: unknown;
-    runtime?: { state?: unknown; turnId?: unknown };
+    hostId?: unknown;
+    threadId?: unknown;
+    thread?: { pendingAsyncQuestionCount?: unknown };
+    runtime?: { state?: unknown; turnId?: unknown; canControl?: unknown; approvals?: unknown };
     messages?: Array<{ role?: unknown; text?: unknown }>;
   };
+  if (
+    (data.hostId !== undefined && data.hostId !== peer.target.hostId) ||
+    (data.threadId !== undefined && data.threadId !== options.threadId)
+  )
+    throw actionError('TARGET_MISMATCH');
   const limit = Math.max(1, Math.min(20, options.limit ?? 5));
   const rawMsgs = Array.isArray(data.messages) ? data.messages : [];
   const messages = rawMsgs.slice(-limit).map((m) => ({
@@ -2676,10 +2698,25 @@ export async function fetchPeerCodexHistory(
     text: typeof m.text === 'string' ? m.text.slice(0, 3_000) : '',
   }));
   return {
+    ...desktopAttention(
+      data.runtime?.approvals,
+      options.threadId,
+      data.ready === true &&
+        data.runtime?.canControl !== false &&
+        typeof data.runtime?.state === 'string' &&
+        data.runtime.state !== 'unknown',
+      data.runtime?.state === 'waiting-for-approval',
+      typeof data.thread?.pendingAsyncQuestionCount === 'number'
+        ? data.thread.pendingAsyncQuestionCount
+        : 0,
+    ),
     hostId: peer.target.hostId,
     threadId: options.threadId,
     endpointUsed: result.endpointUsed,
     ready: data.ready === true,
+    ...(typeof data.runtime?.canControl === 'boolean'
+      ? { canControl: data.runtime.canControl }
+      : {}),
     state: typeof data.runtime?.state === 'string' ? data.runtime.state : 'unknown',
     turnId: typeof data.runtime?.turnId === 'string' ? data.runtime.turnId : null,
     messages,
@@ -3694,6 +3731,9 @@ export async function setPeerAntigravityConversationArchived(
 
 interface RawAntigravityHistoryResponse {
   conversationId?: unknown;
+  hostId?: unknown;
+  target?: unknown;
+  approvals?: unknown;
   runState?: unknown;
   turnInProgress?: unknown;
   activeTurnId?: unknown;
@@ -3724,30 +3764,33 @@ export async function fetchPeerAntigravityHistory(
   registry: UnifiedPeerRegistry,
   selector: string,
   options: { conversationId: string; limit?: number; cursor?: string },
-): Promise<{
-  hostId: string;
-  conversationId: string;
-  endpointUsed: string;
-  runState: string;
-  turnInProgress: boolean;
-  activeTurnId: string | null;
-  lastObservedModel?: string;
-  backgroundTaskCount?: number;
-  lastActivityAt?: string;
-  nextCursor: string | null;
-  queuedCount: number;
-  messages: Array<{
-    id?: string;
-    role: string;
-    kind?: string;
-    status?: string;
-    model?: string;
-    createdAt?: string;
-    text: string;
-    textTruncated?: boolean;
-    textTotalChars?: number;
-  }>;
-}> {
+): Promise<
+  ConversationAttention & {
+    target?: RuntimeTarget;
+    hostId: string;
+    conversationId: string;
+    endpointUsed: string;
+    runState: string;
+    turnInProgress: boolean;
+    activeTurnId: string | null;
+    lastObservedModel?: string;
+    backgroundTaskCount?: number;
+    lastActivityAt?: string;
+    nextCursor: string | null;
+    queuedCount: number;
+    messages: Array<{
+      id?: string;
+      role: string;
+      kind?: string;
+      status?: string;
+      model?: string;
+      createdAt?: string;
+      text: string;
+      textTruncated?: boolean;
+      textTotalChars?: number;
+    }>;
+  }
+> {
   const conversationId = options.conversationId.trim().toLowerCase();
   if (!UUID_PATTERN.test(conversationId)) {
     throw Object.assign(new Error('INVALID_CONVERSATION_ID'), { code: 'INVALID_CONVERSATION_ID' });
@@ -3780,6 +3823,13 @@ export async function fetchPeerAntigravityHistory(
     );
   }
   const data = JSON.parse(result.bodyText) as RawAntigravityHistoryResponse;
+  const target = data.target == null ? undefined : parseNotificationTarget(data.target);
+  if (
+    (data.hostId !== undefined && data.hostId !== peer.target.hostId) ||
+    (data.conversationId !== undefined && data.conversationId !== conversationId) ||
+    (target && (target.agentId !== 'antigravity' || target.hostId !== peer.target.hostId))
+  )
+    throw actionError('TARGET_MISMATCH');
   const rawMsgs = Array.isArray(data.messages) ? data.messages.slice(-limit) : [];
   const rawReceipts = Array.isArray(data.receipts) ? data.receipts : [];
   const perMessageBudget = Math.min(
@@ -3801,6 +3851,12 @@ export async function fetchPeerAntigravityHistory(
     };
   });
   return {
+    ...desktopAttention(
+      data.approvals,
+      conversationId,
+      typeof data.runState === 'string' && !data.runState.endsWith('UNKNOWN'),
+    ),
+    ...(target ? { target } : {}),
     hostId: peer.target.hostId,
     conversationId,
     endpointUsed: result.endpointUsed,

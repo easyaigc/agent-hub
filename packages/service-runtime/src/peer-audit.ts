@@ -116,6 +116,7 @@ interface UnifiedAuditRow {
   state: string;
   canonicalState: string;
   waitingForApproval?: boolean;
+  pendingAsyncQuestionCount?: number;
   backgroundTaskCount?: number;
   pinned?: boolean;
   updatedAt?: string;
@@ -156,6 +157,7 @@ function isAlwaysAttention(row: UnifiedAuditRow): boolean {
     row.canonicalState === 'cancelling' ||
     row.canonicalState === 'waiting-for-approval' ||
     row.canonicalState === 'failed' ||
+    (row.pendingAsyncQuestionCount ?? 0) > 0 ||
     row.waitingForApproval === true ||
     (row.backgroundTaskCount ?? 0) > 0
   );
@@ -175,7 +177,10 @@ function classifySeverity(
   }
   if (
     row.canonicalState === 'waiting-for-approval' ||
+    (row.pendingAsyncQuestionCount ?? 0) > 0 ||
     row.waitingForApproval === true ||
+    signals.includes('waiting_for_question') ||
+    signals.includes('waiting_for_approval') ||
     signals.includes('needs_user_action') ||
     signals.includes('error_or_failed')
   ) {
@@ -306,7 +311,7 @@ export async function auditPeerHost(
 
   const activeFilterOpts = {
     archived: 'active' as const,
-    state: 'active,failed',
+    state: 'active,failed,pending',
     ...(options.pinned !== undefined ? { pinned: options.pinned } : {}),
     ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
     ...(options.query !== undefined ? { query: options.query } : {}),
@@ -353,6 +358,9 @@ export async function auditPeerHost(
             ...(t.projectName ? { projectName: t.projectName } : {}),
             state: t.state,
             canonicalState: canonicalizeConversationState(t.state),
+            ...(t.pendingAsyncQuestionCount
+              ? { pendingAsyncQuestionCount: t.pendingAsyncQuestionCount }
+              : {}),
             ...(t.pinned === true ? { pinned: true } : {}),
             ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
           });
@@ -421,6 +429,9 @@ export async function auditPeerHost(
             ...(t.projectName ? { projectName: t.projectName } : {}),
             state: t.state,
             canonicalState: canonicalizeConversationState(t.state),
+            ...(t.pendingAsyncQuestionCount
+              ? { pendingAsyncQuestionCount: t.pendingAsyncQuestionCount }
+              : {}),
             ...(t.pinned === true ? { pinned: true } : {}),
             ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
           });
@@ -446,27 +457,20 @@ export async function auditPeerHost(
 
       await runWithConcurrency(inspectTargets, 4, async (row) => {
         try {
-          let latestText = '';
-          if (row.agent === 'codex') {
-            const hist = await fetchPeerCodexHistory(registry, peerSelector, {
-              threadId: row.id,
-              limit: 2,
-            });
-            latestText = extractLatestReplyText(hist.messages);
-          } else if (row.agent === 'antigravity') {
-            const hist = await fetchPeerAntigravityHistory(registry, peerSelector, {
-              conversationId: row.id,
-              limit: 2,
-            });
-            latestText = extractLatestReplyText(hist.messages);
-          } else {
-            const hist = await fetchEasyWorkHistory(registry, peerSelector, {
-              threadId: row.id,
-              limit: 2,
-            });
-            latestText = extractLatestReplyText(hist.messages);
-          }
+          const opts = { threadId: row.id, limit: 2 };
+          const hist =
+            row.agent === 'antigravity'
+              ? await fetchPeerAntigravityHistory(registry, peerSelector, {
+                  conversationId: row.id,
+                  limit: 2,
+                })
+              : row.agent === 'codex'
+                ? await fetchPeerCodexHistory(registry, peerSelector, opts)
+                : await fetchEasyWorkHistory(registry, peerSelector, opts);
+          const latestText = extractLatestReplyText(hist.messages);
           const signals = detectConversationAttentionSignals(latestText);
+          if (hist.pendingQuestionCount) signals.push('waiting_for_question');
+          if (hist.pendingApprovalCount) signals.push('waiting_for_approval');
           inspectedMap.set(row.id, {
             ...(latestText ? { preview: compactPreview(latestText) } : {}),
             signals,
@@ -488,6 +492,7 @@ export async function auditPeerHost(
           reasons.push('waiting_for_approval');
         else if (row.canonicalState === 'running' || row.canonicalState === 'cancelling')
           reasons.push(`state:${row.canonicalState}`);
+        if (row.pendingAsyncQuestionCount) reasons.push('waiting_for_question');
         if ((row.backgroundTaskCount ?? 0) > 0) {
           reasons.push(`background_tasks:${row.backgroundTaskCount}`);
         }

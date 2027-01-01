@@ -19,6 +19,7 @@ import { resolveEffectiveModelAndEffort, UserSettingsStore } from './user-settin
 import { UnifiedPeerRegistry } from './peer-registry.js';
 import { discoverRelayRoomPeers } from './relay-client.js';
 import {
+  answerEasyWorkQuestion,
   createEasyWorkThread,
   fetchEasyWorkApprovals,
   fetchEasyWorkHistory,
@@ -37,6 +38,12 @@ import {
   fitItemsWithinByteBudget,
   type ConversationListFilterOptions,
 } from './conversation-filter.js';
+import {
+  actionError,
+  type AnswerInput,
+  type ConversationAttention,
+} from './conversation-attention.js';
+import { respondDesktopRequest, type ResponseOptions } from './conversation-response.js';
 import { auditPeerHost } from './peer-audit.js';
 import {
   cancelPeerAntigravityQueuedMessage,
@@ -74,7 +81,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.4.7';
+export const AGENT_HUB_CLI_VERSION = '0.5.0';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function extractConversationListOptions(
@@ -231,8 +238,62 @@ function printBoundedJson(
   write(serialized);
 }
 
+function readAnswers(text?: string, textFile?: string, json?: string, file?: string): AnswerInput {
+  if ([text, textFile, json, file].filter((v) => v !== undefined).length !== 1)
+    throw actionError(
+      'INVALID_ANSWERS',
+      '请选择一种回答方式：--text、--text-file、--answers-json 或 --answers-file',
+    );
+  if (json === undefined && file === undefined) return { text: readMessageInput(text, textFile) };
+  const raw = json ?? readFileSync(file === '-' ? 0 : file!, 'utf8');
+  try {
+    const answers = JSON.parse(raw);
+    if (answers && typeof answers === 'object' && !Array.isArray(answers)) return { answers };
+  } catch {
+    // Parser diagnostics may contain the original answer.
+  }
+  throw actionError('INVALID_ANSWERS', '请提供以题目 ID 为键、字符串数组为值的 JSON 对象');
+}
+
+// Keep the alert, identifiers and request details ahead of large history pages.
+function printConversation(
+  data: ConversationAttention & Record<string, unknown>,
+  secrets: readonly string[],
+  write: (line: string) => void,
+) {
+  const safe = redactValue(data, secrets) as Record<string, unknown>;
+  const fits = () => Buffer.byteLength(JSON.stringify(safe)) <= MAX_CLI_OUTPUT_BYTES;
+  if (!fits() && Array.isArray(safe.messages)) {
+    safe.messagesCapped = true;
+    while (safe.messages.length && !fits()) safe.messages.shift();
+    if (typeof safe.messageCount === 'number') safe.messageCount = safe.messages.length;
+  }
+  if (!fits()) {
+    delete safe.pendingApproval;
+    delete safe.pendingQuestion;
+  }
+  if (!fits()) {
+    safe.pendingDetailsComplete = false;
+    safe.hint = '待办明细超过输出上限，请在原会话核对完整请求。';
+    for (const key of ['pendingApprovals', 'pendingQuestions']) {
+      const items = safe[key];
+      if (Array.isArray(items))
+        safe[key] = items.map(({ requestId, turnId }) => ({ requestId, turnId }));
+    }
+    if (!fits()) {
+      delete safe.pendingApprovals;
+      delete safe.pendingQuestions;
+    }
+  }
+  printBoundedJson(safe, [], write);
+}
+
 const USAGE = [
   `Agent Hub Unified CLI v${AGENT_HUB_CLI_VERSION} (reads ~/.config/agent-hub/peers-v2.json + credentials-v2.json, zero Keychain prompts)`,
+  '',
+  'Session attention: status / history show pendingApprovals and pendingQuestions first.',
+  '  Use the requestId and turnId of the specific pending item. --state pending filters lists.',
+  `  For multiple questions: --answers-json '{"question-id":["answer"]}' or --answers-file - (stdin).`,
   '',
   'Commands:',
   '  agent-hub version',
@@ -245,7 +306,9 @@ const USAGE = [
   '  agent-hub easywork workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--cursor <str>] [--archived active|archived|all] [--pinned all|pinned|unpinned] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--sort source|updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--threads-only]',
   '  agent-hub easywork models --peer <name|alias|hostId>',
   '  agent-hub easywork history --peer <name|alias|hostId> --thread-id <id> [--limit <n>] [--before <cursor>]',
-  '  agent-hub easywork approvals --peer <name|alias|hostId> --thread-id <id>',
+  '  agent-hub easywork status --peer <peer> --thread-id <id>',
+  '  agent-hub easywork approvals --peer <peer> --thread-id <id>',
+  '  agent-hub easywork answer --peer <peer> --thread-id <id> --request-id <id> --turn-id <id> (--text <str> | --text-file <path> | --answers-json <json> | --answers-file <path|->) [--operation-id <uuid>]',
   '  agent-hub easywork approve --peer <name|alias|hostId> --thread-id <id> --request-id <id> [--decision approve|allow_once|allow_for_session|deny] [--remember] [--operation-id <uuid>]',
   '  agent-hub easywork deny --peer <name|alias|hostId> --thread-id <id> --request-id <id> [--operation-id <uuid>]',
   '  agent-hub easywork create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] [--text <str> | --text-file <path>] [--permission-mode allow_all|confirm_high_risk|confirm_every_operation] [--model <id>] [--effort <level>]',
@@ -256,6 +319,12 @@ const USAGE = [
   '  agent-hub easywork archive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub easywork unarchive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
+  '  agent-hub antigravity status --peer <peer> --conversation-id <uuid>',
+  '  agent-hub antigravity approvals --peer <peer> --conversation-id <uuid>',
+  '  agent-hub antigravity approve --peer <peer> --conversation-id <uuid> --request-id <id> --turn-id <id> [--operation-id <uuid>]',
+  '  agent-hub antigravity deny --peer <peer> --conversation-id <uuid> --request-id <id> --turn-id <id> [--operation-id <uuid>]',
+  '  agent-hub antigravity answer --peer <peer> --conversation-id <uuid> --request-id <id> --turn-id <id> (--text <str> | --text-file <path> | --answers-json <json> | --answers-file <path|->) [--operation-id <uuid>]',
+  '  agent-hub antigravity approval-status --peer <peer> --conversation-id <uuid> --operation-id <uuid>',
   '  agent-hub antigravity models --peer <name|alias|hostId>  (see supportedEfforts for each model)',
   '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--archived active|archived|all] [--pinned all|pinned|unpinned] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--sort source|updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--include-projects]',
   '  agent-hub antigravity history --peer <name|alias|hostId> --conversation-id <uuid> [--limit <n>] [--cursor <cursor>]',
@@ -268,6 +337,11 @@ const USAGE = [
   '  agent-hub antigravity archive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub antigravity unarchive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--archived active|archived|all] [--pinned all|pinned|unpinned] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--sort source|updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--threads-only]',
+  '  agent-hub codex status --peer <peer> --thread-id <id>',
+  '  agent-hub codex approvals --peer <peer> --thread-id <id>',
+  '  agent-hub codex approve --peer <peer> --thread-id <id> --request-id <id> --turn-id <id> [--decision <offered-id>]',
+  '  agent-hub codex deny --peer <peer> --thread-id <id> --request-id <id> --turn-id <id>',
+  '  agent-hub codex answer --peer <peer> --thread-id <id> --request-id <id> --turn-id <id> (--text <str> | --text-file <path> | --answers-json <json> | --answers-file <path|->)',
   '  agent-hub codex models --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
   '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--model <id>] [--effort <level>]',
@@ -325,6 +399,8 @@ export async function runAgentHubCli(
         'thread-id': { type: 'string' },
         'turn-id': { type: 'string' },
         'request-id': { type: 'string' },
+        'answers-json': { type: 'string' },
+        'answers-file': { type: 'string' },
         decision: { type: 'string' },
         remember: { type: 'boolean', default: false },
         'conversation-id': { type: 'string' },
@@ -417,6 +493,118 @@ export async function runAgentHubCli(
     const cmd = positionals[0];
     const sub = positionals[1];
     const peerSelector = values.peer ?? values['host-id'];
+
+    const isAgent = cmd === 'codex' || cmd === 'easywork' || cmd === 'antigravity';
+    if (
+      isAgent &&
+      (sub === 'approve' || sub === 'deny') &&
+      [values.text, values['text-file'], values['answers-json'], values['answers-file']].some(
+        (v) => v !== undefined,
+      )
+    )
+      throw actionError('INVALID_ARGUMENT', '审批和回答参数不能混用');
+    if (
+      isAgent &&
+      (sub === 'history' ||
+        sub === 'approvals' ||
+        (sub === 'status' &&
+          (cmd !== 'antigravity' ||
+            values['conversation-id'] !== undefined ||
+            values['thread-id'] !== undefined)) ||
+        sub === 'answer' ||
+        (cmd !== 'easywork' && (sub === 'approve' || sub === 'deny')) ||
+        (cmd === 'antigravity' && sub === 'approval-status'))
+    ) {
+      if (!peerSelector) throw actionError('PEER_REQUIRED', '--peer is required');
+      const ag = cmd === 'antigravity';
+      const threadId = (ag ? values['conversation-id'] : values['thread-id'])?.trim();
+      if (!threadId)
+        throw ag
+          ? actionError('CONVERSATION_ID_REQUIRED', '--conversation-id is required')
+          : actionError('THREAD_ID_REQUIRED', '--thread-id is required');
+      if ((ag ? values['thread-id'] : values['conversation-id']) !== undefined)
+        throw actionError('INVALID_ARGUMENT', '请只指定一个目标会话');
+      const operationId = values['operation-id'];
+      if (sub === 'status' || sub === 'approvals' || sub === 'history') {
+        if (operationId !== undefined)
+          throw actionError('INVALID_ARGUMENT', '会话查询与操作回执请分开查询');
+        const limit = sub === 'history' ? Number(values.limit) : 1;
+        const page = limit && Number.isFinite(limit) ? { limit } : {};
+        let payload: ConversationAttention & Record<string, unknown>;
+        if (cmd === 'easywork') {
+          payload =
+            sub === 'history'
+              ? await fetchEasyWorkHistory(activeRegistry, peerSelector, {
+                  threadId,
+                  ...page,
+                  ...(values.before ? { before: values.before } : {}),
+                })
+              : await fetchEasyWorkApprovals(activeRegistry, peerSelector, { threadId });
+        } else if (ag) {
+          payload = await fetchPeerAntigravityHistory(activeRegistry, peerSelector, {
+            conversationId: threadId,
+            ...page,
+            ...(sub === 'history' && values.cursor ? { cursor: values.cursor } : {}),
+          });
+        } else {
+          payload = await fetchPeerCodexHistory(activeRegistry, peerSelector, {
+            threadId,
+            ...page,
+          });
+        }
+        payload.operation = cmd + ':' + sub;
+        if (sub !== 'history') delete payload.messages;
+        delete payload.target;
+        printConversation(payload, activeSecrets, stdout);
+        return 0;
+      }
+
+      let options:
+        ResponseOptions | { action: 'approval-status'; threadId: string; operationId: string };
+      if (sub === 'approval-status') {
+        if (!operationId) throw actionError('OPERATION_ID_REQUIRED');
+        options = { action: sub, threadId, operationId };
+      } else {
+        const requestId = values['request-id']?.trim();
+        const turnId = values['turn-id']?.trim();
+        if (!requestId) throw actionError('REQUEST_ID_REQUIRED', '--request-id is required');
+        if (!turnId) throw actionError('TURN_ID_REQUIRED', '请传入待办项中的 --turn-id');
+        if (
+          values.remember ||
+          (values.decision !== undefined && (sub !== 'approve' || cmd !== 'codex'))
+        )
+          throw actionError('INVALID_ARGUMENT', '审批和回答参数不能混用');
+        options = {
+          action: sub,
+          threadId,
+          requestId,
+          turnId,
+          ...(operationId !== undefined ? { operationId } : {}),
+          ...(values.decision !== undefined ? { decision: values.decision } : {}),
+          ...(sub === 'answer'
+            ? {
+                input: readAnswers(
+                  values.text,
+                  values['text-file'],
+                  values['answers-json'],
+                  values['answers-file'],
+                ),
+              }
+            : {}),
+        };
+      }
+      const result =
+        cmd === 'easywork' && options.action === 'answer'
+          ? await answerEasyWorkQuestion(activeRegistry, peerSelector, options)
+          : await respondDesktopRequest(
+              activeRegistry,
+              peerSelector,
+              ag ? 'antigravity' : 'codex',
+              options,
+            );
+      printBoundedJson(result, activeSecrets, stdout);
+      return result.ok ? 0 : result.phase === 'rejected' ? 1 : 2;
+    }
 
     if (cmd === 'network' && sub === 'status') {
       const cfg = netStore.read();
@@ -685,28 +873,6 @@ export async function runAgentHubCli(
         printBoundedJson(res, activeSecrets, stdout);
         return 0;
       }
-      if (sub === 'history') {
-        if (!values['thread-id']) {
-          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
-        }
-        const res = await fetchEasyWorkHistory(activeRegistry, peerSelector, {
-          threadId: values['thread-id'],
-          ...(values.limit ? { limit: Number(values.limit) } : {}),
-          ...(values.before ? { before: values.before } : {}),
-        });
-        printBoundedJson(res, activeSecrets, stdout);
-        return 0;
-      }
-      if (sub === 'approvals') {
-        if (!values['thread-id']) {
-          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
-        }
-        const res = await fetchEasyWorkApprovals(activeRegistry, peerSelector, {
-          threadId: values['thread-id'],
-        });
-        printBoundedJson(res, activeSecrets, stdout);
-        return 0;
-      }
       if (sub === 'approve' || sub === 'deny') {
         if (!values['thread-id']) {
           throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
@@ -855,7 +1021,7 @@ export async function runAgentHubCli(
       }
       throw Object.assign(
         new Error(
-          'Expected easywork subcommand: pair | workspace | models | history | approvals | approve | deny | create | send | stop | queue | receipt | archive | unarchive',
+          'Expected easywork subcommand: pair | workspace | models | history | status | approvals | approve | deny | answer | create | send | stop | queue | receipt | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',
@@ -940,21 +1106,6 @@ export async function runAgentHubCli(
           MAX_CLI_OUTPUT_BYTES - 512,
         );
         printBoundedJson(payload, activeSecrets, stdout);
-        return 0;
-      }
-      if (sub === 'history') {
-        if (!values['conversation-id']) {
-          throw Object.assign(new Error('--conversation-id is required'), {
-            code: 'CONVERSATION_ID_REQUIRED',
-          });
-        }
-        const limit = values.limit ? Number(values.limit) : undefined;
-        const res = await fetchPeerAntigravityHistory(activeRegistry, peerSelector, {
-          conversationId: values['conversation-id'],
-          ...(limit && Number.isFinite(limit) ? { limit } : {}),
-          ...(values.cursor ? { cursor: values.cursor } : {}),
-        });
-        printBoundedJson({ operation: 'antigravity:history', ...res }, activeSecrets, stdout);
         return 0;
       }
       if (sub === 'create') {
@@ -1143,7 +1294,7 @@ export async function runAgentHubCli(
       }
       throw Object.assign(
         new Error(
-          'Expected antigravity subcommand: status | models | list | history | create | send | queue | queue-execute | queue-cancel | stop | archive | unarchive',
+          'Expected antigravity subcommand: status | models | list | history | approvals | approve | deny | answer | approval-status | create | send | queue | queue-execute | queue-cancel | stop | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',
@@ -1239,17 +1390,6 @@ export async function runAgentHubCli(
           activeSecrets,
           stdout,
         );
-        return 0;
-      }
-      if (sub === 'history') {
-        if (!values['thread-id']) {
-          throw Object.assign(new Error('--thread-id is required'), { code: 'THREAD_ID_REQUIRED' });
-        }
-        const res = await fetchPeerCodexHistory(activeRegistry, peerSelector, {
-          threadId: values['thread-id'],
-          ...(values.limit ? { limit: Number(values.limit) } : {}),
-        });
-        printBoundedJson({ operation: 'codex:history', ...res }, activeSecrets, stdout);
         return 0;
       }
       if (sub === 'create') {
@@ -1395,7 +1535,7 @@ export async function runAgentHubCli(
       }
       throw Object.assign(
         new Error(
-          'Expected codex subcommand: workspace | models | history | create | create-status | send | queue | queue-execute | receipt | archive | unarchive',
+          'Expected codex subcommand: workspace | models | history | status | approvals | approve | deny | answer | create | create-status | send | queue | queue-execute | receipt | archive | unarchive',
         ),
         {
           code: 'UNKNOWN_SUBCOMMAND',

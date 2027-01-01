@@ -1,6 +1,6 @@
 ---
 name: agent-hub
-description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在局域网或 Tailscale HTTPS 下发现、核验并与已配对电脑上的 Codex、Antigravity 和 EasyWork 协作：列出节点、探测能力、配对 EasyWork、读写工作区/模型/历史、新建或续聊会话、原生队列调度、任务收尾归档、跨机文件传输，以及处理永久/临时授权码状态。默认采用“异步派发 + 对端同通道主动回传”模式（非明确要求不持续轮询等待），并在已授权 Scope 内免重复确认授权。适用于跨电脑分派任务、同步进展、查询状态或协作联调。
+description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在局域网或 Tailscale HTTPS 下发现、核验并与已配对电脑上的 Codex、Antigravity 和 EasyWork 协作：列出节点、探测能力、配对 EasyWork、读写工作区/模型/历史、查询会话待办、处理审批和回答问题、新建或续聊会话、原生队列调度、任务收尾归档、跨机文件传输，以及处理永久/临时授权码状态。默认采用“异步派发 + 对端同通道主动回传”模式（非明确要求不持续轮询等待），并在已授权 Scope 内免重复确认授权。适用于跨电脑分派任务、同步进展、查询状态或协作联调。
 ---
 
 # Agent Hub 跨机协作（统一 CLI）
@@ -14,6 +14,14 @@ description: 使用 Agent Hub Host Manager 配套的统一 CLI（agent-hub）在
 > **调用纪律（禁止绕过 CLI 翻源码）**：所有跨机查询与控制一律通过本机已安装的 `agent-hub` CLI 完成。若不确定当前本机安装版本支持的参数，先执行 `agent-hub version` 或 `agent-hub --help` 核对；遇到已安装版本缺少某参数、字段或能力时（如旧版 CLI 尚未随桌面端更新，或某端暂未提供远程 `pin/unpin`），**直接如实向用户汇报当前 `cliVersion` 与能力边界，严禁去翻项目源码、import 内部 `service-runtime/dist` 模块硬拼请求，也严禁手动覆盖刷新本机 CLI**。各命令的完整参数、返回字段清单与能力边界表见 [CLI 命令参考](references/cli-reference.md)。
 
 ## 常用工作流
+
+### 查单个会话时先看待审批和待回答问题
+
+**先向用户报告 `attention` 中的待办，再说明任务进度。** 即使运行状态为 `idle`，也可能仍有异步问题。用 `agent-hub codex status --peer <peer> --thread-id <id>` 查询，EasyWork 将 `codex` 换成 `easywork`，Antigravity 使用 `agent-hub antigravity status --peer <peer> --conversation-id <id>`。三端的 `history` 和 `approvals` 也会优先显示待办。
+
+- 🔴 `requiresAction: true` 时，查看 `pendingApprovals` 的具体操作和授权范围，以及 `pendingQuestions` 的题目与选项。两类请求可能同时存在。只在当前任务的明确授权范围内使用 `approve`、`deny` 或 `answer`，逐项核对目标和待办自身的 `requestId`、`turnId`。[命令示例与回执核对](references/cli-reference.md#单个会话的待办与处理)
+- ⚠️ `requiresAction: null` 或 `pendingDetailsComplete: false` 时，说明未确认的部分。不要根据历史文本猜测审批，或把运行结束当成问题已答完。只有 `requiresAction: false` 表示本次快照未报告待办。
+- `status` 只查询，不自动批准或回复。需要对指定问题作答时用 `answer` 关联原请求，普通 `send` 不会提交问题卡。结果未知时查原请求和回执，避免重复提交。
 
 ### 已有对话的消息何时执行
 
@@ -83,7 +91,7 @@ Codex、EasyWork 与 Antigravity（v2 对端声明 `antigravity:queue:v1` 时）
 - **适合归档的条件**（同时满足时由发起方静默执行归档）：
   - 该对端会话是本次跨机分派新建的临时／一次性专用会话（而非用户原本常驻的长期主会话）；
   - 任务已明确完成，对端结果已回传、核验或汇总给用户，且模型判断**后续不再需要基于该会话继续追问、返工或推进**；
-  - 归档前单次核对对端状态（`codex history` / `easywork history` / `antigravity list` 或 `status`），确认会话当前**已空闲、无活动运行轮且无待执行排队项**。
+  - 归档前单次核对对端状态（`codex history` / `easywork history` / `antigravity list` 或 `status`），确认会话当前**已空闲、无待审批或待回答问题、无活动运行轮且无待执行排队项**。
 - **不要归档的情况**：
   - 任务尚未完成、仍有阻塞／待确认项，或预计还要在同一会话内继续追问、修改或分阶段推进；
   - 复用的是用户原本已存在的长期工作会话；

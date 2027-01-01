@@ -27,6 +27,17 @@ import {
   type UnifiedPeerEntry,
   type UnifiedPeerRegistry,
 } from './peer-registry.js';
+import {
+  actionError,
+  conversationAttention,
+  listAttention,
+  matchRequest,
+  parseQuestions,
+  resolveAnswers,
+  type PendingApproval,
+  type PendingQuestion,
+} from './conversation-attention.js';
+import { responseIntent, unknownResponse, type ResponseOptions } from './conversation-response.js';
 import { pinnedPeerHttpsRequest } from './peer-transport.js';
 import {
   filterConversations,
@@ -1477,6 +1488,7 @@ export async function fetchEasyWorkWorkspace(
             ? t.pendingAsyncQuestionCount
             : undefined;
         return {
+          ...listAttention(activeRun?.status, pendingAsync),
           id: String(t.id ?? ''),
           title: String(t.title ?? t.firstUserMessageText ?? '新对话'),
           projectId,
@@ -1502,6 +1514,7 @@ export async function fetchEasyWorkWorkspace(
           archived: t.archived,
           pinned: t.pinned === true,
           state: t.state,
+          pendingAsyncQuestionCount: t.pendingAsyncQuestionCount,
           updatedAt: t.updatedAt ?? t.lastTurnCompletedAt,
           createdAt: t.createdAt,
         }),
@@ -1647,7 +1660,9 @@ function normalizeEasyWorkTargetSummary(raw: unknown): Record<string, unknown> |
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function normalizePendingPermissionConfirmation(raw: unknown): Record<string, unknown> | null {
+function normalizePendingPermissionConfirmation(
+  raw: unknown,
+): (PendingApproval & Record<string, unknown>) | null {
   if (!isObjectRecord(raw)) return null;
   const threadId = typeof raw.threadId === 'string' ? raw.threadId : '';
   const runId = typeof raw.runId === 'string' ? raw.runId : '';
@@ -1685,6 +1700,7 @@ function normalizePendingPermissionConfirmation(raw: unknown): Record<string, un
 
   return {
     requestId: serverRequestId,
+    ...(runId ? { turnId: runId } : {}),
     serverRequestId,
     ...(threadId ? { threadId } : {}),
     ...(runId ? { runId } : {}),
@@ -1708,18 +1724,101 @@ function normalizePendingPermissionConfirmation(raw: unknown): Record<string, un
   };
 }
 
-function normalizePendingQuestionSummary(raw: unknown): Record<string, unknown> | null {
-  if (!isObjectRecord(raw)) return null;
-  const toolCallId = typeof raw.toolCallId === 'string' ? raw.toolCallId : '';
-  if (!toolCallId) return null;
+function easyWorkAttention(snapshot: Record<string, unknown> | null, threadId: string) {
+  if (
+    (isObjectRecord(snapshot?.thread) &&
+      snapshot.thread.id !== undefined &&
+      snapshot.thread.id !== threadId) ||
+    (snapshot?.threadId !== undefined && snapshot.threadId !== threadId)
+  )
+    throw actionError('TARGET_MISMATCH');
+  const permission = snapshot?.pendingPermissionConfirmation;
+  const pendingApproval = normalizePendingPermissionConfirmation(permission);
+  if (pendingApproval?.threadId && pendingApproval.threadId !== threadId)
+    throw actionError('TARGET_MISMATCH');
+  const states = snapshot?.questionStates;
+  const current = snapshot?.pendingQuestion;
+  const rows = Array.isArray(states)
+    ? states.filter((r) => isObjectRecord(r) && r.status === 'pending' && r.async === true)
+    : [];
+  // On recent hosts questionStates is authoritative for async requests, even when empty.
+  if (isObjectRecord(current) && (current.async !== true || !Array.isArray(states)))
+    rows.unshift(current);
+  const questions: PendingQuestion[] = [];
+  let known =
+    snapshot !== null &&
+    [
+      'thread',
+      'activeRun',
+      'pendingQuestion',
+      'pendingPermissionConfirmation',
+      'questionStates',
+    ].some((key) => Object.hasOwn(snapshot, key)) &&
+    (!permission || !!pendingApproval) &&
+    (states == null || Array.isArray(states)) &&
+    (current == null || isObjectRecord(current));
+  for (const row of rows) {
+    if (!isObjectRecord(row) || (row.threadId !== undefined && row.threadId !== threadId))
+      throw actionError('TARGET_MISMATCH');
+    if (typeof row.toolCallId !== 'string' || !row.toolCallId) {
+      known = false;
+      continue;
+    }
+    const runId = typeof row.runId === 'string' ? row.runId : undefined;
+    const sessionId = typeof row.sessionId === 'string' ? row.sessionId : undefined;
+    if (!runId || !sessionId) known = false;
+    const fields = parseQuestions(row.questions, 'header');
+    if (!fields.length) known = false;
+    questions.push({
+      requestId: row.toolCallId,
+      serverRequestId: row.toolCallId,
+      threadId,
+      ...(runId ? { turnId: runId, runId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      async: row.async === true,
+      questions: fields,
+      questionCount: fields.length,
+    });
+  }
+  const activeTurn = extractEasyWorkActiveTurn(snapshot);
+  const terminal = isObjectRecord(snapshot?.latestRun) ? snapshot.latestRun.status : null;
+  const paused = isObjectRecord(snapshot?.runControl) && snapshot.runControl.phase === 'paused';
+  const settled =
+    typeof terminal === 'string' && ['failed', 'cancelled', 'interrupted'].includes(terminal)
+      ? terminal
+      : known
+        ? 'idle'
+        : 'unknown';
+  const state =
+    permission || questions.some((q) => !q.async)
+      ? 'waiting-for-approval'
+      : paused
+        ? 'paused'
+        : (activeTurn?.status ?? settled);
+  const attention = conversationAttention(
+    pendingApproval ? [pendingApproval] : [],
+    questions,
+    known,
+    activeTurn?.status === 'waiting-for-approval' ||
+      !!(permission && !pendingApproval) ||
+      rows.length > questions.length,
+    typeof snapshot?.pendingAsyncQuestionCount === 'number'
+      ? snapshot.pendingAsyncQuestionCount
+      : 0,
+  );
   return {
-    serverRequestId: toolCallId,
-    ...(typeof raw.threadId === 'string' ? { threadId: raw.threadId } : {}),
-    ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
-    ...(typeof raw.runId === 'string' ? { runId: raw.runId } : {}),
-    ...(typeof raw.async === 'boolean' ? { async: raw.async } : {}),
-    ...(Array.isArray(raw.questions) ? { questionCount: raw.questions.length } : {}),
+    ...attention,
+    pendingApproval,
+    waitingForQuestion: !!attention.pendingQuestionCount,
+    ...(questions.length ? { pendingQuestion: questions[0] } : {}),
+    ...(activeTurn ? { activeTurn } : {}),
+    state,
   };
+}
+
+async function readEasyWorkSnapshot(channel: EasyWorkNativeChannel, threadId: string) {
+  const raw = await channel.request<Record<string, unknown>>('thread/read', { threadId });
+  return isObjectRecord(raw.snapshot) ? raw.snapshot : raw;
 }
 
 export async function fetchEasyWorkHistory(
@@ -1761,18 +1860,19 @@ export async function fetchEasyWorkHistory(
           text: text.length > 1000 ? `${text.slice(0, 1000)}…` : text,
         };
       });
-      const activeTurn = extractEasyWorkActiveTurn(snapshot);
-      const pendingApproval = snapshot
-        ? normalizePendingPermissionConfirmation(snapshot.pendingPermissionConfirmation)
-        : null;
+      // Older history pages can omit the current snapshot. Preserve the page
+      // when a legacy host cannot supply a separate live read.
+      const current =
+        snapshot && !options.before
+          ? snapshot
+          : await readEasyWorkSnapshot(channel, options.threadId).catch(() => null);
       return {
+        ...easyWorkAttention(current, options.threadId),
         operation: 'easywork:history',
         hostId: peer.target.hostId,
         name: peer.name,
         endpointUsed,
         threadId: options.threadId,
-        ...(activeTurn ? { activeTurn } : {}),
-        ...(pendingApproval ? { pendingApprovalCount: 1, pendingApproval } : {}),
         messageCount: messages.length,
         messages,
         ...(typeof res.nextCursor === 'string' ? { nextCursor: res.nextCursor } : {}),
@@ -1794,28 +1894,122 @@ export async function fetchEasyWorkApprovals(
     registry,
     peerSelector,
     async ({ peer, channel, endpointUsed }) => {
-      const raw = (await channel.request('thread/read', { threadId })) as Record<string, unknown>;
-      const snapshot = isObjectRecord(raw.snapshot) ? raw.snapshot : raw;
-      const activeTurn = extractEasyWorkActiveTurn(snapshot);
-      const pendingApproval = normalizePendingPermissionConfirmation(
-        snapshot.pendingPermissionConfirmation,
-      );
-      const pendingQuestion = normalizePendingQuestionSummary(snapshot.pendingQuestion);
+      const snapshot = await readEasyWorkSnapshot(channel, threadId);
       return {
+        ...easyWorkAttention(snapshot, threadId),
         operation: 'easywork:approvals',
         hostId: peer.target.hostId,
         name: peer.name,
         endpointUsed,
         threadId,
-        ...(activeTurn ? { activeTurn } : {}),
-        pendingApprovalCount: pendingApproval ? 1 : 0,
-        pendingApproval,
-        pendingApprovals: pendingApproval ? [pendingApproval] : [],
-        waitingForQuestion: Boolean(pendingQuestion),
-        ...(pendingQuestion ? { pendingQuestion } : {}),
       };
     },
   );
+}
+
+export async function answerEasyWorkQuestion(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: ResponseOptions,
+) {
+  const { threadId, turnId, requestId } = options;
+  const peer = registry.resolvePeer(selector, { agentId: 'easywork' });
+  const intent = responseIntent(registry, peer.target, options);
+  const { operationId } = intent;
+  const base = {
+    operation: 'easywork:answer',
+    hostId: peer.target.hostId,
+    threadId,
+    turnId,
+    requestId,
+    operationId,
+  };
+  return await withEasyWorkPeerChannel(registry, peer.id, async ({ channel }) => {
+    async function receipt() {
+      const command = await channel.request<Record<string, unknown>>('command/status', {
+        commandId: operationId,
+      });
+      if (!isObjectRecord(command)) return { ...base, ...unknownResponse(operationId) };
+      if (
+        (command.commandId ?? command.operationId ?? operationId) !== operationId ||
+        (command.threadId !== undefined && command.threadId !== threadId) ||
+        (command.method && command.method !== 'serverRequest/resolve')
+      )
+        throw actionError('RECEIPT_MISMATCH');
+      const response = isObjectRecord(command.response) ? command.response : null;
+      const result = isObjectRecord(response?.result) ? response.result : null;
+      if (result?.threadId !== undefined && result.threadId !== threadId)
+        throw actionError('RECEIPT_MISMATCH');
+      const ok =
+        command.state === 'completed' && response?.ok === true && result?.accepted === true;
+      return {
+        ...base,
+        reusedExisting: true,
+        ok,
+        phase: ok
+          ? 'confirmed'
+          : command.state === 'failed' || response?.ok === false || result?.accepted === false
+            ? 'rejected'
+            : 'outcome-unknown',
+      };
+    }
+    if (intent.existing()) return receipt();
+    const { pendingQuestions } = easyWorkAttention(
+      await readEasyWorkSnapshot(channel, threadId),
+      threadId,
+    );
+    const question = matchRequest(pendingQuestions, requestId, turnId);
+    if (!question.sessionId) throw actionError('REQUEST_NOT_PENDING');
+    if (!options.input) throw actionError('INVALID_ANSWERS');
+    const answers = resolveAnswers(question, options.input);
+    const questions = question.questions.map((q) => {
+      const values = answers[q.id]!;
+      const labels = new Set(q.options.map((o) => o.label));
+      const selectedOptions = values.filter((v) => labels.has(v));
+      if (!q.multiple && selectedOptions.length > 1) throw actionError('INVALID_ANSWERS');
+      const customAnswer = values.filter((v) => !labels.has(v)).join('\n');
+      return {
+        header: q.id,
+        ...(selectedOptions.length ? { selectedOptions } : {}),
+        ...(customAnswer ? { customAnswer } : {}),
+      };
+    });
+    if (!intent.reserve()) return receipt();
+    try {
+      const result = await channel.request<Record<string, unknown>>(
+        'serverRequest/resolve',
+        {
+          threadId,
+          kind: 'question',
+          action: 'answer',
+          serverRequestId: requestId,
+          sessionId: question.sessionId,
+          runId: turnId,
+          answer: { questions },
+        },
+        { requestId: operationId },
+      );
+      return {
+        ...base,
+        ok: result.accepted === true,
+        phase:
+          result.accepted === true
+            ? 'confirmed'
+            : result.accepted === false
+              ? 'rejected'
+              : 'outcome-unknown',
+      };
+    } catch (err) {
+      if ((err as EasyWorkRemoteError).remoteCode)
+        return {
+          ...base,
+          phase: 'rejected',
+          ok: false,
+          error: (err as EasyWorkRemoteError).remoteCode,
+        };
+      return { ...base, ...unknownResponse(operationId) };
+    }
+  });
 }
 
 function parseEasyWorkApprovalDecision(

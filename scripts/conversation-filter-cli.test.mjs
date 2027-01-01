@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -1012,10 +1012,298 @@ test('agent-hub audit sorts newest updates past top-20, penetrates idle NOTIFY/h
     assert.equal(auditRes.json.coverage.codex.recentMatched, 3);
     assert.equal(auditRes.json.coverage.codex.inspectedIdleCount, 3);
     assert.equal(auditRes.json.coverage.codex.uninspectedIdleCount, 0);
+
+    // A question may still be actionable after a turn completed outside the time filter.
+    codexThreads[0].pendingAsyncQuestionCount = 2;
+    const pending = await runCliJson(
+      ['codex', 'workspace', '--peer', hostId, '--state', 'pending'],
+      configDir,
+    );
+    assert.deepEqual(
+      pending.json.threads.map((t) => t.id),
+      ['codex-old-0'],
+    );
+    assert.match(pending.json.threads[0].attention, /待回答 2/);
+    const outstanding = await runCliJson(
+      ['audit', '--peer', hostId, '--within', '24h', '--inspect-idle', '0'],
+      configDir,
+    );
+    const idle = outstanding.json.attentionItems.find((item) => item.id === 'codex-old-0');
+    assert.equal(idle.state, 'idle');
+    assert.ok(idle.reasons.includes('waiting_for_question'));
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     rmSync(certDir, { recursive: true, force: true });
     rmSync(configDir, { recursive: true, force: true });
   }
+});
+
+test('single-conversation attention, replies and decisions use the exact request and never replay uncertain submissions', async (t) => {
+  const dir = makeTempDir('conversation-requests-');
+  const { cert, key, fingerprint } = makeSelfSignedCert(dir, 'CLI-test');
+  const hostId = 'cli-test-host';
+  const deviceToken = randomBytes(24).toString('hex');
+  const target = { agentId: 'codex', hostId, workspaceId: hostId, runtimeId: 'desktop-runtime' };
+  const agTarget = {
+    ...target,
+    agentId: 'antigravity',
+    workspaceId: 'a'.repeat(64),
+    runtimeId: 'b'.repeat(64),
+  };
+  const threadId = randomUUID(),
+    turnId = randomUUID(),
+    approvalId = randomUUID(),
+    questionId = randomUUID();
+  const identify = (id) => ['--turn-id', turnId, '--request-id', id];
+  const approval = {
+    threadId,
+    turnId,
+    id: approvalId,
+    kind: 'approval',
+    title: '测试审批',
+    detail: '工具说明 ' + deviceToken,
+    decisions: ['accept', 'decline'],
+    decisionLabels: { accept: '允许一次', decline: '拒绝', acceptAlways: '始终允许' },
+  };
+  const question = {
+    threadId,
+    turnId,
+    id: questionId,
+    kind: 'question',
+    interactionMode: 'async',
+    questions: [
+      {
+        id: 'q0',
+        question: '请选择',
+        options: [{ label: '选项 A', description: '说明' }],
+        custom: true,
+      },
+    ],
+  };
+  const runtime = {
+    state: 'waiting-for-approval',
+    turnId,
+    canControl: true,
+    approvals: [approval, question],
+  };
+  const history = {
+    hostId,
+    threadId,
+    ready: true,
+    runtime,
+    messages: Array.from({ length: 20 }, (_, i) => ({
+      role: 'assistant',
+      text: '文'.repeat(2100) + i,
+    })),
+  };
+  const agHistory = {
+    hostId,
+    target: agTarget,
+    conversationId: threadId,
+    runState: 'RUN_STATE_RUNNING',
+    approvals: [
+      { ...approval, kind: 'permission', decisions: ['approve', 'deny'] },
+      { ...question, interactionMode: undefined },
+    ],
+    messages: [],
+  };
+  const posts = [];
+  let receipt,
+    fail = false;
+  const server = createHttpsServer({ cert, key }, async (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    assert.equal(req.headers.authorization, 'Bearer ' + deviceToken);
+    res.setHeader('content-type', 'application/json');
+    if (url.pathname === '/v1/history') {
+      assert.equal(req.headers['x-agent-hub-approvals'], 'mcp-v1');
+      assert.equal(url.searchParams.get('threadId'), threadId);
+      return res.end(JSON.stringify(history));
+    }
+    if (url.pathname === '/v1/antigravity/history') return res.end(JSON.stringify(agHistory));
+    if (url.pathname === '/v1/antigravity/approvals' && req.method === 'GET') {
+      assert.equal(url.searchParams.get('operationId'), receipt.operationId);
+      assert.deepEqual(JSON.parse(url.searchParams.get('target')), agTarget);
+      return res.end(JSON.stringify(receipt));
+    }
+    assert.equal(req.method, 'POST');
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const data = JSON.parse(Buffer.concat(chunks));
+    posts.push(data);
+    assert.equal(data.hostId, hostId);
+    assert.equal(data.turnId, turnId);
+    assert.equal(data.threadId, threadId);
+    if (url.pathname === '/v1/approvals') {
+      assert.deepEqual(JSON.parse(url.searchParams.get('target')), target);
+      if (fail) return res.destroy();
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    assert.equal(url.pathname, '/v1/antigravity/approvals');
+    assert.equal(url.searchParams.get('hostId'), hostId);
+    assert.deepEqual(data.target, agTarget);
+    receipt = {
+      version: 1,
+      threadId,
+      turnId,
+      target: agTarget,
+      approvalId: data.approvalId,
+      operationId: data.operationId,
+      phase: 'pending',
+      ok: false,
+    };
+    return res.end(JSON.stringify(receipt));
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  new UnifiedPeerRegistry(dir).upsertPeer(
+    {
+      id: JSON.stringify(Object.values(target)),
+      name: hostId,
+      agentId: 'codex',
+      hostId,
+      target,
+      fingerprint,
+      routes: [
+        { kind: 'lan', endpoint: 'https://127.0.0.1:' + server.address().port, active: true },
+      ],
+      authKind: 'device-token-v1',
+      authorizationStatus: 'authorized',
+      supportsAntigravity: true,
+    },
+    { deviceToken },
+  );
+  const run = (agent, cmd, ...args) =>
+    runCliJson(
+      [
+        agent,
+        cmd,
+        '--peer',
+        hostId,
+        agent === 'codex' ? '--thread-id' : '--conversation-id',
+        threadId,
+        ...args,
+      ],
+      dir,
+    );
+  const codex = (...args) => run('codex', ...args);
+  const ag = (...args) => run('antigravity', ...args);
+
+  const status = await codex('status');
+  assert.equal(status.exitCode, 0, status.raw);
+  assert.equal(Object.keys(status.json)[0], 'attention');
+  assert.match(status.json.attention, /🔴.*待审批 1.*待回答 1/);
+  assert.equal(status.json.pendingQuestions[0].questions[0].options[0].label, '选项 A');
+  assert.equal(status.json.pendingApprovals[0].decisionLabels.acceptAlways, undefined);
+  assert.ok(!status.raw.includes(deviceToken));
+  assert.equal(status.json.messages, undefined);
+  const originalDetail = approval.detail;
+  approval.detail = '超长工具说明'.repeat(5000);
+  const overflow = await codex('status');
+  assert.equal(overflow.json.requiresAction, true);
+  assert.equal(overflow.json.pendingDetailsComplete, false);
+  assert.equal(overflow.json.pendingApprovals[0].requestId, approvalId);
+  assert.ok(Buffer.byteLength(overflow.raw) <= 16384);
+  approval.detail = originalDetail;
+  const large = await codex('history', '--limit', '20');
+  assert.ok(Buffer.byteLength(large.raw) <= 16384);
+  assert.equal(large.json.requiresAction, true);
+  assert.equal(large.json.messagesCapped, true);
+  assert.ok(large.json.messages.at(-1).text.endsWith('19'));
+  assert.equal((await codex('approve', ...identify(questionId))).exitCode, 1);
+  assert.equal(
+    (await codex('approve', ...identify(approvalId), '--decision', 'acceptAlways')).exitCode,
+    1,
+  );
+  assert.equal(
+    (await codex('answer', '--turn-id', 'stale', '--request-id', questionId, '--text', 'yes'))
+      .exitCode,
+    1,
+  );
+  assert.equal(
+    (await codex('answer', ...identify(questionId), '--answers-json', '{"wrong":["yes"]}'))
+      .exitCode,
+    1,
+  );
+  assert.equal(posts.length, 0);
+  assert.equal((await codex('approve', ...identify(approvalId))).json.ok, true);
+  assert.equal(posts.at(-1).decision, 'accept');
+  assert.equal((await codex('deny', ...identify(approvalId))).json.ok, true);
+  assert.equal(posts.at(-1).decision, 'decline');
+  runtime.approvals = [question];
+  runtime.state = 'idle';
+  runtime.turnId = null;
+  const idle = await codex('approvals');
+  assert.equal(idle.json.pendingApprovalCount, 0);
+  assert.equal(idle.json.pendingQuestionCount, 1);
+  assert.equal(idle.json.pendingQuestions[0].turnId, turnId);
+  assert.equal((await codex('answer', ...identify(questionId), '--text', '继续')).json.ok, true);
+  assert.deepEqual(posts.at(-1).answers, { q0: ['继续'] });
+  assert.equal(posts.at(-1).decision, '');
+  runtime.state = 'waiting-for-approval';
+  delete question.interactionMode;
+  question.questions = [...question.questions, { id: 'q1', question: '第二题' }];
+  const sync = await codex('status');
+  assert.equal(sync.json.pendingApprovalCount, 0);
+  assert.equal(sync.json.pendingQuestions[0].questionCount, 2);
+  assert.equal((await codex('answer', ...identify(questionId), '--text', '继续')).exitCode, 1);
+  fail = true;
+  const uncertain = await codex(
+    'answer',
+    ...identify(questionId),
+    '--answers-json',
+    '{"q0":["A"],"q1":["B"]}',
+  );
+  assert.equal(uncertain.exitCode, 2);
+  assert.equal(posts.length, 4);
+  assert.deepEqual(posts.at(-1).answers, { q0: ['A'], q1: ['B'] });
+  runtime.approvals = [];
+  runtime.state = 'idle';
+  assert.equal((await codex('status')).json.requiresAction, false);
+  runtime.canControl = false;
+  assert.equal((await codex('status')).json.requiresAction, null);
+  delete runtime.approvals;
+  runtime.state = 'waiting-for-approval';
+  assert.match((await codex('history')).json.attention, /等待审批或回答/);
+
+  const agStatus = await ag('status');
+  assert.equal(agStatus.json.pendingApprovalCount, 1);
+  assert.equal(agStatus.json.pendingQuestionCount, 1);
+  const op = randomUUID();
+  const answerArgs = ['answer', ...identify(questionId), '--text', '选项 A', '--operation-id', op];
+  const submitted = await ag(...answerArgs);
+  assert.equal(submitted.exitCode, 2, submitted.raw);
+  assert.equal(submitted.json.phase, 'pending');
+  assert.deepEqual(posts.at(-1).answers, { q0: ['选项 A'] });
+  assert.equal(posts.at(-1).decision, '');
+  receipt.phase = 'confirmed';
+  receipt.ok = true;
+  agHistory.approvals.pop();
+  assert.equal((await ag('approval-status', '--operation-id', op)).json.ok, true);
+  assert.equal((await ag(...answerArgs)).json.ok, true);
+  assert.equal(
+    (await ag('deny', ...identify(approvalId), '--operation-id', op)).json.error,
+    'OPERATION_ID_CONFLICT',
+  );
+  assert.equal(posts.length, 5);
+  await ag('deny', ...identify(approvalId));
+  assert.equal(posts.at(-1).decision, 'deny');
+  const generated = await ag('approve', ...identify(approvalId));
+  assert.equal(posts.at(-1).decision, 'approve');
+  receipt.phase = 'rejected';
+  const queried = await ag(
+    'approve',
+    ...identify(approvalId),
+    '--operation-id',
+    generated.json.operationId,
+  );
+  assert.equal(queried.exitCode, 1);
+  assert.equal(queried.json.phase, 'rejected');
+  assert.equal(posts.length, 7);
+  delete agHistory.approvals;
+  assert.equal((await ag('status')).json.requiresAction, null);
 });

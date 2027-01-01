@@ -432,6 +432,15 @@ export class HostDesktopServiceController {
   private relayDiscoveryError: string | null = null;
   private relayDiscoveryGeneration = 0;
   private readonly unifiedLiveState = new Map<string, UnifiedPeerLiveState>();
+  private readonly verifiedAntigravityLive = new Map<string, PeerAntigravitySummaryDto>();
+  private readonly antigravityProbeGen = new Map<string, number>();
+
+  private invalidateAntigravityLive(peerId: string): void {
+    this.antigravityProbeGen.set(peerId, (this.antigravityProbeGen.get(peerId) ?? 0) + 1);
+    this.verifiedAntigravityLive.delete(peerId);
+    const live = this.unifiedLiveState.get(peerId);
+    if (live) delete live.antigravity;
+  }
   private readonly updater: HostDesktopUpdater;
   private readonly agentInstaller: AgentInstallerManager;
   private readonly appVersion: string;
@@ -2368,31 +2377,32 @@ export class HostDesktopServiceController {
     const isLocalMachine = Boolean(
       entry.agentId === 'codex' && localHostId && entry.target.hostId === localHostId,
     );
+    const live =
+      this.unifiedLiveState.get(entry.id) ?? this.unifiedLiveState.get(entry.target.hostId);
+    const effectiveAgy = live?.antigravity ?? entry.antigravity;
     const hasAgyCap =
       entry.supportsAntigravity === true ||
       entry.capabilities.includes('antigravity:desktop:v1') ||
       entry.capabilities.includes('antigravity:desktop:v2') ||
-      Boolean(entry.antigravity?.ready) ||
+      Boolean(effectiveAgy?.ready) ||
       (isLocalMachine && localHasAntigravity);
-    const antigravity: PeerAntigravitySummaryDto | undefined = entry.antigravity
+    const antigravity: PeerAntigravitySummaryDto | undefined = effectiveAgy
       ? {
-          ...(entry.antigravity.mode ? { mode: entry.antigravity.mode } : {}),
-          ready: Boolean(entry.antigravity.ready),
+          ...(effectiveAgy.mode ? { mode: effectiveAgy.mode } : {}),
+          ready: Boolean(effectiveAgy.ready),
           phase:
-            entry.antigravity.phase === 'idle' || entry.antigravity.phase === 'running'
-              ? entry.antigravity.phase
+            effectiveAgy.phase === 'idle' || effectiveAgy.phase === 'running'
+              ? effectiveAgy.phase
               : 'unknown',
-          ...(typeof entry.antigravity.conversationCount === 'number'
-            ? { conversationCount: entry.antigravity.conversationCount }
+          ...(typeof effectiveAgy.conversationCount === 'number'
+            ? { conversationCount: effectiveAgy.conversationCount }
             : {}),
-          ...(entry.antigravity.conversationId !== undefined
-            ? { conversationId: entry.antigravity.conversationId }
+          ...(effectiveAgy.conversationId !== undefined
+            ? { conversationId: effectiveAgy.conversationId }
             : {}),
-          ...(entry.antigravity.checkedAt ? { checkedAt: entry.antigravity.checkedAt } : {}),
+          ...(effectiveAgy.checkedAt ? { checkedAt: effectiveAgy.checkedAt } : {}),
         }
       : undefined;
-    const live =
-      this.unifiedLiveState.get(entry.id) ?? this.unifiedLiveState.get(entry.target.hostId);
     const missingPin =
       entry.authorizationStatus === 'authorized' && !entry.trustedFingerprint && !entry.fingerprint;
     const hasRelayRoute = Boolean(entry.relayRoute?.active);
@@ -2564,6 +2574,7 @@ export class HostDesktopServiceController {
       delete nextRecord.lastErrorCode;
       this.store.upsertPeer(nextRecord);
       this.unifiedLiveState.delete(stored.id);
+      this.invalidateAntigravityLive(stored.id);
     }
   }
 
@@ -2711,7 +2722,9 @@ export class HostDesktopServiceController {
       if (!isWorkspaceUnavailable(peer)) continue;
       // The registry may contain yesterday's ready flag. A workspace failure
       // needs an independent result from this verification, for this exact peer.
-      const fresh = this.unifiedLiveState.get(peer.id)?.antigravity;
+      const fresh =
+        this.unifiedLiveState.get(peer.id)?.antigravity ??
+        this.verifiedAntigravityLive.get(peer.id);
       if (fresh) peer.antigravity = fresh;
       else delete peer.antigravity;
     }
@@ -2736,11 +2749,15 @@ export class HostDesktopServiceController {
   async pairHost(input: PairHostInput): Promise<PeerComputerDto> {
     const mergedDisc = this.buildMergedDiscoverySession(this.discovery.snapshot());
     const candidate = mergedDisc.candidates.find((c) => c.id === input.peerId);
-    return await this.peers.pairHost(input, candidate);
+    const paired = await this.peers.pairHost(input, candidate);
+    this.invalidateAntigravityLive(paired.id);
+    return paired;
   }
 
   async recoverPendingClaim(input: { peerId: string; hostKey: string }): Promise<PeerComputerDto> {
-    return await this.peers.recoverPendingClaim(input.peerId, input.hostKey);
+    const recovered = await this.peers.recoverPendingClaim(input.peerId, input.hostKey);
+    this.invalidateAntigravityLive(recovered.id);
+    return recovered;
   }
 
   private async verifiedSnapshot(peerId: string): Promise<PeerComputerDto | undefined> {
@@ -2751,7 +2768,6 @@ export class HostDesktopServiceController {
       peer &&
       isWorkspaceUnavailable(peer) &&
       !peer.certificateChanged &&
-      peer.supportsAntigravity &&
       (!allowed || allowed.includes('antigravity')) &&
       this.unifiedRegistry
     ) {
@@ -2789,6 +2805,7 @@ export class HostDesktopServiceController {
       }
       const now = new Date().toISOString();
       if (verified.connectionStatus === 'connected') {
+        this.invalidateAntigravityLive(verified.id);
         this.unifiedLiveState.set(verified.id, {
           reachabilityStatus: 'reachable',
           connectionStatus: 'connected',
@@ -2802,6 +2819,7 @@ export class HostDesktopServiceController {
           }
         }
       } else {
+        this.invalidateAntigravityLive(verified.id);
         this.unifiedLiveState.set(verified.id, {
           reachabilityStatus: verified.reachabilityStatus,
           connectionStatus: verified.connectionStatus,
@@ -2831,6 +2849,7 @@ export class HostDesktopServiceController {
         while (true) {
           try {
             await probeFn(this.unifiedRegistry, target.id);
+            this.invalidateAntigravityLive(target.id);
             this.unifiedLiveState.set(target.id, {
               reachabilityStatus: 'reachable',
               connectionStatus: 'connected',
@@ -2851,6 +2870,7 @@ export class HostDesktopServiceController {
                 continue;
               }
             }
+            this.invalidateAntigravityLive(target.id);
             this.unifiedLiveState.set(target.id, failed);
             this.store.addDiagnostic({
               scope: 'peer-verify',
@@ -2880,8 +2900,11 @@ export class HostDesktopServiceController {
   async getPeerAntigravityStatus(hostIdOrPeerId: string): Promise<PeerAntigravitySummaryDto> {
     const reg = this.resolveUnifiedRegistry();
     const target = reg.resolvePeer(hostIdOrPeerId, { agentId: 'codex' });
-    const live = this.unifiedLiveState.get(target.id);
-    if (live) delete live.antigravity;
+    const gen = (this.antigravityProbeGen.get(target.id) ?? 0) + 1;
+    this.antigravityProbeGen.set(target.id, gen);
+    const liveBefore = this.unifiedLiveState.get(target.id);
+    if (liveBefore) delete liveBefore.antigravity;
+    this.verifiedAntigravityLive.delete(target.id);
     const res = await fetchPeerAntigravityStatus(reg, target.id);
     if (
       res.status.target?.hostId !== target.target.hostId ||
@@ -2901,6 +2924,9 @@ export class HostDesktopServiceController {
       conversationId: res.status.conversationId,
       checkedAt,
     };
+    if (this.antigravityProbeGen.get(target.id) !== gen) {
+      return summary;
+    }
     const peer = reg.resolvePeer(target.id);
     reg.upsertPeer({
       ...peer,
@@ -2917,7 +2943,9 @@ export class HostDesktopServiceController {
         checkedAt,
       },
     });
-    if (live) live.antigravity = summary;
+    this.verifiedAntigravityLive.set(target.id, summary);
+    const liveAfter = this.unifiedLiveState.get(target.id);
+    if (liveAfter) liveAfter.antigravity = summary;
     this.options.onStateChanged?.();
     return summary;
   }
@@ -2927,12 +2955,42 @@ export class HostDesktopServiceController {
     limit = 30,
   ): Promise<PeerAntigravityConversationsDto> {
     const reg = this.resolveUnifiedRegistry();
-    const statusRes = await fetchPeerAntigravityStatus(reg, hostIdOrPeerId);
+    const target = reg.resolvePeer(hostIdOrPeerId, { agentId: 'codex' });
+    const gen = (this.antigravityProbeGen.get(target.id) ?? 0) + 1;
+    this.antigravityProbeGen.set(target.id, gen);
+    const liveBefore = this.unifiedLiveState.get(target.id);
+    if (liveBefore) delete liveBefore.antigravity;
+    this.verifiedAntigravityLive.delete(target.id);
+    const statusRes = await fetchPeerAntigravityStatus(reg, target.id);
+    if (
+      statusRes.status.target?.hostId !== target.target.hostId ||
+      statusRes.status.target.agentId !== 'antigravity' ||
+      typeof statusRes.status.ready !== 'boolean'
+    ) {
+      throw new Error('Antigravity 返回的目标或状态无效');
+    }
+    const statusCheckedAt = new Date().toISOString();
+    let mode: 'machine-v2' | 'bound-v1' = statusRes.status.mode ?? 'bound-v1';
+    if (this.antigravityProbeGen.get(target.id) === gen) {
+      const statusSummary: PeerAntigravitySummaryDto = {
+        mode,
+        ready: statusRes.status.ready,
+        phase: statusRes.status.phase,
+        ...(typeof statusRes.status.conversationCount === 'number'
+          ? { conversationCount: statusRes.status.conversationCount }
+          : {}),
+        conversationId: statusRes.status.conversationId,
+        checkedAt: statusCheckedAt,
+      };
+      this.verifiedAntigravityLive.set(target.id, statusSummary);
+      const liveAfterStatus = this.unifiedLiveState.get(target.id);
+      if (liveAfterStatus) liveAfterStatus.antigravity = statusSummary;
+      this.options.onStateChanged?.();
+    }
     let conversations: PeerAntigravityConversationsDto['conversations'] = [];
     let updatedAt: string | null = null;
-    let mode: 'machine-v2' | 'bound-v1' = statusRes.status.mode ?? 'bound-v1';
     try {
-      const listRes = await listPeerAntigravityConversations(reg, hostIdOrPeerId, { limit });
+      const listRes = await listPeerAntigravityConversations(reg, target.id, { limit });
       conversations = listRes.conversations;
       updatedAt = listRes.updatedAt;
       mode = listRes.mode;
@@ -2941,23 +2999,38 @@ export class HostDesktopServiceController {
       // Legacy v1 Hosts do not implement /v1/antigravity/conversations (404); degrade gracefully!
       if (code !== 'ANTIGRAVITY_HTTP_404') throw error;
     }
-    const peer = reg.resolvePeer(hostIdOrPeerId);
-    reg.upsertPeer({
-      ...peer,
-      supportsAntigravity: true,
-      antigravity: {
+    const checkedAt = new Date().toISOString();
+    const conversationCount = conversations.length || statusRes.status.conversationCount || 0;
+    if (this.antigravityProbeGen.get(target.id) === gen) {
+      const peer = reg.resolvePeer(target.id);
+      const summary: PeerAntigravitySummaryDto = {
         mode,
-        ...(statusRes.status.conversationId
-          ? { conversationId: statusRes.status.conversationId }
-          : {}),
-        conversationCount: conversations.length || statusRes.status.conversationCount || 0,
-        target: statusRes.status.target,
         ready: statusRes.status.ready,
         phase: statusRes.status.phase,
-        checkedAt: new Date().toISOString(),
-      },
-    });
-    this.options.onStateChanged?.();
+        conversationCount,
+        conversationId: statusRes.status.conversationId,
+        checkedAt,
+      };
+      reg.upsertPeer({
+        ...peer,
+        supportsAntigravity: true,
+        antigravity: {
+          mode,
+          ...(statusRes.status.conversationId
+            ? { conversationId: statusRes.status.conversationId }
+            : {}),
+          conversationCount,
+          target: statusRes.status.target,
+          ready: statusRes.status.ready,
+          phase: statusRes.status.phase,
+          checkedAt,
+        },
+      });
+      this.verifiedAntigravityLive.set(target.id, summary);
+      const liveAfter = this.unifiedLiveState.get(target.id);
+      if (liveAfter) liveAfter.antigravity = summary;
+      this.options.onStateChanged?.();
+    }
     return {
       peerId: statusRes.peerId,
       hostId: statusRes.hostId,
@@ -3016,6 +3089,7 @@ export class HostDesktopServiceController {
     const inStore = this.store.listPeers().some((p) => p.id === peerId);
     if (inStore) {
       const closed = this.peers.closePeerConnection(peerId);
+      this.invalidateAntigravityLive(closed.id);
       this.unifiedLiveState.set(closed.id, {
         reachabilityStatus: 'reachable',
         connectionStatus: 'disconnected',
@@ -3031,6 +3105,7 @@ export class HostDesktopServiceController {
       const byHost = exact ? [exact] : allUnified.filter((p) => p.target.hostId === peerId);
       const target = byHost.length === 1 ? byHost[0] : undefined;
       if (target) {
+        this.invalidateAntigravityLive(target.id);
         this.unifiedLiveState.set(target.id, {
           reachabilityStatus: 'reachable',
           connectionStatus: 'disconnected',
@@ -3056,6 +3131,7 @@ export class HostDesktopServiceController {
     const res = this.peers.forgetPeer(storeEntry?.id ?? peerId);
     let removed = res.removed;
     if (storeEntry) {
+      this.invalidateAntigravityLive(storeEntry.id);
       this.unifiedLiveState.delete(storeEntry.id);
       this.unifiedLiveState.delete(storeEntry.target.hostId);
     }
@@ -3068,6 +3144,7 @@ export class HostDesktopServiceController {
       const target = byHostUnified.length === 1 ? byHostUnified[0] : undefined;
       if (target) {
         const removedUnified = this.unifiedRegistry.removePeer(target.id);
+        this.invalidateAntigravityLive(target.id);
         this.unifiedLiveState.delete(target.id);
         this.unifiedLiveState.delete(target.target.hostId);
         if (removedUnified) removed = true;

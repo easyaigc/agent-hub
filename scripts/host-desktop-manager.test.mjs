@@ -1003,7 +1003,7 @@ test('Unified peers require live verification and a workspace 503 keeps only ind
     assert.equal(persistedMissing?.reachabilityStatus, 'config_invalid');
     assert.equal(persistedMissing?.lastErrorCode, 'INVALID_TLS_PIN');
 
-    const { resolvePeerRowPresentation } =
+    const { resolvePeerRowPresentation, isPeerAgentLiveConnected } =
       await import('../apps/host-desktop/dist/shared/peer-status.js');
     workspaceAvailable = false;
     const readsBeforeFailure = statusReads;
@@ -1011,22 +1011,40 @@ test('Unified peers require live verification and a workspace 503 keeps only ind
     assert.equal(statusReads, readsBeforeFailure + 1);
     assert.equal(degraded.reachabilityStatus, 'reachable');
     assert.equal(degraded.connectionStatus, 'error');
-    assert.equal(resolvePeerRowPresentation(degraded, 'codex').statusLabel, '工作区不可用');
+    assert.equal(resolvePeerRowPresentation(degraded, 'codex').statusLabel, '未接通');
+    assert.equal(resolvePeerRowPresentation(degraded, 'codex').statusCls, 'pill-neutral');
+    assert.equal(resolvePeerRowPresentation(degraded, 'codex').avatarTone, 'connected');
     assert.equal(resolvePeerRowPresentation(degraded, 'codex').actionKind, 'reconnect');
     assert.equal(resolvePeerRowPresentation(degraded, 'antigravity').statusLabel, '已连接');
+    assert.equal(isPeerAgentLiveConnected(degraded, 'antigravity'), true);
+    assert.equal(
+      isPeerAgentLiveConnected({ ...degraded, certificateChanged: true }, 'antigravity'),
+      false,
+    );
+    assert.equal(
+      isPeerAgentLiveConnected(
+        { ...degraded, connectionStatus: 'disconnected', lastErrorCode: 'USER_DISCONNECTED' },
+        'antigravity',
+      ),
+      false,
+    );
 
     // A stale saved success or a reply from another machine cannot keep the row green.
     antigravityHost = 'wrong-host';
     const unverified = await controller.verifyPeer(liveBefore.id);
     assert.equal(unverified.antigravity, undefined);
     assert.equal(resolvePeerRowPresentation(unverified, 'antigravity').statusLabel, '未核验');
+    assert.equal(resolvePeerRowPresentation(unverified, 'codex').statusLabel, '工作区不可用');
+    assert.equal(resolvePeerRowPresentation(unverified, 'codex').statusCls, 'pill-warn');
+    assert.equal(resolvePeerRowPresentation(unverified, 'codex').avatarTone, 'pending');
     antigravityHost = liveHostId;
     await controller.getPeerAntigravityStatus(liveBefore.id);
     const refreshed = (await controller.getPeersSnapshot()).peers.find(
       (p) => p.id === liveBefore.id,
     );
     assert.equal(resolvePeerRowPresentation(refreshed, 'antigravity').statusLabel, '已连接');
-    assert.equal(resolvePeerRowPresentation(refreshed, 'codex').statusLabel, '工作区不可用');
+    assert.equal(resolvePeerRowPresentation(refreshed, 'codex').statusLabel, '未接通');
+    assert.equal(resolvePeerRowPresentation(refreshed, 'codex').avatarTone, 'connected');
     workspaceAvailable = true;
     const restored = await controller.verifyPeer(liveBefore.id);
     assert.equal(resolvePeerRowPresentation(restored, 'codex').statusLabel, '已连接');
@@ -1047,6 +1065,44 @@ test('Unified peers require live verification and a workspace 503 keeps only ind
     );
     const legacyStillOnDisk = JSON.parse(readFileSync(join(unifiedDir, 'hosts.json'), 'utf8'));
     assert.equal(legacyStillOnDisk.hosts.length, 2);
+
+    // Even if a peer previously had supportsAntigravity=false and /v1/workspace returns 503,
+    // verifyPeer must still probe /v1/antigravity and promote Antigravity to ready instead of staying unverified.
+    workspaceAvailable = false;
+    antigravityHost = liveHostId;
+    const freshStoreDir = mkdtempSync(join(tmpdir(), 'agent-hub-mgr-agy-discover-'));
+    try {
+      const freshStore = new DesktopManagerStore(freshStoreDir, { allowPlaintextFallback: true });
+      const freshController = new HostDesktopServiceController(freshStore, {
+        hostStateDir: hostRuntimeDir,
+        unifiedConfigDir: unifiedDir,
+        allowLoopbackDiscovery: true,
+      });
+      const existingPeer = freshController['unifiedRegistry']
+        ?.listPeers()
+        .find((p) => p.target.hostId === liveHostId);
+      if (existingPeer) {
+        const { antigravity: _removedAgy, ...withoutAgy } = existingPeer;
+        freshController['unifiedRegistry']?.upsertPeer({
+          ...withoutAgy,
+          supportsAntigravity: false,
+        });
+      }
+      const readsBefore = statusReads;
+      const verified = await freshController.verifyPeer(liveBefore.id);
+      assert.equal(statusReads, readsBefore + 1);
+      assert.equal(verified.supportsAntigravity, true);
+      assert.equal(verified.antigravity?.ready, true);
+      assert.equal(resolvePeerRowPresentation(verified, 'antigravity').statusLabel, '已连接');
+      assert.equal(resolvePeerRowPresentation(verified, 'codex').statusLabel, '未接通');
+      assert.equal(resolvePeerRowPresentation(verified, 'codex').avatarTone, 'connected');
+
+      // Closing or forgetting the peer must invalidate live Antigravity verification cache.
+      await freshController.closePeerConnection(liveBefore.id);
+      assert.equal(freshController['verifiedAntigravityLive'].has(liveBefore.id), false);
+    } finally {
+      rmSync(freshStoreDir, { recursive: true, force: true });
+    }
   } finally {
     if (direct) await direct.close();
     if (prevBonjour === undefined) delete process.env.HOST_AGENT_DISCOVERY_BONJOUR;

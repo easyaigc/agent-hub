@@ -8,3 +8,4 @@ apps/host-desktop/out
 .local
 apps/ios/CodexManage.xcodeproj
 apps/ios/Sources
+packages/windows-native-helper/target

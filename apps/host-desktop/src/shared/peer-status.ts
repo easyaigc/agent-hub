@@ -46,9 +46,27 @@ export function isPeerConfigInvalid(peer: PeerComputerDto): boolean {
   return false;
 }
 
+export function isPeerAgentLiveConnected(peer: PeerComputerDto, kind: PeerAgentKind): boolean {
+  if (
+    peer.authorizationStatus !== 'authorized' ||
+    peer.certificateChanged ||
+    peer.reachabilityStatus === 'tls_mismatch' ||
+    isPeerConfigInvalid(peer)
+  ) {
+    return false;
+  }
+  if (kind === 'antigravity') {
+    return (
+      (peer.connectionStatus === 'connected' || isWorkspaceUnavailable(peer)) &&
+      Boolean(peer.antigravity?.ready)
+    );
+  }
+  return peer.connectionStatus === 'connected';
+}
+
 export function peerAvatarStatusTone(
   peer: PeerComputerDto,
-  options?: { checking?: boolean },
+  options?: { checking?: boolean; otherAgentConnected?: boolean },
 ): PeerDeviceStatusTone {
   if (isPeerConfigInvalid(peer)) return 'pending';
   if (peer.reachabilityStatus === 'tls_mismatch' || peer.certificateChanged) return 'pending';
@@ -63,7 +81,11 @@ export function peerAvatarStatusTone(
   if (peer.authorizationStatus === 'authorized') {
     if (options?.checking || peer.connectionStatus === 'connecting') return 'pending';
     if (peer.connectionStatus === 'connected') return 'connected';
-    if (isWorkspaceUnavailable(peer)) return 'pending';
+    if (isWorkspaceUnavailable(peer)) {
+      return isPeerAgentLiveConnected(peer, 'antigravity') || options?.otherAgentConnected
+        ? 'connected'
+        : 'pending';
+    }
     if (
       peer.connectionStatus === 'disconnected' &&
       peer.reachabilityStatus === 'unknown' &&
@@ -119,7 +141,11 @@ function applyInlineActionFeedback(
 export function resolvePeerRowPresentation(
   peer: PeerComputerDto,
   kind: PeerAgentKind,
-  options?: { checking?: boolean; verifyState?: VerifyButtonStatus },
+  options?: {
+    checking?: boolean;
+    verifyState?: VerifyButtonStatus;
+    otherAgentConnected?: boolean;
+  },
 ): PeerRowPresentation {
   const avatarTone = peerAvatarStatusTone(peer, options);
   const errorTooltip = peer.lastError;
@@ -246,14 +272,21 @@ export function resolvePeerRowPresentation(
   const workspaceUnavailable = isWorkspaceUnavailable(peer);
   if (workspaceUnavailable && kind === 'codex') {
     const fb = applyInlineActionFeedback('reconnect', options?.verifyState);
+    const otherConnected = Boolean(
+      isPeerAgentLiveConnected(peer, 'antigravity') || options?.otherAgentConnected,
+    );
     return {
       avatarTone,
-      statusLabel: '工作区不可用',
-      statusCls: 'pill-warn',
+      statusLabel: otherConnected ? '未接通' : '工作区不可用',
+      statusCls: otherConnected ? 'pill-neutral' : 'pill-warn',
       actionKind: 'reconnect',
       ...fb,
       ...(options?.verifyState?.phase === 'fail' ? { actionLabel: '重连失败' } : {}),
-      tooltip: fb.tooltip ?? '电脑在线，Codex 工作区暂不可用（503），可稍后重连',
+      tooltip:
+        fb.tooltip ??
+        (otherConnected
+          ? '电脑在线且其他 Agent 已连接，Codex 工作区暂未接通（503），可点击「重连」刷新'
+          : '电脑在线，Codex 工作区暂不可用（503），可稍后重连'),
     };
   }
   if (peer.connectionStatus !== 'connected' && !workspaceUnavailable) {

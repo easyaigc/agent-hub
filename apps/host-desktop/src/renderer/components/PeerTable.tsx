@@ -3,6 +3,7 @@ import type { PeerComputerDto } from '../../shared/ipc-contract.js';
 import { buildPeerAgentRows } from '../../shared/peer-groups.js';
 import { AntigravityIcon, CodexIcon, ComputerDeviceAvatar, EasyWorkIcon } from './BrandIcons.js';
 import {
+  isPeerAgentLiveConnected,
   resolvePeerRowPresentation,
   type PeerAgentKind,
   type PeerPrimaryActionKind,
@@ -92,6 +93,17 @@ export function PeerTable({
               : candidate;
             return buildPeerAgentRows(peer).map((agents) => ({ peer, candidate, agents }));
           });
+          const groupHasOtherConnectedAgent = (currentPeer: PeerComputerDto) =>
+            agentRows.some(({ peer: other, agents }) => {
+              const [otherKind] = agents;
+              if (other.id === currentPeer.id && otherKind === 'codex') return false;
+              return isPeerAgentLiveConnected(other, otherKind);
+            });
+          const groupAvatarTone = agentRows.some(({ peer: other, agents }) =>
+            isPeerAgentLiveConnected(other, agents[0]),
+          )
+            ? 'connected'
+            : null;
           return (
             <Fragment key={group[0]!.id}>
               {agentRows.map(({ peer, candidate, agents }, idx) => {
@@ -102,6 +114,7 @@ export function PeerTable({
                 const vState = verifyStatuses[`${peer.id}:${agentKind}`];
                 const pres = resolvePeerRowPresentation(peer, agentKind, {
                   checking,
+                  otherAgentConnected: groupHasOtherConnectedAgent(peer),
                   ...(vState ? { verifyState: vState } : {}),
                 });
                 const isFirst = idx === 0;
@@ -116,7 +129,7 @@ export function PeerTable({
                         <div className="peer-identity-cell">
                           <ComputerDeviceAvatar
                             platform={peer.platform}
-                            statusTone={pres.avatarTone}
+                            statusTone={groupAvatarTone ?? pres.avatarTone}
                           />
                           <div className="peer-identity-text">
                             <div className="cell-primary peer-title-row">

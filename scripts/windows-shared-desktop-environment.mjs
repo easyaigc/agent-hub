@@ -232,6 +232,7 @@ $null = Set-ScheduledTask -TaskPath '\\' -TaskName '${q(taskName)}' -Action $act
       proxyPort = 18794,
       upstreamPort = 18795,
       codexHome = join(homedir(), '.codex'),
+      configuredCliExecutable,
       setUserEnv = true,
       registerScheduledTask = true,
       forceUserEnv = false,
@@ -247,7 +248,9 @@ $null = Set-ScheduledTask -TaskPath '\\' -TaskName '${q(taskName)}' -Action $act
       if (!existsSync(nodeExecutable))
         throw new Error(`Node executable missing: ${nodeExecutable}`);
 
-      const installed = discoverInstalledWindowsCodex();
+      const installed = discoverInstalledWindowsCodex(undefined, {
+        configuredExecutable: configuredCliExecutable,
+      });
       makePrivateDirectorySync(stateDir);
       protectWindowsStateDirectory(stateDir);
 
@@ -260,28 +263,45 @@ $null = Set-ScheduledTask -TaskPath '\\' -TaskName '${q(taskName)}' -Action $act
         tokenFile,
         ownerFile,
         codexHome: resolve(codexHome),
+        ...(configuredCliExecutable && !/[\\/]windowsapps[\\/]/i.test(configuredCliExecutable)
+          ? { configuredCliExecutable: resolve(configuredCliExecutable) }
+          : {}),
       };
+      const hadConfigBefore = existsSync(configFile);
       writePrivateAtomic(configFile, JSON.stringify(configRecord, null, 2) + '\n');
 
-      if (setUserEnv) {
-        const currentEnv = getUserEnvironmentValue(ENV_KEY);
-        if (currentEnv && currentEnv !== proxyUrl && !forceUserEnv)
-          throw new Error(
-            `Preserve existing ${ENV_KEY}=${currentEnv}; pass --force-user-env to overwrite`,
-          );
-        setUserEnvironmentValue(ENV_KEY, proxyUrl);
-      }
+      // Register the Scheduled Task BEFORE setting User CODEX_APP_SERVER_WS_URL so a
+      // task registration failure never leaves a broken desktop WS URL behind.
+      try {
+        if (registerScheduledTask) {
+          const serviceArgs = `"${serviceScript}" "${configFile}"`;
+          const executePath = launcher ? resolve(launcher) : nodeExecutable;
+          const argumentsString = launcher ? `"${nodeExecutable}" ${serviceArgs}` : serviceArgs;
+          registerTask({
+            taskName,
+            executePath,
+            argumentsString,
+            workingDirectory: join(programDir, 'scripts'),
+          });
+        }
 
-      if (registerScheduledTask) {
-        const serviceArgs = `"${serviceScript}" "${configFile}"`;
-        const executePath = launcher ? resolve(launcher) : nodeExecutable;
-        const argumentsString = launcher ? `"${nodeExecutable}" ${serviceArgs}` : serviceArgs;
-        registerTask({
-          taskName,
-          executePath,
-          argumentsString,
-          workingDirectory: join(programDir, 'scripts'),
-        });
+        if (setUserEnv) {
+          const currentEnv = getUserEnvironmentValue(ENV_KEY);
+          if (currentEnv && currentEnv !== proxyUrl && !forceUserEnv)
+            throw new Error(
+              `Preserve existing ${ENV_KEY}=${currentEnv}; pass --force-user-env to overwrite`,
+            );
+          setUserEnvironmentValue(ENV_KEY, proxyUrl);
+        }
+      } catch (error) {
+        if (!hadConfigBefore && existsSync(configFile)) {
+          try {
+            unlinkSync(configFile);
+          } catch {
+            /* best effort cleanup of newly created config */
+          }
+        }
+        throw error;
       }
 
       return {
@@ -298,6 +318,31 @@ $null = Set-ScheduledTask -TaskPath '\\' -TaskName '${q(taskName)}' -Action $act
         taskRegistered: registerScheduledTask ? getTaskStatus(taskName).installed : false,
         desktopProcessesStarted: 0,
       };
+    },
+
+    enableUserEnv({ forceUserEnv = false } = {}) {
+      const config = readConfig();
+      if (!config?.proxyUrl) throw new Error('Shared desktop service is not installed');
+      const currentEnv = getUserEnvironmentValue(ENV_KEY);
+      if (currentEnv && currentEnv !== config.proxyUrl && !forceUserEnv) {
+        throw new Error(
+          `Preserve existing ${ENV_KEY}=${currentEnv}; pass --force-user-env to overwrite`,
+        );
+      }
+      setUserEnvironmentValue(ENV_KEY, config.proxyUrl);
+      return {
+        proxyUrl: config.proxyUrl,
+        userEnvConfigured: getUserEnvironmentValue(ENV_KEY) === config.proxyUrl,
+      };
+    },
+
+    clearUserEnv() {
+      const config = readConfig();
+      const currentEnv = getUserEnvironmentValue(ENV_KEY);
+      if (config && currentEnv === config.proxyUrl) {
+        setUserEnvironmentValue(ENV_KEY, null);
+      }
+      return { userEnvCleared: !getUserEnvironmentValue(ENV_KEY) };
     },
 
     async start() {
@@ -370,7 +415,7 @@ if ((Get-ScheduledTask -TaskName '${safeName}').State -ne 'Running') {
       };
     },
 
-    disable() {
+    disable({ removeConfig = false, clearUserEnv = true } = {}) {
       const config = readConfig();
       stopServiceProcesses(ownerFile, taskName);
       const safeName = taskName.replaceAll("'", "''");
@@ -379,9 +424,18 @@ $ErrorActionPreference = 'Stop'
 $task = Get-ScheduledTask -TaskName '${safeName}' -ErrorAction SilentlyContinue
 if ($null -ne $task) { Unregister-ScheduledTask -TaskName '${safeName}' -Confirm:$false }
 `);
-      const currentEnv = getUserEnvironmentValue(ENV_KEY);
-      if (config && currentEnv === config.proxyUrl) {
-        setUserEnvironmentValue(ENV_KEY, null);
+      if (clearUserEnv) {
+        const currentEnv = getUserEnvironmentValue(ENV_KEY);
+        if (config && currentEnv === config.proxyUrl) {
+          setUserEnvironmentValue(ENV_KEY, null);
+        }
+      }
+      if (removeConfig && existsSync(configFile)) {
+        try {
+          unlinkSync(configFile);
+        } catch {
+          /* best effort cleanup */
+        }
       }
       return {
         disabled: true,

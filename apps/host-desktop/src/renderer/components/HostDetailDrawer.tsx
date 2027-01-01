@@ -17,6 +17,7 @@ import {
 interface Props {
   peer: PeerComputerDto;
   focusAgent?: PeerAgentKind;
+  otherAgentConnected?: boolean;
   checking?: boolean;
   verifyStatus?: VerifyButtonStatus | undefined;
   onClose: () => void;
@@ -59,6 +60,7 @@ function runStateLabel(runState: string): { label: string; cls: string } {
 export function HostDetailDrawer({
   peer,
   focusAgent = 'codex',
+  otherAgentConnected = false,
   checking = false,
   verifyStatus,
   onClose,
@@ -155,6 +157,7 @@ export function HostDetailDrawer({
         : 'codex';
   const pres = resolvePeerRowPresentation(peer, primaryKind, {
     checking,
+    otherAgentConnected,
     ...(verifyStatus ? { verifyState: verifyStatus } : {}),
   });
   const statusTone = pres.avatarTone;

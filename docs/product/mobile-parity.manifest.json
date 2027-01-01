@@ -28055,6 +28055,16 @@
         "apps/ios/Sources/Sheets.swift": "74302144783bbedc02c3a635a8237fef5fee026a0bc93466ed0bbb6fb504b1fc",
         "apps/ios/Tests/ScheduledTasksUITests.swift": "3e04317648e4c0fae4c408da6e386b7411fd7d9e534cf992513498924cc3af09"
       }
+    },
+    {
+      "id": "windows-msix-codex-shared-desktop-20270101",
+      "baseCommit": "333df4674ae5a873a39c833bbcf492890808c929",
+      "features": ["F05", "F26", "F28"],
+      "summary": "Windows MSIX 版 Codex（26.1218+）保留 desktopExecutable 指向 MSIX ChatGPT.exe 并优先解析与包内 cliSha256 一致的官方 staged codex.exe 规避非 MSIX 进程 spawn EPERM，并在无旧 codex-ipc 时安全自动衔接共享桌面接入与对端 Antigravity 独立核验。移动端协议与双端界面无变化。",
+      "files": {
+        "packages/codex-adapter/src/windows-shared-service.ts": "faf9d98694ce12b8b33a2d7697a0c2e68a7b6704f5b1ec42b3b9b31010b33efb",
+        "scripts/windows-desktop-service.mjs": "4abdd64598cfa9fcda3853f4cfa7d2c65cd6ffb79846e7aaab2a7b371bed7d05"
+      }
     }
   ]
 }

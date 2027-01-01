@@ -35,7 +35,11 @@ import {
   type PeerPrimaryActionKind,
   type VerifyButtonStatus,
 } from './components/OverviewPage.js';
-import { isPeerConfigInvalid, isWorkspaceUnavailable } from './components/peer-status.js';
+import {
+  isPeerAgentLiveConnected,
+  isPeerConfigInvalid,
+  isWorkspaceUnavailable,
+} from './components/peer-status.js';
 import { PairingModal } from './components/PairingModal.js';
 import { ScheduledTasksPage } from './components/ScheduledTasksPage.js';
 import { SettingsPage } from './components/SettingsPage.js';
@@ -1634,6 +1638,23 @@ export function App() {
         <HostDetailDrawer
           peer={selectedPeer}
           focusAgent={selectedPeerFocus}
+          otherAgentConnected={(() => {
+            const group = overviewGroups.find((g) => g.some((p) => p.id === selectedPeer.id)) ??
+              discoveryGroups.find((g) => g.some((p) => p.id === selectedPeer.id)) ?? [
+                selectedPeer,
+              ];
+            return group.some((other) => {
+              if (other.id === selectedPeer.id) {
+                return isPeerAgentLiveConnected(other, 'antigravity');
+              }
+              return (
+                isPeerAgentLiveConnected(
+                  other,
+                  other.agentId === 'easywork' ? 'easywork' : 'codex',
+                ) || isPeerAgentLiveConnected(other, 'antigravity')
+              );
+            });
+          })()}
           checking={checkingPeerIds.has(selectedPeer.id)}
           verifyStatus={
             verifyStatuses[

@@ -1086,3 +1086,281 @@ test('protected sync drains slow upgrade progress and waits for a final receipt,
     (e) => syncFailure(e).code === 'HOST_UPGRADE_PREPARE_TIMEOUT',
   );
 });
+
+test('ensureWindowsSharedDesktopWiring auto-wires modern MSIX Codex when legacy codex-ipc is absent', async (t) => {
+  const { ensureWindowsSharedDesktopWiring } = await import('./desktop-manager-sync.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'win-msix-auto-wire-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, 'state');
+  const configPath = join(stateDir, 'windows-host.json');
+  const sharedConfigPath = join(root, 'shared-config.json');
+  const tokenFile = join(root, 'upstream-ws-token');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      environment: {
+        CODEX_RUNTIME_MODE: 'desktop-runtime',
+        HOST_AGENT_STATE_DIR: stateDir,
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const installedCalls = [];
+  let startedCalls = 0;
+  const fakeDesktopExe =
+    'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.0_x64__abc\\app\\ChatGPT.exe';
+  const fakeStagedCli = 'C:\\Users\\demo\\AppData\\Local\\OpenAI\\Codex\\bin\\deadbeef\\codex.exe';
+  const fakeArchive =
+    'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.0_x64__abc\\app\\resources\\app.asar';
+  const result = await ensureWindowsSharedDesktopWiring({
+    program: process.cwd(),
+    stateDir,
+    configPath,
+    sharedConfigPathOverride: sharedConfigPath,
+    inspectLegacy: () => {
+      throw new Error('ENOENT \\\\.\\pipe\\codex-ipc');
+    },
+    discoverInstalled: () => ({
+      desktopExecutable: fakeDesktopExe,
+      desktopSha256: 'a'.repeat(64),
+      cliExecutable: fakeStagedCli,
+      cliSha256: 'b'.repeat(64),
+      archivePath: fakeArchive,
+      desktopVersion: '26.1218.0',
+      asarSha256: 'c'.repeat(64),
+    }),
+    sharedEnv: {
+      install(opts) {
+        installedCalls.push(opts);
+        writeFileSync(
+          sharedConfigPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            proxyUrl: 'ws://127.0.0.1:18794',
+            upstreamUrl: 'ws://127.0.0.1:18795',
+            tokenFile,
+            ownerFile: join(root, 'service-owner.json'),
+          }),
+          { mode: 0o600 },
+        );
+      },
+      async start() {
+        startedCalls++;
+        return { started: true };
+      },
+    },
+  });
+  assert.equal(result.wired, true);
+  assert.equal(result.started, true);
+  assert.equal(installedCalls.length, 1);
+  assert.equal(startedCalls, 1);
+  const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
+  assert.equal(persisted.environment.CODEX_SHARED_SERVER_URL, 'ws://127.0.0.1:18795');
+  assert.equal(persisted.environment.CODEX_SHARED_SERVER_TOKEN_FILE, tokenFile);
+  assert.equal(persisted.environment.CODEX_WINDOWS_SHARED_SERVICE_CONFIG, sharedConfigPath);
+  assert.equal(persisted.environment.CODEX_EXECUTABLE, fakeStagedCli);
+  assert.equal(persisted.environment.CODEX_DESKTOP_VERSION, '26.1218.0');
+  const desktopCfg = JSON.parse(
+    readFileSync(persisted.environment.CODEX_DESKTOP_WINDOWS_CONFIG, 'utf8'),
+  );
+  assert.equal(desktopCfg.executable, fakeDesktopExe);
+  assert.equal(desktopCfg.archive, fakeArchive);
+
+  // If no staged CLI outside WindowsApps exists yet, do NOT install CODEX_APP_SERVER_WS_URL
+  // (avoids first-launch MSIX EPERM deadlock).
+  const rootNoStaged = mkdtempSync(join(tmpdir(), 'win-msix-no-staged-'));
+  t.after(() => rmSync(rootNoStaged, { recursive: true, force: true }));
+  let noStagedInstallCalled = 0;
+  const skipped = await ensureWindowsSharedDesktopWiring({
+    program: process.cwd(),
+    stateDir: rootNoStaged,
+    environment: { CODEX_RUNTIME_MODE: 'desktop-runtime' },
+    sharedConfigPathOverride: join(rootNoStaged, 'shared-config.json'),
+    inspectLegacy: () => {
+      throw new Error('ENOENT');
+    },
+    discoverInstalled: () => ({
+      desktopExecutable: fakeDesktopExe,
+      desktopSha256: 'a'.repeat(64),
+      cliExecutable:
+        'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.0_x64__abc\\app\\resources\\codex.exe',
+      cliSha256: 'b'.repeat(64),
+      archivePath: fakeArchive,
+      desktopVersion: '26.1218.0',
+      asarSha256: 'c'.repeat(64),
+    }),
+    sharedEnv: {
+      install() {
+        noStagedInstallCalled++;
+      },
+      async start() {
+        throw new Error('should not start');
+      },
+    },
+  });
+  assert.equal(skipped.wired, false);
+  assert.equal(skipped.started, false);
+  assert.equal(noStagedInstallCalled, 0);
+
+  // If shared.start() throws on a newly installed shared service, roll back via disable()
+  // and keep windows-host.json untouched.
+  const rootFailStart = mkdtempSync(join(tmpdir(), 'win-msix-fail-start-'));
+  t.after(() => rmSync(rootFailStart, { recursive: true, force: true }));
+  const failConfigPath = join(rootFailStart, 'windows-host.json');
+  const failSharedConfigPath = join(rootFailStart, 'shared-config.json');
+  const initialHostJson = JSON.stringify({
+    environment: { CODEX_RUNTIME_MODE: 'desktop-runtime' },
+  });
+  writeFileSync(failConfigPath, initialHostJson, { mode: 0o600 });
+  let disabledCalls = 0;
+  let disabledRemoveConfig = false;
+  const failed = await ensureWindowsSharedDesktopWiring({
+    program: process.cwd(),
+    stateDir: rootFailStart,
+    configPath: failConfigPath,
+    sharedConfigPathOverride: failSharedConfigPath,
+    inspectLegacy: () => {
+      throw new Error('ENOENT');
+    },
+    discoverInstalled: () => ({
+      desktopExecutable: fakeDesktopExe,
+      desktopSha256: 'a'.repeat(64),
+      cliExecutable: fakeStagedCli,
+      cliSha256: 'b'.repeat(64),
+      archivePath: fakeArchive,
+      desktopVersion: '26.1218.0',
+      asarSha256: 'c'.repeat(64),
+    }),
+    sharedEnv: {
+      install() {
+        writeFileSync(
+          failSharedConfigPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            proxyUrl: 'ws://127.0.0.1:18794',
+            upstreamUrl: 'ws://127.0.0.1:18795',
+            tokenFile: join(rootFailStart, 'token'),
+            ownerFile: join(rootFailStart, 'owner.json'),
+          }),
+          { mode: 0o600 },
+        );
+      },
+      async start() {
+        throw new Error('EPERM spawn');
+      },
+      disable(opts) {
+        disabledCalls++;
+        disabledRemoveConfig = Boolean(opts?.removeConfig);
+      },
+    },
+  });
+  assert.equal(failed.wired, false);
+  assert.equal(failed.started, false);
+  assert.equal(disabledCalls, 1);
+  assert.equal(disabledRemoveConfig, true);
+  assert.equal(readFileSync(failConfigPath, 'utf8'), initialHostJson);
+
+  // If user already has another CODEX_APP_SERVER_WS_URL proxy configured, do NOT override or
+  // wire Host to a mismatched upstream.
+  let conflictInstallCalls = 0;
+  const conflicted = await ensureWindowsSharedDesktopWiring({
+    program: process.cwd(),
+    stateDir: rootFailStart,
+    configPath: failConfigPath,
+    sharedConfigPathOverride: join(rootFailStart, 'conflict-shared.json'),
+    inspectLegacy: () => {
+      throw new Error('ENOENT');
+    },
+    discoverInstalled: () => ({
+      desktopExecutable: fakeDesktopExe,
+      desktopSha256: 'a'.repeat(64),
+      cliExecutable: fakeStagedCli,
+      cliSha256: 'b'.repeat(64),
+      archivePath: fakeArchive,
+      desktopVersion: '26.1218.0',
+      asarSha256: 'c'.repeat(64),
+    }),
+    sharedEnv: {
+      async status() {
+        return { userEnv: 'ws://127.0.0.1:3456', task: { installed: false } };
+      },
+      install() {
+        conflictInstallCalls++;
+      },
+      async start() {
+        return { started: true };
+      },
+    },
+  });
+  assert.equal(conflicted.wired, false);
+  assert.equal(conflicted.conflict, 'USER_WS_URL_CONFLICT');
+  assert.equal(conflictInstallCalls, 0);
+
+  // If pre-existing running task only gets userEnv enabled and Host config write fails,
+  // rollback clears ONLY userEnv without stopping or unregistering the pre-existing task.
+  const rootPreTask = mkdtempSync(join(tmpdir(), 'win-msix-pre-task-'));
+  t.after(() => rmSync(rootPreTask, { recursive: true, force: true }));
+  const preTaskSharedCfg = join(rootPreTask, 'shared-config.json');
+  const configuredCli = 'C:\\Tools\\Codex\\codex.exe';
+  writeFileSync(
+    preTaskSharedCfg,
+    JSON.stringify({
+      schemaVersion: 1,
+      proxyUrl: 'ws://127.0.0.1:19794',
+      upstreamUrl: 'ws://127.0.0.1:19795',
+      tokenFile: join(rootPreTask, 'token'),
+      ownerFile: join(rootPreTask, 'owner.json'),
+      configuredCliExecutable: configuredCli,
+    }),
+    { mode: 0o600 },
+  );
+  const badHostCfgPath = join(rootPreTask, 'bad-host.json');
+  writeFileSync(badHostCfgPath, '{not-json', { mode: 0o600 });
+  let preTaskDisabled = 0;
+  let preTaskClearedEnv = 0;
+  let seenConfiguredExe = null;
+  const preTaskFailed = await ensureWindowsSharedDesktopWiring({
+    program: process.cwd(),
+    stateDir: rootPreTask,
+    configPath: badHostCfgPath,
+    environment: { CODEX_RUNTIME_MODE: 'desktop-runtime' },
+    sharedConfigPathOverride: preTaskSharedCfg,
+    inspectLegacy: () => {
+      throw new Error('ENOENT');
+    },
+    discoverInstalled: (_root, opts) => {
+      seenConfiguredExe = opts?.configuredExecutable ?? null;
+      return {
+        desktopExecutable: fakeDesktopExe,
+        desktopSha256: 'a'.repeat(64),
+        cliExecutable: configuredCli,
+        cliSha256: 'b'.repeat(64),
+        archivePath: fakeArchive,
+        desktopVersion: '26.1218.0',
+        asarSha256: 'c'.repeat(64),
+      };
+    },
+    sharedEnv: {
+      async status() {
+        return { userEnv: null, task: { installed: true } };
+      },
+      async start() {
+        return { started: true };
+      },
+      enableUserEnv() {
+        return { proxyUrl: 'ws://127.0.0.1:19794', userEnvConfigured: true };
+      },
+      clearUserEnv() {
+        preTaskClearedEnv++;
+      },
+      disable() {
+        preTaskDisabled++;
+      },
+    },
+  });
+  assert.equal(seenConfiguredExe, configuredCli);
+  assert.equal(preTaskFailed.wired, false);
+  assert.equal(preTaskClearedEnv, 1);
+  assert.equal(preTaskDisabled, 0);
+});

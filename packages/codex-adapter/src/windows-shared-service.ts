@@ -12,6 +12,7 @@ import {
   readSync,
   realpathSync,
   statSync,
+  type Dirent,
 } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -259,6 +260,155 @@ export function inspectWindowsSharedArchive(archivePath: string): {
   }
 }
 
+const WINDOWS_CLI_STAGED_DIR_LIMIT = 128;
+
+function isWindowsAppsPath(filePath: string): boolean {
+  return /[\\/]windowsapps[\\/]/i.test(filePath);
+}
+
+function resolveRegularNonSymlinkFile(filePath: string): string | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const stat = lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    const physical = realpathSync.native(filePath);
+    const physicalStat = lstatSync(physical);
+    return physicalStat.isFile() && !physicalStat.isSymbolicLink() ? physical : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPathInsideDirectory(candidatePath: string, directoryPath: string): boolean {
+  const normCandidate = candidatePath.toLowerCase();
+  const normDir = directoryPath.toLowerCase();
+  const prefix =
+    normDir.endsWith('\\') || normDir.endsWith('/')
+      ? normDir
+      : normDir + (normDir.includes('\\') ? '\\' : '/');
+  return normCandidate.startsWith(prefix);
+}
+
+function matchesSha256(filePath: string, expectedSha256: string): boolean {
+  try {
+    return hashFileSha256(filePath).toLowerCase() === expectedSha256.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve a spawnable Windows codex.exe for MSIX OpenAI.Codex (26.1218+), where
+ * `C:\Program Files\WindowsApps\...\app\resources\codex.exe` is readable for
+ * hashing but throws EPERM (-4048) when spawned by external non-MSIX processes.
+ *
+ * Priority (all alternatives MUST match `bundledCliSha256` cryptographically):
+ * 1. Explicit `configuredExecutable` / `CODEX_EXECUTABLE` (regular non-symlink
+ *    file outside WindowsApps) whose SHA-256 matches `bundledCliSha256`.
+ * 2. Official staged copy under `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`
+ *    (or `bin\codex.exe`) with non-symlink ancestors whose canonical path stays
+ *    inside `bin` and whose SHA-256 matches `bundledCliSha256`.
+ * 3. Fallback to `bundledCliExecutable`.
+ */
+export function resolveSpawnableWindowsCodexCli(
+  bundledCliExecutable: string,
+  bundledCliSha256: string,
+  options: {
+    localAppDataDir?: string | undefined;
+    configuredExecutable?: string | undefined;
+  } = {},
+): { cliExecutable: string; cliSha256: string } {
+  const localAppData = options.localAppDataDir ?? process.env.LOCALAPPDATA;
+  const configured = (options.configuredExecutable ?? process.env.CODEX_EXECUTABLE)?.trim();
+
+  // Check an explicit non-WindowsApps CODEX_EXECUTABLE before scanning staged directories,
+  // so an explicit valid binary is never blocked by staged directory discovery limits.
+  let configuredWindowsAppsMatch: string | null = null;
+  if (configured && isAbsolute(configured)) {
+    const physicalConfigured = resolveRegularNonSymlinkFile(configured);
+    if (physicalConfigured && matchesSha256(physicalConfigured, bundledCliSha256)) {
+      if (!isWindowsAppsPath(physicalConfigured)) {
+        return { cliExecutable: physicalConfigured, cliSha256: bundledCliSha256 };
+      }
+      configuredWindowsAppsMatch = physicalConfigured;
+    }
+  }
+
+  const stagedCandidates: string[] = [];
+  const seen = new Set<string>();
+  let binRealDir: string | null = null;
+
+  const binDir = localAppData ? join(localAppData, 'OpenAI', 'Codex', 'bin') : undefined;
+  if (binDir && existsSync(binDir)) {
+    try {
+      const binStat = lstatSync(binDir);
+      if (binStat.isDirectory() && !binStat.isSymbolicLink()) {
+        binRealDir = realpathSync.native(binDir);
+      }
+    } catch {
+      binRealDir = null;
+    }
+  }
+
+  const addStaged = (candidate: string) => {
+    if (!binRealDir) return;
+    const physical = resolveRegularNonSymlinkFile(candidate);
+    if (!physical || !isPathInsideDirectory(physical, binRealDir)) return;
+    const key = physical.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    stagedCandidates.push(physical);
+  };
+
+  if (binDir && binRealDir) {
+    addStaged(join(binDir, 'codex.exe'));
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(binDir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    if (entries.length > WINDOWS_CLI_STAGED_DIR_LIMIT) {
+      throw Object.assign(new Error('Windows Codex staged CLI directory exceeded limit'), {
+        code: 'WINDOWS_CLI_DISCOVERY_LIMIT',
+      });
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (
+        entry.isDirectory() &&
+        !entry.isSymbolicLink() &&
+        !entry.name.includes('..') &&
+        /^[a-z0-9._-]{1,64}$/i.test(entry.name)
+      ) {
+        const subDir = join(binDir, entry.name);
+        try {
+          const subStat = lstatSync(subDir);
+          if (!subStat.isDirectory() || subStat.isSymbolicLink()) continue;
+          const subReal = realpathSync.native(subDir);
+          if (!isPathInsideDirectory(subReal, binRealDir)) continue;
+        } catch {
+          continue;
+        }
+        addStaged(join(subDir, 'codex.exe'));
+      }
+    }
+  }
+
+  const matchingStaged = stagedCandidates.filter((candidate) =>
+    matchesSha256(candidate, bundledCliSha256),
+  );
+
+  if (matchingStaged.length > 0) {
+    return { cliExecutable: matchingStaged[0]!, cliSha256: bundledCliSha256 };
+  }
+
+  if (configuredWindowsAppsMatch) {
+    return { cliExecutable: configuredWindowsAppsMatch, cliSha256: bundledCliSha256 };
+  }
+
+  return { cliExecutable: resolve(bundledCliExecutable), cliSha256: bundledCliSha256 };
+}
+
 /**
  * Bounded discovery of the installed Windows Codex MSIX package.
  * Uses Get-AppxPackage when no explicit root override is provided because
@@ -266,6 +416,10 @@ export function inspectWindowsSharedArchive(archivePath: string): {
  */
 export function discoverInstalledWindowsCodex(
   windowsAppsRoot?: string,
+  options: {
+    localAppDataDir?: string | undefined;
+    configuredExecutable?: string | undefined;
+  } = {},
 ): InstalledWindowsCodexPackage {
   let selectedDir: string | undefined;
   if (!windowsAppsRoot) {
@@ -317,9 +471,13 @@ export function discoverInstalledWindowsCodex(
     }
   }
   const desktopExecutable = resolve(join(selectedDir, 'app', 'ChatGPT.exe'));
-  const cliExecutable = resolve(join(selectedDir, 'app', 'resources', 'codex.exe'));
+  const bundledCliExecutable = resolve(join(selectedDir, 'app', 'resources', 'codex.exe'));
   const archivePath = resolve(join(selectedDir, 'app', 'resources', 'app.asar'));
-  if (!existsSync(desktopExecutable) || !existsSync(cliExecutable) || !existsSync(archivePath))
+  if (
+    !existsSync(desktopExecutable) ||
+    !existsSync(bundledCliExecutable) ||
+    !existsSync(archivePath)
+  )
     throw new Error('Installed OpenAI.Codex Windows package incomplete');
   const nodeReplCandidate = resolve(
     join(selectedDir, 'app', 'resources', 'cua_node', 'bin', 'node_repl.exe'),
@@ -328,11 +486,17 @@ export function discoverInstalledWindowsCodex(
     join(selectedDir, 'app', 'resources', 'cua_node', 'bin', 'node.exe'),
   );
   const archive = inspectWindowsSharedArchive(archivePath);
+  const bundledCliSha256 = hashFileSha256(bundledCliExecutable);
+  const { cliExecutable, cliSha256 } = resolveSpawnableWindowsCodexCli(
+    bundledCliExecutable,
+    bundledCliSha256,
+    options,
+  );
   return {
     desktopExecutable,
     desktopSha256: hashFileSha256(desktopExecutable),
     cliExecutable,
-    cliSha256: hashFileSha256(cliExecutable),
+    cliSha256,
     archivePath,
     desktopVersion: archive.version,
     asarSha256: archive.asarSha256,

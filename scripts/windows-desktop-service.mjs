@@ -18,6 +18,7 @@ import {
 } from '../packages/codex-adapter/dist/windows-process.js';
 
 import {
+  defaultWindowsSharedServiceConfigPath,
   discoverInstalledWindowsCodex,
   verifyWindowsDesktopSharedService,
 } from '../packages/codex-adapter/dist/windows-shared-service.js';
@@ -57,31 +58,25 @@ const powershell = join(
 );
 // Management must verify the configured transport before changing files or the Task.
 // A shared executor does not own the legacy desktop IPC pipe.
-async function inspectServiceInstallation() {
-  let saved = {};
-  if (existsSync(jobConfig)) {
-    assertPrivateFile(jobConfig);
-    saved = JSON.parse(readFileSync(jobConfig, 'utf8')).environment ?? {};
-  }
-  if (!Object.hasOwn(saved, 'CODEX_SHARED_SERVER_URL'))
-    return inspectWindowsInstallation(process.env.CODEX_EXECUTABLE || saved.CODEX_EXECUTABLE);
-  if (saved.CODEX_RUNTIME_MODE !== 'desktop-runtime' || !saved.CODEX_SHARED_SERVER_URL)
-    throw new Error('Invalid shared desktop mode');
-  const shared = await verifyWindowsDesktopSharedService(
-    saved.CODEX_SHARED_SERVER_URL,
-    saved.CODEX_WINDOWS_SHARED_SERVICE_CONFIG,
-  );
-  const installed = discoverInstalledWindowsCodex();
+async function inspectVerifiedSharedService(
+  sharedUrl,
+  sharedConfigPath,
+  expectedTokenFile,
+  configuredExecutable,
+) {
+  const shared = await verifyWindowsDesktopSharedService(sharedUrl, sharedConfigPath);
+  const installed = discoverInstalledWindowsCodex(undefined, {
+    configuredExecutable,
+  });
   const same = (a, b) => resolve(a).toLowerCase() === resolve(b).toLowerCase();
   if (
     !same(installed.desktopExecutable, shared.desktopIdentity.executable) ||
-    !same(installed.cliExecutable, shared.executable) ||
     !same(installed.archivePath, shared.archivePath) ||
     installed.desktopSha256 !== shared.desktopIdentity.executableSha256 ||
     installed.cliSha256 !== shared.owner.executorSha256 ||
     inspectWindowsCli(shared.executable).sha256 !== installed.cliSha256 ||
     installed.asarSha256 !== shared.asarSha256 ||
-    !same(saved.CODEX_SHARED_SERVER_TOKEN_FILE, shared.tokenFile)
+    (expectedTokenFile && !same(expectedTokenFile, shared.tokenFile))
   )
     throw new Error('Shared desktop installation identity changed');
   return {
@@ -89,10 +84,54 @@ async function inspectServiceInstallation() {
     archivePath: installed.archivePath,
     archive: { version: installed.desktopVersion },
     executable: shared.executable,
+    sharedEnvironment: {
+      CODEX_SHARED_SERVER_URL: sharedUrl,
+      CODEX_SHARED_SERVER_TOKEN_FILE: shared.tokenFile,
+      CODEX_WINDOWS_SHARED_SERVICE_CONFIG: sharedConfigPath,
+    },
   };
 }
+
+async function inspectServiceInstallation() {
+  let saved = {};
+  if (existsSync(jobConfig)) {
+    assertPrivateFile(jobConfig);
+    saved = JSON.parse(readFileSync(jobConfig, 'utf8')).environment ?? {};
+  }
+  const configuredExecutable = process.env.CODEX_EXECUTABLE || saved.CODEX_EXECUTABLE;
+  if (!Object.hasOwn(saved, 'CODEX_SHARED_SERVER_URL')) {
+    try {
+      return inspectWindowsInstallation(configuredExecutable);
+    } catch (legacyError) {
+      const sharedConfigPath =
+        saved.CODEX_WINDOWS_SHARED_SERVICE_CONFIG || defaultWindowsSharedServiceConfigPath();
+      if (!existsSync(sharedConfigPath)) throw legacyError;
+      assertPrivateFile(sharedConfigPath);
+      const sharedConfig = JSON.parse(readFileSync(sharedConfigPath, 'utf8'));
+      if (typeof sharedConfig?.upstreamUrl !== 'string' || !sharedConfig.upstreamUrl)
+        throw legacyError;
+      return inspectVerifiedSharedService(
+        sharedConfig.upstreamUrl,
+        sharedConfigPath,
+        undefined,
+        configuredExecutable,
+      );
+    }
+  }
+  if (saved.CODEX_RUNTIME_MODE !== 'desktop-runtime' || !saved.CODEX_SHARED_SERVER_URL)
+    throw new Error('Invalid shared desktop mode');
+  const sharedConfigPath =
+    saved.CODEX_WINDOWS_SHARED_SERVICE_CONFIG || defaultWindowsSharedServiceConfigPath();
+  return inspectVerifiedSharedService(
+    saved.CODEX_SHARED_SERVER_URL,
+    sharedConfigPath,
+    saved.CODEX_SHARED_SERVER_TOKEN_FILE,
+    configuredExecutable,
+  );
+}
 if (['preflight', 'start', 'restart'].includes(action)) {
-  const { identity, archivePath, archive, executable } = await inspectServiceInstallation();
+  const { identity, archivePath, archive, executable, sharedEnvironment } =
+    await inspectServiceInstallation();
   if (action === 'preflight') {
     console.log(
       JSON.stringify(
@@ -147,6 +186,7 @@ if (['preflight', 'start', 'restart'].includes(action)) {
   const root = process.env.HOST_AGENT_ROOT ?? previous.HOST_AGENT_ROOT ?? process.cwd();
   const environment = {
     ...previous,
+    ...(sharedEnvironment ?? {}),
     CODEX_RUNTIME_MODE: 'desktop-runtime',
     CODEX_DESKTOP_VERSION: archive.version,
     CODEX_EXECUTABLE: executable,

@@ -159,10 +159,14 @@ export async function startWindowsSharedDesktopService({
   upstreamPort = 18795,
   codexHome,
   packageRoot,
+  configuredCliExecutable,
   allowPeerExecutable,
   restartExecutor = true,
   extraCodexArgs = [],
-  discoverPackage = () => discoverInstalledWindowsCodex(packageRoot),
+  discoverPackage = () =>
+    discoverInstalledWindowsCodex(packageRoot, {
+      ...(configuredCliExecutable ? { configuredExecutable: configuredCliExecutable } : {}),
+    }),
   packageCheckIntervalMs = 30_000,
   discoveryCooldownMs = 2_000,
 } = {}) {
@@ -651,6 +655,9 @@ export async function startWindowsSharedDesktopService({
       tokenFile,
       ownerFile,
       codexHome: effectiveCodexHome,
+      ...(configuredCliExecutable && !/[\\/]windowsapps[\\/]/i.test(configuredCliExecutable)
+        ? { configuredCliExecutable: resolve(configuredCliExecutable) }
+        : {}),
     };
 
     writePrivateAtomic(ownerFile, JSON.stringify(ownerRecord, null, 2) + '\n');
@@ -787,6 +794,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   let proxyPort = values['proxy-port'] ? Number(values['proxy-port']) : 18794;
   let upstreamPort = values['upstream-port'] ? Number(values['upstream-port']) : 18795;
   let codexHome = values['codex-home'];
+  let configuredCliExecutable;
 
   const existingConfig = positionalConfig ?? join(resolve(stateDir), 'config.json');
   if (existsSync(existingConfig) && !values['proxy-port'] && !values['upstream-port']) {
@@ -796,6 +804,9 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       if (parsed.proxyUrl) proxyPort = Number(new URL(parsed.proxyUrl).port);
       if (parsed.upstreamUrl) upstreamPort = Number(new URL(parsed.upstreamUrl).port);
       if (!codexHome && parsed.codexHome) codexHome = parsed.codexHome;
+      if (typeof parsed.configuredCliExecutable === 'string' && parsed.configuredCliExecutable) {
+        configuredCliExecutable = parsed.configuredCliExecutable;
+      }
     } catch {
       /* fall back to CLI flags */
     }
@@ -807,6 +818,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     upstreamPort,
     codexHome,
     packageRoot: values['package-root'],
+    configuredCliExecutable,
     restartExecutor: !values['no-restart'],
   });
 

@@ -12,11 +12,13 @@ import { AntigravityIcon, CodexIcon } from './BrandIcons.js';
 import { formatGrantDateTime, formatRemainingDuration } from './CreateGrantModal.js';
 import { ExtendExpiryModal } from './ExtendExpiryModal.js';
 import {
+  isPeerAgentLiveConnected,
   resolvePeerRowPresentation,
   type PeerAgentKind,
   type PeerPrimaryActionKind,
   type VerifyButtonStatus,
 } from './peer-status.js';
+import { groupComputerPeers } from '../../shared/peer-groups.js';
 
 interface Props {
   inbound: InboundBindingsSnapshotDto;
@@ -633,66 +635,82 @@ export function AuthorizationPage({
               </tr>
             </thead>
             <tbody>
-              {savedPeers.map((peer) => {
-                const kind: PeerAgentKind = peer.agentId === 'easywork' ? 'easywork' : 'codex';
-                const vState = verifyStatuses[`${peer.id}:${kind}`];
-                const pres = resolvePeerRowPresentation(peer, kind, {
-                  checking: checkingPeerIds.has(peer.id),
-                  ...(vState ? { verifyState: vState } : {}),
-                });
-                return (
-                  <tr key={peer.id}>
-                    <td>
-                      <div className="cell-primary">{peer.alias || peer.name}</div>
-                      <div className="mono cell-sub">{peer.target.hostId}</div>
-                    </td>
-                    <td>
-                      <span className={`pill ${pres.statusCls}`} title={pres.tooltip}>
-                        {pres.statusLabel}
-                      </span>
-                    </td>
-                    <td>
-                      <div className="row-actions">
-                        {pres.actionKind !== 'remove' && (
-                          <button
-                            type="button"
-                            className={pres.actionBtnCls}
-                            disabled={pres.actionDisabled}
-                            title={pres.tooltip}
-                            onClick={() => onPeerAction(peer, kind, pres.actionKind)}
-                          >
-                            {pres.actionLabel}
-                          </button>
-                        )}
-                        {peer.authorizationStatus === 'authorized' &&
-                          peer.connectionStatus === 'connected' && (
+              {(() => {
+                const groups = groupComputerPeers(savedPeers);
+                return savedPeers.map((peer) => {
+                  const kind: PeerAgentKind = peer.agentId === 'easywork' ? 'easywork' : 'codex';
+                  const vState = verifyStatuses[`${peer.id}:${kind}`];
+                  const group = groups.find((g) => g.some((p) => p.id === peer.id)) ?? [peer];
+                  const otherAgentConnected = group.some((other) => {
+                    if (other.id === peer.id) {
+                      return isPeerAgentLiveConnected(other, 'antigravity');
+                    }
+                    return (
+                      isPeerAgentLiveConnected(
+                        other,
+                        other.agentId === 'easywork' ? 'easywork' : 'codex',
+                      ) || isPeerAgentLiveConnected(other, 'antigravity')
+                    );
+                  });
+                  const pres = resolvePeerRowPresentation(peer, kind, {
+                    checking: checkingPeerIds.has(peer.id),
+                    otherAgentConnected,
+                    ...(vState ? { verifyState: vState } : {}),
+                  });
+                  return (
+                    <tr key={peer.id}>
+                      <td>
+                        <div className="cell-primary">{peer.alias || peer.name}</div>
+                        <div className="mono cell-sub">{peer.target.hostId}</div>
+                      </td>
+                      <td>
+                        <span className={`pill ${pres.statusCls}`} title={pres.tooltip}>
+                          {pres.statusLabel}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="row-actions">
+                          {pres.actionKind !== 'remove' && (
                             <button
                               type="button"
-                              className="btn btn-sm"
-                              onClick={() => onDisconnectPeer(peer.id)}
+                              className={pres.actionBtnCls}
+                              disabled={pres.actionDisabled}
+                              title={pres.tooltip}
+                              onClick={() => onPeerAction(peer, kind, pres.actionKind)}
                             >
-                              断开
+                              {pres.actionLabel}
                             </button>
                           )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => onSelectPeer(peer)}
-                        >
-                          详情
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => onForgetPeer(peer.id)}
-                        >
-                          移除
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+                          {peer.authorizationStatus === 'authorized' &&
+                            peer.connectionStatus === 'connected' && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => onDisconnectPeer(peer.id)}
+                              >
+                                断开
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onSelectPeer(peer)}
+                          >
+                            详情
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => onForgetPeer(peer.id)}
+                          >
+                            移除
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                });
+              })()}
             </tbody>
           </table>
         )}

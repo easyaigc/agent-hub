@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +18,7 @@ import { DesktopSharedControl } from '../packages/codex-adapter/dist/desktop-sha
 import { CodexRejection, CodexRuntime } from '../packages/codex-adapter/dist/runtime.js';
 import {
   discoverInstalledWindowsCodex,
+  resolveSpawnableWindowsCodexCli,
   verifyWindowsDesktopSharedService,
 } from '../packages/codex-adapter/dist/windows-shared-service.js';
 import { validateWindowsHostEnvironment } from './windows-host-environment.mjs';
@@ -602,5 +611,134 @@ test('listener deadlines do not poison the discovery cache or apply 15s catalog 
   } finally {
     view.close();
     Object.defineProperty(process, 'platform', platform);
+  }
+});
+
+function buildMinimalAsar(files) {
+  const tree = { files: {} };
+  const chunks = [];
+  let offset = 0;
+  const insert = (relPath, content) => {
+    const buf = Buffer.from(content, 'utf8');
+    const parts = relPath.split('/');
+    let cur = tree;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      cur.files[seg] ??= { files: {} };
+      cur = cur.files[seg];
+    }
+    cur.files[parts.at(-1)] = { offset: String(offset), size: buf.length };
+    chunks.push(buf);
+    offset += buf.length;
+  };
+  for (const [k, v] of Object.entries(files)) insert(k, v);
+  const jsonBuf = Buffer.from(JSON.stringify(tree), 'utf8');
+  const paddedLen = Math.ceil(jsonBuf.length / 4) * 4;
+  const jsonPadded = Buffer.concat([jsonBuf, Buffer.alloc(paddedLen - jsonBuf.length)]);
+  const headerSize = 8 + jsonPadded.length;
+  const prefix = Buffer.alloc(16);
+  prefix.writeUInt32LE(4, 0);
+  prefix.writeUInt32LE(headerSize, 4);
+  prefix.writeUInt32LE(headerSize - 4, 8);
+  prefix.writeUInt32LE(jsonBuf.length, 12);
+  return Buffer.concat([prefix, jsonPadded, ...chunks]);
+}
+
+test('discoverInstalledWindowsCodex prefers matching official staged codex.exe over WindowsApps MSIX binary', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-hub-win-msix-staged-'));
+  try {
+    const windowsApps = join(root, 'WindowsApps');
+    const pkgDir = join(windowsApps, 'OpenAI.Codex_26.1218.0.0_x64__2p2nqsd0c76g0');
+    const resDir = join(pkgDir, 'app', 'resources');
+    mkdirSync(resDir, { recursive: true });
+    writeFileSync(join(pkgDir, 'app', 'ChatGPT.exe'), 'fake-desktop-exe');
+    const cliPayload = 'official-codex-cli-payload-26.1218';
+    const bundledCli = join(resDir, 'codex.exe');
+    writeFileSync(bundledCli, cliPayload);
+    const cliSha256 = createHash('sha256').update(cliPayload).digest('hex');
+    writeFileSync(
+      join(resDir, 'app.asar'),
+      buildMinimalAsar({
+        'package.json': JSON.stringify({ version: '26.1218.0' }),
+        '.vite/build/main.js': 'const wsUrl = process.env.CODEX_APP_SERVER_WS_URL;',
+      }),
+    );
+
+    const localAppData = join(root, 'LocalAppData');
+    const stagedBin = join(localAppData, 'OpenAI', 'Codex', 'bin');
+    const mismatchDir = join(stagedBin, '00000000');
+    const matchDir = join(stagedBin, 'a1b2c3d4e5f6');
+    mkdirSync(mismatchDir, { recursive: true });
+    mkdirSync(matchDir, { recursive: true });
+    writeFileSync(join(mismatchDir, 'codex.exe'), 'stale-different-version');
+    const matchingStaged = join(matchDir, 'codex.exe');
+    writeFileSync(matchingStaged, cliPayload);
+
+    // 1. Automatically picks the matching staged copy instead of WindowsApps\...\codex.exe
+    //    while preserving desktopExecutable pointing to MSIX WindowsApps\...\app\ChatGPT.exe
+    //    for strict isAllowedPeer() verification.
+    const discovered = discoverInstalledWindowsCodex(windowsApps, {
+      localAppDataDir: localAppData,
+      configuredExecutable: '',
+    });
+    assert.equal(discovered.desktopVersion, '26.1218.0');
+    assert.equal(discovered.desktopExecutable, join(pkgDir, 'app', 'ChatGPT.exe'));
+    assert.equal(discovered.cliExecutable, realpathSync.native(matchingStaged));
+    assert.equal(discovered.cliSha256, cliSha256);
+
+    // 2. Explicit CODEX_EXECUTABLE pointing into WindowsApps still yields to the spawnable staged copy
+    const avoidWindowsApps = discoverInstalledWindowsCodex(windowsApps, {
+      localAppDataDir: localAppData,
+      configuredExecutable: bundledCli,
+    });
+    assert.equal(avoidWindowsApps.cliExecutable, realpathSync.native(matchingStaged));
+
+    // 3. Explicit non-WindowsApps CODEX_EXECUTABLE with matching SHA-256 is honored
+    const customCli = join(root, 'custom-codex.exe');
+    writeFileSync(customCli, cliPayload);
+    const explicitMatch = discoverInstalledWindowsCodex(windowsApps, {
+      localAppDataDir: localAppData,
+      configuredExecutable: customCli,
+    });
+    assert.equal(explicitMatch.cliExecutable, realpathSync.native(customCli));
+
+    // 3b. Explicit non-WindowsApps CODEX_EXECUTABLE with MISMATCHED SHA-256 is rejected
+    const untrustedCli = join(root, 'untrusted-codex.exe');
+    writeFileSync(untrustedCli, 'arbitrary-untrusted-binary');
+    const emptyForUntrusted = join(root, 'EmptyForUntrusted');
+    mkdirSync(emptyForUntrusted, { recursive: true });
+    const rejectedUntrusted = discoverInstalledWindowsCodex(windowsApps, {
+      localAppDataDir: emptyForUntrusted,
+      configuredExecutable: untrustedCli,
+    });
+    assert.equal(rejectedUntrusted.cliExecutable, bundledCli);
+    assert.equal(rejectedUntrusted.cliSha256, cliSha256);
+
+    // 4. Symlinked staged candidate is rejected and falls back safely
+    const symlinkLocal = join(root, 'SymlinkLocalAppData');
+    const symlinkBin = join(symlinkLocal, 'OpenAI', 'Codex', 'bin', 'deadbeef');
+    mkdirSync(symlinkBin, { recursive: true });
+    try {
+      symlinkSync(customCli, join(symlinkBin, 'codex.exe'));
+      const resolved = resolveSpawnableWindowsCodexCli(bundledCli, cliSha256, {
+        localAppDataDir: symlinkLocal,
+        configuredExecutable: '',
+      });
+      assert.equal(resolved.cliExecutable, bundledCli);
+    } catch (err) {
+      if (err?.code !== 'EPERM') throw err;
+    }
+
+    // 5. Fallback to bundled path when no staged copy exists
+    const emptyLocal = join(root, 'EmptyLocalAppData');
+    mkdirSync(emptyLocal, { recursive: true });
+    const fallback = discoverInstalledWindowsCodex(windowsApps, {
+      localAppDataDir: emptyLocal,
+      configuredExecutable: '',
+    });
+    assert.equal(fallback.cliExecutable, bundledCli);
+    assert.equal(fallback.cliSha256, cliSha256);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

@@ -893,6 +893,329 @@ async function runWindowsHostTaskFromProtectedProgram(
   return JSON.parse(output.trim());
 }
 
+function isLoopbackWebsocketUrl(value) {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === 'ws:' &&
+      ['127.0.0.1', '[::1]'].includes(url.hostname) &&
+      Boolean(url.port) &&
+      !url.username &&
+      !url.password &&
+      url.pathname === '/' &&
+      !url.search &&
+      !url.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Ensure modern MSIX OpenAI.Codex (26.1218+, CODEX_APP_SERVER_WS_URL without legacy
+ * \\.\pipe\codex-ipc) is automatically wired to Windows shared desktop service during
+ * bootstrap, sync/upgrade, or service start — with zero manual CLI steps.
+ */
+export async function ensureWindowsSharedDesktopWiring({
+  program,
+  stateDir,
+  configPath,
+  environment,
+  sharedEnv,
+  inspectLegacy,
+  discoverInstalled,
+  sharedConfigPathOverride,
+  assertPrivateFileFn,
+} = {}) {
+  const desktopPlatformMod = await import(
+    pathToFileURL(join(program, 'packages/codex-adapter/dist/desktop-platform.js')).href
+  );
+  const checkPrivate = assertPrivateFileFn ?? desktopPlatformMod.assertPrivateFile;
+  let existingEnv = environment;
+  if (!existingEnv) {
+    if (configPath && existsSync(configPath)) {
+      checkPrivate(configPath);
+      existingEnv = readJson(configPath).environment ?? {};
+    } else {
+      existingEnv = {};
+    }
+  }
+  const customSharedConfigPath =
+    sharedConfigPathOverride ?? existingEnv.CODEX_WINDOWS_SHARED_SERVICE_CONFIG ?? null;
+  const loadShared = async () =>
+    sharedEnv ??
+    (await (
+      await import(
+        pathToFileURL(join(program, 'scripts/windows-shared-desktop-environment.mjs')).href
+      )
+    ).windowsSharedDesktopEnvironment(
+      customSharedConfigPath ? { stateDir: dirname(customSharedConfigPath) } : {},
+    ));
+
+  const parsePort = (wsUrl, fallback) => {
+    try {
+      const p = Number(new URL(wsUrl).port);
+      return Number.isSafeInteger(p) && p >= 1024 && p <= 65535 ? p : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const sharedServiceMod =
+    !discoverInstalled || !customSharedConfigPath
+      ? await import(
+          pathToFileURL(join(program, 'packages/codex-adapter/dist/windows-shared-service.js')).href
+        )
+      : null;
+  const resolveSharedConfigPath = () =>
+    customSharedConfigPath ?? sharedServiceMod.defaultWindowsSharedServiceConfigPath();
+
+  if (existingEnv.CODEX_SHARED_SERVER_URL) {
+    try {
+      const shared = await loadShared();
+      const statusBefore = await shared.status?.().catch(() => null);
+      const cfgPath = resolveSharedConfigPath();
+      let existingSharedCfg = null;
+      if (cfgPath && existsSync(cfgPath)) {
+        checkPrivate(cfgPath);
+        existingSharedCfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+      }
+      if (
+        statusBefore?.userEnv &&
+        existingSharedCfg?.proxyUrl &&
+        statusBefore.userEnv !== existingSharedCfg.proxyUrl
+      ) {
+        return {
+          wired: false,
+          started: false,
+          conflict: 'USER_WS_URL_CONFLICT',
+          environment: existingEnv,
+        };
+      }
+      if (statusBefore?.task?.installed === false && existingSharedCfg) {
+        const nodeExe = join(program, 'bin', 'node.exe');
+        shared.install({
+          program,
+          node: existsSync(nodeExe) ? nodeExe : process.execPath,
+          proxyPort: parsePort(existingSharedCfg.proxyUrl, 18794),
+          upstreamPort: parsePort(existingSharedCfg.upstreamUrl, 18795),
+          ...(existingSharedCfg.codexHome ? { codexHome: existingSharedCfg.codexHome } : {}),
+          ...(existingSharedCfg.configuredCliExecutable
+            ? { configuredCliExecutable: existingSharedCfg.configuredCliExecutable }
+            : existingEnv.CODEX_EXECUTABLE &&
+                !/[\\/]windowsapps[\\/]/i.test(existingEnv.CODEX_EXECUTABLE)
+              ? { configuredCliExecutable: existingEnv.CODEX_EXECUTABLE }
+              : {}),
+          setUserEnv: false,
+          registerScheduledTask: true,
+        });
+      }
+      await shared.start();
+      return { wired: false, started: true, environment: existingEnv };
+    } catch {
+      return { wired: false, started: false, environment: existingEnv };
+    }
+  }
+
+  let legacyOk = false;
+  try {
+    const checkLegacy = inspectLegacy ?? desktopPlatformMod.inspectWindowsInstallation;
+    checkLegacy(existingEnv.CODEX_EXECUTABLE);
+    legacyOk = true;
+  } catch {
+    /* Legacy \\.\pipe\codex-ipc unavailable; fall through to modern MSIX shared desktop. */
+  }
+  if (legacyOk) return { wired: false, started: false, environment: existingEnv };
+
+  const sharedConfigPath = resolveSharedConfigPath();
+  const preExistingConfig = existsSync(sharedConfigPath);
+  let preExistingSharedCfg = null;
+  if (preExistingConfig) {
+    checkPrivate(sharedConfigPath);
+    preExistingSharedCfg = JSON.parse(readFileSync(sharedConfigPath, 'utf8'));
+    if (
+      typeof preExistingSharedCfg?.proxyUrl !== 'string' ||
+      !isLoopbackWebsocketUrl(preExistingSharedCfg.proxyUrl) ||
+      typeof preExistingSharedCfg?.upstreamUrl !== 'string' ||
+      !isLoopbackWebsocketUrl(preExistingSharedCfg.upstreamUrl)
+    ) {
+      return { wired: false, started: false, environment: existingEnv };
+    }
+  }
+
+  const discover = discoverInstalled ?? sharedServiceMod.discoverInstalledWindowsCodex;
+  const installed = discover(undefined, {
+    configuredExecutable:
+      preExistingSharedCfg?.configuredCliExecutable ?? existingEnv.CODEX_EXECUTABLE,
+  });
+  // Never install CODEX_APP_SERVER_WS_URL if no spawnable staged/configured CLI outside
+  // WindowsApps exists yet: otherwise first-launch ChatGPT.exe inherits WS_URL, skips local
+  // staging, and deadlocks against a non-spawnable EPERM executor.
+  if (/[\\/]windowsapps[\\/]/i.test(installed.cliExecutable)) {
+    return { wired: false, started: false, environment: existingEnv };
+  }
+
+  const shared = await loadShared();
+  const targetProxyPort = preExistingSharedCfg
+    ? parsePort(preExistingSharedCfg.proxyUrl, 18794)
+    : 18794;
+  const targetUpstreamPort = preExistingSharedCfg
+    ? parsePort(preExistingSharedCfg.upstreamUrl, 18795)
+    : 18795;
+  const expectedProxyUrl = preExistingSharedCfg?.proxyUrl ?? `ws://127.0.0.1:${targetProxyPort}`;
+  const statusBefore = await shared.status?.().catch(() => null);
+  // Preserve any distinct existing user CODEX_APP_SERVER_WS_URL proxy; never wire Host
+  // to a different upstream that ChatGPT.exe will not connect to.
+  if (statusBefore?.userEnv && statusBefore.userEnv !== expectedProxyUrl) {
+    return {
+      wired: false,
+      started: false,
+      conflict: 'USER_WS_URL_CONFLICT',
+      environment: existingEnv,
+    };
+  }
+  const taskMissing = statusBefore?.task?.installed === false;
+  let installedByUs = false;
+  let taskRegisteredByUs = false;
+  let userEnvSetByUs = false;
+
+  const rollbackChanges = () => {
+    try {
+      if (installedByUs) {
+        shared.disable?.({ removeConfig: true, clearUserEnv: userEnvSetByUs });
+      } else if (taskRegisteredByUs) {
+        shared.disable?.({ removeConfig: false, clearUserEnv: userEnvSetByUs });
+      } else if (userEnvSetByUs) {
+        shared.clearUserEnv?.();
+      }
+    } catch {
+      /* Best-effort rollback of our own changes only. */
+    }
+  };
+
+  try {
+    if (!preExistingConfig || taskMissing) {
+      const nodeExe = join(program, 'bin', 'node.exe');
+      const configuredCli =
+        preExistingSharedCfg?.configuredCliExecutable ??
+        (existingEnv.CODEX_EXECUTABLE &&
+        !/[\\/]windowsapps[\\/]/i.test(existingEnv.CODEX_EXECUTABLE)
+          ? existingEnv.CODEX_EXECUTABLE
+          : undefined);
+      shared.install({
+        program,
+        node: existsSync(nodeExe) ? nodeExe : process.execPath,
+        proxyPort: targetProxyPort,
+        upstreamPort: targetUpstreamPort,
+        ...(preExistingSharedCfg?.codexHome ? { codexHome: preExistingSharedCfg.codexHome } : {}),
+        ...(configuredCli ? { configuredCliExecutable: configuredCli } : {}),
+        setUserEnv: false,
+        registerScheduledTask: true,
+      });
+      installedByUs = !preExistingConfig;
+      taskRegisteredByUs = true;
+    }
+    if (!existsSync(sharedConfigPath)) {
+      rollbackChanges();
+      return { wired: false, started: false, environment: existingEnv };
+    }
+    checkPrivate(sharedConfigPath);
+    const sharedCfg = JSON.parse(readFileSync(sharedConfigPath, 'utf8'));
+    if (
+      typeof sharedCfg?.proxyUrl !== 'string' ||
+      !isLoopbackWebsocketUrl(sharedCfg.proxyUrl) ||
+      typeof sharedCfg?.upstreamUrl !== 'string' ||
+      !isLoopbackWebsocketUrl(sharedCfg.upstreamUrl) ||
+      typeof sharedCfg?.tokenFile !== 'string' ||
+      !sharedCfg.tokenFile
+    ) {
+      rollbackChanges();
+      return { wired: false, started: false, environment: existingEnv };
+    }
+
+    // Verify the shared desktop service actually starts and passes live identity checks
+    // BEFORE publishing User CODEX_APP_SERVER_WS_URL or mutating windows-host.json.
+    await shared.start();
+    if (existsSync(sharedCfg.tokenFile)) {
+      checkPrivate(sharedCfg.tokenFile);
+    }
+
+    if (statusBefore?.userEnv !== sharedCfg.proxyUrl) {
+      if (typeof shared.enableUserEnv === 'function') {
+        const envRes = shared.enableUserEnv({ forceUserEnv: false });
+        if (!envRes?.userEnvConfigured) {
+          rollbackChanges();
+          return { wired: false, started: false, environment: existingEnv };
+        }
+        userEnvSetByUs = true;
+      } else if (statusBefore) {
+        const nodeExe = join(program, 'bin', 'node.exe');
+        const envRes = shared.install({
+          program,
+          node: existsSync(nodeExe) ? nodeExe : process.execPath,
+          proxyPort: targetProxyPort,
+          upstreamPort: targetUpstreamPort,
+          ...(sharedCfg.codexHome ? { codexHome: sharedCfg.codexHome } : {}),
+          setUserEnv: true,
+          registerScheduledTask: false,
+        });
+        if (!envRes?.userEnvConfigured) {
+          rollbackChanges();
+          return { wired: false, started: false, environment: existingEnv };
+        }
+        userEnvSetByUs = true;
+      }
+    }
+
+    const desktopConfigPath =
+      existingEnv.CODEX_DESKTOP_WINDOWS_CONFIG || join(stateDir, 'windows-desktop.json');
+    desktopPlatformMod.writePrivateFileSync(
+      desktopConfigPath,
+      JSON.stringify(
+        {
+          executable: installed.desktopExecutable,
+          archive: installed.archivePath,
+          desktopVersion: installed.desktopVersion,
+          validationOnly: false,
+        },
+        null,
+        2,
+      ) + '\n',
+      { mode: 0o600 },
+    );
+    desktopPlatformMod.protectWindowsStateFile(desktopConfigPath);
+
+    const nextEnv = {
+      ...existingEnv,
+      CODEX_SHARED_SERVER_URL: sharedCfg.upstreamUrl,
+      CODEX_SHARED_SERVER_TOKEN_FILE: sharedCfg.tokenFile,
+      CODEX_WINDOWS_SHARED_SERVICE_CONFIG: sharedConfigPath,
+      CODEX_DESKTOP_WINDOWS_CONFIG: desktopConfigPath,
+      CODEX_EXECUTABLE: installed.cliExecutable,
+      CODEX_DESKTOP_VERSION: installed.desktopVersion,
+    };
+    if (configPath && existsSync(configPath)) {
+      checkPrivate(configPath);
+      const cfgDoc = readJson(configPath);
+      const restartMarker = join(stateDir, '.shared-wiring-restart-pending');
+      try {
+        writeFileSync(restartMarker, '1\n', { mode: 0o600 });
+      } catch {
+        /* Best-effort restart marker. */
+      }
+      desktopPlatformMod.writePrivateFileSync(
+        configPath,
+        JSON.stringify({ ...cfgDoc, environment: nextEnv }, null, 2) + '\n',
+        { mode: 0o600 },
+      );
+      desktopPlatformMod.protectWindowsStateFile(configPath);
+    }
+    return { wired: true, started: true, environment: nextEnv };
+  } catch {
+    rollbackChanges();
+    return { wired: false, started: false, environment: existingEnv };
+  }
+}
+
 export async function windowsBootstrapActivate(
   options,
   program,
@@ -982,9 +1305,11 @@ export async function windowsBootstrapActivate(
     };
     delete environment.CODEX_DESKTOP_NATIVE_SUGGESTIONS_CONFIG;
 
-    // Best-effort Codex desktop discovery: if Codex is already installed, wire it up;
-    // on clean Windows machines without Codex, allow standalone Host to boot cleanly.
+    // Best-effort Codex desktop discovery: if legacy \\.\pipe\codex-ipc is active,
+    // wire legacy desktop config; if legacy pipe is absent while modern MSIX
+    // OpenAI.Codex (26.1218+) is installed, seamlessly wire Windows shared desktop.
     if (!environment.CODEX_SHARED_SERVER_URL && !environment.CODEX_DESKTOP_WINDOWS_CONFIG) {
+      let wiredLegacy = false;
       try {
         const inspected = inspectWindowsInstallation(environment.CODEX_EXECUTABLE);
         const desktopConfigPath = join(stateDir, 'windows-desktop.json');
@@ -1006,8 +1331,21 @@ export async function windowsBootstrapActivate(
         environment.CODEX_DESKTOP_WINDOWS_CONFIG = desktopConfigPath;
         environment.CODEX_EXECUTABLE = inspected.executable;
         environment.CODEX_DESKTOP_VERSION = inspected.archive.version;
+        wiredLegacy = true;
       } catch {
-        /* Codex desktop not installed yet; standalone Host remains fully operational. */
+        /* Legacy codex-ipc pipe unavailable; try modern MSIX shared desktop next. */
+      }
+      if (!wiredLegacy) {
+        try {
+          const wired = await ensureWindowsSharedDesktopWiring({
+            program,
+            stateDir,
+            environment,
+          });
+          if (wired.wired) Object.assign(environment, wired.environment);
+        } catch {
+          /* Codex desktop not installed yet; standalone Host remains fully operational. */
+        }
       }
     }
 
@@ -1117,12 +1455,32 @@ export async function windowsLifecycleApply(
       updatedBy: 'desktop-manager',
     });
     if (desiredListening) {
+      let newlyWired = false;
+      try {
+        const wired = await ensureWindowsSharedDesktopWiring({
+          program: info.program,
+          stateDir: info.state,
+          configPath: info.configuration,
+        });
+        newlyWired = Boolean(wired?.wired);
+      } catch {
+        /* Standalone Windows Host without Codex still starts cleanly. */
+      }
+      const restartMarker = join(info.state, '.shared-wiring-restart-pending');
+      const needsRestart = newlyWired || Boolean(options.forceRestart) || existsSync(restartMarker);
       await runWindowsHostTaskFromProtectedProgram(
         info.program,
         info.configuration,
-        'start',
+        needsRestart ? 'restart' : 'start',
         loginAutostartPreference,
       );
+      if (existsSync(restartMarker)) {
+        try {
+          unlinkSync(restartMarker);
+        } catch {
+          /* best effort */
+        }
+      }
       await confirm(info.state, info.program, info.hostId);
     } else {
       await runWindowsHostTaskFromProtectedProgram(
@@ -1402,21 +1760,15 @@ export async function windowsSync(
     throw new Error('HOST_PROGRAM_NOT_CONFIRMED');
   // Load windows-shared-desktop-environment from active.program (inside
   // ~/.config/agent-hub/) so assertPrivateFile satisfies profile-v1 bootstrap.
-  try {
-    const shared = loadSharedDesktopEnvironment
-      ? await loadSharedDesktopEnvironment(active.program)
-      : await (
-          await import(
-            pathToFileURL(join(active.program, 'scripts/windows-shared-desktop-environment.mjs'))
-              .href
-          )
-        ).windowsSharedDesktopEnvironment();
-    shared.retargetProgram(active.program);
-  } catch {
-    /* Standalone Windows Host without shared desktop environment still syncs cleanly. */
-  }
+  let sharedWiredHostConfig = false;
+  const shouldStartService =
+    options.action === 'install' || snap.running || snap.intent.desiredListening;
+  const activeCfgEnv =
+    typeof active.configuration === 'string' && existsSync(active.configuration)
+      ? (readJson(active.configuration).environment ?? {})
+      : {};
   const binding =
-    readJson(active.configuration).environment.HOST_ANTIGRAVITY_BINDING_FILE ??
+    activeCfgEnv.HOST_ANTIGRAVITY_BINDING_FILE ??
     join(home, '.config/agent-hub/antigravity-machine-v2/antigravity-machine-v2.json');
   syncAntigravity({
     program: active.program,
@@ -1424,12 +1776,63 @@ export async function windowsSync(
     binding,
     hostId: active.hostId,
   });
+  try {
+    const customSharedCfgPath = activeCfgEnv.CODEX_WINDOWS_SHARED_SERVICE_CONFIG ?? null;
+    const shared = loadSharedDesktopEnvironment
+      ? await loadSharedDesktopEnvironment(active.program)
+      : await (
+          await import(
+            pathToFileURL(join(active.program, 'scripts/windows-shared-desktop-environment.mjs'))
+              .href
+          )
+        ).windowsSharedDesktopEnvironment(
+          customSharedCfgPath ? { stateDir: dirname(customSharedCfgPath) } : {},
+        );
+    shared.retargetProgram(active.program);
+    // Preserve explicit stop intent: only wire/start shared desktop when the service
+    // is running or desiredListening is true (or during install).
+    if (
+      shouldStartService &&
+      typeof active.configuration === 'string' &&
+      existsSync(active.configuration)
+    ) {
+      const wired = await ensureWindowsSharedDesktopWiring({
+        program: active.program,
+        stateDir: active.state,
+        configPath: active.configuration,
+        sharedEnv: shared,
+      });
+      sharedWiredHostConfig = Boolean(wired.wired);
+    }
+  } catch {
+    /* Standalone Windows Host without shared desktop environment still syncs cleanly. */
+  }
+  const restartMarker = join(active.state, '.shared-wiring-restart-pending');
+  const needsRestart = sharedWiredHostConfig || existsSync(restartMarker);
   if (options.action === 'install') {
     return runProtectedSelf(active.program, {
       action: 'windows-lifecycle-apply',
       desiredListening: true,
       loginAutostartPreference: options.loginAutostartPreference !== false,
+      ...(needsRestart ? { forceRestart: true } : {}),
     });
+  }
+  // If sync newly wired CODEX_SHARED_SERVER_URL into windows-host.json while the Host is
+  // supposed to be listening, perform a controlled restart so the running worker adopts it.
+  if (needsRestart && (snap.running || snap.intent.desiredListening)) {
+    await runWindowsHostTaskFromProtectedProgram(
+      active.program,
+      active.configuration,
+      'restart',
+      Boolean(snap.intent.loginAutostartPreference),
+    );
+    if (existsSync(restartMarker)) {
+      try {
+        unlinkSync(restartMarker);
+      } catch {
+        /* best effort */
+      }
+    }
   }
   // current.json and the listening intent are published before Task registration.
   // A configuration alone must not hide a failed start after Manager relaunch.

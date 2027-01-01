@@ -100,3 +100,28 @@ test('accepts legacy desktop fresh-install pointers lacking operationId/sourceCo
   badCommit.current.sourceCommit = 'not-a-commit';
   assert.throws(() => planRegularUpgrade(badCommit), /HOST_UPGRADE_PLAN_REJECTED/);
 });
+
+test('bundled upgrades move the signed launcher with node and worker, retaining the exact rollback action', () => {
+  const input = args();
+  input.launcherPath = input.current.program + '\\bin\\agent-hub-win-launcher.exe';
+  input.desiredLauncherSha256 = '6'.repeat(64);
+  const plan = planRegularUpgrade(input);
+  assert.equal(plan.oldAction.launcher, input.launcherPath);
+  assert.equal(plan.oldAction.launcherSha256, input.launcherSha256);
+  assert.equal(
+    plan.newAction.launcher,
+    plan.newRoute.program + '\\bin\\agent-hub-win-launcher.exe',
+  );
+  assert.equal(plan.newAction.launcherSha256, input.desiredLauncherSha256);
+  for (const item of ['node', 'worker', 'workingDirectory'])
+    assert.ok(plan.newAction[item].startsWith(plan.newRoute.program + '\\'));
+  assert.equal(plan.newAction.configuration, plan.oldAction.configuration);
+  assert.throws(
+    () => planRegularUpgrade({ ...input, desiredLauncherSha256: 'bad' }),
+    /PLAN_REJECTED/,
+  );
+  assert.throws(
+    () => planRegularUpgrade({ ...args(), desiredLauncherSha256: input.desiredLauncherSha256 }),
+    /PLAN_REJECTED/,
+  );
+});

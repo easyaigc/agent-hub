@@ -13,6 +13,8 @@ import { AntigravityIcon, CodexIcon } from './BrandIcons.js';
 interface Props {
   installation: LocalInstallationDto | null;
   reciprocalSupported?: boolean;
+  syncNotice?: string | undefined;
+  onRetrySync?: (() => Promise<void>) | undefined;
   onClose: () => void;
   onCreate: (input: CreateAccessGrantInputDto) => Promise<HostAccessGrantCreatedDto>;
   onCopy: (text: string) => Promise<void>;
@@ -88,15 +90,17 @@ export function formatRemainingDuration(
 
 export function CreateGrantModal({
   installation,
-  reciprocalSupported = true,
+  reciprocalSupported = false,
+  syncNotice,
+  onRetrySync,
   onClose,
   onCreate,
   onCopy,
 }: Props) {
   const [grantType, setGrantType] = useState<HostAccessGrantType>('temporary');
-  const [direction, setDirection] = useState<HostAccessGrantDirection>(
-    reciprocalSupported ? 'bidirectional' : 'unidirectional',
-  );
+  const [selection, setDirection] = useState<HostAccessGrantDirection>();
+  const direction = selection ?? (reciprocalSupported ? 'bidirectional' : 'unidirectional');
+  const [syncing, setSyncing] = useState(false);
   const [allowCodex, setAllowCodex] = useState(true);
   const [allowAntigravity, setAllowAntigravity] = useState(true);
   const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>('24h');
@@ -264,10 +268,30 @@ export function CreateGrantModal({
                   </div>
                   <div className="form-hint">
                     {!reciprocalSupported
-                      ? '当前运行的本机 Host 版本暂不支持双向授权，请先重启或更新本机 Host 服务；当前仍可生成单向授权码。'
+                      ? (syncNotice ?? '当前 Host 尚未确认支持双向授权。旧版可继续生成单向授权码。')
                       : direction === 'bidirectional'
                         ? '对端电脑使用此授权码配对时将同步建立双向连接（权限与有效期保持一致）；手机端或未运行 Host 的设备会自动处理为仅单向连接。'
                         : '仅允许对方访问本机，不建立反向连接（对方无法被本机反向发消息）。'}
+                    {!reciprocalSupported && onRetrySync && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={syncing || submitting}
+                        onClick={async () => {
+                          setSyncing(true);
+                          setError('');
+                          try {
+                            await onRetrySync();
+                          } catch {
+                            setError('同步未完成，请按提示检查本机服务后重试。');
+                          } finally {
+                            setSyncing(false);
+                          }
+                        }}
+                      >
+                        {syncing ? '正在同步…' : '重试同步 Host'}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -414,7 +438,11 @@ export function CreateGrantModal({
                   <button type="button" className="btn" onClick={onClose} disabled={submitting}>
                     取消
                   </button>
-                  <button type="submit" className="btn btn-primary" disabled={submitting}>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={submitting || syncing}
+                  >
                     {submitting ? '正在生成...' : '生成授权码'}
                   </button>
                 </div>
@@ -424,7 +452,9 @@ export function CreateGrantModal({
             <>
               <h2 className="modal-title">授权码已生成</h2>
               <p className="modal-desc">
-                为保障安全，明文授权码仅本次展示、不会以明文落盘保存。请立即复制发给对方。
+                {created.codeSaved
+                  ? '已在本机加密保存。有效期内可在「授权管理」再次复制，列表中不显示明文。'
+                  : '本机安全存储不可用，关闭后无法恢复。请现在复制授权码。'}
               </p>
 
               <div className="grant-code-box">

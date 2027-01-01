@@ -13,7 +13,6 @@ import type {
   PeerPlatform,
   PeerRouteDto,
 } from '../shared/ipc-contract.js';
-import { redactDiagnosticText } from '../shared/redaction.js';
 
 export function inferPeerPlatform(input: {
   explicitPlatform?: unknown;
@@ -910,10 +909,7 @@ export class LanDiscoveryController {
         this.message =
           '已发现其他局域网广播但被 macOS 本地网络权限拦截，请在「系统设置 → 隐私与安全性 → 本地网络」开启权限后重新扫描';
       } else if (this.permissionStatus !== 'policy_denied') {
-        this.message =
-          this.candidates.size > 0
-            ? `已核验 ${this.candidates.size} 个局域网服务`
-            : '扫描完成，当前局域网未发现可核验的 Host';
+        this.message = '扫描完成';
       }
       this.options.onUpdate?.();
     }
@@ -928,9 +924,7 @@ export class LanDiscoveryController {
     if (this.scanning) {
       this.scanning = false;
       this.finishedAt = new Date().toISOString();
-      this.message = redactDiagnosticText(
-        `扫描已停止，保留已核验的 ${this.candidates.size} 个候选服务`,
-      );
+      this.message = '扫描已停止';
       this.options.onUpdate?.();
     }
     return this.snapshot();

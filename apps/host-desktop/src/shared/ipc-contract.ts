@@ -49,6 +49,8 @@ export const IPC_CHANNELS = {
   setInboundBindingAlias: 'hostDesktop:setInboundBindingAlias',
   updateInboundBindingExpiry: 'hostDesktop:updateInboundBindingExpiry',
   listAccessGrants: 'hostDesktop:listAccessGrants',
+  copyAccessGrant: 'hostDesktop:copyAccessGrant',
+  retryHostSync: 'hostDesktop:retryHostSync',
   createAccessGrant: 'hostDesktop:createAccessGrant',
   updateAccessGrantExpiry: 'hostDesktop:updateAccessGrantExpiry',
   revokeAccessGrant: 'hostDesktop:revokeAccessGrant',
@@ -434,11 +436,13 @@ export interface AccessGrantsSnapshotDto {
   stale: boolean;
   legacyNotice?: string;
   checkedAt: string | null;
-  grants: readonly HostAccessGrantSummary[];
+  grants: readonly (HostAccessGrantSummary & { codeSaved?: boolean })[];
+  syncNotice?: string;
+  canRetrySync?: boolean;
   error?: string;
 }
 
-export type HostAccessGrantCreatedDto = HostAccessGrantCreatedResult;
+export type HostAccessGrantCreatedDto = HostAccessGrantCreatedResult & { codeSaved: boolean };
 export type {
   HostAccessGrantAgent,
   HostAccessGrantDirection,
@@ -780,6 +784,8 @@ export interface HostDesktopApi {
     expiresAt: string;
   }) => Promise<{ binding: HostLocalAdminBindingSummary; snapshot: InboundBindingsSnapshotDto }>;
   listAccessGrants: () => Promise<AccessGrantsSnapshotDto>;
+  copyAccessGrant: (grantId: string) => Promise<void>;
+  retryHostSync: () => Promise<void>;
   createAccessGrant: (
     input: CreateAccessGrantInputDto,
   ) => Promise<{ created: HostAccessGrantCreatedDto; snapshot: AccessGrantsSnapshotDto }>;

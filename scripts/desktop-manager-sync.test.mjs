@@ -1032,3 +1032,18 @@ test('publishProtectedWindowsProgram writes via native privateFs and replaces ve
   );
   assert.equal(privateDirs.length, 0);
 });
+
+test('private helper EOF is distinguishable without exporting paths or native messages', () => {
+  const failure = syncFailure(
+    Object.assign(new Error('hidden local paths'), {
+      code: 'WINDOWS_PRIVATE_STATE_UNAVAILABLE',
+      nativeFailure: 'stdout-eof',
+    }),
+  );
+  assert.equal(failure.code, 'WINDOWS_PRIVATE_STATE_STDOUT_EOF');
+  assert.ok(!JSON.stringify(failure).includes('hidden'));
+  assert.equal(
+    syncFailure({ code: 'WINDOWS_PRIVATE_STATE_UNAVAILABLE', nativeFailure: 'untrusted' }).code,
+    'WINDOWS_PRIVATE_STATE_UNAVAILABLE',
+  );
+});

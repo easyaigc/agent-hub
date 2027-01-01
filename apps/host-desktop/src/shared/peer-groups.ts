@@ -1,4 +1,31 @@
 import type { PeerComputerDto } from './ipc-contract.js';
+import { resolvePeerRowPresentation, type PeerAgentKind } from './peer-status.js';
+
+/** Local management is independent of any optional outbound device binding. */
+export function buildComputerLists(
+  peers: readonly PeerComputerDto[],
+  candidates: readonly PeerComputerDto[],
+) {
+  const localPeers = peers.filter((peer) => peer.isLocalMachine);
+  const localById = new Map(localPeers.map((peer) => [peer.id, peer]));
+  // Group before filtering: dropping one of three services on a shared IP must
+  // not turn an ambiguous address into a match. Never hide an unmarked sibling.
+  const remoteGroups = (groups: PeerComputerDto[][]) =>
+    groups
+      .map((group) =>
+        group.filter((peer) => {
+          // A candidate may predate detection of the exact local service.
+          const local = localById.get(peer.id);
+          return !peer.isLocalMachine && (!local || local.fingerprint !== peer.fingerprint);
+        }),
+      )
+      .filter((group) => group.length > 0);
+  return {
+    localPeers,
+    overviewGroups: remoteGroups(groupComputerPeers(peers, candidates)),
+    discoveryGroups: remoteGroups(groupComputerPeers(candidates)),
+  };
+}
 
 /** Display only. No route, identity, capability or credential is inherited by a sibling. */
 export function groupComputerPeers(
@@ -73,6 +100,31 @@ export function groupComputerPeers(
     }
   }
   return result;
+}
+
+/** The first agent supplies the row action. Only first-time pairing is shared per Host. */
+export function buildPeerAgentRows(peer: PeerComputerDto): [PeerAgentKind, ...PeerAgentKind[]][] {
+  if (peer.agentId === 'easywork') return [['easywork']];
+  const allowed = peer.authorizationMeta?.allowedAgents;
+  const agents: PeerAgentKind[] = [];
+  if (allowed?.length) {
+    if (allowed.includes('codex')) agents.push('codex');
+    if (allowed.includes('antigravity') && (peer.supportsAntigravity || peer.antigravity)) {
+      agents.push('antigravity');
+    }
+  }
+  if (agents.length === 0) {
+    agents.push('codex');
+    if (peer.supportsAntigravity) agents.push('antigravity');
+  }
+  if (
+    agents.length === 2 &&
+    peer.authorizationStatus === 'unpaired' &&
+    resolvePeerRowPresentation(peer, 'codex').actionKind === 'pair'
+  ) {
+    return [['codex', 'antigravity']];
+  }
+  return agents.map((agent) => [agent]);
 }
 
 export function directPairingMethod(peer: PeerComputerDto, transport: 'direct' | 'relay') {

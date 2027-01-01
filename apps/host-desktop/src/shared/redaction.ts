@@ -10,7 +10,7 @@ const PRE_URL_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /agenthub:\/\/[^\s"'`]+/gi,
   /ahrelay:\/\/[^\s"'`]+/gi,
-  /\bah[pt]_[A-Za-z0-9_-]{20,}\b/g,
+  /ah[pt]_[A-Za-z0-9_-]{20,}/g,
   /(?:easyWorkCode|pairingCode)["'\s:=]+[0-9]{6}/gi,
   /(?:hostKey|roomSecret|accessToken|token|privateKey|ciphertext|secret|authorization)["'\s:=]+[A-Za-z0-9_+/=-]{12,}/gi,
 ];

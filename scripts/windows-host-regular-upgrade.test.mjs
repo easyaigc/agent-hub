@@ -379,3 +379,83 @@ test('reconcileRegularUpgrade finalizes interrupted post-start health timeouts a
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('only the exact installed launcher gets the signed inventory check, never state or replacement binaries', async () => {
+  const { verifyUpgradeLaunchers } = await import('./windows-host-regular-upgrade.mjs');
+  const file = 'bin/agent-hub-win-launcher.exe';
+  const route = (key) => ({
+    program: resolve('programs', key.repeat(64)),
+    runtimeSha256: key.repeat(64),
+  });
+  const action = (route) => ({
+    launcher: join(route.program, file),
+    launcherSha256: digest(route.runtimeSha256),
+  });
+  const oldRoute = route('a'),
+    newRoute = route('b');
+  const plan = { oldRoute, newRoute, oldAction: action(oldRoute), newAction: action(newRoute) };
+  const privateChecks = [],
+    signatures = [];
+  const deps = {
+    verify: (path, id) => {
+      assert.equal(path, resolve('programs', id));
+      return { files: { [file]: { sha256: digest(id) } } };
+    },
+    privateDigest: (path) => {
+      privateChecks.push(path);
+      if (path !== plan.newAction.launcher) throw new Error('NOT_PRIVATE');
+    },
+    validate: (id, sha, installed) => {
+      signatures.push([id, installed]);
+      return sha;
+    },
+  };
+  verifyUpgradeLaunchers(plan, deps);
+  assert.deepEqual(privateChecks, [plan.newAction.launcher]);
+  assert.deepEqual(signatures, [
+    [oldRoute.runtimeSha256, true],
+    [newRoute.runtimeSha256, false],
+  ]);
+  for (const key of ['oldAction', 'newAction']) {
+    assert.throws(
+      () =>
+        verifyUpgradeLaunchers(
+          { ...plan, [key]: { ...plan[key], launcherSha256: '0'.repeat(64) } },
+          deps,
+        ),
+      /LAUNCHER_CHANGED/,
+    );
+    assert.throws(
+      () =>
+        verifyUpgradeLaunchers(
+          {
+            ...plan,
+            [key]: {
+              ...plan[key],
+              launcher: resolve('another', 'bin', 'agent-hub-win-launcher.exe'),
+            },
+          },
+          deps,
+        ),
+      /NOT_PRIVATE|PATH_CHANGED/,
+    );
+  }
+  assert.throws(
+    () => verifyUpgradeLaunchers(plan, { ...deps, validate: () => '' }),
+    /LAUNCHER_CHANGED/,
+  );
+  assert.throws(
+    () =>
+      verifyUpgradeLaunchers(plan, {
+        ...deps,
+        privateDigest: () => {
+          throw new Error('BAD_ACL');
+        },
+      }),
+    /BAD_ACL/,
+  );
+  assert.throws(
+    () => verifyUpgradeLaunchers({ ...plan, newAction: plan.oldAction }, deps),
+    /NOT_PRIVATE/,
+  );
+});

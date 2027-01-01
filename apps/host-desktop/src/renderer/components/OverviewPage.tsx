@@ -1,4 +1,3 @@
-import { groupComputerPeers } from '../../shared/peer-groups.js';
 import { PeerTable, formatAntigravityMeta } from './PeerTable.js';
 import type {
   AgentInstallStateDto,
@@ -40,7 +39,8 @@ interface Props {
   networkSnapshot?: NetworkModeSnapshotDto | null;
   initialLoading?: boolean;
   discovery: DiscoverySessionDto;
-  peers: readonly PeerComputerDto[];
+  localPeers: readonly PeerComputerDto[];
+  groups: readonly PeerComputerDto[][];
   companion: CompanionStatusDto | null;
   agentInstallStates: Record<InstallableAgentId, AgentInstallStateDto> | null;
   verifyStatuses: Record<string, VerifyButtonStatus>;
@@ -86,7 +86,8 @@ export function OverviewPage({
   networkSnapshot = null,
   initialLoading = false,
   discovery,
-  peers,
+  localPeers,
+  groups,
   companion,
   agentInstallStates,
   verifyStatuses,
@@ -105,8 +106,7 @@ export function OverviewPage({
   const pill = installation
     ? serviceStatePill(installation.state)
     : { label: '读取中', cls: 'pill-neutral' };
-  const groups = groupComputerPeers(peers, discovery.candidates);
-  const localPeer = peers.find((p) => p.isLocalMachine && p.agentId === 'codex') ?? null;
+  const localPeer = localPeers.find((p) => p.agentId === 'codex');
   const localReady = installation !== null;
   const localStatusTone: DeviceStatusTone = !localReady
     ? 'pending'
@@ -135,9 +135,8 @@ export function OverviewPage({
   const agyReady = Boolean(agyInstalled && installation?.readiness.antigravity.sidecarReady);
   const ewLanListening = Boolean(installation?.readiness.easyWork.lanListening);
   const ewInstalled = Boolean(installation?.readiness.easyWork.detected || ewLanListening);
-  const ewConnected = peers.some(
+  const ewConnected = localPeers.some(
     (p) =>
-      p.isLocalMachine &&
       p.agentId === 'easywork' &&
       p.authorizationStatus === 'authorized' &&
       p.connectionStatus === 'connected',
@@ -163,6 +162,7 @@ export function OverviewPage({
                 <span className="card-title" style={{ fontSize: 15 }}>
                   {installation?.hostName ?? '本机 Host'}
                 </span>
+                {installation?.hostName && <span className="pill pill-neutral">本机</span>}
                 <span className={`pill ${pill.cls}`}>
                   <span
                     className={`dot ${
@@ -369,7 +369,7 @@ export function OverviewPage({
                     : agyDl?.phase === 'downloading'
                       ? `下载中 ${agyDl.percent}%`
                       : agyReady
-                        ? (formatAntigravityMeta(localPeer ?? ({} as PeerComputerDto)) ?? '运行中')
+                        ? ((localPeer && formatAntigravityMeta(localPeer)) ?? '运行中')
                         : agyInstalled
                           ? '待配置'
                           : '未安装'}
@@ -515,15 +515,15 @@ export function OverviewPage({
             <h2 className="card-title">
               {networkSnapshot?.config.networkMode &&
               networkSnapshot.config.networkMode !== 'direct'
-                ? '可用电脑'
-                : '局域网电脑'}
+                ? '其他电脑'
+                : '局域网中的其他电脑'}
             </h2>
             <div className="card-subtitle">
-              {initialLoading && peers.length === 0
+              {initialLoading && groups.length === 0
                 ? '正在读取局域网与已保存电脑...'
                 : discovery.scanning
-                  ? '正在扫描并核验局域网 Host...'
-                  : [`共 ${groups.length} 台电脑`, discovery.message].filter(Boolean).join(' · ')}
+                  ? '正在查找其他电脑…'
+                  : [`共 ${groups.length} 台`, discovery.message].filter(Boolean).join(' · ')}
             </div>
           </div>
           {discovery.permissionStatus === 'policy_denied' && (
@@ -541,11 +541,13 @@ export function OverviewPage({
           )}
         </div>
 
-        {peers.length === 0 ? (
+        {groups.length === 0 ? (
           <div className="empty-state">
             {initialLoading
               ? '正在读取电脑列表，请稍候...'
-              : '暂无电脑。点击「扫描局域网」或前往「局域网发现」手动录入 HTTPS 地址。'}
+              : discovery.scanning
+                ? '发现的电脑将显示在这里。'
+                : '暂无其他电脑。可在发现页重新扫描或手动输入 HTTPS 地址。'}
           </div>
         ) : (
           <PeerTable

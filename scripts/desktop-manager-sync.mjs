@@ -16,6 +16,7 @@ import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { privateStateNativeDiagnostics } from '../packages/codex-adapter/dist/desktop-private-state-native.js';
 import {
   isWindowsScriptBlocked,
   windowsHostScriptArgs,
@@ -494,6 +495,11 @@ export function extractSyncErrorCode(error) {
   const isCode = (value) => typeof value === 'string' && /^[A-Z][A-Z0-9_]{2,80}$/.test(value);
   const text = childErrorText(error);
   if (isWindowsScriptBlocked(text)) return 'WINDOWS_SCRIPT_EXECUTION_BLOCKED';
+  if (
+    error?.code === 'WINDOWS_PRIVATE_STATE_UNAVAILABLE' &&
+    privateStateNativeDiagnostics.failures.includes(error.nativeFailure)
+  )
+    return 'WINDOWS_PRIVATE_STATE_' + error.nativeFailure.replaceAll('-', '_').toUpperCase();
   if (isCode(error?.message)) return error.message;
   if (isCode(error?.code)) return error.code;
   const matched = text.match(
@@ -522,7 +528,13 @@ function protectedChildEnvironment() {
   return {
     ...Object.fromEntries(
       Object.entries(process.env).filter(
-        ([key]) => !['PSMODULEPATH', 'PSEXECUTIONPOLICYPREFERENCE'].includes(key.toUpperCase()),
+        ([key]) =>
+          ![
+            'PSMODULEPATH',
+            'PSEXECUTIONPOLICYPREFERENCE',
+            'AGENT_HUB_WINDOWS_HELPER_EXE',
+            'AGENT_HUB_WINDOWS_LAUNCHER_EXE',
+          ].includes(key.toUpperCase()),
       ),
     ),
     PSExecutionPolicyPreference: 'RemoteSigned',
@@ -678,16 +690,25 @@ export async function publishProtectedWindowsProgram(
   const previousHelperExe = process.env.AGENT_HUB_WINDOWS_HELPER_EXE;
   try {
     let fsOps = privateFs ?? null;
-    if (!fsOps && process.platform === 'win32' && privateFsProgram) {
+    if (
+      !fsOps &&
+      process.platform === 'win32' &&
+      (privateFsProgram || manifest.files['bin/agent-hub-win-helper.exe'])
+    ) {
       process.env.CODEX_MANAGE_WINDOWS_NATIVE_STORAGE = 'profile-v1';
       process.env.PSExecutionPolicyPreference = 'RemoteSigned';
       const stagedHelper = join(source, 'bin/agent-hub-win-helper.exe');
-      if (existsSync(stagedHelper) && !process.env.AGENT_HUB_WINDOWS_HELPER_EXE) {
+      // An installed adapter must use the verified candidate's fixed serve channel,
+      // even when an older Manager left a helper override in its environment.
+      if (manifest.files['bin/agent-hub-win-helper.exe']) {
+        if (digest(stagedHelper) !== manifest.files['bin/agent-hub-win-helper.exe'].sha256)
+          throw new Error('HOST_RUNTIME_FILE_CHANGED');
         process.env.AGENT_HUB_WINDOWS_HELPER_EXE = stagedHelper;
-      }
+      } else delete process.env.AGENT_HUB_WINDOWS_HELPER_EXE;
       ownedPrivateFs = await import(
-        pathToFileURL(join(privateFsProgram, 'packages/codex-adapter/dist/desktop-platform.js'))
-          .href
+        pathToFileURL(
+          join(privateFsProgram ?? source, 'packages/codex-adapter/dist/desktop-platform.js'),
+        ).href
       );
       fsOps = ownedPrivateFs;
     }

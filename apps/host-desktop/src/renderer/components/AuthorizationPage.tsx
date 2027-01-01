@@ -1,3 +1,5 @@
+import { grantCopyBlock, grantReferences } from '../../shared/grant-display.js';
+import { formatUserVisibleError } from '../../shared/redaction.js';
 import { useState } from 'react';
 import type {
   AccessGrantsSnapshotDto,
@@ -20,8 +22,11 @@ interface Props {
   inbound: InboundBindingsSnapshotDto;
   grants: AccessGrantsSnapshotDto;
   savedPeers: readonly PeerComputerDto[];
+  localPeers: readonly PeerComputerDto[];
   verifyStatuses: Record<string, VerifyButtonStatus>;
   checkingPeerIds: ReadonlySet<string>;
+  onCopyGrant: (grantId: string) => Promise<void>;
+  onRetrySync: () => Promise<void>;
   onExtendGrant: (grantId: string, nextExpiresAtIso: string) => Promise<void>;
   onRevokeGrant: (grantId: string) => Promise<void>;
   onPruneGrants: () => Promise<void>;
@@ -113,8 +118,11 @@ export function AuthorizationPage({
   inbound,
   grants,
   savedPeers,
+  localPeers,
   verifyStatuses,
   checkingPeerIds,
+  onCopyGrant,
+  onRetrySync,
   onExtendGrant,
   onRevokeGrant,
   onPruneGrants,
@@ -143,6 +151,9 @@ export function AuthorizationPage({
   const [aliasDraft, setAliasDraft] = useState('');
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
+  const references = grantReferences(grants.grants, inbound.bindings);
+  const [copying, setCopying] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
   const visibleGrants = grants.grants.filter((g) =>
     grantFilter === 'valid' ? g.status === 'pending' || g.status === 'active' : true,
   );
@@ -172,7 +183,7 @@ export function AuthorizationPage({
     try {
       await onRevokeGrant(grant.grantId);
       setActionNotice(
-        `已停用授权码 ${grant.codePrefix}…${grant.claimedCount > 0 ? `，并同步撤销了 ${grant.claimedCount} 台已绑定设备` : ''}。`,
+        `已停用授权码 ${references.id(grant.grantId)}${grant.claimedCount > 0 ? `，并同步撤销了 ${grant.claimedCount} 台已绑定设备` : ''}。`,
       );
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : '停用授权码失败');
@@ -242,6 +253,30 @@ export function AuthorizationPage({
           </div>
         </div>
 
+        {grants.syncNotice && (
+          <div className="banner banner-warn">
+            <div>{grants.syncNotice}</div>
+            {grants.canRetrySync && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={retrying}
+                onClick={async () => {
+                  setRetrying(true);
+                  try {
+                    await onRetrySync();
+                  } catch {
+                    setActionNotice('同步未完成，请检查本机服务。');
+                  } finally {
+                    setRetrying(false);
+                  }
+                }}
+              >
+                {retrying ? '正在同步…' : '重试同步 Host'}
+              </button>
+            )}
+          </div>
+        )}
         {grants.legacyNotice && (
           <div className="banner banner-warn">
             <div>{grants.legacyNotice}</div>
@@ -278,6 +313,10 @@ export function AuthorizationPage({
                 const st = grantStatusPill(grant);
                 const canExtend =
                   grant.grantType === 'temporary' && grant.status !== 'revoked' && !grant.revoked;
+                const blocked = grants.stale
+                  ? '请先刷新'
+                  : (grantCopyBlock(grant) ??
+                    (!grant.codeSaved ? '本机未保存，无法恢复' : undefined));
                 const canRevoke = !grant.revoked && grant.status !== 'expired';
                 return (
                   <tr key={grant.grantId}>
@@ -285,7 +324,7 @@ export function AuthorizationPage({
                       <div className="cell-primary">
                         {grant.label || (grant.grantType === 'temporary' ? '临时授权' : '永久授权')}
                       </div>
-                      <div className="mono cell-sub">{grant.codePrefix}…</div>
+                      <div className="mono cell-sub">{references.id(grant.grantId)}</div>
                     </td>
                     <td>
                       <div
@@ -334,6 +373,32 @@ export function AuthorizationPage({
                     </td>
                     <td>
                       <div className="row-actions">
+                        {blocked ? (
+                          <span className="cell-sub">{blocked}</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={copying !== null || revokingGrantId === grant.grantId}
+                            onClick={async () => {
+                              setCopying(grant.grantId);
+                              try {
+                                await onCopyGrant(grant.grantId);
+                                setActionNotice(
+                                  '已复制授权码 ' + references.id(grant.grantId) + '。',
+                                );
+                              } catch (err) {
+                                setActionNotice(
+                                  formatUserVisibleError(err, '无法复制，请刷新授权状态。'),
+                                );
+                              } finally {
+                                setCopying(null);
+                              }
+                            }}
+                          >
+                            {copying === grant.grantId ? '复制中…' : '复制授权码'}
+                          </button>
+                        )}
                         {canExtend && (
                           <button
                             type="button"
@@ -459,18 +524,12 @@ export function AuthorizationPage({
                       <div
                         style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}
                       >
-                        <span className="pill pill-neutral">
-                          {binding.grantLabel
-                            ? `${isTemp ? '临时' : '永久'} · ${binding.grantLabel}`
-                            : binding.grantId
-                              ? isTemp
-                                ? '临时授权'
-                                : '永久授权'
-                              : binding.reciprocalOrigin === 'issued_via_reciprocal'
-                                ? `${isTemp ? '临时' : '永久'} · 双向互配`
-                                : binding.hostKeyAuthorized
-                                  ? '主管理密钥'
-                                  : '历史配对'}
+                        <span
+                          className="pill pill-neutral"
+                          style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
+                        >
+                          {binding.grantId && (isTemp ? '临时 · ' : '永久 · ')}
+                          {references.source(binding)}
                         </span>
                         {(binding.grantDirection === 'bidirectional' ||
                           binding.reciprocalOrigin === 'issued_via_reciprocal') && (
@@ -639,12 +698,42 @@ export function AuthorizationPage({
         )}
       </div>
 
+      {localPeers.length > 0 && (
+        <details className="card">
+          <summary className="card-title" style={{ cursor: 'pointer' }}>
+            本机连接（可选）
+          </summary>
+          <div className="card-subtitle">
+            管理本机服务无需配对。仅在需要通过 CLI 或直连访问本机时，才需单独授权。
+          </div>
+          {localPeers.map((peer) => (
+            <div className="setting-row" key={peer.id}>
+              <div>
+                <div className="setting-label">
+                  {peer.agentId === 'easywork'
+                    ? 'EasyWork'
+                    : peer.supportsAntigravity
+                      ? 'Codex / Antigravity'
+                      : 'Codex'}
+                </div>
+                <div className="setting-desc">
+                  {peer.alias || peer.name} · {peer.target.workspaceId} · {peer.target.runtimeId}
+                </div>
+              </div>
+              <button type="button" className="btn btn-sm" onClick={() => onSelectPeer(peer)}>
+                连接详情
+              </button>
+            </div>
+          ))}
+        </details>
+      )}
+
       {extendTarget && (
         <ExtendExpiryModal
           title={extendTarget.kind === 'grant' ? '延长授权码有效期' : '延长设备临时授权'}
           subtitle={
             extendTarget.kind === 'grant'
-              ? `授权码 ${extendTarget.grant.codePrefix}… 延期后，已通过该授权码绑定的设备有效期将同步顺延。${
+              ? `授权码 ${references.id(extendTarget.grant.grantId)} 延期后，已通过该授权码绑定的设备有效期将同步顺延。${
                   extendTarget.grant.direction === 'bidirectional'
                     ? '（仅更新对方访问本机的入站有效期，本机访问对方的反向授权由对端独立管理）'
                     : ''

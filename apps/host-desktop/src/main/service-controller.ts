@@ -1,3 +1,4 @@
+import { grantCopyBlock } from '../shared/grant-display.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -135,7 +136,12 @@ export interface LocalEasyWorkProbeResult {
   name?: string;
 }
 
+function grantStorageKey(target: HostLocalAdminMachineTarget, grant: HostAccessGrantSummary) {
+  return JSON.stringify([machineRuntimeTargetKey(target), grant.grantId, grant.createdAt]);
+}
+
 export interface ServiceControllerOptions {
+  windowsElevated?: boolean;
   hostStateDir?: string;
   /** Unified `~/.config/agent-hub` directory shared between Desktop Manager and agent-hub CLI. */
   unifiedConfigDir?: string;
@@ -1196,7 +1202,27 @@ export class HostDesktopServiceController {
         ? 'Codex 桥接配置已更新，建议采集程序尚未就绪，请在当前任务结束后正常重开 Codex'
         : undefined;
     } catch (error) {
+      const code = hostInstallErrorCode(error);
       this.programWarning = error instanceof Error ? error.message : 'Host 运行包同步失败';
+      if (
+        code.includes('LAUNCHER') ||
+        code === 'HOST_UPGRADE_TASK_CHANGED' ||
+        code === 'UPGRADE_PRINCIPAL_REJECTED'
+      ) {
+        this.programWarning =
+          'Host 升级未确认（' +
+          code +
+          '）。请用原 Windows 账户以普通权限重新打开管理器，核对计划任务、启动器签名与安装目录。请勿删除原服务或修改目录权限。';
+      } else if (this.options.windowsElevated || code.includes('WINDOWS_PRIVATE_STATE')) {
+        this.programWarning =
+          'Host 程序同步未完成（' +
+          code +
+          '）。' +
+          (this.options.windowsElevated
+            ? '请从托盘退出管理器，用原 Windows 账户以普通权限重新打开，系统会自动重试。'
+            : '请确认使用原 Windows 账户，检查安全软件是否拦截随包助手，然后重试同步。') +
+          '请保留原服务、授权和目录权限。';
+      }
       if (this.autoInstalling || action.action === 'install' || checkIncompleteInstall) {
         // Windows can publish current.json before the task starts. Re-read it so
         // retry targets that same instance, even without restarting the manager.
@@ -2133,22 +2159,15 @@ export class HostDesktopServiceController {
       }
     }
     const candidates = [...mergedById.values()];
-    const modeLabel =
-      cfg.networkMode === 'relay'
-        ? '纯中继房间发现'
-        : cfg.networkMode === 'hybrid'
-          ? '局域网 + 中继房间发现'
-          : '局域网发现';
-    const message =
-      cfg.networkMode === 'relay'
-        ? this.relayDiscoveryError
-          ? `中继发现失败：${this.relayDiscoveryError}`
-          : `${modeLabel} · 共 ${candidates.length} 个服务`
-        : cfg.networkMode === 'hybrid'
-          ? this.relayDiscoveryError
-            ? `${lanSession.message || modeLabel}（中继发现异常：${this.relayDiscoveryError}）`
-            : `${modeLabel} · 共 ${candidates.length} 个服务（中继在线 ${this.relayCandidates.length} 个服务）`
-          : lanSession.message;
+    let message = lanSession.message;
+    if (cfg.networkMode === 'relay') {
+      message = this.relayDiscoveryError
+        ? `中继发现失败：${this.relayDiscoveryError}`
+        : '纯中继房间发现';
+    } else if (cfg.networkMode === 'hybrid') {
+      message = message || '局域网 + 中继房间发现';
+      if (this.relayDiscoveryError) message += `（中继发现异常：${this.relayDiscoveryError}）`;
+    }
     return {
       ...lanSession,
       generation: Math.max(lanSession.generation, this.relayDiscoveryGeneration),
@@ -2286,6 +2305,12 @@ export class HostDesktopServiceController {
       targetHostId: dto.target.hostId,
       message: `手动核验 HTTPS Host 成功（${dto.name}）`,
     });
+    if (
+      dto.agentId === 'easywork' &&
+      this.matchesLocalEasyWorkPeer(dto, await this.probeLocalEasyWorkListening())
+    ) {
+      return { ...dto, isLocalMachine: true };
+    }
     return dto;
   }
 
@@ -3034,7 +3059,7 @@ export class HostDesktopServiceController {
     return this.peers.setPeerAlias(peerId, alias);
   }
 
-  private async resolveLocalAdminTarget(): Promise<{
+  private async resolveLocalAdminTarget(force = false): Promise<{
     client: HostLocalAdminClient;
     target: HostLocalAdminMachineTarget;
     capabilities: readonly string[];
@@ -3044,7 +3069,10 @@ export class HostDesktopServiceController {
       throw new LegacyHostAdminUnavailableError();
     }
     const client = new HostLocalAdminClient(snap.localAdminEndpoint, 5_000);
-    const health = await this.probeLocalAdminHealth(snap.localAdminEndpoint, 5_000);
+    const health = await this.probeLocalAdminHealth(snap.localAdminEndpoint, 5_000, force);
+    if ((snap.hostId && snap.hostId !== health.hostId) || health.hostId !== health.target.hostId) {
+      throw new Error('HOST_ID_UNCONFIRMED');
+    }
     return { client, target: health.target, capabilities: health.capabilities };
   }
 
@@ -3155,11 +3183,35 @@ export class HostDesktopServiceController {
     return { binding, snapshot };
   }
 
+  async retryHostSync(): Promise<void> {
+    const snap = await this.inspectRawAsync(true);
+    if (!this.options.managedRuntimeSource || !snap.installed)
+      throw new Error('请前往「本机服务」检查 Host 安装。');
+    await this.synchronizeProgram({ action: 'sync' });
+  }
+
+  async copyAccessGrant(grantId: string, copy: (value: string) => void): Promise<void> {
+    const { client, target, capabilities } = await this.resolveLocalAdminTarget(true);
+    if (!capabilities.includes('access-grants:v1'))
+      throw new Error('本机 Host 暂不可用，请先刷新。');
+    const { grants } = await client.listGrants(target);
+    const grant = grants.find((g) => g.grantId === grantId);
+    if (!grant) throw new Error('授权码不存在，请刷新列表。');
+    const reason = grantCopyBlock(grant);
+    if (reason) throw new Error('授权码' + reason + '，无法复制。');
+    this.store.copyGrantCode(grantStorageKey(target, grant), grant.codePrefix, copy);
+  }
+
   async listAccessGrants(): Promise<AccessGrantsSnapshotDto> {
+    const syncInfo = {
+      ...(this.programWarning ? { syncNotice: this.programWarning } : {}),
+      canRetrySync: Boolean(this.options.managedRuntimeSource && !this.programSync),
+    };
     try {
       const { client, target, capabilities } = await this.resolveLocalAdminTarget();
       if (!capabilities.includes('access-grants:v1')) {
         return {
+          ...syncInfo,
           supported: false,
           reciprocalSupported: false,
           stale: false,
@@ -3171,16 +3223,26 @@ export class HostDesktopServiceController {
       }
       const reciprocalSupported = capabilities.includes('private-connections:reciprocal:v1');
       const res = await client.listGrants(target);
+      this.store.forgetGrantCodes(
+        res.grants.filter((g) => g.revoked).map((g) => grantStorageKey(target, g)),
+      );
       return {
+        ...syncInfo,
         supported: true,
         reciprocalSupported,
         stale: false,
         checkedAt: res.checkedAt,
-        grants: res.grants,
+        grants: res.grants.map((g) => ({
+          ...g,
+          // The renderer uses the public grant ID. Keep even partial code material out of lists.
+          codePrefix: '',
+          codeSaved: this.store.hasGrantCode(grantStorageKey(target, g)),
+        })),
       };
     } catch (error) {
       if (error instanceof LegacyHostAdminUnavailableError) {
         return {
+          ...syncInfo,
           supported: false,
           reciprocalSupported: false,
           stale: true,
@@ -3190,6 +3252,7 @@ export class HostDesktopServiceController {
         };
       }
       return {
+        ...syncInfo,
         supported: true,
         reciprocalSupported: false,
         stale: true,
@@ -3203,7 +3266,7 @@ export class HostDesktopServiceController {
   async createAccessGrant(
     input: CreateAccessGrantInputDto,
   ): Promise<{ created: HostAccessGrantCreatedDto; snapshot: AccessGrantsSnapshotDto }> {
-    const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+    const { client, target, capabilities } = await this.resolveLocalAdminTarget(true);
     if (!capabilities.includes('access-grants:v1')) {
       throw new Error('当前运行的本机 Host 版本不支持生成授权码，请重启或更新本机 Host 服务');
     }
@@ -3216,16 +3279,20 @@ export class HostDesktopServiceController {
       ...baseInput,
       ...(reciprocalSupported && direction !== undefined ? { direction } : {}),
     });
+    const codeSaved = this.store.saveGrantCode(
+      grantStorageKey(target, created.grant),
+      created.code,
+    );
     const snapshot = await this.listAccessGrants();
     this.store.addDiagnostic({
       scope: 'access-grants',
       stage: 'create',
       level: 'info',
       targetHostId: target.hostId,
-      message: `已生成${created.grant.direction === 'bidirectional' ? '双向' : '单向'}${created.grant.grantType === 'temporary' ? '临时' : '永久'}授权码 ${created.grant.codePrefix}…（范围：${created.grant.allowedAgents.join('+')}）`,
+      message: `已生成${created.grant.direction === 'bidirectional' ? '双向' : '单向'}${created.grant.grantType === 'temporary' ? '临时' : '永久'}授权码（范围：${created.grant.allowedAgents.join('+')}）`,
     });
     this.options.onStateChanged?.();
-    return { created, snapshot };
+    return { created: { ...created, codeSaved }, snapshot };
   }
 
   async updateAccessGrantExpiry(input: {
@@ -3240,7 +3307,7 @@ export class HostDesktopServiceController {
       stage: 'extend',
       level: 'info',
       targetHostId: target.hostId,
-      message: `已延长授权码 ${grant.codePrefix}… 到期时间至 ${grant.accessExpiresAt ?? '永久'}`,
+      message: `已延长授权码到期时间至 ${grant.accessExpiresAt ?? '永久'}`,
     });
     this.options.onStateChanged?.();
     return { grant, snapshot };
@@ -3251,13 +3318,14 @@ export class HostDesktopServiceController {
   ): Promise<{ grant: HostAccessGrantSummary; snapshot: AccessGrantsSnapshotDto }> {
     const { client, target } = await this.resolveLocalAdminTarget();
     const grant = await client.revokeGrant(target, grantId);
+    this.store.forgetGrantCodes([grantStorageKey(target, grant)]);
     const snapshot = await this.listAccessGrants();
     this.store.addDiagnostic({
       scope: 'access-grants',
       stage: 'revoke',
       level: 'info',
       targetHostId: target.hostId,
-      message: `已停用授权码 ${grant.codePrefix}… 并同步撤销其已绑定设备`,
+      message: `已停用授权码并同步撤销其已绑定设备`,
     });
     this.options.onStateChanged?.();
     return { grant, snapshot };
@@ -3265,9 +3333,16 @@ export class HostDesktopServiceController {
 
   async pruneAccessGrants(): Promise<{ removedCount: number; snapshot: AccessGrantsSnapshotDto }> {
     const { client, target } = await this.resolveLocalAdminTarget();
+    const before = (await client.listGrants(target).catch(() => ({ grants: [] }))).grants;
     const { removedCount } = await client.pruneGrants(target);
     const snapshot = await this.listAccessGrants();
     this.options.onStateChanged?.();
+    if (!snapshot.stale && snapshot.supported) {
+      const retained = new Set(snapshot.grants.map((g) => g.grantId));
+      this.store.forgetGrantCodes(
+        before.filter((g) => !retained.has(g.grantId)).map((g) => grantStorageKey(target, g)),
+      );
+    }
     return { removedCount, snapshot };
   }
 
@@ -3648,8 +3723,8 @@ export class HostDesktopServiceController {
       const agentPrompt = [
         '请帮我核验并完成本机 Codex 与 Agent Hub Host 的桌面接入与跨机协作配置：',
         '1. 运行 `agent-hub version` 与 `agent-hub peers`（如未加入 PATH，优先使用 `~/.local/bin/agent-hub`），确认统一 CLI 与 `~/.codex/skills/agent-hub/SKILL.md` 配套技能均已就绪。',
-        `2. 对本机 Host（本地端口 ${snap.httpPort}${snap.discoveryPort ? `，LAN HTTPS ${snap.discoveryPort}` : ''}）执行 \`agent-hub probe\`，确认具备 \`desktop:creations\`、\`desktop:creations:projectless\` 与 \`desktop:open\` 能力。`,
-        '3. 若本机 Host 尚未启动或尚未配对，指导我在「Agent Hub Host 桌面管理器」完成启用或配对；完成后汇报所有在线电脑、可用能力及可协作节点。',
+        '2. 在桌面管理器「本机服务」中核对监听状态与 Codex 就绪度，未启动时指导我启动监听。管理本机服务无需配对。',
+        '3. 如已授权目标电脑，使用 `agent-hub probe --peer <准确目标>` 核验 desktop:creations、desktop:creations:projectless 与 desktop:open 等能力。仅汇报实际核验的结果。',
       ].join('\n');
       const summary = !installed
         ? '未检测到本机 Codex：先一键下载安装，安装完成后再复制配置提示词给 Codex 完成接入核验。'
@@ -3806,16 +3881,16 @@ export class HostDesktopServiceController {
     const agentPrompt = [
       '请帮我核验并完成本机 EasyWork 与 Agent Hub 的桌面接入配置：',
       '1. 确认本机 EasyWork 客户端已安装并正常运行，且在 EasyWork 设置中已开启局域网服务 / 远程连接入口。',
-      '2. 检查本机局域网广播（Bonjour / mDNS）与本地网络权限正常，确认在「Agent Hub Host 桌面管理器 → 总览 / 局域网发现」中可扫描到本机或局域网 EasyWork 节点。',
-      '3. 在管理器的 EasyWork 行核对指纹后配对。自动直连无需 Host Key；若目标要求六位码，在 EasyWork「设置 → 远程控制 → 局域网与 VPN 直连」获取。',
+      '2. 检查本机局域网广播（Bonjour / mDNS）与本地网络权限，在总览的本机卡片核对 EasyWork 直连状态。',
+      '3. 如需独立授权，扫描局域网后在「授权管理 → 本机连接」打开 EasyWork 连接详情，核对指纹后配对。若要求六位码，请在 EasyWork「设置 → 远程控制 → 局域网与 VPN 直连」获取。',
     ].join('\n');
     const summary = !installed
-      ? '未检测到本机 EasyWork：先一键下载安装，安装后再按引导完成局域网开启与配对接入。'
+      ? '未检测到本机 EasyWork，安装后可按引导开启局域网直连。'
       : easyWorkConnected
         ? 'EasyWork 已安装并在线接入，可直接快速打开或通过手机端访问。'
         : easyWorkLanListening
           ? `本机 EasyWork 局域网直连已开启${easyWorkEndpoint ? `（${easyWorkEndpoint}）` : ''}，可直接在手机端扫码/局域网发现或快速打开 EasyWork。`
-          : '已检测到 EasyWork：一键复制下方配置提示词并打开 EasyWork（或粘贴给 Codex），完成局域网开启与配对接入。';
+          : '已检测到 EasyWork，可复制下方提示词给 EasyWork 或 Codex，开启局域网直连。';
     return {
       agentId: 'easywork',
       displayName: 'EasyWork',
@@ -3837,7 +3912,7 @@ export class HostDesktopServiceController {
       steps: [
         '如尚未安装 EasyWork，先点击「下载安装」完成桌面客户端安装。',
         '在 EasyWork「设置 → 远程控制」中开启局域网与 VPN 直连。自动直连无需 Host Key。',
-        '回到总览扫描局域网，在 EasyWork 行点击「配对」并核对指纹。若需六位码，请在目标电脑的直连设置中生成。',
+        '回到总览查看本机直连状态。如需单独授权，扫描局域网后在「授权管理 → 本机连接」打开 EasyWork 连接详情并核对指纹。',
       ],
       checks,
     };

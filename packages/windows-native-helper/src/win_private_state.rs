@@ -721,14 +721,10 @@ fn read_ascii_line<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<Stri
 
 /// Long-lived stdin/stdout server compatible with `desktop-private-state-native-worker.ts`.
 pub fn serve() -> i32 {
-    let stdout = Arc::new(Mutex::new(io::stdout()));
     let leases = Arc::new(Mutex::new(HashMap::<String, OwnedHandle>::new()));
-    let executing = Arc::new(Mutex::new(false));
+    let gate = Arc::new(crate::ServeGate::default());
     {
-        let mut out = match stdout.lock() {
-            Ok(g) => g,
-            Err(_) => return 1,
-        };
+        let mut out = io::stdout().lock();
         if out.write_all(b"PRIVATE_STATE_READY\t1\n").is_err() || out.flush().is_err() {
             return 1;
         }
@@ -750,21 +746,12 @@ pub fn serve() -> i32 {
             Ok(f) => f,
             Err(_) => return 1,
         };
-        {
-            let mut busy = match executing.lock() {
-                Ok(g) => g,
-                Err(_) => return 1,
-            };
-            if *busy {
-                return 1;
-            }
-            *busy = true;
+        if !gate.begin() {
+            return 1;
         }
         previous_id = frame.id;
-
-        let stdout_ref = Arc::clone(&stdout);
+        let gate = Arc::clone(&gate);
         let leases_ref = Arc::clone(&leases);
-        let executing_ref = Arc::clone(&executing);
 
         std::thread::spawn(move || {
             let response = (|| -> Result<String, PrivateStateError> {
@@ -784,18 +771,7 @@ pub fn serve() -> i32 {
             })()
             .unwrap_or_else(|err| err.format_wire());
 
-            let write_res = (|| -> io::Result<()> {
-                let mut out = stdout_ref
-                    .lock()
-                    .map_err(|_| io::Error::other("stdout poisoned"))?;
-                writeln!(out, "{}\t{response}", frame.id)?;
-                out.flush()?;
-                if let Ok(mut busy) = executing_ref.lock() {
-                    *busy = false;
-                }
-                Ok(())
-            })();
-            if write_res.is_err() {
+            if gate.respond(io::stdout(), frame.id, &response).is_err() {
                 std::process::exit(1);
             }
         });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AccessGrantsSnapshotDto,
   AgentInstallStateDto,
@@ -15,7 +15,7 @@ import type {
   PeerComputerDto,
   UpdateNetworkModeInputDto,
 } from '../shared/ipc-contract.js';
-import { groupComputerPeers } from '../shared/peer-groups.js';
+import { buildComputerLists } from '../shared/peer-groups.js';
 import { hostInstallationReady, hostInstallErrorCode } from '../shared/host-install.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
 import agentHubBrandIcon from './assets/agent-hub-icon.png';
@@ -73,6 +73,7 @@ export function App() {
   const [installError, setInstallError] = useState<string | null>(null);
   const installPending = useRef(false);
   const installationRead = useRef(0);
+  const grantsRead = useRef(0);
   const [networkSnapshot, setNetworkSnapshot] = useState<NetworkModeSnapshotDto | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [discovery, setDiscovery] = useState<DiscoverySessionDto>(INITIAL_DISCOVERY);
@@ -178,6 +179,7 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     const read = ++installationRead.current;
+    const grantRead = ++grantsRead.current;
     const safe = <T,>(fn: () => Promise<T>): Promise<T> => {
       try {
         return fn();
@@ -228,8 +230,10 @@ export function App() {
         probePeersInBackground(uncheckedAuthorized);
       }
     }
-    if (inboundRes.status === 'fulfilled') setInbound(inboundRes.value);
-    if (grantsRes.status === 'fulfilled') setGrants(grantsRes.value);
+    if (grantRead === grantsRead.current) {
+      if (inboundRes.status === 'fulfilled') setInbound(inboundRes.value);
+      if (grantsRes.status === 'fulfilled') setGrants(grantsRes.value);
+    }
     if (diagRes.status === 'fulfilled') setDiagnostics(diagRes.value);
     if (agentInstallsRes.status === 'fulfilled') setAgentInstallStates(agentInstallsRes.value);
     if (companionRes.status === 'fulfilled') setCompanion(companionRes.value);
@@ -360,6 +364,12 @@ export function App() {
   const handleProbeManual = async (url: string) => {
     const peer = await window.hostDesktop.probeManualHost(url);
     await refreshAll();
+    if (peer.isLocalMachine) {
+      setSelectedPeerId(null);
+      setTab('overview');
+      showToast('这是本机地址，可直接在总览管理，无需配对。', 'neutral');
+      return;
+    }
     setSelectedPeerId(peer.id);
     setSelectedPeerFocus(peer.agentId);
     showToast(`已核验 ${peer.name} 的真实 TLS 证书与机器身份`);
@@ -585,14 +595,29 @@ export function App() {
     showToast('已延长该设备的临时授权有效期');
   };
 
+  const retryHostSync = async () => {
+    try {
+      await window.hostDesktop.retryHostSync();
+    } finally {
+      await refreshAll();
+    }
+  };
+
+  const openGrantModal = () => {
+    setShowCreateGrantModal(true);
+    void refreshAll();
+  };
+
   const handleCreateGrant = async (input: CreateAccessGrantInputDto) => {
     const res = await window.hostDesktop.createAccessGrant(input);
+    grantsRead.current++;
     setGrants(res.snapshot);
     return res.created;
   };
 
   const handleExtendGrant = async (grantId: string, accessExpiresAt: string) => {
     const res = await window.hostDesktop.updateAccessGrantExpiry({ grantId, accessExpiresAt });
+    grantsRead.current++;
     setGrants(res.snapshot);
     const nextInbound = await window.hostDesktop.listInboundBindings();
     setInbound(nextInbound);
@@ -601,6 +626,7 @@ export function App() {
 
   const handleRevokeGrant = async (grantId: string) => {
     const res = await window.hostDesktop.revokeAccessGrant(grantId);
+    grantsRead.current++;
     setGrants(res.snapshot);
     const nextInbound = await window.hostDesktop.listInboundBindings();
     setInbound(nextInbound);
@@ -608,6 +634,7 @@ export function App() {
 
   const handlePruneGrants = async () => {
     const res = await window.hostDesktop.pruneAccessGrants();
+    grantsRead.current++;
     setGrants(res.snapshot);
     showToast(`已清理 ${res.removedCount} 条已失效授权码记录`, 'neutral');
   };
@@ -945,7 +972,11 @@ export function App() {
     ) : null;
   const selectedPeer =
     peers.find((p) => p.id === selectedPeerId || p.target.hostId === selectedPeerId) ?? null;
-  const savedPeers = peers.filter((p) => p.discoveryStatus === 'saved');
+  const { localPeers, overviewGroups, discoveryGroups } = useMemo(
+    () => buildComputerLists(peers, discovery.candidates),
+    [peers, discovery.candidates],
+  );
+  const savedPeers = peers.filter((p) => p.discoveryStatus === 'saved' && !p.isLocalMachine);
   const currentNetworkMode = networkSnapshot?.config.networkMode ?? 'direct';
   const modeBadgeLabel =
     currentNetworkMode === 'relay'
@@ -1060,7 +1091,7 @@ export function App() {
                 className="btn btn-primary"
                 data-testid="open-create-grant-btn"
                 disabled={!grants.supported}
-                onClick={() => setShowCreateGrantModal(true)}
+                onClick={openGrantModal}
               >
                 + 生成授权码
               </button>
@@ -1099,10 +1130,8 @@ export function App() {
             onClick={() => setTab('overview')}
           >
             <span>总览</span>
-            {peers.length > 0 && (
-              <span className="nav-badge">
-                {groupComputerPeers(peers, discovery.candidates).length}
-              </span>
+            {overviewGroups.length > 0 && (
+              <span className="nav-badge">{overviewGroups.length}</span>
             )}
           </button>
           <button
@@ -1125,8 +1154,8 @@ export function App() {
                 ? '设备发现'
                 : '局域网发现'}
             </span>
-            {discovery.candidates.length > 0 && (
-              <span className="nav-badge">{groupComputerPeers(discovery.candidates).length}</span>
+            {discoveryGroups.length > 0 && (
+              <span className="nav-badge">{discoveryGroups.length}</span>
             )}
           </button>
           <button
@@ -1471,7 +1500,8 @@ export function App() {
                   networkSnapshot={networkSnapshot}
                   initialLoading={initialLoading}
                   discovery={discovery}
-                  peers={peers}
+                  localPeers={localPeers}
+                  groups={overviewGroups}
                   companion={companion}
                   agentInstallStates={agentInstallStates}
                   verifyStatuses={verifyStatuses}
@@ -1481,7 +1511,7 @@ export function App() {
                   onSelectPeer={handleSelectPeer}
                   onPeerAction={handlePeerAction}
                   onOpenInstall={() => void handleInstallHost()}
-                  onOpenCreateGrant={() => setShowCreateGrantModal(true)}
+                  onOpenCreateGrant={openGrantModal}
                   onOpenAgentInstall={handleOpenAgentInstall}
                   onOpenAgentSetup={handleOpenAgentSetup}
                   onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
@@ -1513,6 +1543,7 @@ export function App() {
               {tab === 'discovery' && (
                 <DiscoveryPage
                   discovery={discovery}
+                  groups={discoveryGroups}
                   peers={peers}
                   verifyStatuses={verifyStatuses}
                   checkingPeerIds={checkingPeerIds}
@@ -1530,8 +1561,11 @@ export function App() {
                   inbound={inbound}
                   grants={grants}
                   savedPeers={savedPeers}
+                  localPeers={localPeers}
                   verifyStatuses={verifyStatuses}
                   checkingPeerIds={checkingPeerIds}
+                  onCopyGrant={window.hostDesktop.copyAccessGrant}
+                  onRetrySync={retryHostSync}
                   onExtendGrant={handleExtendGrant}
                   onRevokeGrant={handleRevokeGrant}
                   onPruneGrants={handlePruneGrants}
@@ -1541,7 +1575,7 @@ export function App() {
                   onPeerAction={handlePeerAction}
                   onDisconnectPeer={(peerId) => void handleDisconnectPeer(peerId)}
                   onForgetPeer={(peerId) => void handleForgetPeer(peerId)}
-                  onSelectPeer={(peer) => setSelectedPeerId(peer.id)}
+                  onSelectPeer={handleSelectPeer}
                 />
               )}
             </div>
@@ -1605,7 +1639,9 @@ export function App() {
       {showCreateGrantModal && (
         <CreateGrantModal
           installation={installation}
-          reciprocalSupported={grants.reciprocalSupported !== false}
+          reciprocalSupported={grants.reciprocalSupported === true && !grants.stale}
+          syncNotice={grants.syncNotice}
+          onRetrySync={grants.canRetrySync ? retryHostSync : undefined}
           onClose={() => setShowCreateGrantModal(false)}
           onCreate={handleCreateGrant}
           onCopy={handleCopyText}

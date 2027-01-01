@@ -44,6 +44,40 @@ pub struct PrivateStateRequestFrame {
     pub cwd: String,
 }
 
+// The reader stays independent of filesystem work so EOF/QUIT can retire a
+// stalled helper. Once any response byte is visible, the next admission must
+// wait for publication to finish instead of seeing the old request as busy.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct ServeGate {
+    executing: std::sync::Mutex<bool>,
+}
+
+#[cfg(any(windows, test))]
+impl ServeGate {
+    fn begin(&self) -> bool {
+        let Ok(mut busy) = self.executing.lock() else {
+            return false;
+        };
+        if *busy {
+            return false;
+        }
+        *busy = true;
+        true
+    }
+
+    fn respond(&self, mut out: impl std::io::Write, id: i32, response: &str) -> std::io::Result<()> {
+        let mut busy = self
+            .executing
+            .lock()
+            .map_err(|_| std::io::Error::other("serve gate poisoned"))?;
+        writeln!(out, "{id}\t{response}")?;
+        out.flush()?;
+        *busy = false;
+        Ok(())
+    }
+}
+
 /// Strict canonical standard Base64 encoder (RFC 4648).
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -258,6 +292,31 @@ pub fn quote_windows_arg(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_next_request_waits_for_publication_but_overlap_is_rejected() {
+        use std::io::{self, Write};
+        struct Probe<'a>(&'a ServeGate, Vec<u8>);
+        impl Write for Probe<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(self.0.executing.try_lock().is_err());
+                self.1.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                assert!(self.0.executing.try_lock().is_err());
+                Ok(())
+            }
+        }
+        let gate = ServeGate::default();
+        let mut probe = Probe(&gate, Vec::new());
+        for id in 1..=34 {
+            assert!(gate.begin());
+            assert!(!gate.begin());
+            gate.respond(&mut probe, id, "PRIVATE_STATE_OK").unwrap();
+            assert_eq!(probe.1, format!("{id}\tPRIVATE_STATE_OK\n").as_bytes());
+            probe.1.clear();
+        }
+    }
 
     #[test]
     fn base64_roundtrip_and_strictness() {

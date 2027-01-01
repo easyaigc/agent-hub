@@ -12,7 +12,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assertPrivateFile,
@@ -216,6 +216,50 @@ export function publishUpgradeRuntime(source, expected, destination, staging) {
   verifyRegularRuntime(destination, expected);
   return manifest;
 }
+const bundledLauncher = 'bin/agent-hub-win-launcher.exe';
+
+// The sole inherited-ACL exception is the exact signed executable identified
+// by the installed route and its verified inventory. Never change ACLs or owners.
+export function verifyUpgradeLaunchers(
+  plan,
+  {
+    verify = verifyRegularRuntime,
+    privateDigest = checkDigest,
+    validate = (runtime, digest, installed) =>
+      ps('scripts/windows-host-regular-launcher.ps1', [
+        '-Runtime',
+        runtime,
+        '-Digest',
+        digest,
+        ...(installed ? ['-Installed'] : []),
+      ]).trim(),
+  } = {},
+) {
+  const { oldRoute, oldAction, newRoute, newAction } = plan;
+  const matches = (route, action) =>
+    join(route.program, bundledLauncher).toLowerCase() === action.launcher.toLowerCase();
+  function signed(route, action, installed) {
+    if (!matches(route, action)) fail('HOST_UPGRADE_LAUNCHER_PATH_CHANGED');
+    const manifest = verify(route.program, route.runtimeSha256);
+    const expected = manifest.files[bundledLauncher]?.sha256;
+    if (
+      !expected ||
+      expected !== action.launcherSha256 ||
+      validate(route.runtimeSha256, expected, installed) !== expected
+    )
+      fail('HOST_UPGRADE_LAUNCHER_CHANGED');
+  }
+  if (oldAction.launcher === newAction.launcher) {
+    // Preserve legacy C# launchers and plans created by older upgraders.
+    privateDigest(oldAction.launcher, oldAction.launcherSha256);
+    return;
+  }
+  if (matches(oldRoute, oldAction)) signed(oldRoute, oldAction, true);
+  else privateDigest(oldAction.launcher, oldAction.launcherSha256);
+  privateDigest(newAction.launcher, newAction.launcherSha256);
+  signed(newRoute, newAction, false);
+}
+
 function load(directory) {
   directory = resolve(directory);
   const name = directory.slice(operations.length + 1);
@@ -244,6 +288,10 @@ function load(directory) {
     configuration: plan.oldConfiguration,
     launcherPath: plan.oldAction.launcher,
     launcherSha256: plan.oldAction.launcherSha256,
+    desiredLauncherSha256:
+      plan.newAction.launcher === plan.oldAction.launcher
+        ? undefined
+        : plan.newAction.launcherSha256,
   });
   // An already prepared legacy operation can be inspected or rolled back. Only
   // its retired setting can differ from the reconstructed configuration.
@@ -255,7 +303,7 @@ function load(directory) {
     const stored = key === 'newConfiguration' ? storedConfiguration : plan[key];
     if (json(checked[key]) !== json(stored)) fail('HOST_UPGRADE_PLAN_CHANGED');
   }
-  checkDigest(plan.oldAction.launcher, plan.oldAction.launcherSha256);
+  verifyUpgradeLaunchers(checked);
   return { directory, plan };
 }
 function release(directory, plan) {
@@ -328,8 +376,7 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
   assertUpgradeRuntimeIdentity(join(current.state, 'runtime.json'), current.hostId);
   const manifest = verifyRegularRuntime(source, runtimeSha256);
   verifyRegularRuntime(current.program, current.runtimeSha256);
-  // This entry deliberately reuses the installed native launcher. A changed
-  // launcher implementation needs its own proven installer, not implicit repair.
+  // Legacy, locally compiled launchers retain their original source contract.
   for (const name of [
     'host-launcher.cs',
     'private-state.cs',
@@ -340,7 +387,9 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
     if (sha(join(source, relative)) !== sha(join(current.program, relative)))
       fail('HOST_UPGRADE_LAUNCHER_CHANGE_UNSUPPORTED');
   }
-  checkDigest(launcherPath, launcherSha256);
+  const bundled = basename(launcherPath).toLowerCase() === 'agent-hub-win-launcher.exe';
+  const desiredLauncherSha256 = bundled ? manifest.files[bundledLauncher]?.sha256 : undefined;
+  if (bundled && !desiredLauncherSha256) fail('HOST_UPGRADE_LAUNCHER_MISSING');
   const operationId = randomUUID();
   const plan = planRegularUpgrade({
     operationId,
@@ -352,7 +401,16 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
     configuration,
     launcherPath,
     launcherSha256,
+    desiredLauncherSha256,
   });
+  if (bundled)
+    publishUpgradeRuntime(
+      source,
+      runtimeSha256,
+      plan.newRoute.program,
+      join(dirname(plan.newRoute.program), '.upgrade-' + operationId),
+    );
+  verifyUpgradeLaunchers(plan);
   plan.expectedConfigurationSha256 = hash(configurationBytes);
   plan.taskHelperSources = Object.fromEntries(
     ['private-state.cs', 'private-state-compilation.cs', 'private-state-recovery.cs'].map(
@@ -391,12 +449,13 @@ export function prepareRegularUpgrade({ source, runtimeSha256, launcherPath, lau
   writePrivateFileSync(join(directory, 'original-configuration.json'), configurationBytes, {
     flag: 'wx',
   });
-  publishUpgradeRuntime(
-    source,
-    runtimeSha256,
-    plan.newRoute.program,
-    join(dirname(plan.newRoute.program), '.upgrade-' + operationId),
-  );
+  if (!bundled)
+    publishUpgradeRuntime(
+      source,
+      runtimeSha256,
+      plan.newRoute.program,
+      join(dirname(plan.newRoute.program), '.upgrade-' + operationId),
+    );
   const snapshot = task('snapshot', directory);
   receipt(directory, 'snapshot', snapshot);
   receipt(directory, 'prepared', { runtimeSha256, sourceCommit: manifest.sourceCommit });
@@ -642,6 +701,9 @@ export async function applyRegularUpgrade(operation) {
   checkDigest(pointer, plan.expectedCurrentSha256);
   checkDigest(plan.oldRoute.configuration, plan.expectedConfigurationSha256);
   verifyRegularRuntime(plan.newRoute.program, plan.newRoute.runtimeSha256);
+  const observed = task('status', directory);
+  if (observed.route !== 'old' || !observed.enabled || !observed.running)
+    fail('HOST_UPGRADE_TASK_CHANGED');
   await retireWindowsResponsesUrl(plan.oldConfiguration.environment);
   receipt(directory, 'stop-intent');
   try {

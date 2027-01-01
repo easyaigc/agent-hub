@@ -42,6 +42,8 @@ import {
   verifySignedReleaseManifest,
 } from '../packages/service-runtime/dist/index.js';
 import {
+  buildComputerLists,
+  buildPeerAgentRows,
   directPairingMethod,
   groupComputerPeers,
 } from '../apps/host-desktop/dist/shared/peer-groups.js';
@@ -820,6 +822,28 @@ test('Direct discovery advertises Antigravity support on /host and probeHttpsHos
     assert.equal(probedWithAgy.supportsAntigravity, true);
     assert.equal(probedWithAgy.target.hostId, target.hostId);
 
+    const { HostDesktopServiceController } =
+      await import('../apps/host-desktop/dist/main/service-controller.js');
+    writeFileSync(join(dir, 'runtime.json'), JSON.stringify({ hostId: target.hostId }), {
+      mode: 0o600,
+    });
+    const store = new DesktopManagerStore(join(dir, 'store'), { allowPlaintextFallback: true });
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir: dir,
+      unifiedConfigDir: join(dir, 'unified'),
+      allowLoopbackDiscovery: true,
+    });
+    const local = await controller.probeManualHost(`https://127.0.0.1:${port}`);
+    assert.equal(local.isLocalMachine, true);
+    assert.equal(local.supportsAntigravity, true);
+    assert.equal(local.authorizationStatus, 'unpaired');
+    assert.deepEqual(store.listPeers(), []);
+    assert.deepEqual(buildComputerLists([local], [local]), {
+      localPeers: [local],
+      overviewGroups: [],
+      discoveryGroups: [],
+    });
+
     antigravityReady = false;
     const probedWithoutAgy = await probeHttpsHostDescriptor(`https://127.0.0.1:${port}`, {
       allowLoopback: true,
@@ -1056,6 +1080,11 @@ test('resolvePeerRowPresentation covers all 8 peer states, multi-agent linkage, 
   };
 
   // 1. Connected (Codex + Antigravity ready vs not started)
+  assert.deepEqual(buildPeerAgentRows(basePeer), [['codex'], ['antigravity']]);
+  assert.deepEqual(
+    buildPeerAgentRows({ ...basePeer, authorizationMeta: { allowedAgents: ['antigravity'] } }),
+    [['antigravity']],
+  );
   const connCodex = resolvePeerRowPresentation(basePeer, 'codex');
   assert.equal(connCodex.statusLabel, '已连接');
   assert.equal(connCodex.avatarTone, 'connected');
@@ -1074,10 +1103,18 @@ test('resolvePeerRowPresentation covers all 8 peer states, multi-agent linkage, 
   assert.equal(connAgyNotStarted.actionKind, 'verify');
 
   // 2. Unpaired (discovered online)
-  const unpaired = resolvePeerRowPresentation(
-    { ...basePeer, authorizationStatus: 'unpaired', connectionStatus: 'disconnected' },
-    'codex',
-  );
+  const discovered = {
+    ...basePeer,
+    authorizationStatus: 'unpaired',
+    connectionStatus: 'disconnected',
+  };
+  assert.deepEqual(buildPeerAgentRows(discovered), [['codex', 'antigravity']]);
+  assert.deepEqual(buildPeerAgentRows({ ...discovered, agentId: 'easywork' }), [['easywork']]);
+  assert.deepEqual(buildPeerAgentRows({ ...discovered, certificateChanged: true }), [
+    ['codex'],
+    ['antigravity'],
+  ]);
+  const unpaired = resolvePeerRowPresentation(discovered, 'codex');
   assert.equal(unpaired.statusLabel, '未配对');
   assert.equal(unpaired.avatarTone, 'offline');
   assert.equal(unpaired.actionKind, 'pair');
@@ -1344,6 +1381,7 @@ test('getAgentSetupGuide returns unified one-click setup guides for Codex, Antig
     assert.equal(codexGuide.targetAppName, 'Codex');
     assert.ok(['not_installed', 'needs_config', 'ready'].includes(codexGuide.stage));
     assert.ok(codexGuide.agentPrompt.includes('agent-hub'));
+    assert.match(codexGuide.agentPrompt, /管理本机服务无需配对/);
     assert.ok(codexGuide.checks.length >= 3);
     assert.ok(codexGuide.steps.length >= 3);
 
@@ -1364,6 +1402,7 @@ test('getAgentSetupGuide returns unified one-click setup guides for Codex, Antig
     assert.equal(ewGuide.targetAppName, 'EasyWork');
     assert.ok(['not_installed', 'needs_config', 'ready'].includes(ewGuide.stage));
     assert.ok(ewGuide.agentPrompt.includes('EasyWork'));
+    assert.match(ewGuide.steps.join(' '), /授权管理 → 本机连接/);
     assert.ok(ewGuide.checks.length >= 2);
   } finally {
     rmSync(storeDir, { recursive: true, force: true });
@@ -1591,8 +1630,27 @@ test('PeerConnectionManager preserves easywork agentId/connectionMode on automat
     assert.equal(desc.agentId, 'easywork');
     assert.equal(desc.connectionMode, 'easywork-native');
 
+    const { HostDesktopServiceController } =
+      await import('../apps/host-desktop/dist/main/service-controller.js');
+    const peerId = JSON.stringify(['easywork', desktopDeviceId, workspaceId, 'local']);
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir: join(dir, 'host'),
+      unifiedConfigDir: join(dir, 'unified'),
+      allowLoopbackDiscovery: true,
+      probeLocalEasyWork: async () => ({
+        listening: true,
+        endpoint,
+        peerId,
+        fingerprint: certInfo.fingerprint,
+      }),
+    });
+    const local = await controller.probeManualHost(endpoint);
+    assert.equal(local.isLocalMachine, true);
+    assert.equal(local.authorizationStatus, 'unpaired');
+    assert.deepEqual(store.listPeers(), []);
+
     const paired = await manager.pairHost({
-      peerId: JSON.stringify(['easywork', desktopDeviceId, workspaceId, 'local']),
+      peerId,
       endpoint,
       expectedFingerprint: certInfo.fingerprint,
       outOfBandVerified: true,
@@ -1663,6 +1721,47 @@ test('Group verified Codex and EasyWork by computer without sharing identity, au
     ]).length,
     1,
   );
+});
+
+test('Overview and discovery count only other computers and keep optional local bindings separate', () => {
+  const local = {
+    id: 'local',
+    name: 'Desk',
+    agentId: 'codex',
+    isLocalMachine: true,
+    supportsAntigravity: true,
+    authorizationStatus: 'authorized',
+    discoveryStatus: 'saved',
+    fingerprint: 'a'.repeat(64),
+    routes: [],
+  };
+  const localEW = { ...local, id: 'local-ew', agentId: 'easywork', fingerprint: 'b'.repeat(64) };
+  const remote = {
+    ...local,
+    id: 'remote',
+    isLocalMachine: false,
+    authorizationStatus: 'unpaired',
+    discoveryStatus: 'discovered',
+    fingerprint: 'c'.repeat(64),
+    routes: [{ endpoint: 'https://192.168.1.7:8796', lastVerifiedAt: 'now' }],
+  };
+  const remoteEW = {
+    ...remote,
+    id: 'remote-ew',
+    agentId: 'easywork',
+    routes: [{ endpoint: 'https://192.168.1.7:4319', lastVerifiedAt: 'now' }],
+  };
+  const saved = { ...local, id: 'saved', isLocalMachine: false };
+  const lists = buildComputerLists(
+    [local, localEW, remote, remoteEW, saved],
+    [local, { ...localEW, isLocalMachine: false }, remote, remoteEW],
+  );
+  assert.deepEqual(lists.localPeers, [local, localEW]);
+  assert.deepEqual(lists.overviewGroups, [[remote, remoteEW], [saved]]);
+  assert.deepEqual(lists.discoveryGroups, [[remote, remoteEW]]);
+  assert.equal(lists.discoveryGroups[0][0].authorizationStatus, 'unpaired');
+  const changed = { ...localEW, isLocalMachine: false, fingerprint: 'd'.repeat(64) };
+  assert.deepEqual(buildComputerLists([localEW], [changed]).discoveryGroups, [[changed]]);
 });
 
 test('Legacy EasyWork uses the real target and the current local address, never a synthetic Codex peer or a legacy Bearer', async () => {
@@ -1758,6 +1857,10 @@ test('Local Codex peer still groups with same-machine EasyWork by verified IP ev
     isLocalMachine: false,
   };
   assert.equal(groupComputerPeers([localCodex, localEasyWorkWithoutFlag, thirdPeer]).length, 3);
+  const peers = [localCodex, localEasyWorkWithoutFlag, thirdPeer];
+  const lists = buildComputerLists(peers, peers);
+  assert.deepEqual(lists.overviewGroups, [[localEasyWorkWithoutFlag], [thirdPeer]]);
+  assert.deepEqual(lists.discoveryGroups, lists.overviewGroups);
 });
 
 test('HostDesktopServiceController remembers loopback-verified local EasyWork across transient probe timeouts and preserves unified routes', async () => {

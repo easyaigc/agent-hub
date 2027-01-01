@@ -8,6 +8,7 @@ import {
   MenuItem,
   nativeImage,
   powerMonitor,
+  safeStorage,
   shell,
   Tray,
 } from 'electron';
@@ -251,11 +252,13 @@ async function runPrereleasePackagedE2e(
 function createPrivateFileSecretProtector(storeDir: string): SecretProtector {
   ensurePrivateDirectory(storeDir);
   const keyPath = join(storeDir, '.local-vault.key');
-  const getKey = (): Buffer => {
+  const getKey = (create = false): Buffer => {
     if (existsSync(keyPath)) {
       const raw = Buffer.from(readFileSync(keyPath, 'utf8').trim(), 'base64');
       if (raw.length === 32) return raw;
+      throw new Error('本机安全存储密钥损坏，已保留原文件');
     }
+    if (!create) throw new Error('找不到本机安全存储密钥');
     const generated = randomBytes(32);
     writeAtomicPrivateFile(keyPath, generated.toString('base64') + '\n');
     return generated;
@@ -263,7 +266,7 @@ function createPrivateFileSecretProtector(storeDir: string): SecretProtector {
   return {
     isAvailable: () => true,
     encrypt: (plainUtf8: string) => {
-      const key = getKey();
+      const key = getKey(true);
       const iv = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', key, iv);
       const encrypted = Buffer.concat([cipher.update(plainUtf8, 'utf8'), cipher.final()]);
@@ -494,6 +497,10 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
       controller.updateInboundBindingExpiry(input),
   );
   handle(IPC_CHANNELS.listAccessGrants, () => controller.listAccessGrants());
+  handle(IPC_CHANNELS.retryHostSync, () => controller.retryHostSync());
+  handle(IPC_CHANNELS.copyAccessGrant, (grantId: string) =>
+    controller.copyAccessGrant(grantId, (code) => clipboard.writeText(code)),
+  );
   handle(IPC_CHANNELS.createAccessGrant, (input: CreateAccessGrantInputDto) =>
     controller.createAccessGrant(input),
   );
@@ -1344,8 +1351,16 @@ if (!squirrelEvent.handled) {
           prereleaseE2eConfig
             ? { isAvailable: () => false, encrypt: (s) => s, decrypt: (s) => s }
             : createPrivateFileSecretProtector(storeDir),
+          !prereleaseE2eConfig && process.platform === 'win32'
+            ? {
+                isAvailable: () => safeStorage.isEncryptionAvailable(),
+                encrypt: (text) => safeStorage.encryptString(text).toString('base64'),
+                decrypt: (data) => safeStorage.decryptString(Buffer.from(data, 'base64')),
+              }
+            : undefined,
         );
-        if (detectWindowsProcessElevated(() => app.getAppMetrics()) === true) {
+        const windowsElevated = detectWindowsProcessElevated(() => app.getAppMetrics()) === true;
+        if (windowsElevated) {
           store.addDiagnostic({
             scope: 'lifecycle',
             stage: 'windows-elevation',
@@ -1379,6 +1394,7 @@ if (!squirrelEvent.handled) {
           }
         });
         controller = new HostDesktopServiceController(store, {
+          windowsElevated,
           appVersion: app.getVersion(),
           unifiedConfigDir,
           allowTestOverrides,

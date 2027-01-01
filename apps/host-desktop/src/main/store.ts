@@ -62,6 +62,7 @@ export interface DesktopManagerPersistedState {
   version: 1;
   peers: Record<string, StoredPeerRecord>;
   inboundAliases: Record<string, string>;
+  grantCiphertexts?: Record<string, string>;
   lastInboundSnapshot: {
     checkedAt: string | null;
     bindings: InboundBindingViewDto[];
@@ -109,6 +110,7 @@ export class DesktopManagerStore {
   constructor(
     private readonly directory: string,
     private readonly secrets: SecretProtector,
+    private readonly grantProtector: SecretProtector = secrets,
   ) {
     ensurePrivateDirectory(directory);
     this.filePath = join(directory, 'desktop-manager-state-v1.json');
@@ -147,6 +149,7 @@ export class DesktopManagerStore {
       ...(typeof parsed.hostStateDir === 'string' ? { hostStateDir: parsed.hostStateDir } : {}),
       ...(parsed.hostAutoInstallSuppressed === true ? { hostAutoInstallSuppressed: true } : {}),
       peers: parsed.peers,
+      grantCiphertexts: parsed.grantCiphertexts ?? {},
       inboundAliases: parsed.inboundAliases ?? {},
       lastInboundSnapshot: parsed.lastInboundSnapshot ?? { checkedAt: null, bindings: [] },
       manifestPolicy: {
@@ -243,6 +246,58 @@ export class DesktopManagerStore {
       });
     }
     return this.secrets.decrypt(cipherBase64);
+  }
+
+  hasGrantCode(key: string): boolean {
+    return typeof this.state.grantCiphertexts?.[key] === 'string';
+  }
+
+  saveGrantCode(key: string, code: string): boolean {
+    const previous = this.state.grantCiphertexts ?? {};
+    try {
+      if (!this.grantProtector.isAvailable()) return false;
+      const plaintext = JSON.stringify({ key, code });
+      const encrypted = this.grantProtector.encrypt(plaintext);
+      if (!encrypted || encrypted.includes(code)) return false;
+      this.state.grantCiphertexts = { ...previous, [key]: encrypted };
+      this.persist();
+      return true;
+    } catch {
+      // The Host has already issued the code. Never repeat issuance on a vault failure.
+      this.state.grantCiphertexts = previous;
+      return false;
+    }
+  }
+
+  copyGrantCode(key: string, prefix: string, copy: (value: string) => void): void {
+    const encrypted = this.state.grantCiphertexts?.[key];
+    if (!encrypted)
+      throw new Error('此授权码未在本机加密保存，无法恢复。可新建授权码，原有绑定仍有效。');
+    try {
+      if (!this.grantProtector.isAvailable()) throw new Error();
+      const entry = JSON.parse(this.grantProtector.decrypt(encrypted));
+      if (
+        entry.key !== key ||
+        typeof entry.code !== 'string' ||
+        !/^ah[pt]_[A-Za-z0-9_-]{32}$/.test(entry.code) ||
+        !entry.code.startsWith(prefix)
+      )
+        throw new Error();
+      copy(entry.code);
+    } catch {
+      throw new Error('无法复制授权码。请检查本机安全存储和剪贴板，若密钥已丢失请新建授权码。');
+    }
+  }
+
+  forgetGrantCodes(keys: readonly string[]): void {
+    const all = this.state.grantCiphertexts;
+    if (!all || !keys.some((key) => Object.hasOwn(all, key))) return;
+    for (const key of keys) delete all[key];
+    try {
+      this.persist();
+    } catch {
+      // Authoritative revocation always takes precedence. Retry cleanup on the next load.
+    }
   }
 
   listPeers(): StoredPeerRecord[] {

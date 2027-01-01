@@ -51,6 +51,7 @@ export function planRegularUpgrade({
   configuration,
   launcherPath,
   launcherSha256,
+  desiredLauncherSha256,
 }) {
   if (
     !uuid.test(operationId ?? '') ||
@@ -100,6 +101,11 @@ export function planRegularUpgrade({
     sha256.test(path.basename(path.dirname(launcherDir))) &&
     same(path.dirname(path.dirname(launcherDir)), programs);
   if (!isLegacyLauncher && !isBundledLauncher) reject();
+  if (
+    desiredLauncherSha256 !== undefined &&
+    (!isBundledLauncher || !sha256.test(desiredLauncherSha256))
+  )
+    reject();
   for (const v of [current.program, current.configuration, current.state]) absolute(v);
   if (
     !same(current.program, path.join(programs, current.runtimeSha256)) ||
@@ -129,12 +135,12 @@ export function planRegularUpgrade({
     sourceCommit: desiredSourceCommit,
     program: path.join(programs, desiredRuntimeSha256),
   };
-  const action = (program) => {
+  const action = (program, nextDigest) => {
     const node = path.join(program, 'bin', 'node.exe');
     const worker = path.join(program, 'scripts', 'windows-desktop-worker.mjs');
     return {
-      launcher: launcherPath,
-      launcherSha256,
+      launcher: nextDigest ? path.join(program, 'bin', 'agent-hub-win-launcher.exe') : launcherPath,
+      launcherSha256: nextDigest ?? launcherSha256,
       node,
       worker,
       configuration: current.configuration,
@@ -150,6 +156,6 @@ export function planRegularUpgrade({
     oldConfiguration,
     newConfiguration,
     oldAction: action(oldRoute.program),
-    newAction: action(newRoute.program),
+    newAction: action(newRoute.program, desiredLauncherSha256),
   };
 }

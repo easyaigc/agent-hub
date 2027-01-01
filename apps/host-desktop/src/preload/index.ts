@@ -31,6 +31,8 @@ const api: HostDesktopApi = {
   updateInboundBindingExpiry: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.updateInboundBindingExpiry, input),
   listAccessGrants: () => ipcRenderer.invoke(IPC_CHANNELS.listAccessGrants),
+  copyAccessGrant: (grantId) => ipcRenderer.invoke(IPC_CHANNELS.copyAccessGrant, grantId),
+  retryHostSync: () => ipcRenderer.invoke(IPC_CHANNELS.retryHostSync),
   createAccessGrant: (input) => ipcRenderer.invoke(IPC_CHANNELS.createAccessGrant, input),
   updateAccessGrantExpiry: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.updateAccessGrantExpiry, input),

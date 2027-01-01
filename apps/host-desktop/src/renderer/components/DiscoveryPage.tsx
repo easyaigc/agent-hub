@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import type { DiscoverySessionDto, PeerComputerDto } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
-import { groupComputerPeers } from '../../shared/peer-groups.js';
 import { PeerTable } from './PeerTable.js';
 import type { PeerAgentKind, PeerPrimaryActionKind, VerifyButtonStatus } from './peer-status.js';
 
 interface Props {
   discovery: DiscoverySessionDto;
+  groups: readonly PeerComputerDto[][];
   peers: readonly PeerComputerDto[];
   verifyStatuses: Record<string, VerifyButtonStatus>;
   checkingPeerIds: ReadonlySet<string>;
@@ -24,6 +24,7 @@ interface Props {
 
 export function DiscoveryPage({
   discovery,
+  groups,
   peers,
   verifyStatuses,
   checkingPeerIds,
@@ -37,8 +38,7 @@ export function DiscoveryPage({
   const [manualUrl, setManualUrl] = useState('');
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
-  const groups = groupComputerPeers(discovery.candidates);
-  const knownById = new Map(peers.map((p) => [p.id, p]));
+  const knownById = new Map(peers.filter((p) => !p.isLocalMachine).map((p) => [p.id, p]));
 
   const handleProbe = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,19 +122,18 @@ export function DiscoveryPage({
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">已验证候选电脑</h2>
+            <h2 className="card-title">已发现的其他电脑</h2>
             <div className="card-subtitle">
-              {[
-                `共 ${groups.length} 台电脑`,
-                discovery.message || `第 ${discovery.generation} 轮发现`,
-              ].join(' · ')}
+              {[`共 ${groups.length} 台`, discovery.message].filter(Boolean).join(' · ')}
             </div>
           </div>
         </div>
 
-        {discovery.candidates.length === 0 ? (
+        {groups.length === 0 ? (
           <div className="empty-state">
-            尚未发现可核验的局域网候选。点击右上角「开始扫描」或使用手动 HTTPS 探测。
+            {discovery.scanning
+              ? '正在查找其他电脑…'
+              : '尚未发现其他电脑。可重新扫描或在上方输入 HTTPS 地址。'}
           </div>
         ) : (
           <PeerTable

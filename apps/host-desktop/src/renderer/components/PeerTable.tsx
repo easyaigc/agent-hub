@@ -1,8 +1,8 @@
 import { Fragment } from 'react';
 import type { PeerComputerDto } from '../../shared/ipc-contract.js';
+import { buildPeerAgentRows } from '../../shared/peer-groups.js';
 import { AntigravityIcon, CodexIcon, ComputerDeviceAvatar, EasyWorkIcon } from './BrandIcons.js';
 import {
-  peerAvatarStatusTone,
   resolvePeerRowPresentation,
   type PeerAgentKind,
   type PeerPrimaryActionKind,
@@ -20,20 +20,6 @@ interface Props {
     kind: PeerAgentKind,
     actionKind: PeerPrimaryActionKind,
   ) => void;
-}
-
-export function buildPeerAgentRows(peer: PeerComputerDto): PeerAgentKind[] {
-  if (peer.agentId === 'easywork') return ['easywork'];
-  const allowed = peer.authorizationMeta?.allowedAgents;
-  if (allowed && allowed.length > 0) {
-    const rows: PeerAgentKind[] = [];
-    if (allowed.includes('codex')) rows.push('codex');
-    if (allowed.includes('antigravity') && (peer.supportsAntigravity || peer.antigravity)) {
-      rows.push('antigravity');
-    }
-    if (rows.length > 0) return rows;
-  }
-  return peer.supportsAntigravity ? ['codex', 'antigravity'] : ['codex'];
 }
 
 function formatPeerEndpointBrief(peer: PeerComputerDto): string | null {
@@ -104,13 +90,13 @@ export function PeerTable({
                     : {}),
                 }
               : candidate;
-            return buildPeerAgentRows(peer).map((agentKind) => ({ peer, candidate, agentKind }));
+            return buildPeerAgentRows(peer).map((agents) => ({ peer, candidate, agents }));
           });
           return (
             <Fragment key={group[0]!.id}>
-              {agentRows.map(({ peer, candidate, agentKind }, idx) => {
+              {agentRows.map(({ peer, candidate, agents }, idx) => {
+                const [agentKind] = agents;
                 const checking = checkingPeerIds.has(peer.id);
-                const statusTone = peerAvatarStatusTone(peer, { checking });
                 const agyMeta = formatAntigravityMeta(peer);
                 const endpointBrief = formatPeerEndpointBrief(candidate);
                 const vState = verifyStatuses[`${peer.id}:${agentKind}`];
@@ -128,13 +114,13 @@ export function PeerTable({
                     {isFirst && (
                       <td rowSpan={agentRows.length} className="peer-group-cell">
                         <div className="peer-identity-cell">
-                          <ComputerDeviceAvatar platform={peer.platform} statusTone={statusTone} />
+                          <ComputerDeviceAvatar
+                            platform={peer.platform}
+                            statusTone={pres.avatarTone}
+                          />
                           <div className="peer-identity-text">
                             <div className="cell-primary peer-title-row">
                               <span>{peer.alias || peer.name}</span>
-                              {peer.isLocalMachine && (
-                                <span className="pill pill-neutral">本机</span>
-                              )}
                             </div>
                             {group.length === 1 && !knownById && endpointBrief && (
                               <div className="cell-sub mono">{endpointBrief}</div>
@@ -144,23 +130,25 @@ export function PeerTable({
                       </td>
                     )}
                     <td>
-                      <div className="agent-row-cell">
-                        {agentKind === 'codex' ? (
-                          <>
+                      <div className="agent-chip-row">
+                        {agents.includes('codex') && (
+                          <span className="agent-row-cell">
                             <CodexIcon size={16} />
                             <span className="agent-row-name">Codex</span>
-                          </>
-                        ) : agentKind === 'antigravity' ? (
-                          <>
+                          </span>
+                        )}
+                        {agents.includes('antigravity') && (
+                          <span className="agent-row-cell">
                             <AntigravityIcon size={16} />
                             <span className="agent-row-name">Antigravity</span>
                             {agyMeta && <span className="agent-row-meta">{agyMeta}</span>}
-                          </>
-                        ) : (
-                          <>
+                          </span>
+                        )}
+                        {agents.includes('easywork') && (
+                          <span className="agent-row-cell">
                             <EasyWorkIcon size={16} />
                             <span className="agent-row-name">EasyWork</span>
-                          </>
+                          </span>
                         )}
                       </div>
                       {(group.length > 1 || knownById) && (

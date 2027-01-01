@@ -372,6 +372,9 @@ export class ScheduledTaskEngine {
       completionMode: input.completionMode ?? 'auto',
       idleWarnMinutes: input.idleWarnMinutes ?? SCHEDULED_TASK_DEFAULT_IDLE_WARN_MINUTES,
       timeoutMinutes: input.timeoutMinutes ?? SCHEDULED_TASK_DEFAULT_TIMEOUT_MINUTES,
+      ...(typeof input.estimatedDurationMinutes === 'number'
+        ? { estimatedDurationMinutes: input.estimatedDurationMinutes }
+        : {}),
       enabled,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -430,6 +433,9 @@ export class ScheduledTaskEngine {
       ...(patch.completionMode !== undefined ? { completionMode: patch.completionMode } : {}),
       ...(patch.idleWarnMinutes !== undefined ? { idleWarnMinutes: patch.idleWarnMinutes } : {}),
       ...(patch.timeoutMinutes !== undefined ? { timeoutMinutes: patch.timeoutMinutes } : {}),
+      ...(patch.estimatedDurationMinutes !== undefined
+        ? { estimatedDurationMinutes: patch.estimatedDurationMinutes }
+        : {}),
       enabled: nextEnabled,
       updatedAt: now.toISOString(),
       nextRunAt: nextEnabled
@@ -1004,11 +1010,19 @@ export class ScheduledTaskEngine {
         continue;
       }
       const occurrences = expandUpcomingTaskOccurrences(task, upcomingStart, rangeEnd, 90);
+      const hasEstimated =
+        typeof task.estimatedDurationMinutes === 'number' && task.estimatedDurationMinutes > 0;
       const hasAvg = typeof task.averageDurationMs === 'number' && task.averageDurationMs > 0;
-      const durationMs = hasAvg
-        ? task.averageDurationMs!
-        : SCHEDULED_TASK_DEFAULT_SLOT_MINUTES * 60_000;
-      const durationSource = hasAvg ? 'historical_avg' : 'default_slot';
+      const durationMs = hasEstimated
+        ? task.estimatedDurationMinutes! * 60_000
+        : hasAvg
+          ? task.averageDurationMs!
+          : SCHEDULED_TASK_DEFAULT_SLOT_MINUTES * 60_000;
+      const durationSource = hasEstimated
+        ? ('estimated' as const)
+        : hasAvg
+          ? ('historical_avg' as const)
+          : ('default_slot' as const);
 
       for (const iso of occurrences) {
         const startMs = Date.parse(iso);

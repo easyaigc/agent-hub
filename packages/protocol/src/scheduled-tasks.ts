@@ -28,7 +28,8 @@ export type ScheduledTaskRunStatus =
   | 'idle_unreported'
   | 'skipped';
 
-export type ScheduledTaskDurationSource = 'measured' | 'live' | 'historical_avg' | 'default_slot';
+export type ScheduledTaskDurationSource =
+  'measured' | 'live' | 'historical_avg' | 'estimated' | 'default_slot';
 
 export interface ScheduledTaskScheduleSpec {
   kind: ScheduledTaskScheduleKind;
@@ -95,6 +96,8 @@ export interface ScheduledTaskRecord {
   completionMode: ScheduledTaskCompletionMode;
   idleWarnMinutes: number;
   timeoutMinutes: number;
+  /** Optional user-specified planned/calendar duration in minutes (1..1440); null/omitted uses historical avg or default slot. */
+  estimatedDurationMinutes?: number | null;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -183,6 +186,7 @@ export interface CreateScheduledTaskInput {
   completionMode?: ScheduledTaskCompletionMode;
   idleWarnMinutes?: number;
   timeoutMinutes?: number;
+  estimatedDurationMinutes?: number | null;
   enabled?: boolean;
 }
 
@@ -201,6 +205,7 @@ export interface UpdateScheduledTaskInput {
   completionMode?: ScheduledTaskCompletionMode;
   idleWarnMinutes?: number;
   timeoutMinutes?: number;
+  estimatedDurationMinutes?: number | null;
   enabled?: boolean;
 }
 
@@ -618,9 +623,17 @@ export function parseCreateScheduledTaskInput(raw: unknown): CreateScheduledTask
   if (!Number.isInteger(idleWarnMinutes) || idleWarnMinutes < 1 || idleWarnMinutes > 1440) {
     throw new Error('idleWarnMinutes 须为 1–1440 的整数');
   }
+  let estimatedDurationMinutes: number | undefined;
+  if (obj.estimatedDurationMinutes !== undefined && obj.estimatedDurationMinutes !== null) {
+    const v = Number(obj.estimatedDurationMinutes);
+    if (!Number.isInteger(v) || v < 1 || v > 1440) {
+      throw new Error('estimatedDurationMinutes 须为 1–1440 的整数');
+    }
+    estimatedDurationMinutes = v;
+  }
   const timeoutMinutes =
     obj.timeoutMinutes === undefined
-      ? SCHEDULED_TASK_DEFAULT_TIMEOUT_MINUTES
+      ? Math.max(SCHEDULED_TASK_DEFAULT_TIMEOUT_MINUTES, estimatedDurationMinutes ?? 0)
       : Number(obj.timeoutMinutes);
   if (!Number.isInteger(timeoutMinutes) || timeoutMinutes < 1 || timeoutMinutes > 1440) {
     throw new Error('timeoutMinutes 须为 1–1440 的整数');
@@ -652,6 +665,7 @@ export function parseCreateScheduledTaskInput(raw: unknown): CreateScheduledTask
     completionMode,
     idleWarnMinutes,
     timeoutMinutes,
+    ...(estimatedDurationMinutes !== undefined ? { estimatedDurationMinutes } : {}),
     enabled: obj.enabled === undefined ? true : Boolean(obj.enabled),
   };
 }
@@ -729,6 +743,17 @@ export function parseUpdateScheduledTaskInput(raw: unknown): UpdateScheduledTask
     const v = Number(obj.timeoutMinutes);
     if (!Number.isInteger(v) || v < 1 || v > 1440) throw new Error('timeoutMinutes 无效');
     out.timeoutMinutes = v;
+  }
+  if (obj.estimatedDurationMinutes !== undefined) {
+    if (obj.estimatedDurationMinutes === null) {
+      out.estimatedDurationMinutes = null;
+    } else {
+      const v = Number(obj.estimatedDurationMinutes);
+      if (!Number.isInteger(v) || v < 1 || v > 1440) {
+        throw new Error('estimatedDurationMinutes 无效');
+      }
+      out.estimatedDurationMinutes = v;
+    }
   }
   if (obj.enabled !== undefined) {
     if (typeof obj.enabled !== 'boolean') throw new Error('enabled 须为布尔值');

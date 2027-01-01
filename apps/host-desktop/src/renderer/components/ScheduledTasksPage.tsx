@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import type {
   CreateScheduledTaskInput,
   ScheduledTaskAgent,
@@ -19,6 +26,24 @@ import type {
   ScheduledTaskHostSummaryDto,
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
+import {
+  buildShiftedSchedulePatch,
+  canShiftScheduleStartTime,
+  computeTimelineDragRange,
+  DEFAULT_DRAFT_DURATION_MINUTES,
+  formatMinutesDuration,
+  formatMinutesHHMM,
+  MAX_ESTIMATED_DURATION_MINUTES,
+  MIN_DRAG_DURATION_MINUTES,
+  MINUTES_PER_DAY,
+  parseCronStartMinutes,
+  relaxTimeoutForEstimatedDuration,
+  resolveClickedSlotMinutes,
+  updateCronStartTime,
+  updateDatetimeLocalTime,
+  yPxToRawMinutes,
+  type TimelineDragMode,
+} from '../../shared/scheduled-task-timeline.js';
 import {
   backfillScheduledTaskModelState,
   createScheduledTaskModelState,
@@ -59,6 +84,37 @@ interface OverflowChip {
   entries: DesktopScheduledTaskCalendarBlockDto[];
 }
 
+interface DraftSlotState {
+  date: Date;
+  startMinutes: number;
+  durationMinutes: number;
+  durationCustomized: boolean;
+}
+
+interface ExistingDragPreview {
+  blockId: string;
+  startMinutes: number;
+  durationMinutes: number;
+}
+
+interface ActiveTimelineDrag {
+  target: 'empty' | 'draft' | 'existing';
+  dragMode: TimelineDragMode;
+  dayDate: Date;
+  hourHeight: number;
+  containerEl: HTMLElement;
+  startClientY: number;
+  anchorMinutes: number;
+  initialStartMinutes: number;
+  initialDurationMinutes: number;
+  currentStartMinutes: number;
+  currentDurationMinutes: number;
+  moved: boolean;
+  existingEntry?: DesktopScheduledTaskCalendarBlockDto;
+  existingTask?: DesktopScheduledTaskDto;
+  peersInSlot?: readonly DesktopScheduledTaskCalendarBlockDto[];
+}
+
 interface TaskFormState {
   hostKey: string;
   name: string;
@@ -76,6 +132,7 @@ interface TaskFormState {
   completionMode: ScheduledTaskCompletionMode;
   idleWarnMinutes: number;
   timeoutMinutes: number;
+  estimatedDurationMinutes: string;
   onMissed: ScheduledTaskMissedPolicy;
   onBusy: ScheduledTaskBusyPolicy;
   prompt: string;
@@ -205,6 +262,8 @@ function durationSourceTag(source: ScheduledTaskDurationSource): string {
       return '实时增长';
     case 'historical_avg':
       return '历史均值';
+    case 'estimated':
+      return '预计时长';
     case 'default_slot':
     default:
       return '默认槽位';
@@ -223,17 +282,38 @@ function toDatetimeLocalValue(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-function makeDefaultForm(hostKey: string, initialDate?: Date, initialHour?: number): TaskFormState {
+function defaultNextHalfHourMinutes(now = new Date()): number {
+  const next = Math.ceil((now.getHours() * 60 + now.getMinutes() + 1) / 30) * 30;
+  return Math.min(23 * 60 + 30, Math.max(0, next));
+}
+
+function makeDefaultForm(
+  hostKey: string,
+  initialDate?: Date,
+  initialStartMinutes?: number,
+  initialEstimatedMinutes?: number | null,
+): TaskFormState {
   const base = initialDate ? new Date(initialDate) : new Date();
-  const hr = typeof initialHour === 'number' ? initialHour : Math.min(23, base.getHours() + 1);
-  base.setHours(hr, 0, 0, 0);
+  const startMin =
+    typeof initialStartMinutes === 'number'
+      ? Math.max(0, Math.min(MINUTES_PER_DAY - 1, Math.round(initialStartMinutes)))
+      : defaultNextHalfHourMinutes(base);
+  const hr = Math.floor(startMin / 60);
+  const min = startMin % 60;
+  base.setHours(hr, min, 0, 0);
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  const estValid =
+    typeof initialEstimatedMinutes === 'number' &&
+    Number.isFinite(initialEstimatedMinutes) &&
+    initialEstimatedMinutes > 0
+      ? Math.min(MAX_ESTIMATED_DURATION_MINUTES, Math.round(initialEstimatedMinutes))
+      : null;
   return {
     hostKey,
     name: '',
     agent: 'antigravity',
     scheduleKind: 'cron',
-    cron: `0 ${hr} * * *`,
+    cron: `${min} ${hr} * * *`,
     intervalMinutes: 30,
     onceLocal: toDatetimeLocalValue(base),
     timezone: tz,
@@ -244,7 +324,8 @@ function makeDefaultForm(hostKey: string, initialDate?: Date, initialHour?: numb
     effort: '',
     completionMode: 'auto',
     idleWarnMinutes: 15,
-    timeoutMinutes: 60,
+    timeoutMinutes: relaxTimeoutForEstimatedDuration(60, estValid),
+    estimatedDurationMinutes: estValid !== null ? String(estValid) : '',
     onMissed: 'skip',
     onBusy: 'queue',
     prompt: '',
@@ -279,6 +360,10 @@ function taskToForm(entry: DesktopScheduledTaskDto): TaskFormState {
     completionMode: task.completionMode,
     idleWarnMinutes: task.idleWarnMinutes,
     timeoutMinutes: task.timeoutMinutes,
+    estimatedDurationMinutes:
+      typeof task.estimatedDurationMinutes === 'number' && task.estimatedDurationMinutes > 0
+        ? String(task.estimatedDurationMinutes)
+        : '',
     onMissed: task.onMissed,
     onBusy: task.onBusy,
     prompt: task.prompt,
@@ -470,7 +555,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('config');
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [creating, setCreating] = useState<boolean>(false);
-  const [draftSlot, setDraftSlot] = useState<{ date: Date; hour: number } | null>(null);
+  const [draftSlot, setDraftSlot] = useState<DraftSlotState | null>(null);
+  const [existingDragPreview, setExistingDragPreview] = useState<ExistingDragPreview | null>(null);
+  const [isDraftDragging, setIsDraftDragging] = useState<boolean>(false);
+  const activeDragRef = useRef<ActiveTimelineDrag | null>(null);
   const [form, setForm] = useState<TaskFormState>(() => makeDefaultForm('local'));
   const [defaultModels, setDefaultModels] = useState<DefaultModelsSettingsDto | null>(null);
   const [modelCatalogs, setModelCatalogs] = useState<AgentModelCatalogsSnapshotDto | null>(null);
@@ -661,43 +749,444 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     return supported?.hostKey ?? 'local';
   }, [hostFilter, hosts]);
 
-  const openCreateMode = (date?: Date, hour?: number) => {
-    const targetDate = date ?? selectedDate;
-    const targetHour = typeof hour === 'number' ? hour : Math.min(23, new Date().getHours() + 1);
-    setCreating(true);
-    setSelectedTaskRef(null);
-    setSlotPeerBlocks([]);
-    setDraftSlot({ date: targetDate, hour: targetHour });
-    const baseForm = makeDefaultForm(defaultCreateHostKey, targetDate, targetHour);
-    const modelState = createScheduledTaskModelState(
-      baseForm.agent,
-      baseForm.sessionMode,
-      defaultModels,
-    );
-    setForm({
-      ...baseForm,
-      model: modelState.model,
-      effort: modelState.effort,
-    });
-    setModelSource(modelState.modelSource);
-    setEffortSource(modelState.effortSource);
-    setInspectorTab('config');
-    if (mode !== 'day') setDrawerOpen(true);
+  const tasksByKey = useMemo(() => {
+    const map = new Map<string, DesktopScheduledTaskDto>();
+    for (const entry of tasks) {
+      map.set(`${entry.hostKey}:${entry.task.id}`, entry);
+    }
+    return map;
+  }, [tasks]);
+
+  const openCreateMode = useCallback(
+    (
+      date?: Date,
+      startMinutes?: number,
+      options?: {
+        durationMinutes?: number;
+        durationCustomized?: boolean;
+        keepFormValues?: boolean;
+        openDrawerIfNeeded?: boolean;
+      },
+    ) => {
+      const targetDate = startOfDayLocal(date ?? selectedDate);
+      const targetStartMinutes =
+        typeof startMinutes === 'number'
+          ? Math.max(0, Math.min(MINUTES_PER_DAY - 1, Math.round(startMinutes)))
+          : defaultNextHalfHourMinutes();
+      const preserveExistingDuration = Boolean(
+        options?.keepFormValues &&
+        creating &&
+        !options?.durationCustomized &&
+        draftSlot?.durationCustomized,
+      );
+      const durationCustomized = Boolean(options?.durationCustomized) || preserveExistingDuration;
+      const requestedDuration =
+        typeof options?.durationMinutes === 'number' && options.durationMinutes > 0
+          ? options.durationMinutes
+          : preserveExistingDuration && draftSlot
+            ? draftSlot.durationMinutes
+            : DEFAULT_DRAFT_DURATION_MINUTES;
+      const durationMinutes = Math.max(
+        MIN_DRAG_DURATION_MINUTES,
+        Math.min(MINUTES_PER_DAY - targetStartMinutes, Math.round(requestedDuration)),
+      );
+      const estimatedForForm = durationCustomized ? durationMinutes : null;
+
+      setCreating(true);
+      setSelectedTaskRef(null);
+      setSlotPeerBlocks([]);
+      setDraftSlot({
+        date: targetDate,
+        startMinutes: targetStartMinutes,
+        durationMinutes,
+        durationCustomized,
+      });
+
+      if (options?.keepFormValues && creating) {
+        setForm((prev) => ({
+          ...prev,
+          cron: updateCronStartTime(prev.cron, targetStartMinutes),
+          onceLocal: updateDatetimeLocalTime(prev.onceLocal, targetDate, targetStartMinutes),
+          estimatedDurationMinutes: estimatedForForm !== null ? String(estimatedForForm) : '',
+          timeoutMinutes: relaxTimeoutForEstimatedDuration(prev.timeoutMinutes, estimatedForForm),
+        }));
+      } else {
+        const baseForm = makeDefaultForm(
+          defaultCreateHostKey,
+          targetDate,
+          targetStartMinutes,
+          estimatedForForm,
+        );
+        const modelState = createScheduledTaskModelState(
+          baseForm.agent,
+          baseForm.sessionMode,
+          defaultModels,
+        );
+        setForm({
+          ...baseForm,
+          model: modelState.model,
+          effort: modelState.effort,
+        });
+        setModelSource(modelState.modelSource);
+        setEffortSource(modelState.effortSource);
+      }
+
+      setInspectorTab('config');
+      if (mode !== 'day' && options?.openDrawerIfNeeded !== false) {
+        setDrawerOpen(true);
+      }
+    },
+    [creating, defaultCreateHostKey, defaultModels, draftSlot, mode, selectedDate],
+  );
+
+  const openTaskInspector = useCallback(
+    (
+      hostKey: string,
+      scheduleId: string,
+      peersInSlot: readonly DesktopScheduledTaskCalendarBlockDto[] = [],
+    ) => {
+      setCreating(false);
+      setDraftSlot(null);
+      setModelSource('saved');
+      setEffortSource('saved');
+      setSelectedTaskRef({ hostKey, scheduleId });
+      setSlotPeerBlocks(peersInSlot);
+      setInspectorTab('config');
+      if (mode !== 'day') setDrawerOpen(true);
+    },
+    [mode],
+  );
+
+  const applyDraftSlotUpdate = useCallback(
+    (
+      dayDate: Date,
+      nextStartMinutes: number,
+      nextDurationMinutes: number,
+      customizeDuration: boolean,
+    ) => {
+      setDraftSlot((prev) => ({
+        date: startOfDayLocal(dayDate),
+        startMinutes: nextStartMinutes,
+        durationMinutes: nextDurationMinutes,
+        durationCustomized: customizeDuration ? true : (prev?.durationCustomized ?? false),
+      }));
+      setForm((prev) => ({
+        ...prev,
+        cron: updateCronStartTime(prev.cron, nextStartMinutes),
+        onceLocal: updateDatetimeLocalTime(prev.onceLocal, dayDate, nextStartMinutes),
+        ...(customizeDuration
+          ? {
+              estimatedDurationMinutes: String(nextDurationMinutes),
+              timeoutMinutes: relaxTimeoutForEstimatedDuration(
+                prev.timeoutMinutes,
+                nextDurationMinutes,
+              ),
+            }
+          : {}),
+      }));
+    },
+    [],
+  );
+
+  const commitExistingCardDrag = useCallback(
+    async (
+      taskEntry: DesktopScheduledTaskDto,
+      blockStartDate: Date,
+      originalStartMinutes: number,
+      originalDurationMinutes: number,
+      nextStartMinutes: number,
+      nextDurationMinutes: number,
+      dragMode: TimelineDragMode,
+    ) => {
+      const startChanged =
+        (dragMode === 'move' || dragMode === 'resize-top') &&
+        Math.round(nextStartMinutes) !== Math.round(originalStartMinutes);
+      const durationChanged =
+        (dragMode === 'resize-top' || dragMode === 'resize-bottom') &&
+        (Math.round(nextDurationMinutes) !== Math.round(originalDurationMinutes) ||
+          taskEntry.task.estimatedDurationMinutes == null);
+      if (!startChanged && !durationChanged) return;
+
+      const input: UpdateScheduledTaskInput = {};
+      if (startChanged) {
+        const nextSchedule = buildShiftedSchedulePatch(
+          taskEntry.task.schedule,
+          blockStartDate,
+          originalStartMinutes,
+          nextStartMinutes,
+        );
+        if (nextSchedule) {
+          input.schedule = nextSchedule;
+        }
+      }
+      let relaxedTimeout: number | null = null;
+      if (durationChanged) {
+        const clampedDuration = Math.max(
+          MIN_DRAG_DURATION_MINUTES,
+          Math.min(MAX_ESTIMATED_DURATION_MINUTES, Math.round(nextDurationMinutes)),
+        );
+        input.estimatedDurationMinutes = clampedDuration;
+        if (clampedDuration > taskEntry.task.timeoutMinutes) {
+          input.timeoutMinutes = clampedDuration;
+          relaxedTimeout = clampedDuration;
+        }
+      }
+      if (!input.schedule && input.estimatedDurationMinutes === undefined) return;
+
+      setSaving(true);
+      try {
+        await window.hostDesktop.updateScheduledTask({
+          hostKey: taskEntry.hostKey,
+          scheduleId: taskEntry.task.id,
+          input,
+        });
+        const endMinutes = Math.min(MINUTES_PER_DAY, nextStartMinutes + nextDurationMinutes);
+        const timeSummary = `${formatMinutesHHMM(nextStartMinutes)}–${formatMinutesHHMM(endMinutes)}（${formatMinutesDuration(nextDurationMinutes)}）`;
+        const timeoutNote =
+          relaxedTimeout !== null ? `，超时封顶已自动放宽至 ${relaxedTimeout} 分钟` : '';
+        onToast(`已调整「${taskEntry.task.name}」：${timeSummary}${timeoutNote}`);
+        await refreshData();
+      } catch (err) {
+        onToast(formatUserVisibleError(err, '调整定时任务时间失败'), 'danger');
+      } finally {
+        setSaving(false);
+      }
+    },
+    [onToast, refreshData],
+  );
+
+  useEffect(() => {
+    const setBodyDragCursor = (drag: ActiveTimelineDrag | null) => {
+      document.body.classList.remove('sched-dragging-ns', 'sched-dragging-move');
+      if (!drag) return;
+      if (drag.dragMode === 'move') {
+        document.body.classList.add('sched-dragging-move');
+      } else {
+        document.body.classList.add('sched-dragging-ns');
+      }
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const drag = activeDragRef.current;
+      if (!drag) return;
+      const threshold = drag.target === 'draft' ? 3 : 6;
+      if (!drag.moved && Math.abs(e.clientY - drag.startClientY) < threshold) {
+        return;
+      }
+      if (!drag.moved) {
+        drag.moved = true;
+        setHoveredCard(null);
+        setBodyDragCursor(drag);
+        if (drag.target === 'draft' || drag.target === 'empty') {
+          setIsDraftDragging(true);
+        }
+      }
+
+      const rect = drag.containerEl.getBoundingClientRect();
+      const pointerMinutes = yPxToRawMinutes(e.clientY - rect.top, drag.hourHeight);
+      const next = computeTimelineDragRange({
+        mode: drag.dragMode,
+        anchorMinutes: drag.anchorMinutes,
+        initialStartMinutes: drag.initialStartMinutes,
+        initialDurationMinutes: drag.initialDurationMinutes,
+        pointerMinutes,
+      });
+      drag.currentStartMinutes = next.startMinutes;
+      drag.currentDurationMinutes = next.durationMinutes;
+
+      if (drag.target === 'empty') {
+        if (!creating) {
+          openCreateMode(drag.dayDate, next.startMinutes, {
+            durationMinutes: next.durationMinutes,
+            durationCustomized: true,
+            keepFormValues: false,
+            openDrawerIfNeeded: false,
+          });
+        } else {
+          applyDraftSlotUpdate(drag.dayDate, next.startMinutes, next.durationMinutes, true);
+        }
+      } else if (drag.target === 'draft') {
+        const customizeDuration =
+          drag.dragMode === 'resize-top' || drag.dragMode === 'resize-bottom';
+        applyDraftSlotUpdate(
+          drag.dayDate,
+          next.startMinutes,
+          next.durationMinutes,
+          customizeDuration,
+        );
+      } else if (drag.target === 'existing' && drag.existingEntry) {
+        setExistingDragPreview({
+          blockId: drag.existingEntry.block.blockId,
+          startMinutes: next.startMinutes,
+          durationMinutes: next.durationMinutes,
+        });
+      }
+    };
+
+    const finishDrag = (cancelled: boolean) => {
+      const drag = activeDragRef.current;
+      if (!drag) return;
+      activeDragRef.current = null;
+      setBodyDragCursor(null);
+      setIsDraftDragging(false);
+      setExistingDragPreview(null);
+
+      if (cancelled) return;
+
+      if (drag.target === 'empty') {
+        if (!drag.moved) {
+          openCreateMode(drag.dayDate, drag.initialStartMinutes, {
+            keepFormValues: creating,
+          });
+        } else {
+          openCreateMode(drag.dayDate, drag.currentStartMinutes, {
+            durationMinutes: drag.currentDurationMinutes,
+            durationCustomized: true,
+            keepFormValues: true,
+          });
+        }
+      } else if (drag.target === 'existing' && drag.existingEntry) {
+        if (!drag.moved) {
+          openTaskInspector(
+            drag.existingEntry.hostKey,
+            drag.existingEntry.block.scheduleId,
+            drag.peersInSlot ?? [],
+          );
+        } else if (drag.existingTask) {
+          void commitExistingCardDrag(
+            drag.existingTask,
+            drag.dayDate,
+            drag.initialStartMinutes,
+            drag.initialDurationMinutes,
+            drag.currentStartMinutes,
+            drag.currentDurationMinutes,
+            drag.dragMode,
+          );
+        }
+      }
+    };
+
+    const handlePointerUp = () => finishDrag(false);
+    const handlePointerCancel = () => finishDrag(true);
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+      document.body.classList.remove('sched-dragging-ns', 'sched-dragging-move');
+    };
+  }, [applyDraftSlotUpdate, commitExistingCardDrag, creating, openCreateMode, openTaskInspector]);
+
+  const startEmptySlotPointerDown = (
+    e: ReactPointerEvent<HTMLElement>,
+    dayDate: Date,
+    hr: number,
+    hourHeight: number,
+    containerSelector: string,
+  ) => {
+    if (e.button !== 0) return;
+    const rowRect = e.currentTarget.getBoundingClientRect();
+    const containerEl = e.currentTarget.closest(containerSelector) as HTMLElement | null;
+    if (!containerEl) return;
+    const offsetYInHour = e.clientY - rowRect.top;
+    const clickedSlotMinutes = resolveClickedSlotMinutes(hr, offsetYInHour, hourHeight);
+    activeDragRef.current = {
+      target: 'empty',
+      dragMode: 'create',
+      dayDate: startOfDayLocal(dayDate),
+      hourHeight,
+      containerEl,
+      startClientY: e.clientY,
+      anchorMinutes: clickedSlotMinutes,
+      initialStartMinutes: clickedSlotMinutes,
+      initialDurationMinutes: DEFAULT_DRAFT_DURATION_MINUTES,
+      currentStartMinutes: clickedSlotMinutes,
+      currentDurationMinutes: DEFAULT_DRAFT_DURATION_MINUTES,
+      moved: false,
+    };
   };
 
-  const openTaskInspector = (
-    hostKey: string,
-    scheduleId: string,
-    peersInSlot: readonly DesktopScheduledTaskCalendarBlockDto[] = [],
+  const startDraftPointerDown = (
+    e: ReactPointerEvent<HTMLElement>,
+    dragMode: 'move' | 'resize-top' | 'resize-bottom',
+    hourHeight: number,
+    containerSelector: string,
   ) => {
-    setCreating(false);
-    setDraftSlot(null);
-    setModelSource('saved');
-    setEffortSource('saved');
-    setSelectedTaskRef({ hostKey, scheduleId });
-    setSlotPeerBlocks(peersInSlot);
-    setInspectorTab('config');
-    if (mode !== 'day') setDrawerOpen(true);
+    if (e.button !== 0 || !draftSlot) return;
+    e.stopPropagation();
+    const containerEl = e.currentTarget.closest(containerSelector) as HTMLElement | null;
+    if (!containerEl) return;
+    const rect = containerEl.getBoundingClientRect();
+    const anchorMinutes = yPxToRawMinutes(e.clientY - rect.top, hourHeight);
+    activeDragRef.current = {
+      target: 'draft',
+      dragMode,
+      dayDate: draftSlot.date,
+      hourHeight,
+      containerEl,
+      startClientY: e.clientY,
+      anchorMinutes,
+      initialStartMinutes: draftSlot.startMinutes,
+      initialDurationMinutes: draftSlot.durationMinutes,
+      currentStartMinutes: draftSlot.startMinutes,
+      currentDurationMinutes: draftSlot.durationMinutes,
+      moved: false,
+    };
+  };
+
+  const startExistingCardPointerDown = (
+    e: ReactPointerEvent<HTMLElement>,
+    card: PositionedCalendarCard,
+    dayDate: Date,
+    dragMode: 'move' | 'resize-top' | 'resize-bottom',
+    hourHeight: number,
+    containerSelector: string,
+    peersInSlot: readonly DesktopScheduledTaskCalendarBlockDto[],
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const { block, hostKey } = card.entry;
+    const taskEntry = tasksByKey.get(`${hostKey}:${block.scheduleId}`);
+    const isUpcoming = block.kind === 'upcoming' && Boolean(taskEntry);
+    const canShift =
+      isUpcoming && taskEntry ? canShiftScheduleStartTime(taskEntry.task.schedule) : false;
+
+    if (!isUpcoming || ((dragMode === 'move' || dragMode === 'resize-top') && !canShift)) {
+      if (dragMode === 'move') {
+        openTaskInspector(hostKey, block.scheduleId, peersInSlot);
+      }
+      return;
+    }
+
+    const containerEl = e.currentTarget.closest(containerSelector) as HTMLElement | null;
+    if (!containerEl || !taskEntry) return;
+    const rect = containerEl.getBoundingClientRect();
+    const anchorMinutes = yPxToRawMinutes(e.clientY - rect.top, hourHeight);
+    const initialStartMinutes = Math.round(card.startMinute);
+    const initialDurationMinutes = Math.max(
+      MIN_DRAG_DURATION_MINUTES,
+      Math.round(card.endMinute - card.startMinute),
+    );
+    activeDragRef.current = {
+      target: 'existing',
+      dragMode,
+      dayDate: startOfDayLocal(dayDate),
+      hourHeight,
+      containerEl,
+      startClientY: e.clientY,
+      anchorMinutes,
+      initialStartMinutes,
+      initialDurationMinutes,
+      currentStartMinutes: initialStartMinutes,
+      currentDurationMinutes: initialDurationMinutes,
+      moved: false,
+      existingEntry: card.entry,
+      existingTask: taskEntry,
+      peersInSlot,
+    };
   };
 
   const handleSaveForm = async () => {
@@ -709,6 +1198,16 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       onToast('请填写发送给 Agent 的提示词', 'danger');
       return;
     }
+    const rawEstimated = form.estimatedDurationMinutes.trim();
+    let parsedEstimated: number | null = null;
+    if (rawEstimated !== '') {
+      const n = Number(rawEstimated);
+      if (!Number.isInteger(n) || n < 1 || n > MAX_ESTIMATED_DURATION_MINUTES) {
+        onToast(`预计时长须为 1–${MAX_ESTIMATED_DURATION_MINUTES} 的整数（分钟）`, 'danger');
+        return;
+      }
+      parsedEstimated = n;
+    }
     const modelError = validateScheduledTaskModel(
       form.agent,
       form.model,
@@ -719,6 +1218,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       onToast(modelError, 'danger');
       return;
     }
+    const effectiveTimeoutMinutes = relaxTimeoutForEstimatedDuration(
+      Math.max(1, Number(form.timeoutMinutes) || 60),
+      parsedEstimated,
+    );
     setSaving(true);
     try {
       const schedule = buildScheduleFromForm(form);
@@ -735,7 +1238,8 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           ...(form.effort.trim() ? { effort: form.effort.trim() } : {}),
           completionMode: form.completionMode,
           idleWarnMinutes: Math.max(1, Number(form.idleWarnMinutes) || 15),
-          timeoutMinutes: Math.max(1, Number(form.timeoutMinutes) || 60),
+          timeoutMinutes: effectiveTimeoutMinutes,
+          ...(parsedEstimated !== null ? { estimatedDurationMinutes: parsedEstimated } : {}),
           onMissed: form.onMissed,
           onBusy: form.onBusy,
         };
@@ -748,6 +1252,8 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         setSelectedTaskRef({ hostKey: created.hostKey, scheduleId: created.task.id });
         onToast(`已创建定时任务「${created.task.name}」`);
       } else if (selectedEntry) {
+        const shouldSendEstimated =
+          parsedEstimated !== null || selectedEntry.task.estimatedDurationMinutes != null;
         const input: UpdateScheduledTaskInput = {
           name: form.name.trim(),
           agent: form.agent,
@@ -760,7 +1266,8 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           effort: form.effort.trim() ? form.effort.trim() : null,
           completionMode: form.completionMode,
           idleWarnMinutes: Math.max(1, Number(form.idleWarnMinutes) || 15),
-          timeoutMinutes: Math.max(1, Number(form.timeoutMinutes) || 60),
+          timeoutMinutes: effectiveTimeoutMinutes,
+          ...(shouldSendEstimated ? { estimatedDurationMinutes: parsedEstimated } : {}),
           onMissed: form.onMissed,
           onBusy: form.onBusy,
         };
@@ -917,14 +1424,26 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
 
   const nowMinutes = nowTick.getHours() * 60 + nowTick.getMinutes();
 
-  const renderCardInner = (card: PositionedCalendarCard) => {
+  const renderCardInner = (
+    card: PositionedCalendarCard,
+    override?: { startMinutes: number; durationMinutes: number; heightPx: number },
+  ) => {
     const { block, hostName, isLocal } = card.entry;
     const meta = AGENT_META[block.agent];
-    const startStr = formatTimeHHMM(new Date(block.startAt));
-    const endStr = formatTimeHHMM(new Date(block.endAt));
-    const durStr = formatDurationMs(block.durationMs);
+    const startStr = override
+      ? formatMinutesHHMM(override.startMinutes)
+      : formatTimeHHMM(new Date(block.startAt));
+    const endStr = override
+      ? formatMinutesHHMM(
+          Math.min(MINUTES_PER_DAY, override.startMinutes + override.durationMinutes),
+        )
+      : formatTimeHHMM(new Date(block.endAt));
+    const durStr = override
+      ? formatMinutesDuration(override.durationMinutes)
+      : formatDurationMs(block.durationMs);
+    const sourceLabel = override ? '预计时长' : durationSourceTag(block.durationSource);
     const st = statusLabelAndTone(block.status);
-    const h = card.heightPx;
+    const h = override ? override.heightPx : card.heightPx;
 
     if (h < 32) {
       return (
@@ -933,7 +1452,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           <span className="sched-card-title">{block.taskName}</span>
           {isActiveStatus(block.status) && <span className="sched-live-dot" />}
           <span className="sched-card-agent-mini" style={{ color: meta.color }}>
-            {meta.short}
+            {override ? durStr : meta.short}
           </span>
         </div>
       );
@@ -965,7 +1484,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           </div>
           <div className="sched-card-line2">
             <span>
-              {startStr}–{endStr} · {durStr} ({durationSourceTag(block.durationSource)})
+              {startStr}–{endStr} · {durStr} ({sourceLabel})
             </span>
           </div>
           <div className="sched-card-line3">
@@ -986,7 +1505,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         </div>
         <div className="sched-card-line2">
           <span>
-            {startStr}–{endStr} · {durStr} ({durationSourceTag(block.durationSource)})
+            {startStr}–{endStr} · {durStr} ({sourceLabel})
           </span>
         </div>
         <div className="sched-card-line3">
@@ -1256,7 +1775,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
               </div>
 
               <div className="sched-field">
-                <label>触发周期（无需设置持续时长，按实测耗时自动推算）</label>
+                <label>触发周期（可在左侧日历点选整点/半点，或拖边框调整时长）</label>
                 <div className="sched-segmented-3">
                   {(
                     [
@@ -1281,9 +1800,27 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                     <input
                       type="text"
                       className="mono"
-                      placeholder="分 时 日 月 周，例如 0 9 * * 1-5"
+                      placeholder="分 时 日 月 周，例如 30 9 * * 1-5"
                       value={form.cron}
-                      onChange={(e) => setForm((prev) => ({ ...prev, cron: e.target.value }))}
+                      onChange={(e) => {
+                        const nextCron = e.target.value;
+                        setForm((prev) => ({ ...prev, cron: nextCron }));
+                        if (creating) {
+                          const parsedMin = parseCronStartMinutes(nextCron);
+                          if (parsedMin !== null) {
+                            setDraftSlot((prev) =>
+                              prev
+                                ? { ...prev, startMinutes: parsedMin }
+                                : {
+                                    date: startOfDayLocal(selectedDate),
+                                    startMinutes: parsedMin,
+                                    durationMinutes: DEFAULT_DRAFT_DURATION_MINUTES,
+                                    durationCustomized: false,
+                                  },
+                            );
+                          }
+                        }
+                      }}
                     />
                     <div className="sched-preset-row">
                       {(
@@ -1297,7 +1834,24 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           key={expr}
                           type="button"
                           className="sched-chip-btn"
-                          onClick={() => setForm((prev) => ({ ...prev, cron: expr }))}
+                          onClick={() => {
+                            setForm((prev) => ({ ...prev, cron: expr }));
+                            if (creating) {
+                              const parsedMin = parseCronStartMinutes(expr);
+                              if (parsedMin !== null) {
+                                setDraftSlot((prev) =>
+                                  prev
+                                    ? { ...prev, startMinutes: parsedMin }
+                                    : {
+                                        date: startOfDayLocal(selectedDate),
+                                        startMinutes: parsedMin,
+                                        durationMinutes: DEFAULT_DRAFT_DURATION_MINUTES,
+                                        durationCustomized: false,
+                                      },
+                                );
+                              }
+                            }
+                          }}
                         >
                           {label}
                         </button>
@@ -1330,7 +1884,23 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                   <input
                     type="datetime-local"
                     value={form.onceLocal}
-                    onChange={(e) => setForm((prev) => ({ ...prev, onceLocal: e.target.value }))}
+                    onChange={(e) => {
+                      const nextOnce = e.target.value;
+                      setForm((prev) => ({ ...prev, onceLocal: nextOnce }));
+                      if (creating) {
+                        const d = new Date(nextOnce);
+                        if (!Number.isNaN(d.getTime())) {
+                          const startMin = d.getHours() * 60 + d.getMinutes();
+                          setDraftSlot((prev) => ({
+                            date: startOfDayLocal(d),
+                            startMinutes: startMin,
+                            durationMinutes:
+                              prev?.durationMinutes ?? DEFAULT_DRAFT_DURATION_MINUTES,
+                            durationCustomized: prev?.durationCustomized ?? false,
+                          }));
+                        }
+                      }
+                    }}
                   />
                 )}
               </div>
@@ -1400,6 +1970,84 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                   />
                 </div>
               )}
+
+              <div className="sched-field">
+                <label>预计时长（分，可选；留空自动按历史均值/默认槽位）</label>
+                <div className="sched-inline-row">
+                  <input
+                    type="number"
+                    min={1}
+                    max={MAX_ESTIMATED_DURATION_MINUTES}
+                    step={15}
+                    placeholder="自动（默认25分）"
+                    value={form.estimatedDurationMinutes}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const parsed = raw.trim() === '' ? null : Number(raw);
+                      const validPositive =
+                        parsed !== null &&
+                        Number.isFinite(parsed) &&
+                        parsed >= 1 &&
+                        parsed <= MAX_ESTIMATED_DURATION_MINUTES
+                          ? Math.round(parsed)
+                          : null;
+                      setForm((prev) => ({
+                        ...prev,
+                        estimatedDurationMinutes: raw,
+                        timeoutMinutes: relaxTimeoutForEstimatedDuration(
+                          prev.timeoutMinutes,
+                          validPositive,
+                        ),
+                      }));
+                      if (creating) {
+                        setDraftSlot((prev) => {
+                          if (!prev) return prev;
+                          if (raw.trim() === '') {
+                            return {
+                              ...prev,
+                              durationMinutes: DEFAULT_DRAFT_DURATION_MINUTES,
+                              durationCustomized: false,
+                            };
+                          }
+                          if (validPositive !== null) {
+                            return {
+                              ...prev,
+                              durationMinutes: Math.min(
+                                MINUTES_PER_DAY - prev.startMinutes,
+                                validPositive,
+                              ),
+                              durationCustomized: true,
+                            };
+                          }
+                          return prev;
+                        });
+                      }
+                    }}
+                  />
+                  {form.estimatedDurationMinutes.trim() !== '' && (
+                    <button
+                      type="button"
+                      className="sched-chip-btn"
+                      onClick={() => {
+                        setForm((prev) => ({ ...prev, estimatedDurationMinutes: '' }));
+                        if (creating) {
+                          setDraftSlot((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  durationMinutes: DEFAULT_DRAFT_DURATION_MINUTES,
+                                  durationCustomized: false,
+                                }
+                              : prev,
+                          );
+                        }
+                      }}
+                    >
+                      恢复自动
+                    </button>
+                  )}
+                </div>
+              </div>
 
               <div className="sched-field-grid2">
                 <div className="sched-field">
@@ -1813,10 +2461,23 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                       key={hr}
                       className="sched-hour-row"
                       style={{ top: hr * DAY_HOUR_HEIGHT, height: DAY_HOUR_HEIGHT }}
-                      onClick={() => openCreateMode(selectedDate, hr)}
+                      onPointerDown={(e) =>
+                        startEmptySlotPointerDown(
+                          e,
+                          selectedDate,
+                          hr,
+                          DAY_HOUR_HEIGHT,
+                          '.sched-timeline-canvas',
+                        )
+                      }
                     >
                       <span className="sched-hour-label">{pad2(hr)}:00</span>
-                      <div className="sched-hour-line" />
+                      <div className="sched-hour-line">
+                        <div className="sched-hour-half is-top" title={`${pad2(hr)}:00`} />
+                        <div className="sched-hour-half is-bottom" title={`${pad2(hr)}:30`}>
+                          <span className="sched-half-hover-label">{pad2(hr)}:30</span>
+                        </div>
+                      </div>
                     </div>
                   ))}
 
@@ -1830,24 +2491,90 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                     </div>
                   )}
 
-                  {creating && draftSlot && isSameLocalDay(draftSlot.date, selectedDate) && (
-                    <div
-                      className="sched-draft-block"
-                      style={{
-                        top: draftSlot.hour * DAY_HOUR_HEIGHT + 1,
-                        height: Math.max(MIN_CARD_PX, (25 / 60) * DAY_HOUR_HEIGHT),
-                        borderLeftColor: AGENT_META[form.agent].color,
-                      }}
-                    >
-                      <div className="sched-card-line1">
-                        <span className="sched-card-time">{pad2(draftSlot.hour)}:00</span>
-                        <span className="sched-card-title">
-                          {form.name.trim() || '新建定时任务'}
-                        </span>
-                        <span className="sched-card-agent-mini">默认槽位</span>
-                      </div>
-                    </div>
-                  )}
+                  {creating &&
+                    draftSlot &&
+                    isSameLocalDay(draftSlot.date, selectedDate) &&
+                    (() => {
+                      const topPx = (draftSlot.startMinutes / 60) * DAY_HOUR_HEIGHT + 1;
+                      const heightPx = Math.max(
+                        MIN_CARD_PX,
+                        (draftSlot.durationMinutes / 60) * DAY_HOUR_HEIGHT - 2,
+                      );
+                      const startLabel = formatMinutesHHMM(draftSlot.startMinutes);
+                      const endLabel = formatMinutesHHMM(
+                        Math.min(
+                          MINUTES_PER_DAY,
+                          draftSlot.startMinutes + draftSlot.durationMinutes,
+                        ),
+                      );
+                      const durLabel = formatMinutesDuration(draftSlot.durationMinutes);
+                      return (
+                        <div
+                          className={`sched-draft-block${isDraftDragging ? ' is-dragging' : ''}`}
+                          data-testid="sched-draft-block"
+                          style={{
+                            top: topPx,
+                            height: heightPx,
+                            borderLeftColor: AGENT_META[form.agent].color,
+                          }}
+                          onPointerDown={(e) =>
+                            startDraftPointerDown(
+                              e,
+                              'move',
+                              DAY_HOUR_HEIGHT,
+                              '.sched-timeline-canvas',
+                            )
+                          }
+                        >
+                          <div
+                            className="sched-resize-handle is-top"
+                            title="拖动上边缘调整开始时间与时长"
+                            onPointerDown={(e) =>
+                              startDraftPointerDown(
+                                e,
+                                'resize-top',
+                                DAY_HOUR_HEIGHT,
+                                '.sched-timeline-canvas',
+                              )
+                            }
+                          />
+                          <div className="sched-card-line1">
+                            <span className="sched-card-time">
+                              {draftSlot.durationCustomized
+                                ? `${startLabel}–${endLabel}`
+                                : startLabel}
+                            </span>
+                            <span className="sched-card-title">
+                              {form.name.trim() || '新建定时任务'}
+                            </span>
+                            <span className="sched-card-agent-mini">
+                              {draftSlot.durationCustomized ? `${durLabel} · 预计时长` : '默认槽位'}
+                            </span>
+                          </div>
+                          {heightPx >= 44 && (
+                            <div className="sched-card-line2">
+                              <span>
+                                {draftSlot.durationCustomized
+                                  ? `拖拽上下边缘可调整时长（上限 ${form.timeoutMinutes}m）`
+                                  : '拖拽上下边缘调整时长，拖拽框体移动开始时间'}
+                              </span>
+                            </div>
+                          )}
+                          <div
+                            className="sched-resize-handle is-bottom"
+                            title="拖动下边缘调整预计时长"
+                            onPointerDown={(e) =>
+                              startDraftPointerDown(
+                                e,
+                                'resize-bottom',
+                                DAY_HOUR_HEIGHT,
+                                '.sched-timeline-canvas',
+                              )
+                            }
+                          />
+                        </div>
+                      );
+                    })()}
 
                   <div className="sched-events-layer">
                     {dayLayout.cards
@@ -1868,41 +2595,119 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             .filter((x) => x.overflowGroupKey === card.overflowGroupKey)
                             .map((x) => x.entry);
                         const hasAttn = isAttentionStatus(block.status);
+                        const taskEntry = tasksByKey.get(`${hostKey}:${block.scheduleId}`);
+                        const isUpcoming = block.kind === 'upcoming' && Boolean(taskEntry);
+                        const canShift =
+                          isUpcoming && taskEntry
+                            ? canShiftScheduleStartTime(taskEntry.task.schedule)
+                            : false;
+                        const preview =
+                          existingDragPreview?.blockId === block.blockId
+                            ? existingDragPreview
+                            : null;
+                        const displayTopPx = preview
+                          ? (preview.startMinutes / 60) * DAY_HOUR_HEIGHT + 1
+                          : card.topPx + 1;
+                        const displayHeightPx = preview
+                          ? Math.max(
+                              MIN_CARD_PX,
+                              (preview.durationMinutes / 60) * DAY_HOUR_HEIGHT - 2,
+                            )
+                          : Math.max(MIN_CARD_PX, card.heightPx - 2);
                         return (
-                          <button
+                          <div
                             key={block.blockId}
-                            type="button"
-                            className={`sched-event-card${isSelected ? ' is-selected' : ''}${block.enabled ? '' : ' is-paused'}${hasAttn ? ' is-attention' : ''}`}
+                            role="button"
+                            tabIndex={0}
+                            className={`sched-event-card${isSelected ? ' is-selected' : ''}${block.enabled ? '' : ' is-paused'}${hasAttn ? ' is-attention' : ''}${isUpcoming ? ' is-resizable' : ''}${preview ? ' is-dragging' : ''}`}
                             style={{
-                              top: card.topPx + 1,
-                              height: Math.max(MIN_CARD_PX, card.heightPx - 2),
+                              top: displayTopPx,
+                              height: displayHeightPx,
                               left: `calc(${leftPct}% + 2px)`,
                               width: `calc(${widthPct}% - 4px)`,
                               borderLeftColor: meta.color,
                               backgroundColor: isSelected ? meta.softBg : undefined,
                             }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openTaskInspector(hostKey, block.scheduleId, peerGroup);
+                            onPointerDown={(e) =>
+                              startExistingCardPointerDown(
+                                e,
+                                card,
+                                selectedDate,
+                                'move',
+                                DAY_HOUR_HEIGHT,
+                                '.sched-timeline-canvas',
+                                peerGroup,
+                              )
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                openTaskInspector(hostKey, block.scheduleId, peerGroup);
+                              }
                             }}
-                            onMouseEnter={(e) =>
+                            onMouseEnter={(e) => {
+                              if (activeDragRef.current) return;
                               setHoveredCard({
                                 entry: card.entry,
                                 x: e.clientX,
                                 y: e.clientY,
-                              })
-                            }
-                            onMouseMove={(e) =>
+                              });
+                            }}
+                            onMouseMove={(e) => {
+                              if (activeDragRef.current) return;
                               setHoveredCard({
                                 entry: card.entry,
                                 x: e.clientX,
                                 y: e.clientY,
-                              })
-                            }
+                              });
+                            }}
                             onMouseLeave={() => setHoveredCard(null)}
                           >
-                            {renderCardInner(card)}
-                          </button>
+                            {canShift && (
+                              <div
+                                className="sched-resize-handle is-top"
+                                title="拖动上边缘调整开始时间与时长"
+                                onPointerDown={(e) =>
+                                  startExistingCardPointerDown(
+                                    e,
+                                    card,
+                                    selectedDate,
+                                    'resize-top',
+                                    DAY_HOUR_HEIGHT,
+                                    '.sched-timeline-canvas',
+                                    peerGroup,
+                                  )
+                                }
+                              />
+                            )}
+                            {renderCardInner(
+                              card,
+                              preview
+                                ? {
+                                    startMinutes: preview.startMinutes,
+                                    durationMinutes: preview.durationMinutes,
+                                    heightPx: displayHeightPx,
+                                  }
+                                : undefined,
+                            )}
+                            {isUpcoming && (
+                              <div
+                                className="sched-resize-handle is-bottom"
+                                title="拖动下边缘调整预计时长"
+                                onPointerDown={(e) =>
+                                  startExistingCardPointerDown(
+                                    e,
+                                    card,
+                                    selectedDate,
+                                    'resize-bottom',
+                                    DAY_HOUR_HEIGHT,
+                                    '.sched-timeline-canvas',
+                                    peerGroup,
+                                  )
+                                }
+                              />
+                            )}
+                          </div>
                         );
                       })}
 
@@ -2003,8 +2808,19 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           key={hr}
                           className="sched-week-cell"
                           style={{ top: hr * WEEK_HOUR_HEIGHT, height: WEEK_HOUR_HEIGHT }}
-                          onClick={() => openCreateMode(day, hr)}
-                        />
+                          onPointerDown={(e) =>
+                            startEmptySlotPointerDown(
+                              e,
+                              day,
+                              hr,
+                              WEEK_HOUR_HEIGHT,
+                              '.sched-week-col',
+                            )
+                          }
+                        >
+                          <div className="sched-hour-half is-top" title={`${pad2(hr)}:00`} />
+                          <div className="sched-hour-half is-bottom" title={`${pad2(hr)}:30`} />
+                        </div>
                       ))}
                       {isToday && (
                         <div
@@ -2015,6 +2831,70 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           <span className="sched-now-bar" />
                         </div>
                       )}
+                      {creating &&
+                        draftSlot &&
+                        isSameLocalDay(draftSlot.date, day) &&
+                        (() => {
+                          const topPx = (draftSlot.startMinutes / 60) * WEEK_HOUR_HEIGHT + 1;
+                          const heightPx = Math.max(
+                            MIN_CARD_PX,
+                            (draftSlot.durationMinutes / 60) * WEEK_HOUR_HEIGHT - 2,
+                          );
+                          const startLabel = formatMinutesHHMM(draftSlot.startMinutes);
+                          const durLabel = formatMinutesDuration(draftSlot.durationMinutes);
+                          return (
+                            <div
+                              className={`sched-draft-block is-week${isDraftDragging ? ' is-dragging' : ''}`}
+                              style={{
+                                top: topPx,
+                                height: heightPx,
+                                borderLeftColor: AGENT_META[form.agent].color,
+                              }}
+                              onPointerDown={(e) =>
+                                startDraftPointerDown(
+                                  e,
+                                  'move',
+                                  WEEK_HOUR_HEIGHT,
+                                  '.sched-week-col',
+                                )
+                              }
+                            >
+                              <div
+                                className="sched-resize-handle is-top"
+                                title="拖动上边缘调整开始时间与时长"
+                                onPointerDown={(e) =>
+                                  startDraftPointerDown(
+                                    e,
+                                    'resize-top',
+                                    WEEK_HOUR_HEIGHT,
+                                    '.sched-week-col',
+                                  )
+                                }
+                              />
+                              <div className="sched-card-line1">
+                                <span className="sched-card-time">{startLabel}</span>
+                                <span className="sched-card-title">
+                                  {form.name.trim() || '新建定时任务'}
+                                </span>
+                                {draftSlot.durationCustomized && (
+                                  <span className="sched-card-agent-mini">{durLabel}</span>
+                                )}
+                              </div>
+                              <div
+                                className="sched-resize-handle is-bottom"
+                                title="拖动下边缘调整预计时长"
+                                onPointerDown={(e) =>
+                                  startDraftPointerDown(
+                                    e,
+                                    'resize-bottom',
+                                    WEEK_HOUR_HEIGHT,
+                                    '.sched-week-col',
+                                  )
+                                }
+                              />
+                            </div>
+                          );
+                        })()}
                       {cards
                         .filter((c) => !c.hiddenByOverflow)
                         .map((card) => {
@@ -2022,33 +2902,110 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           const meta = AGENT_META[block.agent];
                           const widthPct = 100 / card.totalCols;
                           const leftPct = card.col * widthPct;
+                          const taskEntry = tasksByKey.get(`${hostKey}:${block.scheduleId}`);
+                          const isUpcoming = block.kind === 'upcoming' && Boolean(taskEntry);
+                          const canShift =
+                            isUpcoming && taskEntry
+                              ? canShiftScheduleStartTime(taskEntry.task.schedule)
+                              : false;
+                          const preview =
+                            existingDragPreview?.blockId === block.blockId
+                              ? existingDragPreview
+                              : null;
+                          const displayTopPx = preview
+                            ? (preview.startMinutes / 60) * WEEK_HOUR_HEIGHT + 1
+                            : card.topPx + 1;
+                          const displayHeightPx = preview
+                            ? Math.max(
+                                MIN_CARD_PX,
+                                (preview.durationMinutes / 60) * WEEK_HOUR_HEIGHT - 2,
+                              )
+                            : Math.max(MIN_CARD_PX, card.heightPx - 2);
                           return (
-                            <button
+                            <div
                               key={block.blockId}
-                              type="button"
-                              className={`sched-event-card${block.enabled ? '' : ' is-paused'}`}
+                              role="button"
+                              tabIndex={0}
+                              className={`sched-event-card${block.enabled ? '' : ' is-paused'}${isUpcoming ? ' is-resizable' : ''}${preview ? ' is-dragging' : ''}`}
                               style={{
-                                top: card.topPx + 1,
-                                height: Math.max(MIN_CARD_PX, card.heightPx - 2),
+                                top: displayTopPx,
+                                height: displayHeightPx,
                                 left: `calc(${leftPct}% + 1px)`,
                                 width: `calc(${widthPct}% - 2px)`,
                                 borderLeftColor: meta.color,
                               }}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openTaskInspector(hostKey, block.scheduleId);
+                              onPointerDown={(e) =>
+                                startExistingCardPointerDown(
+                                  e,
+                                  card,
+                                  day,
+                                  'move',
+                                  WEEK_HOUR_HEIGHT,
+                                  '.sched-week-col',
+                                  [],
+                                )
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  openTaskInspector(hostKey, block.scheduleId);
+                                }
                               }}
-                              onMouseEnter={(e) =>
+                              onMouseEnter={(e) => {
+                                if (activeDragRef.current) return;
                                 setHoveredCard({
                                   entry: card.entry,
                                   x: e.clientX,
                                   y: e.clientY,
-                                })
-                              }
+                                });
+                              }}
                               onMouseLeave={() => setHoveredCard(null)}
                             >
-                              {renderCardInner(card)}
-                            </button>
+                              {canShift && (
+                                <div
+                                  className="sched-resize-handle is-top"
+                                  title="拖动上边缘调整开始时间与时长"
+                                  onPointerDown={(e) =>
+                                    startExistingCardPointerDown(
+                                      e,
+                                      card,
+                                      day,
+                                      'resize-top',
+                                      WEEK_HOUR_HEIGHT,
+                                      '.sched-week-col',
+                                      [],
+                                    )
+                                  }
+                                />
+                              )}
+                              {renderCardInner(
+                                card,
+                                preview
+                                  ? {
+                                      startMinutes: preview.startMinutes,
+                                      durationMinutes: preview.durationMinutes,
+                                      heightPx: displayHeightPx,
+                                    }
+                                  : undefined,
+                              )}
+                              {isUpcoming && (
+                                <div
+                                  className="sched-resize-handle is-bottom"
+                                  title="拖动下边缘调整预计时长"
+                                  onPointerDown={(e) =>
+                                    startExistingCardPointerDown(
+                                      e,
+                                      card,
+                                      day,
+                                      'resize-bottom',
+                                      WEEK_HOUR_HEIGHT,
+                                      '.sched-week-col',
+                                      [],
+                                    )
+                                  }
+                                />
+                              )}
+                            </div>
                           );
                         })}
                       {overflowChips.map((chip) => (

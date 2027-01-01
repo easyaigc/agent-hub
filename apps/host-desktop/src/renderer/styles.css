@@ -2449,9 +2449,6 @@ body,
   align-items: flex-start;
   cursor: pointer;
 }
-.sched-hour-row:hover {
-  background: rgba(0, 113, 227, 0.025);
-}
 
 .sched-hour-label {
   width: 54px;
@@ -2469,6 +2466,42 @@ body,
   flex: 1;
   border-top: 1px solid #ececef;
   height: 100%;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.sched-hour-half {
+  flex: 1;
+  position: relative;
+  transition: background-color 0.08s ease;
+}
+
+.sched-hour-half.is-bottom {
+  border-top: 1px dashed #f1f1f5;
+}
+
+.sched-hour-half:hover {
+  background: rgba(0, 113, 227, 0.045);
+}
+
+.sched-half-hover-label {
+  position: absolute;
+  left: -46px;
+  top: -7px;
+  width: 38px;
+  text-align: right;
+  font-size: 10px;
+  color: #0071e3;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  pointer-events: none;
+  user-select: none;
+  transition: opacity 0.08s ease;
+}
+
+.sched-hour-half.is-bottom:hover .sched-half-hover-label {
+  opacity: 0.9;
 }
 
 .sched-now-line {
@@ -2547,10 +2580,72 @@ body,
   left: 58px;
   right: 14px;
   background: #e8f2fe;
-  border: 1px dashed rgba(0, 113, 227, 0.7);
+  border: 1px dashed rgba(0, 113, 227, 0.75);
   border-left: 3.5px solid #0071e3;
   z-index: 9;
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: grab;
+  user-select: none;
+}
+.sched-draft-block.is-week {
+  left: 2px;
+  right: 2px;
+}
+.sched-draft-block.is-dragging,
+.sched-event-card.is-dragging {
+  z-index: 15;
+  transition: none;
+  box-shadow:
+    0 0 0 1.5px var(--accent, #0071e3),
+    0 6px 18px rgba(0, 113, 227, 0.18);
+}
+.sched-draft-block.is-dragging {
+  cursor: grabbing;
+}
+.sched-event-card.is-resizable {
+  user-select: none;
+}
+.sched-resize-handle {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 7px;
+  cursor: ns-resize;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.sched-resize-handle.is-top {
+  top: 0;
+}
+.sched-resize-handle.is-bottom {
+  bottom: 0;
+}
+.sched-resize-handle::after {
+  content: '';
+  width: 28px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: rgba(0, 113, 227, 0.55);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.sched-draft-block:hover .sched-resize-handle::after,
+.sched-draft-block.is-dragging .sched-resize-handle::after,
+.sched-event-card.is-resizable:hover .sched-resize-handle::after,
+.sched-event-card.is-dragging .sched-resize-handle::after {
+  opacity: 1;
+}
+body.sched-dragging-ns,
+body.sched-dragging-ns * {
+  cursor: ns-resize !important;
+  user-select: none !important;
+}
+body.sched-dragging-move,
+body.sched-dragging-move * {
+  cursor: grabbing !important;
+  user-select: none !important;
 }
 
 .sched-card-line1 {
@@ -2744,9 +2839,8 @@ body,
   right: 0;
   border-top: 1px solid #f0f0f4;
   cursor: pointer;
-}
-.sched-week-cell:hover {
-  background: rgba(0, 113, 227, 0.03);
+  display: flex;
+  flex-direction: column;
 }
 
 /* Month View */

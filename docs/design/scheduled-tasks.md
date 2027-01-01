@@ -36,13 +36,13 @@ agent-hub schedule report --run-id <runId> --status waiting|succeeded|failed --s
   - 面向明确的多轮流水线或跨机编排，**仅认 Agent 主动调用 `report --status succeeded|failed|cancelled`**（或人工手动结单）才封账 `finishedAt` 并执行会话自动归档。
   - 配套 **空闲未结单告警**（`idleWarnMinutes`，默认 15 分钟）与 **总超时上限**（`timeoutMinutes`，默认 60 分钟）。
 
-### 2.3 免手填时长与日历块高自动推导
+### 2.3 时长设置与日历块高推导
 
-创建任务不要求手填「持续时长」，日历块高按阶段自动推导：
+创建任务默认免手填「持续时长」，同时支持在桌面端日历通过点击整点/半点与拖拽任务框上下边缘调整可选「预计时长」（`estimatedDurationMinutes`，1–1440 分钟，向后兼容）：
 
 - **已执行（过去时段）**：使用运行账本实测耗时 `finishedAt - startedAt`（`< 25m` 保底单行可读方卡）。
 - **执行中 / 等待回调（当前）**：从 `startedAt` 实时延伸至当前时间线。
-- **待触发（未来时段）**：有成功历史时自动取最近 5 次成功平均耗时；从未跑过的新任务固定渲染为紧凑单行触发卡。
+- **待触发（未来时段）**：若显式设置了 `estimatedDurationMinutes` 则按预计时长绘制（`durationSource: 'estimated'`）；未设置时有成功历史取最近 5 次成功平均耗时（`historical_avg`），从未跑过则按 25 分钟默认槽位展示（`default_slot`）。当预计时长超出当前 `timeoutMinutes` 时自动放宽超时封顶，但不反向收紧超时上限。
 
 ## 3. 协议与接口边界
 

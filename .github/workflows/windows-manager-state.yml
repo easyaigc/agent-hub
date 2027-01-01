@@ -19,7 +19,8 @@ permissions:
 jobs:
   manager-state:
     if: github.repository == 'easyaigc/agent-hub'
-    runs-on: windows-latest
+    # Gitea evaluates the repository guard on its existing Linux runner.
+    runs-on: ${{ github.server_url == 'https://github.com' && 'windows-latest' || 'agent-hub-linux' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,13 +34,18 @@ jobs:
       - run: pnpm --filter @codex-manage/host-desktop build:main
       - run: cargo build --locked --manifest-path packages/windows-native-helper/Cargo.toml --bin agent-hub-win-helper
       - name: Exercise the real helper and store with isolated NTFS state
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          # The Node fixture launches Windows PowerShell 5.1. Avoid resolving
+          # its built-in Get-Acl against inherited PowerShell 7 modules.
+          $env:PSModulePath = Join-Path $PSHOME 'Modules'
+          Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
           $bin = New-Item -ItemType Directory apps/host-desktop/dist/windows-native
           Copy-Item packages/windows-native-helper/target/debug/agent-hub-win-helper.exe $bin
           $fixture = Join-Path $env:RUNNER_TEMP 'manager-fixture'
           & (Join-Path $bin 'agent-hub-win-helper.exe') create-directory $fixture
           if ($LASTEXITCODE -ne 0) { throw 'Unable to isolate fixture' }
+          $null = Get-Acl -LiteralPath $fixture -ErrorAction Stop
           $env:TEMP = $env:TMP = $fixture
           node --test scripts/windows-manager-state.test.mjs

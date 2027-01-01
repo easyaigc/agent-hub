@@ -1474,7 +1474,8 @@ struct AISharingPermissionView: View {
     }
 }
 
-private struct AISharingConsentView: View {
+struct AISharingConsentView: View {
+    var scheduled: Bool = false
     @AppStorage(L10n.storageKey) private var appLanguage = AppLanguage.system.rawValue
     let request: AISharingRequest?
     let allow: () -> Void
@@ -1490,7 +1491,9 @@ private struct AISharingConsentView: View {
                         LabeledContent(L10n.tr("模型"), value: request.modelName)
                     }
                     Section(L10n.tr(request.scope.model == "codex-dictation" && request.scope.target.agentId == "easywork" ? "语音如何处理" : "第三方 AI 如何处理内容")) {
-                        Text(request.scope.target.agentId == "antigravity"
+                        Text(scheduled
+                          ? L10n.tr("任务内容和设置会保存在这台电脑上，按计划或立即交给所选客户端及其配置的第三方 AI 服务处理。EasyWork 可能转交给另一台已配对的电脑。授权适用于后续定时任务，跟随电脑时使用执行时的配置。")
+                          : request.scope.target.agentId == "antigravity"
                           ? L10n.tr("发送的文字将由这台电脑上的 Antigravity 和当前配置的模型处理，用于生成回复。")
                           : request.scope.model == "codex-dictation"
                           ? (request.scope.target.agentId == "easywork"
@@ -1532,6 +1535,7 @@ struct AISharingSettingsView: View {
                 ForEach(store.saved.aiSharingGrants ?? []) { grant in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(grant.computerName).font(.headline)
+                        Text(grant.agentName).font(.subheadline)
                         Text(grant.scope.model == "codex-dictation" ? L10n.tr("电脑端转写") : grant.modelName).font(.subheadline)
                         Button(L10n.tr("撤回许可"), role: .destructive) { store.revokeAISharing(grant.id) }
                             .accessibilityIdentifier("ai-sharing-revoke-" + grant.id)

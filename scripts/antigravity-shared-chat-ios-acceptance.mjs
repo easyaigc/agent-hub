@@ -81,6 +81,9 @@ const env = {
   GRADLE_USER_HOME: process.env.GRADLE_USER_HOME ?? resolve('.local/gradle-home'),
 };
 
+const scheduleConsent = process.argv.includes('--schedule-consent');
+if (scheduleConsent)
+  assert(!process.env.IOS_PHYSICAL_DEVICE_ID?.trim(), 'Consent fixture is simulator-only');
 const root = mkdtempSync(join(tmpdir(), 'agy-shared-chat-acceptance-'));
 const dataRoot = join(root, 'antigravity-data');
 const bridgeDir = join(root, 'antigravity-bridge');
@@ -111,6 +114,7 @@ const recorded = {
   queueExecutes: [],
   stops: [],
   requests: [],
+  schedulePosts: [],
 };
 
 const projectConfigRoot = join(root, 'config', 'projects');
@@ -554,6 +558,7 @@ const hostServer = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === '/evidence') {
+    res.setHeader('cache-control', 'no-store');
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(recorded));
     return;
@@ -566,6 +571,40 @@ const hostServer = createServer(async (req, res) => {
   if (req.headers.authorization !== `Bearer ${authToken}`) {
     res.writeHead(401, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'Unauthorized' }));
+    return;
+  }
+
+  if (scheduleConsent && url.pathname.startsWith('/v1/scheduled-tasks')) {
+    assert.equal(url.searchParams.get('hostId'), hostId);
+    const now = new Date().toISOString();
+    const base = { hostId, hostName: 'Synthetic Host', checkedAt: now };
+    res.setHeader('content-type', 'application/json');
+    res.setHeader('cache-control', 'no-store');
+    if (req.method === 'POST') {
+      const body = JSON.parse(await readBody(req, 1024 * 1024));
+      recorded.schedulePosts.push({ path: url.pathname, agent: body.agent, prompt: body.prompt });
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: 'Synthetic fixture rejection; no task scheduled' }));
+    } else if (url.pathname === '/v1/scheduled-tasks/calendar') {
+      res.end(JSON.stringify({ ...base, range: 'day', from: now, to: now, blocks: [] }));
+    } else {
+      res.end(
+        JSON.stringify({
+          ...base,
+          engineState: 'running',
+          summary: {
+            total: 0,
+            enabled: 0,
+            running: 0,
+            waiting: 0,
+            paused: 0,
+            failed: 0,
+            idleUnreported: 0,
+          },
+          tasks: [],
+        }),
+      );
+    }
     return;
   }
 
@@ -818,6 +857,38 @@ function runXcode(args, extraEnv = {}) {
     });
     child.on('exit', (code) => resolveCode(code ?? 1));
   });
+}
+
+async function runSimulator(port, test) {
+  const fixtureUrl = `http://127.0.0.1:${port}/fixture`;
+  const { runtimeId, deviceTypeId } = findSimulatorRuntimeAndType(env);
+  const simName = `agy-shared-chat-${Date.now()}`;
+  simId = execFileSync('xcrun', ['simctl', 'create', simName, deviceTypeId, runtimeId], {
+    encoding: 'utf8',
+    env,
+  }).trim();
+  execFileSync('xcrun', ['simctl', 'boot', simId], { stdio: 'inherit', env });
+
+  return runXcode(
+    [
+      '-project',
+      'apps/ios/CodexManage.xcodeproj',
+      '-scheme',
+      'CodexManage',
+      '-destination',
+      `platform=iOS Simulator,id=${simId}`,
+      '-derivedDataPath',
+      scheduleConsent ? '.build/consent-sim' : '.build/ios',
+      '-resultBundlePath',
+      resultBundle,
+      'ONLY_ACTIVE_ARCH=YES',
+      'CODE_SIGNING_ALLOWED=YES',
+      'CODE_SIGN_IDENTITY=-',
+      `-only-testing:CodexManageUITests/${test}`,
+      'test',
+    ],
+    { TEST_RUNNER_ANTIGRAVITY_SHARED_CHAT_FIXTURE: fixtureUrl },
+  );
 }
 
 let simId;
@@ -1084,35 +1155,17 @@ try {
       chatActions: recorded.chatActions,
       createdThreads: recorded.createdThreads,
     });
+  } else if (scheduleConsent) {
+    const code = await runSimulator(port, 'ScheduledTasksUITests/testScheduleConsentLoopback');
+    assert.equal(code, 0, 'Scheduled task consent UI test failed');
+    assert.deepEqual(recorded.schedulePosts, [
+      { path: '/v1/scheduled-tasks', agent: 'antigravity', prompt: '[synthetic schedule marker]' },
+    ]);
+    console.log('Scheduled task consent passed: one explicit save, no scheduled execution.');
   } else {
-    const fixtureUrl = `http://127.0.0.1:${port}/fixture`;
-    const { runtimeId, deviceTypeId } = findSimulatorRuntimeAndType(env);
-    const simName = `agy-shared-chat-${Date.now()}`;
-    simId = execFileSync('xcrun', ['simctl', 'create', simName, deviceTypeId, runtimeId], {
-      encoding: 'utf8',
-      env,
-    }).trim();
-    execFileSync('xcrun', ['simctl', 'boot', simId], { stdio: 'inherit', env });
-
-    const testExitCode = await runXcode(
-      [
-        '-project',
-        'apps/ios/CodexManage.xcodeproj',
-        '-scheme',
-        'CodexManage',
-        '-destination',
-        `platform=iOS Simulator,id=${simId}`,
-        '-derivedDataPath',
-        '.build/ios',
-        '-resultBundlePath',
-        resultBundle,
-        'ONLY_ACTIVE_ARCH=YES',
-        'CODE_SIGNING_ALLOWED=YES',
-        'CODE_SIGN_IDENTITY=-',
-        '-only-testing:CodexManageUITests/AntigravitySharedChatUITests/testAntigravitySharedChatSwitchSendAndCodexRegression',
-        'test',
-      ],
-      { TEST_RUNNER_ANTIGRAVITY_SHARED_CHAT_FIXTURE: fixtureUrl },
+    const testExitCode = await runSimulator(
+      port,
+      'AntigravitySharedChatUITests/testAntigravitySharedChatSwitchSendAndCodexRegression',
     );
     assert.equal(testExitCode, 0, 'xcodebuild AntigravitySharedChatUITests failed');
     const matchedPost = recorded.antigravityPosts.find(

@@ -3088,7 +3088,7 @@ struct RootView: View {
     case .fileTransfers:
       if let client = store.fileTransferClient { FileTransfersView(client: client) }
     case .scheduledTasks:
-      if let client = store.client, !client.isDemo { ScheduledTasksView(client: client) }
+      if let client = store.client, !client.isDemo { ScheduledTasksView(client: client).environmentObject(store).id(client.id) }
     }
   }
 }

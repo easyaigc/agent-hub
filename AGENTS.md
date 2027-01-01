@@ -43,10 +43,8 @@ This block is written and re-added by `turbo` before repository-scoped commands 
 
 ## 渐进式加载索引（触发前必读）
 
-| 触发场景 | 必读文档 |
-| --- | --- |
-| 推送/PR 主线同步或桌面管理器正式发布与回退 | [repo-push-and-release.md](docs/agent-guides/repo-push-and-release.md) |
-| 更新或查询功能清单、iOS × EasyWork 计划状态与 `render_status.py` | [progress-and-alignment.md](docs/agent-guides/progress-and-alignment.md) |
-| 修改 Host 协议、Adapter、SKILL 分发、桥接恢复或版本兼容边界 | [host-protocol-and-lifecycle.md](docs/agent-guides/host-protocol-and-lifecycle.md) |
-| iOS Wi-Fi 真机调试、Android 固定 `.acceptance` 安装包或双端一致性维护 | [mobile-device-and-parity.md](docs/agent-guides/mobile-device-and-parity.md) |
-| 执行测试内容授权操作、真机测试样本处理或分阶段产物/磁盘回收 | [testing-and-resource-closeout.md](docs/agent-guides/testing-and-resource-closeout.md) |
+- 推送/PR 主线同步或桌面管理器正式发布与回退 → [repo-push-and-release.md](docs/agent-guides/repo-push-and-release.md)
+- 更新或查询功能清单、iOS × EasyWork 计划状态与 `render_status.py` → [progress-and-alignment.md](docs/agent-guides/progress-and-alignment.md)
+- 修改 Host 协议、Adapter、SKILL 分发、桥接恢复或版本兼容边界 → [host-protocol-and-lifecycle.md](docs/agent-guides/host-protocol-and-lifecycle.md)
+- iOS Wi-Fi 真机调试、Android 固定 `.acceptance` 安装包或双端一致性维护 → [mobile-device-and-parity.md](docs/agent-guides/mobile-device-and-parity.md)
+- 执行测试内容授权操作、真机测试样本处理或分阶段产物/磁盘回收 → [testing-and-resource-closeout.md](docs/agent-guides/testing-and-resource-closeout.md)

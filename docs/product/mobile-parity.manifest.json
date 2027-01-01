@@ -4458,6 +4458,12 @@
       "packages/codex-adapter/src/desktop-ipc.ts",
       "packages/codex-adapter/src/desktop-shared-control.ts",
       "scripts/desktop-shared-control.test.mjs"
+    ],
+    "ScheduledTasks": [
+      "apps/ios/Sources/ScheduledTasks.swift",
+      "apps/android/src/main/kotlin/com/agenthub/android/ScheduledTasksPage.kt",
+      "apps/host-agent/src/scheduled-tasks.ts",
+      "packages/protocol/src/scheduled-tasks.ts"
     ]
   },
   "groups": [
@@ -8962,6 +8968,25 @@
         "android": "not-verified-for-current-product"
       },
       "sourceNotes": "Compatibility fields are derived summaries, not current state authority. Sole current implementation/acceptance source remains docs/plans/android-ios-alignment-20261107/progress.md. Historical35d physical17 proof does not certify new Host integration. F19 card opening baseline remains accepted; Android F77 deferred until original75 priority work. INC02候选：EasyWork以既有resource/read和resource/download的严格range-v1分支映射共同固定版本状态、ETag/范围/租约/取消；iOS复用共同AVPlayer。视频完整下载改为有界落盘、完整摘要和原download-complete稳定ID回执后发布，不把部分缓存分享或播放标记成传输完成。旧端原完整API保留，Windows不声明尚未具备私有ACL保护的新范围能力；Android新播放器/适配仍未实现，原状态不变。专用模拟器DEBUG入口仅承载真实授权资源，不编造桌面消息；原公共播放器/入口未改范围沿MEDIA01匹配复用。未知取消在两Host记同一有界目标墓碑，防止授权乱序的迟到准备重开。当前为待检查候选，验收与合并只见EasyWork唯一台账F77-easywork-progressive-video。"
+    },
+    {
+      "id": "F79",
+      "group": "项目与任务",
+      "assertion": "从侧栏管理电脑定时任务，日历和列表共用任务信息。提交内容、启用或立即执行前核对共享目标，许可不重放操作，拒绝保留草稿，暂停与删除不受阻。",
+      "sourceAliases": ["ScheduledTasks", "UI"],
+      "androidStages": ["A4"],
+      "scenarios": ["S07", "S10"],
+      "ui": ["UI02", "UI21"],
+      "revision": 1,
+      "implementation": {
+        "ios": "code-present",
+        "android": "code-present"
+      },
+      "verification": {
+        "ios": "not-verified-for-current-product",
+        "android": "not-verified-for-current-product"
+      },
+      "sourceNotes": "定时任务经 Host 调度。各平台实现和验收范围以唯一功能清单为准。"
     }
   ],
   "changes": [
@@ -27810,6 +27835,225 @@
         "apps/ios/Sources/EasyWorkTransport.swift": "17eab197bba21f201cf44d84be5912491f5a99ee974ed4878cbd7fa83d9fdc48",
         "apps/ios/Sources/TaskHubClient.swift": "0123845dcca366577d7c9576040ca5d41ea1a48e76e9bf3c15e2abe40b0fe789",
         "scripts/direct-bonjour.test.mjs": "7af9c1f3b426680bc4507fc2355406c377ca124f727ed2b8ecc0050c90f4c01b"
+      }
+    },
+    {
+      "id": "coverage-7aaef8d7",
+      "baseCommit": "4c10efd832a64c5c6a1b1076ec8b30d00aa43c04",
+      "features": ["F77"],
+      "summary": "fix(mobile): 统一双端视频预览为原生播放器、声音控制与无位移缓冲提示",
+      "files": {
+        "apps/android/build.gradle.kts": "be606bf52c5c92fc616209acafe8093850c89ada5e957b5a68be25e8d39be0e4",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeAttachmentImageViewer.kt": "f8248d722b193d2eeae5af8eb6cedcff6d195be617a6cb5fc5920033fcc73d74",
+        "apps/android/src/main/res/layout/native_player_view.xml": "053bee01b6bc3f3bf2830e998078029e91e2a98303effba6c66a725063153978",
+        "apps/ios/Sources/AttachmentImagePreview.swift": "d089990773adcf02bff204872585250c7aa8cd1cfa6597161a75bc9ec42af317",
+        "apps/ios/Tests/CodexManageUITests.swift": "0b9286f6f8a11b3e2e9b4af1493edc4f967f0b9b411e5220f4210bee11ab30c7"
+      }
+    },
+    {
+      "id": "coverage-89368641",
+      "baseCommit": "20ae5ba8c42e21d1d8d1f8ba74b4e2bd7f59ae47",
+      "features": ["F19", "F24"],
+      "summary": "fix(mobile): 阅读长 Markdown 时保持位置，回到底部后恢复跟随",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/MobileMarkdownFollowTest.kt": "16fa000bab3be2addd1ffbd90290cd252bf2cad60dd589bc8b7b6f79fd340d0a"
+      }
+    },
+    {
+      "id": "coverage-b12165ef",
+      "baseCommit": "4f70c360755ce3d799e2a6542a46fd65e28e80a6",
+      "features": ["F17", "F20", "F23"],
+      "summary": "feat(mobile,host): 回复操作栏旁新增消息时间戳并同步适配 Codex、EasyWork 与 Antigravity",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/ReplyTimestampTest.kt": "8278541ffe7e1e2e57fbaf0e3696b8cc9f5fdc36755335ce07b1747fb142e8b3",
+        "apps/android/src/main/kotlin/com/agenthub/android/ToolContent.kt": "69c5290d06fff4332771b5a19a859bd6ca9736e20c5fbc1455ca6b004b38c9b7",
+        "apps/ios/Sources/SubagentHistory.swift": "cc252606acb4764a5cde7ccdb5af4c53b514ece9795735ca2c2825ddcacc303d",
+        "packages/codex-adapter/src/subagents.ts": "aae918ef14fb42aaa89482e58c630ce73f83e48d731c5415f721ce9deb8071f2",
+        "packages/mobile-core/src/commonMain/kotlin/com/agenthub/core/MessageProjection.kt": "2cade774ddeb658555ee7be5d610af8e9924de83e85972246de44c77a3f7f2f6",
+        "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/SessionPoliciesTest.kt": "2c51bfb2ec3264641e74715470bd15780b5d76f76ea65c4775b734c615dd868d",
+        "scripts/mobile/verify-ios-migration.swift": "99d9e09394eaf43e7f3bbd4adc910ec01f657eff021b5bcbbf4430a7a143afd6"
+      }
+    },
+    {
+      "id": "coverage-5d01279f",
+      "baseCommit": "3e3ff2d21a275024ce370d007b1d61002d5b0091",
+      "features": ["F79"],
+      "summary": "fix(scheduled-tasks): resolve live visual acceptance issues and add mobile UI tests",
+      "files": {
+        "apps/android/src/androidTest/kotlin/com/agenthub/android/ScheduledTasksAcceptanceTest.kt": "e189b404a532293ef839466ee175ca7876d8924dac28d92adfbdd923ef92dbd7",
+        "apps/android/src/main/kotlin/com/agenthub/android/ScheduledTasksPage.kt": "76112e5f74227cfe446103258959e159cb97966ec809ada7ce37a9b26234165d",
+        "apps/ios/CodexManage.xcodeproj/project.pbxproj": "5d61def2c42d3d4915063a87173c7d7cee680fafe96464bf7d0ca9abdd585066",
+        "apps/ios/Tests/ScheduledTasksUITests.swift": "a96f56398d958abb3faa386720e74c81ac9e85347e03d4d289062c473fb4e021"
+      }
+    },
+    {
+      "id": "coverage-3e3ff2d2",
+      "baseCommit": "b6cc42114c8a255b30495537212c82797fec985e",
+      "features": ["F79"],
+      "summary": "feat(scheduled-tasks): add background scheduler, hybrid completion, CLI, desktop and mobile UI",
+      "files": {
+        "apps/android/src/main/kotlin/com/agenthub/android/AgentHubApp.kt": "84dfa3d10cf3a3006749b1b844185e50caf598204b406065dd5ccdc4145af6fc",
+        "apps/android/src/main/kotlin/com/agenthub/android/NativeSheets.kt": "a942a580eee21baf9c39f42a1a97557bec1ef5af6cf7f970680be43d4ae33d02",
+        "apps/ios/Sources/ScheduledTasks.swift": "eb7c9122fba877501b9738a0717b1b9b9e8a0091e04346ddcd707a0545aaaee9",
+        "packages/protocol/src/index.ts": "51548af3677dd297028f92bf0d5990997ce53f8249f59dbb77f7399714b01b05",
+        "packages/protocol/src/scheduled-tasks.ts": "2684dede0e9a718b2eadbb15fb338e8b8e747dd6876d789af19edf41f8e2f001"
+      }
+    },
+    {
+      "id": "coverage-c2db2da5",
+      "baseCommit": "c4127a35a2e9af7d833fb7b571e6deb985843572",
+      "features": ["F04", "F57", "F63"],
+      "summary": "feat(host-grants): support bidirectional-by-default access grants with automatic unidirectional fallback",
+      "files": {
+        "apps/host-agent/src/access-grants.ts": "561862c748360b34e556bd9e03394f3f3add9cae39cf8d5335c33ecdbaff6d6a",
+        "apps/host-agent/src/operation-scope.ts": "faa99a44707346a01b8580bb4a9c3c3fc10b3754e3fa72a261a43e9a34ec8a23",
+        "apps/host-agent/src/private-connection-contract.ts": "9e2c26335bb949c852bff56715ae81293691973d9a7ecef245b9ea1d582c66c5",
+        "apps/host-agent/src/private-connections.ts": "84f5cb3de1fe1bf6f86501442f0a88fc237bc5723553ffa014151cffa24035b6",
+        "apps/host-agent/src/reciprocal-pairing.ts": "ca5953727538fe600b1037940ac93b15e8beabf5e8917bb6c079fe5ada273888",
+        "packages/protocol/src/codex-private-connection.ts": "34b906238b8ae440bb5e08c476467509281576974067948a1097438d1ea10287",
+        "packages/protocol/src/relay-transport.ts": "4a8c7d380bb9f0bf82e452d91974d2066fcfabf7db84a4e79669207ef3e95b97"
+      }
+    },
+    {
+      "id": "coverage-8a72b372",
+      "baseCommit": "3123d6f5c319f8e24c4b6fb1fe8caf72f8893d28",
+      "features": ["F17", "F18", "F48"],
+      "summary": "fix: reduce Antigravity conversation sync overhead",
+      "files": {
+        "apps/host-agent/src/antigravity/conversation-sync.ts": "d98cc149f7aba36936cad8b6696018b3a709c6714c738575ad760e4e02461f50"
+      }
+    },
+    {
+      "id": "coverage-677f020e",
+      "baseCommit": "73bdc538190f900ea2ae18535027459ffba96148",
+      "features": ["F34", "F79"],
+      "summary": "feat(host-desktop,service-runtime): add extensible Settings page and dynamic default model config",
+      "files": {
+        "apps/host-agent/src/antigravity/routes.ts": "36dfb194693137c87183f013e2aa3dfdac3ca8d58755d695e38ca278f9c4394e",
+        "apps/host-agent/src/local-admin-ipc.ts": "80bbd690f84b28b050db1e58609e640f986ca0f29740c81570b78eb32cbb087a",
+        "apps/host-agent/src/runtime-server.ts": "53bf42a6bb5df11c965fb1769999fd18385eddbc4be15abce3acb73da01d4274",
+        "packages/protocol/src/host-local-admin.ts": "53b6c19b642216218e2f45c951bc09211c00d7902111ae6760ad21e1d64f1d70"
+      }
+    },
+    {
+      "id": "coverage-7b930672",
+      "baseCommit": "75f10867ee8b207234d1d44f170f13f8d9902ea7",
+      "features": ["F59"],
+      "summary": "feat(transfer): 优化大文件流式传输、直连分片与连接复用",
+      "files": {
+        "apps/host-agent/src/direct-discovery.ts": "508bb2eb86798c489ec00e48d21b730a947b56fb8e2a4909f12a3eb7b69e0982",
+        "packages/protocol/src/uploads.ts": "d417ae8901b70d568f19a82274fc04e7b2cc328e349586b408273d1baf5f47e8"
+      }
+    },
+    {
+      "id": "coverage-ffe844b1",
+      "baseCommit": "8a6cee88918c94e866a5eb9d29c8e2add0c8da73",
+      "features": ["F05", "F31", "F59"],
+      "summary": "Isolate Windows Codex probes and improve upload and CLI availability",
+      "files": {
+        "apps/host-agent/src/file-transfers.ts": "e2bf427bcca53f7f4e0a610e3fa5f4a0f63c48ba8e61093bdd0f1794e7099bc2",
+        "packages/codex-adapter/src/desktop-installation-worker.ts": "ff2df87f114b65d58f3c15cf4c6f3940d261b2161d644ca77a879f24916fee36",
+        "packages/codex-adapter/src/desktop-prepared-bridge.ts": "aa21487018155f151b712672ffb4240289a9bd7888b2121ab76a800f8d220427",
+        "packages/codex-adapter/src/index.ts": "49bfaa9b6d81a2be553e9d183a2147f02a42732b9b4ab258b159ccb6d2532de4"
+      }
+    },
+    {
+      "id": "coverage-3c794c71",
+      "baseCommit": "e7516679166287293e938fcc2381311c6923fb4f",
+      "features": ["F05"],
+      "summary": "feat(host-desktop): 补齐 Windows Host 受保护首装闭环并统一双端自动初始化",
+      "files": {
+        "apps/host-agent/src/host-identity-tls.ts": "6c630138d3d12357d0cb5676e23355216150c067b205817ac5aa382233872b5a"
+      }
+    },
+    {
+      "id": "coverage-c9570587",
+      "baseCommit": "ffe844b150a1db6c20255cca12b0ad2729349b4a",
+      "features": ["F05", "F17", "F26", "F31", "F59"],
+      "summary": "fix(windows): keep shared probes warm and unblock runtime uploads",
+      "files": {
+        "apps/host-agent/src/resumable-uploads.ts": "2b20f5150cd3890a7c5ad7501e4d3dbf9517043216d40294640c22d526eae536",
+        "packages/codex-adapter/src/desktop-installation.ts": "863139443daad459e99b554a406e0fec70ac035ca7e892c91243db403cba1471",
+        "packages/codex-adapter/src/desktop-ipc.ts": "889cc25bc106d048165f3fcb1b474e93babfff8d542b83ac5c79c29206d8d3c3",
+        "packages/codex-adapter/src/desktop-platform.ts": "a99cfa862ca14752350bad3d92ae0e3a0726c2cfc314b6a3550701212d33af85",
+        "packages/codex-adapter/src/desktop-private-state-native-worker.ts": "4860982a995e9adb6900de5b71fc01bf73d1219d2f06b4c9f4f91a65e3be847a",
+        "packages/codex-adapter/src/desktop-private-state-native.ts": "f01f76a97c6aebe7489d4a8ea52cfae7f41faa4f828779002009634639f7c0f6",
+        "packages/codex-adapter/src/desktop-shared-control.ts": "1753f36fb5e5790aeaa4ec745587df4d7ccc9afb004d6b4d43226efb0247b145",
+        "packages/codex-adapter/src/desktop-workspace-view.ts": "5aae4b1635aef3ac6d837cc8de373286a6aae4bc4d8df15c608a63a91b75959d",
+        "packages/codex-adapter/src/diagnostic-events.ts": "195e82413ea2f63772896579a2de7afcf5fbfd19ee193d94ae6ba4594a70dc84",
+        "packages/codex-adapter/src/fork-worktree.ts": "cbf5f4a4cc8ee80e12560f98168f6986270eda7673ea0ba7254bcc3ef64cbe72",
+        "packages/codex-adapter/src/history-reader.ts": "5810d491693ae6f1e947e6749d049d0e7730f0018cea7384ad3ac31bace2be0b",
+        "packages/codex-adapter/src/runtime-persistence.ts": "f5bc35c9e267cc23ad8f3cbc14713b4088b9a2eebdf1420b1787d864271034f3",
+        "packages/codex-adapter/src/runtime-state-encoder.ts": "781ea6c77941e69fa0ae99ad1b25c19b679289d3275b8bfce38763bf40f1fd52",
+        "packages/codex-adapter/src/runtime.ts": "210a879d879cc6f783f30927650902f89bde6dae0a91d11b6705b1944c98ce66",
+        "packages/codex-adapter/src/windows-process.ts": "8c132f0a599e71e8ddcaafdb3371b2557f478e41b21ff7308fb4b9f8bcae0b12",
+        "packages/codex-adapter/src/windows-shared-service.ts": "53099e1863292bbc1855880990ff0e94fe4d72033bb5d84441b0020406db7143",
+        "scripts/runtime-reconnect-diagnostics.test.mjs": "d7a504724a88ad4a0eb56ea5cca2091e8fa8a4862b735bdab90814a9cb5c3773",
+        "scripts/windows-control-smoke.mjs": "e2c3c3d085c6164f9dddd67cef68b988f80ede97c1ea47df00f4c265af32f716",
+        "scripts/windows-private-state-native.test.mjs": "cd02494b7e5ce0b64add5761f0900040515c2242dc0c4795c3b8a9ad8fb3acc9"
+      }
+    },
+    {
+      "id": "coverage-0652cbe4",
+      "baseCommit": "ebbd7484ced9f7dd02e197009facf52701c54909",
+      "features": ["F79"],
+      "summary": "fix(settings): address R2 dual-review P1 findings (Windows ACL, offline effort lock, schedule transitions, lazy ledger)",
+      "files": {
+        "apps/host-agent/src/scheduled-tasks.ts": "d0c3aebb51363de51fdecd7bb83ec692caa8a688818728f2a2fda42a83d25fe9"
+      }
+    },
+    {
+      "id": "coverage-ebbd7484",
+      "baseCommit": "677f020e3fde006a82927cb16bf09cff313401ee",
+      "features": ["F05", "F26", "F34"],
+      "summary": "fix(host-desktop,service-runtime,codex-adapter): resolve R1 dual-review P0/P1 findings",
+      "files": {
+        "packages/codex-adapter/src/desktop-creation.ts": "3e6b0866543eaed58d01316611d1de0511a3eae44e17f79c26df786423499b38",
+        "packages/codex-adapter/src/runtime-session.ts": "299127e55113f18304b34d6089ce1cbe693e38ca226e8a13daf5212640458478"
+      }
+    },
+    {
+      "id": "coverage-c76e3eb0",
+      "baseCommit": "c9a46fbc075b3759f1eb1d828ec0da5c895dfb03",
+      "features": ["F17", "F26"],
+      "summary": "fix(codex,antigravity): 原桌面共享服务准备空会话并消除 Antigravity Sidecar 高 CPU 轮询",
+      "files": {
+        "packages/codex-adapter/src/desktop-thread-preparer.ts": "e4c287b5e5cc50af1bbb5e908f1073fc5ec78787f6ae3ccb3279ab4ceed2e32b"
+      }
+    },
+    {
+      "id": "coverage-f76a8634",
+      "baseCommit": "691e1b0356b9c5df586a1b66ff213fa747b50480",
+      "features": ["F26", "F43", "F44"],
+      "summary": "fix(codex,cli): 修复发送状态未确认导致的假成功、creations.json 膨胀阻塞与共享归属校验超时",
+      "files": {
+        "scripts/desktop-shared-control.test.mjs": "123fab34eb8c723f0c7cf87b2b84f82439de8299cae2c122febfe3c7c7f5f80a"
+      }
+    },
+    {
+      "id": "coverage-a4b719f0",
+      "baseCommit": "20ae5ba8c42e21d1d8d1f8ba74b4e2bd7f59ae47",
+      "features": ["F31"],
+      "summary": "test(ios): 补齐附件恢复测试的 UniformTypeIdentifiers 导入",
+      "files": {
+        "scripts/easywork-first-creation.test.mjs": "d97d20f21e82f298b45cb565818277731f1234d11f6cef751f60a643c408e5f6"
+      }
+    },
+    {
+      "id": "ios-scheduled-sharing-permission",
+      "baseCommit": "b5914533654e0bea75ab7a75b39558e814951b2a",
+      "features": ["F64", "F79"],
+      "summary": "定时任务按电脑、执行客户端和模型单独许可，允许后需再次操作。复用共享设置，更新双语资源和模拟器测试。",
+      "files": {
+        "apps/android/src/androidTest/assets/localization-catalog.json": "614376e3762f29572d2fbf9e496c88a025a852263867010a82da459d5613d666",
+        "apps/android/src/main/res/values-zh/product_strings.xml": "021d30ad54ca8785d79a087c1eac34b81adc5650a1fc34adbaa83140b5355132",
+        "apps/android/src/main/res/values/product_strings.xml": "7c3864745b66010c152c78fa32df3a9d7b7dbff676aa0a8b13f1b2f214707058",
+        "apps/ios/Resources/en.lproj/Localizable.strings": "9e21936814997c376a4de7d76a1bd7232d80b9f738e95fce07c13de59fe06d53",
+        "apps/ios/Resources/zh-Hans.lproj/Localizable.strings": "ed1c05d9a3e2b5b15a01e194f7574a8e8ebf65bd71a1dff886723d5dfb21b983",
+        "apps/ios/Sources/RootView.swift": "497ba46d3448818dbe90dc8d493f29442dd12c45f41a2abed5d1aaa1e2810104",
+        "apps/ios/Sources/ScheduledTasks.swift": "35d83c6f3cab5bc39ffb364a8c282407fd2a4486005d3223a52ced02d598150a",
+        "apps/ios/Sources/Sheets.swift": "74302144783bbedc02c3a635a8237fef5fee026a0bc93466ed0bbb6fb504b1fc",
+        "apps/ios/Tests/ScheduledTasksUITests.swift": "3e04317648e4c0fae4c408da6e386b7411fd7d9e534cf992513498924cc3af09"
       }
     }
   ]

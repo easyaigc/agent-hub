@@ -2019,6 +2019,9 @@
     <string name="product_fad6e8e66bbc04cfb34876b3" formatted="false">"%@m ago"</string>
     <string name="product_a9d7969dbe194c0c8c61e0f8" formatted="false">"Yesterday %@"</string>
     <string name="product_543c5b7a5c11a65877460fa8" formatted="false">"Running in background"</string>
+    <string name="product_3c39e9bde120ddb5f92906e9" formatted="false">"Scheduled tasks"</string>
+    <string name="product_0861ebe5f82e5c47b698b5b0" formatted="false">"The task or sharing destination has changed. Refresh scheduled tasks and try again."</string>
+    <string name="product_bb518a6a87c0121dcce3648c" formatted="false">"This computer stores the task and its settings. The selected client and its configured third-party AI service process it now or on schedule. EasyWork may forward it to another paired computer. Permission applies to future scheduled tasks. Follow Computer uses the configuration in effect when the task runs."</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"Your connections, drafts, and conversations are preserved. Retry reading. Empty data will not be saved before recovery."</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"Start a new conversation"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"Choose a project or continue a conversation from the sidebar."</string>

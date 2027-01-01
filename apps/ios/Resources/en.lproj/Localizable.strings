@@ -2042,3 +2042,6 @@
 "%@分钟前" = "%@m ago";
 "昨天 %@" = "Yesterday %@";
 "后台执行中" = "Running in background";
+"定时任务" = "Scheduled tasks";
+"任务或共享目标已变化，请刷新定时任务后重试。" = "The task or sharing destination has changed. Refresh scheduled tasks and try again.";
+"任务内容和设置会保存在这台电脑上，按计划或立即交给所选客户端及其配置的第三方 AI 服务处理。EasyWork 可能转交给另一台已配对的电脑。授权适用于后续定时任务，跟随电脑时使用执行时的配置。" = "This computer stores the task and its settings. The selected client and its configured third-party AI service process it now or on schedule. EasyWork may forward it to another paired computer. Permission applies to future scheduled tasks. Follow Computer uses the configuration in effect when the task runs.";

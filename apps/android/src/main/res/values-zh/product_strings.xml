@@ -2019,6 +2019,9 @@
     <string name="product_fad6e8e66bbc04cfb34876b3" formatted="false">"%@分钟前"</string>
     <string name="product_a9d7969dbe194c0c8c61e0f8" formatted="false">"昨天 %@"</string>
     <string name="product_543c5b7a5c11a65877460fa8" formatted="false">"后台执行中"</string>
+    <string name="product_3c39e9bde120ddb5f92906e9" formatted="false">"定时任务"</string>
+    <string name="product_0861ebe5f82e5c47b698b5b0" formatted="false">"任务或共享目标已变化，请刷新定时任务后重试。"</string>
+    <string name="product_bb518a6a87c0121dcce3648c" formatted="false">"任务内容和设置会保存在这台电脑上，按计划或立即交给所选客户端及其配置的第三方 AI 服务处理。EasyWork 可能转交给另一台已配对的电脑。授权适用于后续定时任务，跟随电脑时使用执行时的配置。"</string>
     <string name="product_c976e6d4de966413acdfd317" formatted="false">"原有连接、草稿和聊天已保留。请重试读取，恢复前不会保存空数据。"</string>
     <string name="product_bab6ab18451fc036b332b4c9" formatted="false">"开始一段新对话"</string>
     <string name="product_bede0bb6493366b4247cc58d" formatted="false">"从侧栏选择项目或继续对话。"</string>

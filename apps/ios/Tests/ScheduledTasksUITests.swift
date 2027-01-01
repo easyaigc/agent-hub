@@ -166,4 +166,105 @@ final class ScheduledTasksUITests: XCTestCase {
     sleep(1)
     saveScreenshot("ios-06-create-sheet", to: shotDir)
   }
+  // Run only against the isolated loopback fixture. The fixture rejects writes after
+  // recording them, so no scheduler or external model receives this synthetic text.
+  @MainActor func testScheduleConsentLoopback() async throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let raw = env["ANTIGRAVITY_SHARED_CHAT_FIXTURE"] ?? env["TEST_RUNNER_ANTIGRAVITY_SHARED_CHAT_FIXTURE"],
+          let url = URL(string: raw) else { throw XCTSkip("Requires isolated loopback fixture") }
+    let (data, _) = try await URLSession.shared.data(from: url)
+    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+    let endpoint = try XCTUnwrap(fixture["endpoint"])
+    XCTAssertTrue(endpoint.hasPrefix("http://127.0.0.1:"))
+    let token = try XCTUnwrap(fixture["token"])
+    let evidence = try XCTUnwrap(fixture["evidenceUrl"].flatMap(URL.init(string:)))
+    func posts() async throws -> [[String: Any]] {
+      let (data, _) = try await URLSession.shared.data(from: evidence)
+      let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+      return try XCTUnwrap(json["schedulePosts"] as? [[String: Any]])
+    }
+    func fill(_ field: XCUIElement, _ value: String) {
+      field.tap()
+      let previous = field.value as? String ?? ""
+      if !previous.isEmpty { field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count)) }
+      field.typeText(value)
+      if app.buttons["完成输入"].isHittable { app.buttons["完成输入"].tap() }
+    }
+    func reveal(_ element: XCUIElement) {
+      for _ in 0..<8 where !element.isHittable { app.swipeUp() }
+    }
+    app.launchArguments = ["-ui-testing", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+    app.launch()
+    XCTAssertTrue(app.buttons["client-switch"].waitForExistence(timeout: 30))
+    app.buttons["client-switch"].tap()
+    let add = app.buttons["add-client"]
+    XCTAssertTrue(add.waitForExistence(timeout: 15)); add.tap()
+    let method = app.buttons["client-connection-method"]
+    XCTAssertTrue(method.waitForExistence(timeout: 15)); method.tap()
+    let manual = app.buttons["手动连接"].firstMatch
+    XCTAssertTrue(manual.waitForExistence(timeout: 8)); manual.tap()
+    let address = app.textFields["client-address"]
+    XCTAssertTrue(address.waitForExistence(timeout: 10)); fill(address, endpoint)
+    let secret = app.secureTextFields["client-token"]
+    XCTAssertTrue(secret.waitForExistence(timeout: 10)); fill(secret, token)
+    let connect = app.buttons["connect-client"]; reveal(connect); connect.tap()
+    let connected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: secret)
+    XCTAssertEqual(XCTWaiter.wait(for: [connected], timeout: 30), .completed)
+    for title in ["以后", "Not Now", "暂不", "完成"] {
+      let button = app.buttons[title].firstMatch
+      if button.exists && button.isHittable { button.tap() }
+    }
+    let sidebar = app.buttons["open-sidebar"]
+    XCTAssertTrue(sidebar.waitForExistence(timeout: 20)); sidebar.tap()
+    let entry = app.buttons["sidebar-scheduled-tasks"]
+    XCTAssertTrue(entry.waitForExistence(timeout: 10)); entry.tap()
+    let create = app.buttons["scheduled-tasks-create"]
+    XCTAssertTrue(create.waitForExistence(timeout: 15)); create.tap()
+    XCTAssertTrue(app.navigationBars["新建定时任务"].waitForExistence(timeout: 10))
+    let name = app.textFields["任务名称"]
+    XCTAssertTrue(name.waitForExistence(timeout: 5)); name.tap(); name.typeText("Synthetic consent test")
+    let prompt = app.textViews.firstMatch; reveal(prompt)
+    XCTAssertTrue(prompt.waitForExistence(timeout: 10)); prompt.tap(); prompt.typeText("[synthetic schedule marker]")
+    let save = app.buttons["保存"]
+    XCTAssertTrue(save.waitForExistence(timeout: 5)); XCTAssertTrue(save.isEnabled); save.tap()
+    let decline = app.buttons["ai-sharing-decline"]
+    XCTAssertTrue(app.navigationBars["AI 数据共享"].waitForExistence(timeout: 10), "First save must request consent")
+    reveal(decline)
+    XCTAssertTrue(decline.waitForExistence(timeout: 5))
+    let count0 = try await posts().count
+    XCTAssertEqual(count0, 0, "First save must not send")
+    reveal(decline); decline.tap()
+    XCTAssertTrue(name.waitForExistence(timeout: 5)); XCTAssertEqual(name.value as? String, "Synthetic consent test")
+    XCTAssertTrue((prompt.value as? String ?? "").contains("[synthetic schedule marker]"))
+    let count1 = try await posts().count
+    XCTAssertEqual(count1, 0, "Decline must not send")
+    save.tap()
+    let allow = app.buttons["ai-sharing-allow"]
+    XCTAssertTrue(app.navigationBars["AI 数据共享"].waitForExistence(timeout: 10)); reveal(allow)
+    XCTAssertTrue(allow.waitForExistence(timeout: 5)); allow.tap()
+    XCTAssertTrue(name.waitForExistence(timeout: 5))
+    let count2 = try await posts().count
+    XCTAssertEqual(count2, 0, "Allow only records permission")
+    save.tap()
+    let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+      self.app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Synthetic fixture rejection'")).firstMatch.exists
+    }, object: app)
+    _ = XCTWaiter.wait(for: [expectation], timeout: 10)
+    let sent = try await posts()
+    XCTAssertEqual(sent.count, 1, "Second save sends exactly once")
+    XCTAssertEqual(sent.first?["prompt"] as? String, "[synthetic schedule marker]")
+    XCTAssertEqual(sent.first?["agent"] as? String, "antigravity")
+    let agent = app.buttons.matching(NSPredicate(format: "label CONTAINS '执行 Agent'")).firstMatch
+    for _ in 0..<8 where !agent.isHittable { app.swipeDown() }
+    XCTAssertTrue(agent.waitForExistence(timeout: 5)); agent.tap()
+    let codex = app.buttons["Codex"].firstMatch
+    XCTAssertTrue(codex.waitForExistence(timeout: 5)); codex.tap()
+    save.tap()
+    XCTAssertTrue(app.navigationBars["AI 数据共享"].waitForExistence(timeout: 10), "Changing Agent requires new consent")
+    reveal(decline); XCTAssertTrue(decline.waitForExistence(timeout: 5))
+    let count3 = try await posts().count
+    XCTAssertEqual(count3, 1, "Changing Agent must not send before consent")
+    reveal(decline); decline.tap()
+  }
+
 }

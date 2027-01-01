@@ -1,3 +1,4 @@
+import MobileCore
 import SwiftUI
 
 struct ScheduledTaskScheduleSpec: Codable, Equatable, Sendable {
@@ -322,6 +323,93 @@ private enum ScheduledListFilter: String, CaseIterable {
   }
 }
 
+// Scope the grant to the scheduler, not the chat open underneath this sheet.
+// The v1 scheduler picks the execution route at dispatch time.
+@MainActor private struct ScheduledSharing: DynamicProperty {
+  @EnvironmentObject private var store: SessionStore
+  @State private var pending: AISharingRequest?
+  @State private var failure: String?
+
+  private func scope(_ client: Client, agent: String, model: String?) -> AISharingScope? {
+    guard let current = store.client, current.id == client.id, !current.isDemo,
+      !current.isAuthorizationExpired(), current.endpoint == client.endpoint,
+      current.agentConnection?.target == client.agentConnection?.target,
+      current.agentConnection?.credentialRef == client.agentConnection?.credentialRef,
+      current.codexDirect?.target == client.codexDirect?.target,
+      current.codexDirect?.fingerprint == client.codexDirect?.fingerprint,
+      current.authorization?.grantId == client.authorization?.grantId else { return nil }
+
+    let host = client.agentConnection?.target ?? client.codexDirect?.target
+    let workspace = store.currentWorkspace(for: current, agentId: agent)?.readTarget
+    let destination = host?.agentId == agent ? host : (workspace?.agentId == agent ? workspace : nil)
+    guard (host?.hostId ?? client.id) == client.id,
+      (destination?.hostId ?? client.id) == client.id else { return nil }
+    let binding = client.codexDirect?.fingerprint ?? client.agentConnection?.credentialRef ?? client.endpoint ?? ""
+    let identity = CodexMachineStorage.encoded([
+      binding, client.authorization?.grantId ?? "", host.map(CodexMachineStorage.machine) ?? [],
+      destination?.runtimeId ?? "",
+    ])
+    let target = AgentRuntimeTarget(agentId: agent, hostId: client.id,
+      workspaceId: destination?.workspaceId ?? client.id, runtimeId: "scheduled-tasks:v1:" + identity,
+      account: destination?.account)
+    return AISharingScope(target: target, model: AISharingRules.shared.model(value: model))
+  }
+
+  private var changed: String {
+    L10n.tr("任务或共享目标已变化，请刷新定时任务后重试。")
+  }
+
+  // A grant never owns the button action. Recheck the live task before a
+  // previously granted action, including after an edit on another device.
+  func authorize(_ client: Client, task: ScheduledTaskRecord?, agent: String, model: String?) async -> Bool {
+    guard pending == nil else { return false }
+    guard (task?.hostId ?? client.id) == client.id,
+      let requested = scope(client, agent: agent, model: model) else { failure = changed; return false }
+    guard store.saved.aiSharingGrants?.contains(where: { $0.scope == requested }) == true else {
+      pending = AISharingRequest(scope: requested, targetKey: client.id, computerName: client.displayName,
+        agentName: L10n.tr("定时任务") + " · " + scheduledAgentLabel(agent),
+        modelName: requested.model == "follow-computer" ? L10n.tr("跟随电脑端配置") : requested.model)
+      return false
+    }
+    if let task {
+      do {
+        let list = try await ScheduledTasksClient.list(client)
+        guard list.hostId == client.id, let fresh = list.tasks.first(where: { $0.id == task.id }),
+          fresh.hostId == task.hostId, fresh.agent == task.agent, fresh.model == task.model,
+          fresh.projectId == task.projectId, fresh.threadId == task.threadId,
+          fresh.sessionMode == task.sessionMode, fresh.prompt == task.prompt else {
+          failure = changed
+          return false
+        }
+      } catch {
+        failure = error.localizedDescription
+        return false
+      }
+    }
+    guard scope(client, agent: agent, model: model) == requested,
+      store.saved.aiSharingGrants?.contains(where: { $0.scope == requested }) == true else {
+      failure = changed
+      return false
+    }
+    return true
+  }
+
+  func present<Content: View>(_ content: Content, client: Client) -> some View {
+    content.sheet(item: $pending) { request in
+      AISharingConsentView(scheduled: true, request: request, allow: {
+        defer { pending = nil }
+        guard pending?.id == request.id,
+          scope(client, agent: request.scope.target.agentId, model: request.scope.model) == request.scope
+        else { failure = changed; return }
+        store.recordAISharingGrant(request)
+      }, dismiss: { if pending?.id == request.id { pending = nil } })
+    }
+    .alert(L10n.tr("定时任务"), isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+      Button(L10n.tr("确定")) { failure = nil }
+    } message: { Text(failure ?? "") }
+  }
+}
+
 @MainActor private final class ScheduledTasksViewModel: ObservableObject {
   let client: Client
   @Published var mode: ScheduledViewMode = .day
@@ -354,6 +442,9 @@ private enum ScheduledListFilter: String, CaseIterable {
       async let listCall = ScheduledTasksClient.list(client)
       async let calCall = ScheduledTasksClient.calendar(client, range: range, date: dayKey(selectedDate))
       let (listRes, calRes) = try await (listCall, calCall)
+      guard listRes.hostId == client.id, calRes.hostId == client.id,
+        listRes.tasks.allSatisfy({ $0.hostId == client.id }), calRes.blocks.allSatisfy({ $0.hostId == client.id })
+      else { throw HostServiceError.message(L10n.tr("任务或共享目标已变化，请刷新定时任务后重试。")) }
       tasks = listRes.tasks
       blocks = calRes.blocks
     } catch {
@@ -462,6 +553,7 @@ private func formatHHMM(_ iso: String?) -> String {
 }
 
 struct ScheduledTasksView: View {
+  private var sharing = ScheduledSharing()
   let client: Client
   @Environment(\.dismiss) private var dismiss
   @StateObject private var model: ScheduledTasksViewModel
@@ -494,6 +586,10 @@ struct ScheduledTasksView: View {
   }
 
   var body: some View {
+    sharing.present(page, client: client)
+  }
+
+  private var page: some View {
     NavigationStack {
       VStack(spacing: 0) {
         Picker("", selection: $model.mode) {
@@ -797,7 +893,12 @@ struct ScheduledTasksView: View {
                     "",
                     isOn: Binding(
                       get: { task.enabled },
-                      set: { next in Task { await model.toggle(task, enabled: next) } }
+                      set: { next in
+                        Task {
+                          if next { guard await sharing.authorize(client, task: task, agent: task.agent, model: task.model) else { return } }
+                          await model.toggle(task, enabled: next)
+                        }
+                      }
                     )
                   )
                   .labelsHidden()
@@ -825,7 +926,12 @@ struct ScheduledTasksView: View {
             .contentShape(Rectangle())
             .onTapGesture { selectedTask = task }
             .swipeActions(edge: .trailing) {
-              Button("立即执行") { Task { await model.runNow(task) } }.tint(.blue)
+              Button("立即执行") {
+                Task {
+                  guard await sharing.authorize(client, task: task, agent: task.agent, model: task.model) else { return }
+                  await model.runNow(task)
+                }
+              }.tint(.blue)
               Button("删除", role: .destructive) { Task { await model.delete(task) } }
             }
           }
@@ -838,6 +944,7 @@ struct ScheduledTasksView: View {
 }
 
 private struct ScheduledTaskDetailSheet: View {
+  private var sharing = ScheduledSharing()
   let client: Client
   let task: ScheduledTaskRecord
   let onChanged: () -> Void
@@ -848,6 +955,10 @@ private struct ScheduledTaskDetailSheet: View {
   @State private var error: String?
 
   var body: some View {
+    sharing.present(page, client: client)
+  }
+
+  private var page: some View {
     NavigationStack {
       List {
         Section("任务配置") {
@@ -864,6 +975,7 @@ private struct ScheduledTaskDetailSheet: View {
           Button("立即执行") {
             Task {
               do {
+                guard await sharing.authorize(client, task: task, agent: task.agent, model: task.model) else { return }
                 _ = try await ScheduledTasksClient.runNow(client, scheduleId: task.id)
                 onChanged()
                 await loadRuns()
@@ -873,6 +985,7 @@ private struct ScheduledTaskDetailSheet: View {
           Button(task.enabled ? "暂停任务" : "启用任务") {
             Task {
               do {
+                if !task.enabled { guard await sharing.authorize(client, task: task, agent: task.agent, model: task.model) else { return } }
                 _ = try await ScheduledTasksClient.setEnabled(client, scheduleId: task.id, enabled: !task.enabled)
                 onChanged()
                 dismiss()
@@ -966,6 +1079,7 @@ private struct ScheduledTaskDetailSheet: View {
 }
 
 private struct ScheduledTaskEditorSheet: View {
+  private var sharing = ScheduledSharing()
   let client: Client
   let existing: ScheduledTaskRecord?
   let onSaved: () -> Void
@@ -1005,6 +1119,10 @@ private struct ScheduledTaskEditorSheet: View {
   }
 
   var body: some View {
+    sharing.present(page, client: client)
+  }
+
+  private var page: some View {
     NavigationStack {
       Form {
         Section("基本信息") {
@@ -1057,6 +1175,7 @@ private struct ScheduledTaskEditorSheet: View {
           Section { Text(error).foregroundStyle(.red).font(.footnote) }
         }
       }
+      .disabled(saving)
       .navigationTitle(existing == nil ? "新建定时任务" : "编辑定时任务")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -1070,9 +1189,14 @@ private struct ScheduledTaskEditorSheet: View {
   }
 
   private func save() async {
+    guard !saving else { return }
     saving = true
     error = nil
     defer { saving = false }
+    // Match Host updateTask: changing agent or entering reuse clears model and effort.
+    let resetModel = existing.map { $0.agent != agent || ($0.sessionMode != "reuse" && sessionMode == "reuse") } ?? false
+    let selectedModel = resetModel ? nil : existing?.model
+    guard await sharing.authorize(client, task: existing, agent: agent, model: selectedModel) else { return }
     let schedule: [String: Any]
     if scheduleKind == "interval" {
       schedule = ["kind": "interval", "intervalMinutes": intervalMinutes, "timezone": TimeZone.current.identifier]
@@ -1091,6 +1215,10 @@ private struct ScheduledTaskEditorSheet: View {
       "timeoutMinutes": timeoutMinutes,
       "prompt": prompt.trimmingCharacters(in: .whitespacesAndNewlines),
     ]
+    if resetModel {
+      payload["model"] = NSNull()
+      payload["effort"] = NSNull()
+    }
     if sessionMode == "reuse", !threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       payload["threadId"] = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
     }

@@ -13,15 +13,12 @@ import {
   Tray,
 } from 'electron';
 import { execFile } from 'node:child_process';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
-  ensurePrivateDirectory,
   inspectCompanionStatus,
   installCompanionAssets,
   resolveAgentHubConfigDir,
-  writeAtomicPrivateFile,
   type TrustAnchorKey,
 } from '@codex-manage/service-runtime';
 import {
@@ -54,7 +51,7 @@ import {
 } from './rescue-update.js';
 import { HostDesktopServiceController } from './service-controller.js';
 import { handleWindowsSquirrelEvents } from './squirrel-events.js';
-import { DesktopManagerStore, type SecretProtector } from './store.js';
+import { DesktopManagerStore } from './store.js';
 import { detectWindowsProcessElevated } from './windows-elevation.js';
 
 // Handle Windows Squirrel lifecycle flags FIRST so install/update/uninstall never touch independent Host
@@ -245,48 +242,6 @@ async function runPrereleasePackagedE2e(
   );
   isQuitting = true;
   app.quit();
-}
-
-/**
- * Strictly-private local AES-256-GCM secret protector backed by a `0600` (POSIX) / single-user DACL
- * key file in `storeDir`, avoiding macOS Keychain authorization popups during autonomous Agent/CLI use.
- */
-function createPrivateFileSecretProtector(storeDir: string): SecretProtector {
-  ensurePrivateDirectory(storeDir);
-  const keyPath = join(storeDir, '.local-vault.key');
-  const getKey = (create = false): Buffer => {
-    if (existsSync(keyPath)) {
-      const raw = Buffer.from(readFileSync(keyPath, 'utf8').trim(), 'base64');
-      if (raw.length === 32) return raw;
-      throw new Error('本机安全存储密钥损坏，已保留原文件');
-    }
-    if (!create) throw new Error('找不到本机安全存储密钥');
-    const generated = randomBytes(32);
-    writeAtomicPrivateFile(keyPath, generated.toString('base64') + '\n');
-    return generated;
-  };
-  return {
-    isAvailable: () => true,
-    encrypt: (plainUtf8: string) => {
-      const key = getKey(true);
-      const iv = randomBytes(12);
-      const cipher = createCipheriv('aes-256-gcm', key, iv);
-      const encrypted = Buffer.concat([cipher.update(plainUtf8, 'utf8'), cipher.final()]);
-      const tag = cipher.getAuthTag();
-      return Buffer.concat([iv, tag, encrypted]).toString('base64');
-    },
-    decrypt: (cipherBase64: string) => {
-      const key = getKey();
-      const raw = Buffer.from(cipherBase64, 'base64');
-      if (raw.length < 28) throw new Error('Invalid local vault ciphertext');
-      const iv = raw.subarray(0, 12);
-      const tag = raw.subarray(12, 28);
-      const body = raw.subarray(28);
-      const decipher = createDecipheriv('aes-256-gcm', key, iv);
-      decipher.setAuthTag(tag);
-      return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
-    },
-  };
 }
 
 /** Crisp tray icon: template SVG on macOS; brand icon (or fallback SVG) on Windows. */
@@ -1368,7 +1323,7 @@ if (!squirrelEvent.handled) {
           storeDir,
           prereleaseE2eConfig
             ? { isAvailable: () => false, encrypt: (s) => s, decrypt: (s) => s }
-            : createPrivateFileSecretProtector(storeDir),
+            : undefined,
           !prereleaseE2eConfig && process.platform === 'win32'
             ? {
                 isAvailable: () => safeStorage.isEncryptionAvailable(),

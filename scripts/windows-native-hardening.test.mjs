@@ -660,7 +660,7 @@ test('assertUpgradeLauncherSourceCompatibility allows cross-version private-stat
   ]);
 });
 
-test('Windows private-state protect pre-check allows parent-inherited Allow ACEs for BA/SYSTEM owners while keeping explicit external SIDs and check/post-write strict across Rust, C#, and PowerShell', () => {
+test('Windows private-state protect pre-check only strips inherited read/execute ACEs for BA/SYSTEM owners while keeping explicit external SIDs and check/post-write strict across Rust, C#, and PowerShell', () => {
   const rs = readFileSync(
     join(repoRoot, 'packages/windows-native-helper/src/win_private_state.rs'),
     'utf8',
@@ -671,16 +671,13 @@ test('Windows private-state protect pre-check allows parent-inherited Allow ACEs
   );
   const ts = readFileSync(join(repoRoot, 'packages/service-runtime/src/host-lifecycle.ts'), 'utf8');
 
-  // Rust helper: strict check(false) & post-write check(true) never allow inherited untrusted ACEs;
-  // only apply_private_dacl pre-check for non-user trusted owners passes allow_inherited_untrusted=true
-  // and enforces READ_CONTROL|WRITE_DAC user ACE + INHERITED_ACE_FLAG (0x10) for external Allow ACEs.
+  // Keep the three protection paths on the same read/execute mask.
   assert.match(rs, /const INHERITED_ACE_FLAG: u8 = 0x10;/);
   assert.match(rs, /const USER_PROTECT_PRECHECK_MASK: u32 = READ_CONTROL \| WRITE_DAC;/);
-  assert.match(rs, /check_handle_security_inner\(handle, user, require_protected, false\)/);
-  assert.match(rs, /check_handle_security_inner\(handle, user, false, true\)\?/);
-  assert.match(rs, /if !\(allow_inherited_untrusted && inherited\)/);
-  assert.match(rs, /return check_handle_security\(handle, user, true\);/);
-  assert.match(rs, /check_handle_security\(handle, user, true\)\s*\}\s*\}/);
+  assert.match(rs, /allowed.Mask & !\(FILE_GENERIC_READ \| FILE_GENERIC_EXECUTE\) == 0/);
+  assert.match(rs, /check_handle_security\(handle.0, user, AclCheck::Existing\)/);
+  assert.match(rs, /return check_handle_security\(handle, user, AclCheck::Protected\);/);
+  assert.match(rs, /check_handle_security\(handle, user, AclCheck::Protected\)\s*\}\s*\}/);
 
   // C# private-state: CheckOwner / CheckAccess enforce 0x00060000 and AceFlags.Inherited only when
   // allowInheritedUntrusted=true (action != "check" pre-write); post-write CheckRetainedOwner & CheckAccess pass false.
@@ -689,7 +686,8 @@ test('Windows private-state protect pre-check allows parent-inherited Allow ACEs
     /CheckRetainedOwner\(file, info, current, sid, action, path, action != "check"\)/,
   );
   assert.match(cs, /\(ace\.AccessMask & 0x00060000\) == 0x00060000/);
-  assert.match(cs, /!\(allowInheritedUntrusted && \(ace\.AceFlags & AceFlags\.Inherited\) != 0\)/);
+  assert.match(cs, /!\(allowInheritedUntrusted && \(ace\.AceFlags & AceFlags\.Inherited\) != 0/);
+  assert.match(cs, /ace\.AccessMask & ~0x001200A9/);
   assert.match(
     cs,
     /CheckRetainedOwner\(file, info, current, sid, action, path\);\s*if \(\(current\.ControlFlags/,
@@ -701,4 +699,5 @@ test('Windows private-state protect pre-check allows parent-inherited Allow ACEs
   assert.match(ts, /Assert-Dacl \$after \$true \$false/);
   assert.match(ts, /\[int\]\[Security\.AccessControl\.AceFlags\]::Inherited/);
   assert.match(ts, /0x60000/);
+  assert.match(ts, /-bnot 0x1200A9/);
 });

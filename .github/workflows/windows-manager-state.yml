@@ -1,0 +1,45 @@
+name: Windows manager state
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-manager-state.yml'
+      - 'apps/host-desktop/src/main/store.ts'
+      - 'packages/service-runtime/src/host-lifecycle.ts'
+      - 'packages/codex-adapter/windows/private-state.cs'
+      - 'packages/windows-native-helper/src/win_private_state.rs'
+      - 'packages/windows-native-helper/src/win_private_state/**'
+      - 'scripts/windows-manager-state.test.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  manager-state:
+    if: github.repository == 'easyaigc/agent-hub'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @codex-manage/service-runtime... build
+      - run: pnpm --filter @codex-manage/host-desktop build:main
+      - run: cargo build --locked --manifest-path packages/windows-native-helper/Cargo.toml --bin agent-hub-win-helper
+      - name: Exercise the real helper and store with isolated NTFS state
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = New-Item -ItemType Directory apps/host-desktop/dist/windows-native
+          Copy-Item packages/windows-native-helper/target/debug/agent-hub-win-helper.exe $bin
+          $fixture = Join-Path $env:RUNNER_TEMP 'manager-fixture'
+          & (Join-Path $bin 'agent-hub-win-helper.exe') create-directory $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to isolate fixture' }
+          $env:TEMP = $env:TMP = $fixture
+          node --test scripts/windows-manager-state.test.mjs

@@ -8991,6 +8991,36 @@
   ],
   "changes": [
     {
+      "id": "coverage-436a7173",
+      "baseCommit": "55d56eda1eeb2ac2e9aef8f0d8c91fedd169aaa1",
+      "features": ["F79"],
+      "summary": "补录已合入的计划任务预计时长与半小时排期协议。",
+      "files": {
+        "apps/host-agent/src/scheduled-tasks.ts": "7f1b95148c5c5abc622ff0d352d9d79cc861f15dc0c31e8ee3be7b9372efcb3b",
+        "packages/protocol/src/scheduled-tasks.ts": "0d4880adf4f5cb2635d3db70214ab3b8158711537d9b8a3f20e426d85125d01e"
+      }
+    },
+    {
+      "id": "coverage-caa64639",
+      "baseCommit": "8f58f51d14602164091a4c541ac3e161f5e99ae7",
+      "features": ["F22", "F25"],
+      "summary": "补录已合入的会话归档、时间范围、状态、项目和搜索条件过滤。",
+      "files": {
+        "packages/codex-adapter/src/history-reader.ts": "cd0dfcc9d7549f77871c840cb279fe6ba31dbdf6aff5a19cece05b01fdb11db5",
+        "packages/codex-adapter/src/runtime-session.ts": "7168d0f5e9df01384c6b6e99b6b1bf6e0ac786423ea741c0d1244d1a17e1cb7c",
+        "packages/codex-adapter/src/runtime.ts": "be2e4429fd39382178452eafd21497d96051fcad018ba18fb763594d889b5e24"
+      }
+    },
+    {
+      "id": "windows-manager-state-inheritance",
+      "baseCommit": "0691488b122d9e93adb44acd861f33b152e32220",
+      "features": ["F03", "F69"],
+      "summary": "仅在 Windows 保护前识别可移除的本机沙箱继承读取权限。读取与写后复核维持原白名单，移动端界面和协议不变。",
+      "files": {
+        "packages/codex-adapter/windows/private-state.cs": "2b4d3d9b93dda3d1598b81395a9edea7be5e54ad2c0550fa21cea4a451a94b87"
+      }
+    },
+    {
       "id": "antigravity-desktop-v1-20261206",
       "baseCommit": "8342933e625c543039f6a566502ea278711cc2b6",
       "features": ["F02", "F05", "F29", "F43", "F44", "F52", "F61"],

@@ -1,9 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   compareSemver,
   ensurePrivateDirectory,
+  resolveWindowsManagerHelper,
   writeAtomicPrivateFile,
 } from '@codex-manage/service-runtime';
 import type {
@@ -19,6 +21,68 @@ export interface SecretProtector {
   isAvailable: () => boolean;
   encrypt: (plainUtf8: string) => string;
   decrypt: (cipherBase64: string) => string;
+}
+
+/** Protect the complete existing store before parsing JSON or opening the vault.
+ * Keep this outside load()'s corruption handling. Unsafe state must stop startup.
+ */
+function prepareManagerState(directory: string): void {
+  if (process.platform !== 'win32') return ensurePrivateDirectory(directory);
+  const helper = resolveWindowsManagerHelper([join(import.meta.dirname, '..', 'windows-native')]);
+  if (!helper) throw new Error('UNSAFE_WINDOWS_PRIVATE_STATE:manager-helper-missing');
+  const result = execFileSync(helper, ['private-state', 'protect-manager-state', directory], {
+    encoding: 'utf8',
+    stdio: 'pipe',
+    windowsHide: true,
+    timeout: 2_000,
+  });
+  if (result.trim() !== 'PRIVATE_STATE_OK') {
+    throw new Error('UNSAFE_WINDOWS_PRIVATE_STATE:manager-verification');
+  }
+}
+
+/**
+ * Strictly-private local AES-256-GCM secret protector backed by a `0600` (POSIX) / single-user DACL
+ * key file in `storeDir`, avoiding macOS Keychain authorization popups during autonomous Agent/CLI use.
+ */
+function createPrivateFileSecretProtector(storeDir: string): SecretProtector {
+  const keyPath = join(storeDir, '.local-vault.key');
+  const getKey = (create = false): Buffer => {
+    if (process.platform === 'win32') prepareManagerState(storeDir);
+    try {
+      const raw = Buffer.from(readFileSync(keyPath, 'utf8').trim(), 'base64');
+      if (raw.length === 32) return raw;
+      throw new Error('本机安全存储密钥损坏，已保留原文件');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (!create) throw new Error('找不到本机安全存储密钥');
+    const generated = randomBytes(32);
+    writeAtomicPrivateFile(keyPath, generated.toString('base64') + '\n');
+    return generated;
+  };
+  return {
+    isAvailable: () => true,
+    encrypt: (plainUtf8: string) => {
+      const key = getKey(true);
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', key, iv);
+      const encrypted = Buffer.concat([cipher.update(plainUtf8, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return Buffer.concat([iv, tag, encrypted]).toString('base64');
+    },
+    decrypt: (cipherBase64: string) => {
+      const key = getKey();
+      const raw = Buffer.from(cipherBase64, 'base64');
+      if (raw.length < 28) throw new Error('Invalid local vault ciphertext');
+      const iv = raw.subarray(0, 12);
+      const tag = raw.subarray(12, 28);
+      const body = raw.subarray(28);
+      const decipher = createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
+    },
+  };
 }
 
 export interface StoredPeerSecret {
@@ -109,10 +173,10 @@ export class DesktopManagerStore {
 
   constructor(
     private readonly directory: string,
-    private readonly secrets: SecretProtector,
+    private readonly secrets: SecretProtector = createPrivateFileSecretProtector(directory),
     private readonly grantProtector: SecretProtector = secrets,
   ) {
-    ensurePrivateDirectory(directory);
+    prepareManagerState(directory);
     this.filePath = join(directory, 'desktop-manager-state-v1.json');
     this.state = this.load();
   }
@@ -380,6 +444,7 @@ export class DesktopManagerStore {
 
   private readStrictPersistedState(): DesktopManagerPersistedState | null {
     try {
+      if (process.platform === 'win32') prepareManagerState(this.directory);
       const raw = readFileSync(this.filePath, 'utf8');
       return this.parseStrictPersistedState(raw);
     } catch {

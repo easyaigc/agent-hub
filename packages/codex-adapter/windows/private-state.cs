@@ -447,13 +447,18 @@ public static partial class CodexManagePrivateStateSecurity
             throw new UnauthorizedAccessException("WRONG_FILE_OWNER");
         // Non-user trusted owners (Administrators/SYSTEM) must already carry a valid DACL with
         // effective user access before any read or DACL write. During protect pre-check only,
-        // parent-inherited Allow ACEs are tolerated so PROTECTED_DACL can strip them before
+        // inherited local sandbox read/execute rights may be removed by PROTECTED_DACL before
         // strict post-write verification, while explicit non-inherited external SIDs stay rejected.
         CheckAccess(current, new[] { sid.Value, "S-1-5-18", "S-1-5-32-544" }, allowInheritedUntrusted);
         bool hasUserAce = false;
+        bool hasFullControl = false;
+        bool removingRead = false;
         foreach (GenericAce entry in current.DiscretionaryAcl)
         {
             QualifiedAce ace = entry as QualifiedAce;
+            if (ace != null && !ace.SecurityIdentifier.Equals(sid) &&
+                ace.SecurityIdentifier.Value != "S-1-5-18" && ace.SecurityIdentifier.Value != "S-1-5-32-544")
+                removingRead = true;
             bool maskOk = ace != null && (allowInheritedUntrusted
                 ? ((ace.AccessMask & 0x00060000) == 0x00060000)
                 : (ace.AccessMask != 0));
@@ -462,10 +467,10 @@ public static partial class CodexManagePrivateStateSecurity
                 ace.SecurityIdentifier.Equals(sid))
             {
                 hasUserAce = true;
-                break;
+                hasFullControl |= (ace.AccessMask & 0x001F01FF) == 0x001F01FF;
             }
         }
-        if (!hasUserAce) throw new UnauthorizedAccessException("WRONG_FILE_OWNER");
+        if (!hasUserAce || (removingRead && !hasFullControl)) throw new UnauthorizedAccessException("WRONG_FILE_OWNER");
     }
 
     [DllImport("kernel32.dll", EntryPoint = "GetCurrentProcessId")]
@@ -624,10 +629,15 @@ public static partial class CodexManagePrivateStateSecurity
         foreach (GenericAce entry in current.DiscretionaryAcl)
         {
             QualifiedAce ace = entry as QualifiedAce;
-            if (ace == null || ace.AceQualifier != AceQualifier.AccessAllowed)
+            if (ace == null || ace.AceType != AceType.AccessAllowed)
                 throw new UnauthorizedAccessException("UNKNOWN_PRIVATE_ACE");
             if (Array.IndexOf(allowed, ace.SecurityIdentifier.Value) < 0 &&
-                !(allowInheritedUntrusted && (ace.AceFlags & AceFlags.Inherited) != 0))
+                !(allowInheritedUntrusted && (ace.AceFlags & AceFlags.Inherited) != 0 &&
+                  (current.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 &&
+                  (ace.AceFlags & AceFlags.InheritOnly) == 0 &&
+                  ace.AccessMask != 0 && (ace.AccessMask & ~0x001200A9) == 0 &&
+                  new NTAccount(Environment.MachineName, "CodexSandboxUsers")
+                      .Translate(typeof(SecurityIdentifier)).Equals(ace.SecurityIdentifier)))
                 throw new UnauthorizedAccessException("SHARED_PRIVATE_FILE");
         }
     }

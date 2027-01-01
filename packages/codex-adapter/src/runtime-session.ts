@@ -49,6 +49,7 @@ import { basename, resolve, relative, isAbsolute, extname, join } from 'node:pat
 import {
   CodexRuntime,
   CodexRejection,
+  isoTimestamp,
   object,
   list,
   string,
@@ -205,6 +206,8 @@ interface Project {
 }
 interface Thread {
   archived?: boolean;
+  updatedAt?: string | undefined;
+  createdAt?: string | undefined;
   lastTurnStatus?: string | undefined;
   lastTurnCompletedAt?: string | undefined;
   id: string;
@@ -1844,6 +1847,8 @@ export class RuntimeSession {
             current.projectIds = metadata.projectIds ?? [];
           }
           current.title = metadata.title;
+          if (metadata.updatedAt) current.updatedAt = metadata.updatedAt;
+          if (metadata.createdAt) current.createdAt = metadata.createdAt;
         } else {
           const added: Thread = {
             ...metadata,
@@ -1945,10 +1950,14 @@ export class RuntimeSession {
         const id = string(metadata.id);
         if (!id) continue;
         const current = this.state.threads.find((thread) => thread.id === id);
+        const updatedAt = isoTimestamp(metadata.recencyAt) ?? isoTimestamp(metadata.updatedAt);
+        const createdAt = isoTimestamp(metadata.createdAt);
         const fields = {
           projectId: string(metadata.projectId) || null,
           title: string(metadata.name) || string(metadata.preview) || '新对话',
           archived: metadata.archived === true,
+          ...(updatedAt ? { updatedAt } : {}),
+          ...(createdAt ? { createdAt } : {}),
         };
         if (current) Object.assign(current, fields);
         else

@@ -5,6 +5,7 @@ export * from './host-lifecycle.js';
 export * from './managed-program.js';
 export * from './host-local-admin-client.js';
 export * from './peer-registry.js';
+export * from './conversation-filter.js';
 export * from './peer-transport.js';
 export * from './easywork-client.js';
 export * from './agent-hub-cli.js';

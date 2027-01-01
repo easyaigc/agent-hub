@@ -34,6 +34,10 @@ import {
   stopEasyWorkTurn,
 } from './easywork-client.js';
 import {
+  fitItemsWithinByteBudget,
+  type ConversationListFilterOptions,
+} from './conversation-filter.js';
+import {
   cancelPeerAntigravityQueuedMessage,
   createPeerCodexThread,
   createPeerScheduledTask,
@@ -69,8 +73,39 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.4.5';
+export const AGENT_HUB_CLI_VERSION = '0.4.6';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
+
+function extractConversationListOptions(
+  values: Record<string, string | boolean | undefined>,
+): ConversationListFilterOptions {
+  const limitRaw = typeof values.limit === 'string' ? Number(values.limit) : undefined;
+  const offsetRaw = typeof values.offset === 'string' ? Number(values.offset) : undefined;
+  if (limitRaw !== undefined && (!Number.isFinite(limitRaw) || limitRaw < 1)) {
+    throw Object.assign(new Error('Invalid --limit: expected a positive integer'), {
+      code: 'INVALID_ARGUMENT',
+    });
+  }
+  if (offsetRaw !== undefined && (!Number.isFinite(offsetRaw) || offsetRaw < 0)) {
+    throw Object.assign(new Error('Invalid --offset: expected a non-negative integer'), {
+      code: 'INVALID_ARGUMENT',
+    });
+  }
+  return {
+    ...(limitRaw !== undefined ? { limit: limitRaw } : {}),
+    ...(offsetRaw !== undefined ? { offset: offsetRaw } : {}),
+    ...(typeof values.archived === 'string' ? { archived: values.archived } : {}),
+    ...(typeof values.within === 'string' ? { within: values.within } : {}),
+    ...(typeof values.since === 'string' ? { since: values.since } : {}),
+    ...(typeof values.until === 'string' ? { until: values.until } : {}),
+    ...(typeof values['time-field'] === 'string' ? { timeField: values['time-field'] } : {}),
+    ...(typeof values['project-id'] === 'string' ? { projectId: values['project-id'] } : {}),
+    ...(typeof values.state === 'string' ? { state: values.state } : {}),
+    ...(typeof values.query === 'string' ? { query: values.query } : {}),
+    ...(values['threads-only'] === true ? { threadsOnly: true } : {}),
+    ...(values['include-projects'] === true ? { includeProjects: true } : {}),
+  };
+}
 
 function boundAntigravityOperationForCli(
   record: Record<string, unknown>,
@@ -203,7 +238,7 @@ const USAGE = [
   '  agent-hub peers',
   '  agent-hub probe --peer <name|alias|hostId> [--agent codex|easywork] [--network-mode direct|relay|hybrid]',
   '  agent-hub easywork pair (--endpoint <https://host:4319> | --pairing-uri <easywork-host://pair?...>) [--code <6-digit>] [--alias <name>] [--allow-loopback] [--timeout-ms <ms>]',
-  '  agent-hub easywork workspace --peer <name|alias|hostId> [--limit <n>] [--cursor <str>]',
+  '  agent-hub easywork workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--cursor <str>] [--archived active|archived|all] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--threads-only]',
   '  agent-hub easywork models --peer <name|alias|hostId>',
   '  agent-hub easywork history --peer <name|alias|hostId> --thread-id <id> [--limit <n>] [--before <cursor>]',
   '  agent-hub easywork approvals --peer <name|alias|hostId> --thread-id <id>',
@@ -218,7 +253,7 @@ const USAGE = [
   '  agent-hub easywork unarchive --peer <name|alias|hostId> --thread-id <id> [--operation-id <uuid>]',
   '  agent-hub antigravity status --peer <name|alias|hostId> [--operation-id <uuid>]',
   '  agent-hub antigravity models --peer <name|alias|hostId>  (see supportedEfforts for each model)',
-  '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>]',
+  '  agent-hub antigravity list --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--archived active|archived|all] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--include-projects]',
   '  agent-hub antigravity history --peer <name|alias|hostId> --conversation-id <uuid> [--limit <n>] [--cursor <cursor>]',
   '  agent-hub antigravity create --peer <name|alias|hostId> (--text <str> | --text-file <path>) [--title <str>] [--model <id> [--effort <level>]] [--project-id <id>] [--operation-id <uuid>] [--wait] [--timeout-ms <ms>]',
   '  agent-hub antigravity send --peer <name|alias|hostId> [--mode auto|queue|next-turn|steer] [--expected-turn-id <id>] [--conversation-id <uuid>] [--title <str>] [--model <id> [--effort <level>]] [--as-system | --as-user] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--wait] [--timeout-ms <ms>]  (steer forbids --model/--effort/--title/--as-system)',
@@ -228,7 +263,7 @@ const USAGE = [
   '  agent-hub antigravity stop --peer <name|alias|hostId> --conversation-id <uuid> --turn-id <id>',
   '  agent-hub antigravity archive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
   '  agent-hub antigravity unarchive --peer <name|alias|hostId> --conversation-id <uuid> [--operation-id <uuid>]',
-  '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
+  '  agent-hub codex workspace --peer <name|alias|hostId> [--limit <n>] [--offset <n>] [--archived active|archived|all] [--within <dur>] [--since <iso|YYYY-MM-DD>] [--until <iso|YYYY-MM-DD>] [--time-field updated|created] [--project-id <id|none>] [--state <csv>] [--query <str>] [--threads-only]',
   '  agent-hub codex models --peer <name|alias|hostId> [--limit <n>] [--offset <n>]',
   '  agent-hub codex history --peer <name|alias|hostId> --thread-id <id> [--limit <n>]',
   '  agent-hub codex create --peer <name|alias|hostId> [--project-id <id>] [--operation-id <uuid>] (--text <str> | --text-file <path>) [--model <id>] [--effort <level>]',
@@ -310,6 +345,15 @@ export async function runAgentHubCli(
         offset: { type: 'string' },
         cursor: { type: 'string' },
         before: { type: 'string' },
+        archived: { type: 'string' },
+        within: { type: 'string' },
+        since: { type: 'string' },
+        until: { type: 'string' },
+        'time-field': { type: 'string' },
+        state: { type: 'string' },
+        query: { type: 'string' },
+        'threads-only': { type: 'boolean', default: false },
+        'include-projects': { type: 'boolean', default: false },
         wait: { type: 'boolean', default: false },
         'timeout-ms': { type: 'string' },
         'config-dir': { type: 'string' },
@@ -539,10 +583,30 @@ export async function runAgentHubCli(
         throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
       if (sub === 'workspace') {
         const res = await fetchEasyWorkWorkspace(activeRegistry, peerSelector, {
-          ...(values.limit ? { limit: Number(values.limit) } : {}),
+          ...extractConversationListOptions(values),
           ...(values.cursor ? { cursor: values.cursor } : {}),
         });
-        printBoundedJson(res, activeSecrets, stdout);
+        const { payload } = fitItemsWithinByteBudget(
+          res.threads,
+          (pageThreads, budgetCapped) => {
+            const hasMore =
+              res.hasMore || res.offset + pageThreads.length < res.totalMatched || budgetCapped;
+            const nextOffset =
+              budgetCapped || res.offset + pageThreads.length < res.totalMatched
+                ? res.offset + pageThreads.length
+                : res.nextOffset;
+            return {
+              ...res,
+              threadCount: pageThreads.length,
+              hasMore,
+              ...(nextOffset !== undefined ? { nextOffset } : {}),
+              ...(budgetCapped ? { budgetCapped: true } : {}),
+              threads: pageThreads,
+            };
+          },
+          MAX_CLI_OUTPUT_BYTES - 512,
+        );
+        printBoundedJson(payload, activeSecrets, stdout);
         return 0;
       }
       if (sub === 'models') {
@@ -776,19 +840,35 @@ export async function runAgentHubCli(
         return 0;
       }
       if (sub === 'list') {
-        const limit = values.limit ? Number(values.limit) : undefined;
-        const res = await listPeerAntigravityConversations(activeRegistry, peerSelector, {
-          ...(limit && Number.isFinite(limit) ? { limit } : {}),
-        });
-        printBoundedJson(
-          {
-            operation: 'antigravity:list',
-            ...res,
-            count: res.conversations.length,
-          },
-          activeSecrets,
-          stdout,
+        const res = await listPeerAntigravityConversations(
+          activeRegistry,
+          peerSelector,
+          extractConversationListOptions(values),
         );
+        const { payload } = fitItemsWithinByteBudget(
+          res.conversations,
+          (pageConversations, budgetCapped) => {
+            const hasMore =
+              res.hasMore ||
+              res.offset + pageConversations.length < res.totalMatched ||
+              budgetCapped;
+            const nextOffset =
+              budgetCapped || res.offset + pageConversations.length < res.totalMatched
+                ? res.offset + pageConversations.length
+                : res.nextOffset;
+            return {
+              operation: 'antigravity:list',
+              ...res,
+              hasMore,
+              ...(nextOffset !== undefined ? { nextOffset } : {}),
+              ...(budgetCapped ? { budgetCapped: true } : {}),
+              conversations: pageConversations,
+              count: pageConversations.length,
+            };
+          },
+          MAX_CLI_OUTPUT_BYTES - 512,
+        );
+        printBoundedJson(payload, activeSecrets, stdout);
         return 0;
       }
       if (sub === 'history') {
@@ -1004,11 +1084,33 @@ export async function runAgentHubCli(
       if (!peerSelector)
         throw Object.assign(new Error('--peer is required'), { code: 'PEER_REQUIRED' });
       if (sub === 'workspace') {
-        const res = await fetchPeerCodexWorkspace(activeRegistry, peerSelector, {
-          ...(values.limit ? { limit: Number(values.limit) } : {}),
-          ...(values.offset ? { offset: Number(values.offset) } : {}),
-        });
-        printBoundedJson({ operation: 'codex:workspace', ...res }, activeSecrets, stdout);
+        const res = await fetchPeerCodexWorkspace(
+          activeRegistry,
+          peerSelector,
+          extractConversationListOptions(values),
+        );
+        const { payload } = fitItemsWithinByteBudget(
+          res.threads,
+          (pageThreads, budgetCapped) => {
+            const hasMore =
+              res.hasMore || res.offset + pageThreads.length < res.totalThreads || budgetCapped;
+            const nextOffset =
+              budgetCapped || res.offset + pageThreads.length < res.totalThreads
+                ? res.offset + pageThreads.length
+                : res.nextOffset;
+            return {
+              operation: 'codex:workspace',
+              ...res,
+              returnedThreads: pageThreads.length,
+              hasMore,
+              ...(nextOffset !== undefined ? { nextOffset } : {}),
+              ...(budgetCapped ? { budgetCapped: true } : {}),
+              threads: pageThreads,
+            };
+          },
+          MAX_CLI_OUTPUT_BYTES - 512,
+        );
+        printBoundedJson(payload, activeSecrets, stdout);
         return 0;
       }
       if (sub === 'models') {

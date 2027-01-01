@@ -39,8 +39,11 @@ EasyWork 内置 Host 运行在 `:4319`，使用 `GET /host` + `POST /connections
 # 配对 EasyWork 局域网直连节点（或传 --pairing-uri <easywork-host://pair?...> / --code <6位码>）
 agent-hub easywork pair --endpoint https://<ip>:4319 [--alias <别名>] [--allow-loopback] [--timeout-ms 10000]
 
-# 查询 EasyWork 项目与会话列表（limit 1..100，支持 --cursor 翻页）
-agent-hub easywork workspace --peer <peer> [--limit 30] [--cursor <cursor>]
+# 查询 EasyWork 项目与会话列表（默认仅未归档 active；支持时间窗、状态、项目、关键词过滤与 16 KiB 自适应分页）
+agent-hub easywork workspace --peer <peer> [--limit 30] [--offset 0] [--cursor <cursor>] \
+  [--archived active|archived|all] [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
+  [--time-field updated|created] [--project-id <projectId|none>] [--state active|running|idle|failed|...] \
+  [--query <关键词>] [--threads-only]
 
 # 查询 EasyWork 可用模型与推理档位列表
 agent-hub easywork models --peer <peer>
@@ -105,8 +108,11 @@ agent-hub easywork unarchive --peer <peer> --thread-id <threadId> [--operation-i
 - 轮次不符、能力缺失、等待审批或响应丢失时，核对原回执、队列和当前会话。不要换模式、换 ID 或再发一次来补救。仅收到 `queued` 时报告已排队，不能宣称已介入当前轮。
 
 ```bash
-# 查询项目列表与未归档会话（本地切片 limit 1..50；返回 totalProjects/totalThreads/projects/threads，不含 roots、next*Offset 或 --project-id 过滤）
-agent-hub codex workspace --peer <peer> [--limit 20] [--offset 0]
+# 查询项目列表与会话（默认仅未归档 active；支持归档过滤、时间窗、项目、状态、关键词、--threads-only 与 16 KiB 自适应分页；返回 summary/projectName/updatedAt/createdAt/hasMore/nextOffset）
+agent-hub codex workspace --peer <peer> [--limit 20] [--offset 0] \
+  [--archived active|archived|all] [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
+  [--time-field updated|created] [--project-id <projectId|none>] [--state active|running|idle|failed|...] \
+  [--query <关键词>] [--threads-only]
 
 # 查询目标电脑 Codex 实时可用模型与推理强度目录（自动按 16 KiB 预算分页，支持 --limit / --offset）
 agent-hub codex models --peer <peer> [--limit <n>] [--offset <n>]
@@ -160,8 +166,11 @@ Antigravity v2 直接对接对端桌面本机服务，无需在目标机新建�
 # 查看目标电脑可选的模型与推理强度
 agent-hub antigravity models --peer <peer>
 
-# 列出现有会话（默认返回 50 条，最大 100；按更新时间汇总标题与状态）
-agent-hub antigravity list --peer <peer> [--limit 50]
+# 列出现有会话（默认仅未归档 active，返回 50 条最大 100；支持时间窗、项目、状态、关键词、自动跨页扫描、--include-projects 与 16 KiB 自适应分页；每条附带 projectName 与汇总 summary）
+agent-hub antigravity list --peer <peer> [--limit 50] [--offset 0] \
+  [--archived active|archived|all] [--within 3d|7d|1w|24h] [--since <ISO|YYYY-MM-DD>] [--until <ISO|YYYY-MM-DD>] \
+  [--time-field updated|created] [--project-id <projectId|none>] [--state active|running|idle|waiting-for-approval|...] \
+  [--query <关键词>] [--include-projects]
 
 # 读取指定会话实时运行状态、当前 activeTurnId、排队计数与最近消息（limit 1..20 默认 5，支持 --cursor 向前翻页）
 agent-hub antigravity history --peer <peer> --conversation-id <uuid> [--limit 5] [--cursor <cursor>]

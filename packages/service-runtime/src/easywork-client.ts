@@ -28,6 +28,12 @@ import {
   type UnifiedPeerRegistry,
 } from './peer-registry.js';
 import { pinnedPeerHttpsRequest } from './peer-transport.js';
+import {
+  filterConversations,
+  normalizeConversationFilters,
+  normalizeIsoTimestamp,
+  type ConversationListFilterOptions,
+} from './conversation-filter.js';
 
 export type EasyWorkPermissionMode = 'allow_all' | 'confirm_high_risk' | 'confirm_every_operation';
 
@@ -1377,8 +1383,9 @@ export async function probeEasyWorkPeer(registry: UnifiedPeerRegistry, peerSelec
 export async function fetchEasyWorkWorkspace(
   registry: UnifiedPeerRegistry,
   peerSelector: string,
-  options: { limit?: number; cursor?: string } = {},
+  options: ConversationListFilterOptions & { cursor?: string } = {},
 ) {
+  const filters = normalizeConversationFilters(options);
   return await withEasyWorkPeerChannel(
     registry,
     peerSelector,
@@ -1390,29 +1397,115 @@ export async function fetchEasyWorkWorkspace(
       const projectsRes = (await channel.request('project/list', {})) as {
         projects?: Record<string, unknown>[];
       };
-      const limit = Math.max(1, Math.min(options.limit ?? 30, 100));
-      const threadParams: Record<string, unknown> = { limit };
-      if (options.cursor) threadParams.cursor = options.cursor;
-      const threadsRes = (await channel.request('thread/list', threadParams)) as {
-        threads?: Record<string, unknown>[];
-        nextCursor?: string | null;
-      };
       const projects = (projectsRes.projects ?? []).map((p) => ({
         id: String(p.id ?? ''),
         name: String(p.name ?? '项目'),
         ...(typeof p.workspacePath === 'string' ? { workspacePath: p.workspacePath } : {}),
       }));
-      const threads = (threadsRes.threads ?? []).map((t) => {
+      const projectNames = new Map(projects.map((p) => [p.id, p.name]));
+
+      const limit = Math.max(1, Math.min(Math.floor(options.limit ?? 30) || 30, 100));
+      const offset = Math.max(0, Math.floor(options.offset ?? 0) || 0);
+      const supportsStatusParam = capabilities.includes('threads:manage');
+      const useScanPagination = !options.cursor && (filters.hasNonDefaultFilter || offset > 0);
+      const maxPages = useScanPagination ? 10 : 1;
+      const pageLimit = useScanPagination ? 100 : limit;
+
+      const rawThreads: Record<string, unknown>[] = [];
+      const seenIds = new Set<string>();
+      let cursor = options.cursor;
+      let upstreamNextCursor: string | null = null;
+
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+        const threadParams: Record<string, unknown> = { limit: pageLimit };
+        if (cursor) threadParams.cursor = cursor;
+        if (supportsStatusParam) threadParams.status = filters.archived;
+        const threadsRes = (await channel.request('thread/list', threadParams)) as {
+          threads?: Record<string, unknown>[];
+          nextCursor?: string | null;
+        };
+        const rows = threadsRes.threads ?? [];
+        for (const row of rows) {
+          const id = String(row.id ?? '');
+          if (!id || seenIds.has(id)) continue;
+          seenIds.add(id);
+          rawThreads.push(row);
+        }
+        upstreamNextCursor =
+          typeof threadsRes.nextCursor === 'string' && threadsRes.nextCursor
+            ? threadsRes.nextCursor
+            : null;
+        if (!upstreamNextCursor || rows.length === 0 || pageIndex === maxPages - 1) {
+          break;
+        }
+        cursor = upstreamNextCursor;
+      }
+
+      const mapped = rawThreads.map((t) => {
         const activeRun = isObjectRecord(t.activeRun) ? t.activeRun : null;
+        const latestRun = isObjectRecord(t.latestRun) ? t.latestRun : null;
+        const projectId = typeof t.projectId === 'string' ? t.projectId : null;
+        const projectName = projectId ? projectNames.get(projectId) : undefined;
+        const archived = Boolean(
+          t.archived ?? (t.archivedAt !== undefined && t.archivedAt !== null),
+        );
+        const lastTurnCompletedAt = normalizeIsoTimestamp(
+          t.lastTurnCompletedAt ?? latestRun?.completedAt ?? latestRun?.finishedAt,
+        );
+        const updatedAt =
+          normalizeIsoTimestamp(t.updatedAt ?? t.lastActivityAt) ?? lastTurnCompletedAt;
+        const createdAt = normalizeIsoTimestamp(t.createdAt);
+        const lastTurnStatus =
+          typeof t.lastTurnStatus === 'string' && t.lastTurnStatus
+            ? t.lastTurnStatus
+            : typeof latestRun?.status === 'string' && latestRun.status
+              ? latestRun.status
+              : undefined;
+        const pendingAsync =
+          typeof t.pendingAsyncQuestionCount === 'number' && t.pendingAsyncQuestionCount > 0
+            ? t.pendingAsyncQuestionCount
+            : undefined;
         return {
           id: String(t.id ?? ''),
           title: String(t.title ?? t.firstUserMessageText ?? '新对话'),
-          projectId: typeof t.projectId === 'string' ? t.projectId : null,
+          projectId,
+          ...(projectName ? { projectName } : {}),
           state: activeRun && typeof activeRun.status === 'string' ? activeRun.status : 'idle',
           ...(activeRun && typeof activeRun.id === 'string' ? { activeTurnId: activeRun.id } : {}),
-          archived: Boolean(t.archived ?? (t.archivedAt !== undefined && t.archivedAt !== null)),
+          archived,
+          ...(updatedAt ? { updatedAt } : {}),
+          ...(createdAt ? { createdAt } : {}),
+          ...(lastTurnStatus ? { lastTurnStatus } : {}),
+          ...(lastTurnCompletedAt ? { lastTurnCompletedAt } : {}),
+          ...(pendingAsync !== undefined ? { pendingAsyncQuestionCount: pendingAsync } : {}),
         };
       });
+
+      const filtered = filterConversations(
+        mapped,
+        (t) => ({
+          id: t.id,
+          title: t.title,
+          projectId: t.projectId,
+          archived: t.archived,
+          state: t.state,
+          updatedAt: t.updatedAt ?? t.lastTurnCompletedAt,
+          createdAt: t.createdAt,
+        }),
+        filters,
+      );
+
+      const pageThreads = useScanPagination
+        ? filtered.items.slice(offset, offset + limit)
+        : filtered.items.slice(0, limit);
+      const hasMore = useScanPagination
+        ? offset + pageThreads.length < filtered.totalMatched || Boolean(upstreamNextCursor)
+        : Boolean(upstreamNextCursor);
+      const note =
+        filters.hasTimeFilter && filtered.timestampCoverage !== 'full'
+          ? `EasyWork omitted updatedAt/createdAt on ${filtered.missingTimestampCount} thread(s) (coverage: ${filtered.timestampCoverage}).`
+          : undefined;
+
       return {
         operation: 'easywork:workspace',
         hostId: peer.target.hostId,
@@ -1420,10 +1513,21 @@ export async function fetchEasyWorkWorkspace(
         endpointUsed,
         capabilityCount: capabilities.length,
         projectCount: projects.length,
-        threadCount: threads.length,
-        projects: projects.slice(0, 30),
-        threads,
-        ...(threadsRes.nextCursor ? { nextCursor: threadsRes.nextCursor } : {}),
+        threadCount: pageThreads.length,
+        totalMatched: filtered.totalMatched,
+        offset: useScanPagination ? offset : 0,
+        hasMore,
+        ...(useScanPagination && offset + pageThreads.length < filtered.totalMatched
+          ? { nextOffset: offset + pageThreads.length }
+          : {}),
+        summary: filtered.summary,
+        appliedFilters: filtered.appliedFilters,
+        timestampCoverage: filtered.timestampCoverage,
+        missingTimestampCount: filtered.missingTimestampCount,
+        ...(note ? { note } : {}),
+        ...(options.threadsOnly === true ? {} : { projects: projects.slice(0, 30) }),
+        threads: pageThreads,
+        ...(!useScanPagination && upstreamNextCursor ? { nextCursor: upstreamNextCursor } : {}),
       };
     },
   );

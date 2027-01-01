@@ -46,6 +46,14 @@ import {
   type UnifiedPeerEntry,
   type UnifiedPeerRegistry,
 } from './peer-registry.js';
+import {
+  filterConversations,
+  normalizeConversationFilters,
+  normalizeIsoTimestamp,
+  type ConversationFilterResult,
+  type ConversationListFilterOptions,
+  type ConversationSummaryCounts,
+} from './conversation-filter.js';
 
 const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const CHAT_ACTION_THREAD_ID_PATTERN = /^[a-zA-Z0-9_-]{8,100}$/;
@@ -1202,13 +1210,25 @@ export async function executeAuthenticatedPeerRequest(
 
 export interface AntigravityConversationSummary {
   id: string;
-  title: string;
+  title?: string;
   runState: string;
-  archived: boolean;
+  archived?: boolean;
   summary?: string;
   projectId?: string;
+  projectName?: string;
   createTime?: string;
   updateTime?: string;
+  lastActivityAt?: string;
+  pinned?: boolean;
+  starred?: boolean;
+  backgroundTaskCount?: number;
+  waitingForApproval?: boolean;
+}
+
+export interface AntigravityProjectBrief {
+  id: string;
+  name: string;
+  workspacePath?: string;
 }
 
 export interface AntigravityConversationsResponse {
@@ -1218,6 +1238,8 @@ export interface AntigravityConversationsResponse {
   ready: boolean;
   updatedAt: string | null;
   conversations: AntigravityConversationSummary[];
+  nextCursor?: string | null;
+  projects?: Array<{ id?: unknown; name?: unknown; workspacePath?: unknown }>;
 }
 
 export interface AntigravityStatusResponse {
@@ -1638,7 +1660,7 @@ export async function fetchPeerAntigravityModels(registry: UnifiedPeerRegistry, 
 export async function listPeerAntigravityConversations(
   registry: UnifiedPeerRegistry,
   selector: string,
-  options: { limit?: number } = {},
+  options: ConversationListFilterOptions = {},
 ): Promise<{
   peerId: string;
   hostId: string;
@@ -1647,34 +1669,166 @@ export async function listPeerAntigravityConversations(
   mode: 'machine-v2' | 'bound-v1';
   ready: boolean;
   updatedAt: string | null;
+  totalConversations: number;
+  totalMatched: number;
+  offset: number;
+  hasMore: boolean;
+  nextOffset?: number;
+  summary: ConversationSummaryCounts;
+  appliedFilters: ConversationFilterResult<AntigravityConversationSummary>['appliedFilters'];
+  timestampCoverage: ConversationFilterResult<AntigravityConversationSummary>['timestampCoverage'];
+  missingTimestampCount: number;
+  archivedSupportedBySource?: boolean;
+  note?: string;
+  projects?: AntigravityProjectBrief[];
   conversations: AntigravityConversationSummary[];
 }> {
+  const filters = normalizeConversationFilters(options);
   const peer = registry.resolvePeer(selector, { agentId: 'codex' });
-  const qs = new URLSearchParams({ hostId: peer.target.hostId });
-  if (options.limit !== undefined) {
-    const clamped = Math.max(1, Math.min(100, Math.floor(options.limit)));
-    qs.set('limit', String(clamped));
-  }
-  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
-    path: `/v1/antigravity/conversations?${qs.toString()}`,
-    method: 'GET',
-    timeoutMs: 8_000,
-  });
-  if (result.statusCode !== 200) {
-    throw Object.assign(new Error(`ANTIGRAVITY_CONVERSATIONS_HTTP_${result.statusCode}`), {
-      code: `ANTIGRAVITY_HTTP_${result.statusCode}`,
+  const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 50) || 50));
+  const offset = Math.max(0, Math.floor(options.offset ?? 0) || 0);
+  const shouldScanAll = filters.hasNonDefaultFilter || offset > 0 || limit > 50;
+  const maxPages = shouldScanAll ? 20 : 1;
+  const pageLimit = shouldScanAll ? 100 : Math.max(limit, 50);
+
+  const collected: AntigravityConversationSummary[] = [];
+  const seenIds = new Set<string>();
+  const projectMap = new Map<string, AntigravityProjectBrief>();
+  let cursor: string | undefined;
+  let lastData: AntigravityConversationsResponse | undefined;
+  let lastEndpointUsed = '';
+  let sourceHasMore = false;
+
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    const qs = new URLSearchParams({ hostId: peer.target.hostId, limit: String(pageLimit) });
+    if (cursor) qs.set('cursor', cursor);
+    const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+      path: `/v1/antigravity/conversations?${qs.toString()}`,
+      method: 'GET',
+      timeoutMs: 8_000,
     });
+    if (result.statusCode !== 200) {
+      throw Object.assign(new Error(`ANTIGRAVITY_CONVERSATIONS_HTTP_${result.statusCode}`), {
+        code: `ANTIGRAVITY_HTTP_${result.statusCode}`,
+      });
+    }
+    const data = JSON.parse(result.bodyText) as AntigravityConversationsResponse;
+    lastData = data;
+    lastEndpointUsed = result.endpointUsed;
+    if (Array.isArray(data.projects)) {
+      for (const p of data.projects) {
+        if (typeof p.id === 'string' && p.id) {
+          projectMap.set(p.id, {
+            id: p.id,
+            name: typeof p.name === 'string' && p.name ? p.name : p.id,
+            ...(typeof p.workspacePath === 'string' ? { workspacePath: p.workspacePath } : {}),
+          });
+        }
+      }
+    }
+    const rows = Array.isArray(data.conversations) ? data.conversations : [];
+    for (const row of rows) {
+      if (!row || typeof row.id !== 'string' || seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      collected.push(row);
+    }
+    const next = typeof data.nextCursor === 'string' && data.nextCursor ? data.nextCursor : null;
+    if (!next || rows.length === 0) {
+      sourceHasMore = false;
+      break;
+    }
+    // Antigravity directory is sorted descending by updateTime ?? createTime.
+    // When filtering by updated time with a lower bound, stop scanning once older than sinceMs.
+    if (filters.sinceMs !== undefined && filters.timeField === 'updated') {
+      const lastRow = rows[rows.length - 1];
+      const lastTs = normalizeIsoTimestamp(lastRow?.updateTime ?? lastRow?.createTime);
+      if (lastTs && Date.parse(lastTs) < filters.sinceMs) {
+        sourceHasMore = false;
+        break;
+      }
+    }
+    if (pageIndex === maxPages - 1) {
+      sourceHasMore = true;
+      break;
+    }
+    cursor = next;
   }
-  const data = JSON.parse(result.bodyText) as AntigravityConversationsResponse;
+
+  const enriched: AntigravityConversationSummary[] = collected.map((row) => {
+    const project = row.projectId ? projectMap.get(row.projectId) : undefined;
+    const summaryText =
+      typeof row.summary === 'string' && row.summary.length > 160
+        ? `${row.summary.slice(0, 160)}...`
+        : row.summary;
+    return {
+      id: row.id,
+      ...(typeof row.title === 'string' && row.title ? { title: row.title } : {}),
+      ...(summaryText ? { summary: summaryText } : {}),
+      ...(row.projectId ? { projectId: row.projectId } : {}),
+      ...(project?.name ? { projectName: project.name } : {}),
+      runState: row.runState,
+      ...(row.updateTime ? { updateTime: row.updateTime } : {}),
+      ...(row.createTime ? { createTime: row.createTime } : {}),
+      ...(row.lastActivityAt ? { lastActivityAt: row.lastActivityAt } : {}),
+      ...(row.archived === true ? { archived: true } : {}),
+      ...(row.pinned === true ? { pinned: true } : {}),
+      ...(row.starred === true ? { starred: true } : {}),
+      ...(typeof row.backgroundTaskCount === 'number' && row.backgroundTaskCount > 0
+        ? { backgroundTaskCount: row.backgroundTaskCount }
+        : {}),
+      ...(row.waitingForApproval === true ? { waitingForApproval: true } : {}),
+    };
+  });
+
+  const filtered = filterConversations(
+    enriched,
+    (conv) => ({
+      id: conv.id,
+      title: conv.title,
+      summary: conv.summary,
+      projectId: conv.projectId ?? null,
+      archived: conv.archived === true,
+      state: conv.runState,
+      waitingForApproval: conv.waitingForApproval === true,
+      backgroundTaskCount: conv.backgroundTaskCount,
+      updatedAt: normalizeIsoTimestamp(conv.updateTime ?? conv.lastActivityAt ?? conv.createTime),
+      createdAt: normalizeIsoTimestamp(conv.createTime),
+    }),
+    filters,
+  );
+
+  const page = filtered.items.slice(offset, offset + limit);
+  const hasMore = offset + page.length < filtered.totalMatched || sourceHasMore;
+  const archivedRequested = filters.archived === 'archived' || filters.archived === 'all';
+  const note = archivedRequested
+    ? 'Antigravity Host sidecar directory currently syncs non-archived conversations only (includeArchived: false).'
+    : filters.hasTimeFilter && filtered.timestampCoverage !== 'full'
+      ? `Some conversations (${filtered.missingTimestampCount}) lacked timestamps and were excluded from time filtering.`
+      : undefined;
+
   return {
     peerId: peer.id,
     hostId: peer.target.hostId,
     name: peer.name,
-    endpointUsed: result.endpointUsed,
-    mode: data.mode,
-    ready: data.ready,
-    updatedAt: data.updatedAt,
-    conversations: Array.isArray(data.conversations) ? data.conversations : [],
+    endpointUsed: lastEndpointUsed,
+    mode: lastData?.mode ?? 'machine-v2',
+    ready: lastData?.ready ?? false,
+    updatedAt: lastData?.updatedAt ?? null,
+    totalConversations: filtered.totalBeforeFilter,
+    totalMatched: filtered.totalMatched,
+    offset,
+    hasMore,
+    ...(offset + page.length < filtered.totalMatched ? { nextOffset: offset + page.length } : {}),
+    summary: filtered.summary,
+    appliedFilters: filtered.appliedFilters,
+    timestampCoverage: filtered.timestampCoverage,
+    missingTimestampCount: filtered.missingTimestampCount,
+    ...(archivedRequested ? { archivedSupportedBySource: false } : {}),
+    ...(note ? { note } : {}),
+    ...(options.includeProjects === true && projectMap.size > 0
+      ? { projects: [...projectMap.values()] }
+      : {}),
+    conversations: page,
   };
 }
 
@@ -2209,19 +2363,43 @@ async function waitAntigravityReceipt(
   return { endpointUsed: lastEndpoint, receipt: lastReceipt };
 }
 
+export interface CodexWorkspaceThreadBrief {
+  id: string;
+  title: string;
+  projectId: string | null;
+  projectName?: string;
+  state: string;
+  archived?: boolean;
+  updatedAt?: string;
+  createdAt?: string;
+  lastTurnStatus?: string;
+  lastTurnCompletedAt?: string;
+  pendingAsyncQuestionCount?: number;
+}
+
 export async function fetchPeerCodexWorkspace(
   registry: UnifiedPeerRegistry,
   selector: string,
-  options: { limit?: number; offset?: number } = {},
+  options: ConversationListFilterOptions = {},
 ): Promise<{
   hostId: string;
   name: string;
   endpointUsed: string;
   totalProjects: number;
   totalThreads: number;
-  projects: Array<{ id: string; name: string }>;
-  threads: Array<{ id: string; title: string; projectId: string | null; state: string }>;
+  totalCatalogThreads: number;
+  offset: number;
+  hasMore: boolean;
+  nextOffset?: number;
+  summary: ConversationSummaryCounts;
+  appliedFilters: ConversationFilterResult<CodexWorkspaceThreadBrief>['appliedFilters'];
+  timestampCoverage: ConversationFilterResult<CodexWorkspaceThreadBrief>['timestampCoverage'];
+  missingTimestampCount: number;
+  note?: string;
+  projects?: Array<{ id: string; name: string }>;
+  threads: CodexWorkspaceThreadBrief[];
 }> {
+  const filters = normalizeConversationFilters(options);
   const peer = registry.resolvePeer(selector, { agentId: 'codex' });
   const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
     path: '/v1/workspace',
@@ -2237,29 +2415,88 @@ export async function fetchPeerCodexWorkspace(
       projectId?: unknown;
       state?: unknown;
       archived?: unknown;
+      updatedAt?: unknown;
+      createdAt?: unknown;
+      lastTurnStatus?: unknown;
+      lastTurnCompletedAt?: unknown;
+      pendingAsyncQuestionCount?: unknown;
     }>;
   };
-  const limit = Math.max(1, Math.min(50, options.limit ?? 20));
-  const offset = Math.max(0, options.offset ?? 0);
+  const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 20) || 20));
+  const offset = Math.max(0, Math.floor(options.offset ?? 0) || 0);
   const projects = (data.projects ?? [])
     .filter((p) => typeof p.id === 'string' && typeof p.name === 'string')
     .map((p) => ({ id: p.id as string, name: p.name as string }));
-  const threads = (data.threads ?? [])
-    .filter((t) => typeof t.id === 'string' && t.archived !== true)
-    .map((t) => ({
-      id: t.id as string,
-      title: typeof t.title === 'string' ? t.title : '',
-      projectId: typeof t.projectId === 'string' ? t.projectId : null,
-      state: typeof t.state === 'string' ? t.state : 'unknown',
-    }));
+  const projectNames = new Map(projects.map((p) => [p.id, p.name]));
+
+  const catalogThreads: CodexWorkspaceThreadBrief[] = (data.threads ?? [])
+    .filter((t) => typeof t.id === 'string')
+    .map((t) => {
+      const projectId = typeof t.projectId === 'string' ? t.projectId : null;
+      const projectName = projectId ? projectNames.get(projectId) : undefined;
+      const archived = t.archived === true;
+      const lastTurnCompletedAt = normalizeIsoTimestamp(t.lastTurnCompletedAt);
+      const updatedAt = normalizeIsoTimestamp(t.updatedAt) ?? lastTurnCompletedAt;
+      const createdAt = normalizeIsoTimestamp(t.createdAt);
+      const pendingAsync =
+        typeof t.pendingAsyncQuestionCount === 'number' && t.pendingAsyncQuestionCount > 0
+          ? t.pendingAsyncQuestionCount
+          : undefined;
+      return {
+        id: t.id as string,
+        title: typeof t.title === 'string' ? t.title : '',
+        projectId,
+        ...(projectName ? { projectName } : {}),
+        state: typeof t.state === 'string' ? t.state : 'unknown',
+        ...(archived || filters.archived !== 'active' ? { archived } : {}),
+        ...(updatedAt ? { updatedAt } : {}),
+        ...(createdAt ? { createdAt } : {}),
+        ...(typeof t.lastTurnStatus === 'string' && t.lastTurnStatus
+          ? { lastTurnStatus: t.lastTurnStatus }
+          : {}),
+        ...(lastTurnCompletedAt ? { lastTurnCompletedAt } : {}),
+        ...(pendingAsync !== undefined ? { pendingAsyncQuestionCount: pendingAsync } : {}),
+      };
+    });
+
+  const filtered = filterConversations(
+    catalogThreads,
+    (thread) => ({
+      id: thread.id,
+      title: thread.title,
+      projectId: thread.projectId,
+      archived: thread.archived === true,
+      state: thread.state,
+      updatedAt: thread.updatedAt ?? thread.lastTurnCompletedAt,
+      createdAt: thread.createdAt,
+    }),
+    filters,
+  );
+
+  const pageThreads = filtered.items.slice(offset, offset + limit);
+  const hasMore = offset + pageThreads.length < filtered.totalMatched;
+  const note =
+    filters.hasTimeFilter && filtered.timestampCoverage !== 'full'
+      ? `Remote Codex Host omitted updatedAt/createdAt on ${filtered.missingTimestampCount} thread(s) (coverage: ${filtered.timestampCoverage}); upgrade target Host to enable full time-range filtering.`
+      : undefined;
+
   return {
     hostId: peer.target.hostId,
     name: peer.name,
     endpointUsed: result.endpointUsed,
     totalProjects: projects.length,
-    totalThreads: threads.length,
-    projects: projects.slice(offset, offset + limit),
-    threads: threads.slice(offset, offset + limit),
+    totalThreads: filtered.totalMatched,
+    totalCatalogThreads: filtered.totalBeforeFilter,
+    offset,
+    hasMore,
+    ...(hasMore ? { nextOffset: offset + pageThreads.length } : {}),
+    summary: filtered.summary,
+    appliedFilters: filtered.appliedFilters,
+    timestampCoverage: filtered.timestampCoverage,
+    missingTimestampCount: filtered.missingTimestampCount,
+    ...(note ? { note } : {}),
+    ...(options.threadsOnly === true ? {} : { projects: projects.slice(offset, offset + limit) }),
+    threads: pageThreads,
   };
 }
 

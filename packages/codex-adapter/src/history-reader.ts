@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { createJsonLineReader } from './json-lines.js';
 import { dirname, isAbsolute, normalize, sep } from 'node:path';
 import type { ClientType, WorkspaceSidebar } from '@codex-manage/protocol';
-import { renderItem, turnCompletedAt, type RenderItem } from './runtime.js';
+import { isoTimestamp, renderItem, turnCompletedAt, type RenderItem } from './runtime.js';
 import { DesktopSidebar, desktopPinnedSection } from './desktop-sidebar.js';
 import { historyIdentity } from './desktop-history-identity.js';
 import { isDesktopHistoryCursor } from './desktop-history-cursor.js';
@@ -92,6 +92,8 @@ export interface ReadThread {
   title: string;
   state: 'unknown';
   archived?: boolean;
+  updatedAt?: string;
+  createdAt?: string;
 }
 export type ReadMessage = Omit<RenderItem, 'paths'>;
 type LatestTurn = { id: string; status: string; completedAt?: string };
@@ -636,6 +638,8 @@ export class CodexHistoryReader {
       const row = object(value);
       const id = string(row.id);
       this.knownThreads.add(id);
+      const updatedAt = isoTimestamp(row.recencyAt) ?? isoTimestamp(row.updatedAt);
+      const createdAt = isoTimestamp(row.createdAt);
       return {
         id,
         hostId: this.hostId,
@@ -645,6 +649,8 @@ export class CodexHistoryReader {
             typeof row.name === 'string' && row.name ? row.name : string(row.preview).slice(0, 120),
           ) || '未命名对话',
         state: 'unknown',
+        ...(updatedAt ? { updatedAt } : {}),
+        ...(createdAt ? { createdAt } : {}),
       };
     });
     return {

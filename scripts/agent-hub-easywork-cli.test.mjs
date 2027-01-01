@@ -288,6 +288,7 @@ async function startMockEasyWorkHost(dir, options = {}) {
                 'approvals',
                 'queue/list',
                 'command/status',
+                ...(Array.isArray(options.extraCapabilities) ? options.extraCapabilities : []),
               ],
               state: { online: true, workspaceReady: true },
             };
@@ -296,16 +297,20 @@ async function startMockEasyWorkHost(dir, options = {}) {
               projects: [{ id: 'proj-1', name: 'Demo Repo', workspacePath: '/workspace/demo' }],
             };
           } else if (method === 'thread/list') {
-            result = {
-              threads: [
-                {
-                  id: 'thread-1',
-                  title: 'Existing EasyWork Thread',
-                  projectId: 'proj-1',
-                  activeRun: activeRunBusy ? { id: 'turn-running-1', status: 'running' } : null,
-                },
-              ],
-            };
+            if (typeof options.threadListOverride === 'function') {
+              result = options.threadListOverride(params);
+            } else {
+              result = {
+                threads: [
+                  {
+                    id: 'thread-1',
+                    title: 'Existing EasyWork Thread',
+                    projectId: 'proj-1',
+                    activeRun: activeRunBusy ? { id: 'turn-running-1', status: 'running' } : null,
+                  },
+                ],
+              };
+            }
           } else if (method === 'model/list') {
             result = {
               defaultModel: 'claude-sonnet-4-5',
@@ -1148,6 +1153,119 @@ test('agent-hub easywork pair supports easywork-host://pair URI + 6-digit code a
       await autoHost.close();
       rmSync(autoDir, { recursive: true, force: true });
     }
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agent-hub easywork workspace defaults to non-archived and supports --archived, --within, --state, --query, and --threads-only', async () => {
+  const dir = makeTempPrivateDir('ew-filter-test-');
+  const configDir = join(dir, 'config');
+  const now = Date.now();
+  const isoAgo = (hours) => new Date(now - hours * 3_600_000).toISOString();
+  const allThreads = [
+    {
+      id: 'ew-active-recent',
+      title: 'EasyWork Running Sync',
+      projectId: 'proj-1',
+      activeRun: { id: 'run-1', status: 'running' },
+      updatedAt: isoAgo(4),
+      createdAt: isoAgo(12),
+      archived: false,
+    },
+    {
+      id: 'ew-archived-recent',
+      title: 'EasyWork Closed Task',
+      projectId: 'proj-1',
+      activeRun: null,
+      updatedAt: isoAgo(2),
+      createdAt: isoAgo(6),
+      archived: true,
+    },
+    {
+      id: 'ew-old-idle',
+      title: 'EasyWork Old Thread',
+      projectId: null,
+      activeRun: null,
+      updatedAt: isoAgo(24 * 10),
+      createdAt: isoAgo(24 * 12),
+      archived: false,
+    },
+  ];
+  const host = await startMockEasyWorkHost(dir, {
+    name: 'EasyWork Filter Host',
+    extraCapabilities: ['threads:manage'],
+    threadListOverride: (params) => {
+      const status = params?.status ?? 'all';
+      const subset =
+        status === 'active'
+          ? allThreads.filter((t) => !t.archived)
+          : status === 'archived'
+            ? allThreads.filter((t) => t.archived)
+            : allThreads;
+      return { threads: subset, nextCursor: null };
+    },
+  });
+
+  try {
+    const pairRes = await runCliJson(
+      ['easywork', 'pair', '--endpoint', host.endpoint, '--alias', 'ew-filter', '--allow-loopback'],
+      configDir,
+    );
+    assert.equal(pairRes.exitCode, 0);
+
+    // Default excludes archived threads and passes status: "active"
+    const defRes = await runCliJson(['easywork', 'workspace', '--peer', 'ew-filter'], configDir);
+    assert.equal(defRes.exitCode, 0);
+    assert.deepEqual(
+      defRes.json.threads.map((t) => t.id),
+      ['ew-active-recent', 'ew-old-idle'],
+    );
+    assert.equal(defRes.json.threads[0].projectName, 'Demo Repo');
+    assert.equal(defRes.json.appliedFilters.archived, 'active');
+    assert.equal(
+      host.rpcCalls.filter((c) => c.method === 'thread/list').at(-1).params.status,
+      'active',
+    );
+
+    // --within 3d + --state active + --threads-only
+    const recentActive = await runCliJson(
+      [
+        'easywork',
+        'workspace',
+        '--peer',
+        'ew-filter',
+        '--within',
+        '3d',
+        '--state',
+        'active',
+        '--threads-only',
+      ],
+      configDir,
+    );
+    assert.equal(recentActive.exitCode, 0);
+    assert.deepEqual(
+      recentActive.json.threads.map((t) => t.id),
+      ['ew-active-recent'],
+    );
+    assert.equal(recentActive.json.projects, undefined);
+    assert.equal(recentActive.json.summary.runningCount, 1);
+
+    // --archived archived passes status: "archived"
+    const archRes = await runCliJson(
+      ['easywork', 'workspace', '--peer', 'ew-filter', '--archived', 'archived'],
+      configDir,
+    );
+    assert.equal(archRes.exitCode, 0);
+    assert.deepEqual(
+      archRes.json.threads.map((t) => t.id),
+      ['ew-archived-recent'],
+    );
+    assert.equal(
+      host.rpcCalls.filter((c) => c.method === 'thread/list').at(-1).params.status,
+      'archived',
+    );
   } finally {
     await host.close();
     rmSync(dir, { recursive: true, force: true });

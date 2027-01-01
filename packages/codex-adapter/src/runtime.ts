@@ -291,7 +291,7 @@ export interface RenderItem {
   createdAt?: string;
 }
 
-function isoTimestamp(value: unknown): string | undefined {
+export function isoTimestamp(value: unknown): string | undefined {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value < 1e11 ? value * 1000 : value;
     return Number.isFinite(new Date(ms).getTime()) ? new Date(ms).toISOString() : undefined;

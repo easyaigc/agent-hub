@@ -436,7 +436,8 @@ public static partial class CodexManagePrivateStateSecurity
         finally { LocalFree(descriptor); }
     }
 
-    private static void CheckOwner(RawSecurityDescriptor current, SecurityIdentifier sid)
+    private static void CheckOwner(RawSecurityDescriptor current, SecurityIdentifier sid,
+        bool allowInheritedUntrusted = false)
     {
         if (current.Owner == null || sid == null)
             throw new UnauthorizedAccessException("WRONG_FILE_OWNER");
@@ -444,15 +445,20 @@ public static partial class CodexManagePrivateStateSecurity
         string owner = current.Owner.Value;
         if (owner != "S-1-5-18" && owner != "S-1-5-32-544")
             throw new UnauthorizedAccessException("WRONG_FILE_OWNER");
-        // Non-user trusted owners (Administrators/SYSTEM) must already carry a trusted-only DACL
-        // with an effective AccessAllowed ACE for the current user before any read or DACL write.
-        CheckAccess(current, new[] { sid.Value, "S-1-5-18", "S-1-5-32-544" });
+        // Non-user trusted owners (Administrators/SYSTEM) must already carry a valid DACL with
+        // effective user access before any read or DACL write. During protect pre-check only,
+        // parent-inherited Allow ACEs are tolerated so PROTECTED_DACL can strip them before
+        // strict post-write verification, while explicit non-inherited external SIDs stay rejected.
+        CheckAccess(current, new[] { sid.Value, "S-1-5-18", "S-1-5-32-544" }, allowInheritedUntrusted);
         bool hasUserAce = false;
         foreach (GenericAce entry in current.DiscretionaryAcl)
         {
             QualifiedAce ace = entry as QualifiedAce;
+            bool maskOk = ace != null && (allowInheritedUntrusted
+                ? ((ace.AccessMask & 0x00060000) == 0x00060000)
+                : (ace.AccessMask != 0));
             if (ace != null && ace.AceQualifier == AceQualifier.AccessAllowed &&
-                (ace.AceFlags & AceFlags.InheritOnly) == 0 && ace.AccessMask != 0 &&
+                (ace.AceFlags & AceFlags.InheritOnly) == 0 && maskOk &&
                 ace.SecurityIdentifier.Equals(sid))
             {
                 hasUserAce = true;
@@ -552,9 +558,10 @@ public static partial class CodexManagePrivateStateSecurity
     }
 
     private static void CheckRetainedOwner(SafeFileHandle file, FileInformation? observed,
-        RawSecurityDescriptor current, SecurityIdentifier sid, string action, string path)
+        RawSecurityDescriptor current, SecurityIdentifier sid, string action, string path,
+        bool allowInheritedUntrusted = false)
     {
-        try { CheckOwner(current, sid); }
+        try { CheckOwner(current, sid, allowInheritedUntrusted); }
         catch (UnauthorizedAccessException error)
         {
             if (error.Message == "WRONG_FILE_OWNER")
@@ -607,7 +614,8 @@ public static partial class CodexManagePrivateStateSecurity
         }
     }
 
-    private static void CheckAccess(RawSecurityDescriptor current, string[] allowed)
+    private static void CheckAccess(RawSecurityDescriptor current, string[] allowed,
+        bool allowInheritedUntrusted = false)
     {
         // A NULL DACL grants everyone access; an empty enumeration is not proof.
         if (current.DiscretionaryAcl == null ||
@@ -618,7 +626,8 @@ public static partial class CodexManagePrivateStateSecurity
             QualifiedAce ace = entry as QualifiedAce;
             if (ace == null || ace.AceQualifier != AceQualifier.AccessAllowed)
                 throw new UnauthorizedAccessException("UNKNOWN_PRIVATE_ACE");
-            if (Array.IndexOf(allowed, ace.SecurityIdentifier.Value) < 0)
+            if (Array.IndexOf(allowed, ace.SecurityIdentifier.Value) < 0 &&
+                !(allowInheritedUntrusted && (ace.AceFlags & AceFlags.Inherited) != 0))
                 throw new UnauthorizedAccessException("SHARED_PRIVATE_FILE");
         }
     }
@@ -663,7 +672,7 @@ public static partial class CodexManagePrivateStateSecurity
             if (sid == null) throw new UnauthorizedAccessException();
             string[] allowed = { sid.Value, "S-1-5-18", "S-1-5-32-544" };
             RawSecurityDescriptor current = ReadSecurity(file);
-            CheckRetainedOwner(file, info, current, sid, action, path);
+            CheckRetainedOwner(file, info, current, sid, action, path, action != "check");
             if (action != "check")
             {
                 if ((action == "protect") != directory) throw new IOException();

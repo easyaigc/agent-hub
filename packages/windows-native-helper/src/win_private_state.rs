@@ -46,6 +46,8 @@ const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
 const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
+const INHERITED_ACE_FLAG: u8 = 0x10;
+const USER_PROTECT_PRECHECK_MASK: u32 = READ_CONTROL | WRITE_DAC;
 
 static LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -303,6 +305,15 @@ unsafe fn check_handle_security(
     user: &CurrentUser,
     require_protected: bool,
 ) -> Result<(), PrivateStateError> {
+    unsafe { check_handle_security_inner(handle, user, require_protected, false) }
+}
+
+unsafe fn check_handle_security_inner(
+    handle: HANDLE,
+    user: &CurrentUser,
+    require_protected: bool,
+    allow_inherited_untrusted: bool,
+) -> Result<(), PrivateStateError> {
     unsafe {
         let mut owner: PSID = null_mut();
         let mut dacl = null_mut();
@@ -359,14 +370,23 @@ unsafe fn check_handle_security(
             }
             let ace_sid: PSID = (&allowed.SidStart as *const u32).cast_mut().cast();
             if EqualSid(ace_sid, user.sid) != 0 {
-                if (allowed.Header.AceFlags & INHERIT_ONLY_ACE_FLAG) == 0 && allowed.Mask != 0 {
+                let effective = (allowed.Header.AceFlags & INHERIT_ONLY_ACE_FLAG) == 0;
+                let mask_ok = if allow_inherited_untrusted {
+                    (allowed.Mask & USER_PROTECT_PRECHECK_MASK) == USER_PROTECT_PRECHECK_MASK
+                } else {
+                    allowed.Mask != 0
+                };
+                if effective && mask_ok {
                     has_user_ace = true;
                 }
             } else if !is_trusted_private_sid(ace_sid, user)? {
-                return Err(PrivateStateError::with_step(
-                    "UnauthorizedAccessException",
-                    "dacl-allow-subject-check",
-                ));
+                let inherited = (allowed.Header.AceFlags & INHERITED_ACE_FLAG) != 0;
+                if !(allow_inherited_untrusted && inherited) {
+                    return Err(PrivateStateError::with_step(
+                        "UnauthorizedAccessException",
+                        "dacl-allow-subject-check",
+                    ));
+                }
             }
         }
         if !owner_is_user && !has_user_ace {
@@ -459,10 +479,11 @@ unsafe fn apply_private_dacl(
             ));
         }
         // For non-user trusted owners (Administrators/SYSTEM), validate the existing DACL and
-        // effective user access on the same retained handle BEFORE any DACL mutation so `protect`
-        // can never adopt a BA/SYSTEM object that lacked user access or carried untrusted/DENY ACEs.
+        // effective user READ_CONTROL|WRITE_DAC access on the same retained handle BEFORE any DACL
+        // mutation. Parent-inherited Allow ACEs (e.g. CodexSandboxUsers:(I)(RX)) are allowed only
+        // during this pre-check so PROTECTED_DACL can strip them, then strict post-check verifies.
         if EqualSid(owner, user.sid) == 0 {
-            check_handle_security(handle, user, false)?;
+            check_handle_security_inner(handle, user, false, true)?;
         }
 
         let desired_sd = sddl_to_sd(&build_private_sddl(&user.sid_string, is_dir))?;

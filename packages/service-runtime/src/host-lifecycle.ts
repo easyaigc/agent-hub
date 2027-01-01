@@ -159,15 +159,15 @@ export function buildWindowsPrivateAclPowerShellScript(isDir: boolean): string {
     '$p=$env:AGENT_HUB_ACL_TARGET;if([string]::IsNullOrWhiteSpace($p)){throw "UNSAFE_PRIVATE_PATH"}',
     `$i=Get-Item -LiteralPath $p -Force;if($i.PSIsContainer -ne ${expectContainer} -or (([int]$i.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)){throw "UNSAFE_PRIVATE_PATH"}`,
     '$u=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$allowed=@($u,"S-1-5-18","S-1-5-32-544")',
-    'function Assert-Dacl($raw,[bool]$needProtected){if($null -eq $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0){throw "UNSAFE_PRIVATE_PERMISSIONS"};if($needProtected -and (([int]$raw.ControlFlags -band [int][Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0)){throw "UNSAFE_PRIVATE_PERMISSIONS"};$hasUser=$false;foreach($a in $raw.DiscretionaryAcl){if($a.AceType -ne "AccessAllowed" -or $a.SecurityIdentifier.Value -notin $allowed){throw "UNSAFE_PRIVATE_PERMISSIONS"};if($a.SecurityIdentifier.Value -ceq $u -and (([int]$a.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -eq 0) -and $a.AccessMask -ne 0){$hasUser=$true}};if(-not $hasUser){throw "UNSAFE_PRIVATE_PERMISSIONS"}}',
+    'function Assert-Dacl($raw,[bool]$needProtected,[bool]$allowInherited){if($null -eq $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0){throw "UNSAFE_PRIVATE_PERMISSIONS"};if($needProtected -and (([int]$raw.ControlFlags -band [int][Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0)){throw "UNSAFE_PRIVATE_PERMISSIONS"};$hasUser=$false;foreach($a in $raw.DiscretionaryAcl){if($a.AceType -ne "AccessAllowed"){throw "UNSAFE_PRIVATE_PERMISSIONS"};$isInherited=(([int]$a.AceFlags -band [int][Security.AccessControl.AceFlags]::Inherited) -ne 0);if($a.SecurityIdentifier.Value -notin $allowed -and -not ($allowInherited -and $isInherited)){throw "UNSAFE_PRIVATE_PERMISSIONS"};if($a.SecurityIdentifier.Value -ceq $u -and (([int]$a.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -eq 0) -and (($allowInherited -and (([int]$a.AccessMask -band 0x60000) -eq 0x60000)) -or (-not $allowInherited -and $a.AccessMask -ne 0))){$hasUser=$true}};if(-not $hasUser){throw "UNSAFE_PRIVATE_PERMISSIONS"}}',
     '$before=[Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $p).GetSecurityDescriptorBinaryForm(),0)',
     '$owner=$before.Owner.Value;if($owner -notin $allowed){throw "UNSAFE_PRIVATE_PERMISSIONS"}',
-    'if($owner -cne $u){Assert-Dacl $before $false}',
+    'if($owner -cne $u){Assert-Dacl $before $false $true}',
     `$acl=${secType}::new();$acl.SetAccessRuleProtection($true,$false)`,
     `foreach($s in $allowed){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s)${ruleArgs}))}`,
     'Set-Acl -LiteralPath $p -AclObject $acl',
     '$after=[Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $p).GetSecurityDescriptorBinaryForm(),0)',
-    'if($after.Owner.Value -notin $allowed){throw "UNSAFE_PRIVATE_PERMISSIONS"};Assert-Dacl $after $true',
+    'if($after.Owner.Value -notin $allowed){throw "UNSAFE_PRIVATE_PERMISSIONS"};Assert-Dacl $after $true $false',
   ].join(';');
 }
 

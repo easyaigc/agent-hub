@@ -16,6 +16,10 @@ export const DEFAULT_WINDOWS_CERT_SHA256 =
   'E1EF6CDBA5F36EB36C8EBF304A2EAA3FC8120A031B6FF1C6E7897D54A5E9F891';
 
 const LONG_PATH_AWARE_NS = 'http://schemas.microsoft.com/SMI/2016/WindowsSettings';
+const AS_INVOKER_TAG = '<requestedExecutionLevel level="asInvoker" uiAccess="false"/>';
+const DEFAULT_AS_INVOKER_MANIFEST_XML =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
+  `<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>${AS_INVOKER_TAG}</requestedPrivileges></security></trustInfo></assembly>\n`;
 
 function envPick(env, ...keys) {
   for (const key of keys) {
@@ -357,14 +361,105 @@ export function ensurePeLongPathAwareManifest(exePath) {
   return { patched: true, reason: 'injected' };
 }
 
-export function peHasLongPathAwareManifest(exePathOrBytes) {
-  const require = createRequire(import.meta.url);
-  const { NtExecutable, NtExecutableResource } = require('resedit');
+function readPeManifestXml(exePathOrBytes) {
+  const { NtExecutable, NtExecutableResource } = createRequire(import.meta.url)('resedit');
   const bytes = Buffer.isBuffer(exePathOrBytes) ? exePathOrBytes : readFileSync(exePathOrBytes);
-  const exe = NtExecutable.from(bytes, { ignoreCert: true });
+  const entry = NtExecutableResource.from(
+    NtExecutable.from(bytes, { ignoreCert: true }),
+  ).entries.find((e) => e.type === 24);
+  return entry ? Buffer.from(entry.bin).toString('utf8') : null;
+}
+
+export function peHasLongPathAwareManifest(exePathOrBytes) {
+  const xml = readPeManifestXml(exePathOrBytes);
+  return xml ? /<(?:[a-z0-9_]+:)?longPathAware\b[^>]*>\s*true\s*<\//i.test(xml) : false;
+}
+
+const REQ_EXEC_LEVEL_RE =
+  /<(?:[a-z0-9_]+:)?requestedExecutionLevel\b([^<>]*)(?:\/>|>[^<>]*<\/(?:[a-z0-9_]+:)?requestedExecutionLevel\s*>)/gi;
+
+export function manifestXmlHasAsInvoker(xml) {
+  const active = String(xml ?? '').replace(/<!--[\s\S]*?-->/g, '');
+  if (/<\/(?:[a-z0-9_]+:)?requestedExecutionLevel\b/i.test(active.replace(REQ_EXEC_LEVEL_RE, '')))
+    return false;
+  const tags = [...active.matchAll(REQ_EXEC_LEVEL_RE)];
+  if (tags.length !== 1) return false;
+  const attrs = tags[0][1] ?? '';
+  const pick = (re, def = '') => {
+    const m = re.exec(attrs);
+    return (m?.[1] ?? m?.[2] ?? def).trim().toLowerCase();
+  };
+  return (
+    pick(/\blevel\s*=\s*(?:"([^"]*)"|'([^']*)')/i) === 'asinvoker' &&
+    pick(/\buiAccess\s*=\s*(?:"([^"]*)"|'([^']*)')/i, 'false') === 'false'
+  );
+}
+
+/** Ensures RT_MANIFEST (type 24) declares a single `level="asInvoker" uiAccess="false"` before signing. */
+export function ensurePeAsInvokerManifest(exePath) {
+  const { NtExecutable, NtExecutableResource } = createRequire(import.meta.url)('resedit');
+  const exe = NtExecutable.from(readFileSync(exePath), { ignoreCert: true });
   const res = NtExecutableResource.from(exe);
-  const manifestEntry = res.entries.find((e) => e.type === 24);
-  if (!manifestEntry) return false;
-  const xml = Buffer.from(manifestEntry.bin).toString('utf8');
-  return /<(?:[a-z0-9_]+:)?longPathAware\b[^>]*>\s*true\s*<\//i.test(xml);
+  const entry = res.entries.find((e) => e.type === 24);
+  const toBin = (s) => {
+    const b = Buffer.from(s, 'utf8');
+    return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+  };
+  let reason = 'injected';
+  if (!entry) {
+    res.entries.push({
+      type: 24,
+      id: 1,
+      lang: 1033,
+      codepage: 1200,
+      bin: toBin(DEFAULT_AS_INVOKER_MANIFEST_XML),
+    });
+    reason = 'created-manifest';
+  } else {
+    const rawXml = Buffer.from(entry.bin)
+      .toString('utf8')
+      .replace(/^\uFEFF/, '');
+    if (manifestXmlHasAsInvoker(rawXml)) return { patched: false, reason: 'already-as-invoker' };
+    const clean = rawXml.replace(/<!--[\s\S]*?-->/g, '');
+    let patchedXml = clean;
+    if (REQ_EXEC_LEVEL_RE.test(clean)) {
+      let replaced = false;
+      patchedXml = clean.replace(REQ_EXEC_LEVEL_RE, (full) => {
+        if (replaced) return '';
+        replaced = true;
+        const p = /^<([a-z0-9_]+):requestedExecutionLevel\b/i.exec(full)?.[1];
+        return p
+          ? `<${p}:requestedExecutionLevel level="asInvoker" uiAccess="false"/>`
+          : AS_INVOKER_TAG;
+      });
+      reason = 'normalized-level';
+    } else {
+      const p1 = `<requestedPrivileges>${AS_INVOKER_TAG}</requestedPrivileges>`;
+      const p2 = `<security>${p1}</security>`;
+      const rules = [
+        [/<\/(?:[a-z0-9_]+:)?requestedPrivileges>/i, `${AS_INVOKER_TAG}$&`],
+        [/<\/(?:[a-z0-9_]+:)?security>/i, `${p1}$&`],
+        [/<\/(?:[a-z0-9_]+:)?trustInfo>/i, `${p2}$&`],
+        [
+          /<\/(?:[a-z0-9_]+:)?assembly>/i,
+          `<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">${p2}</trustInfo>$&`,
+        ],
+      ];
+      const rule = rules.find(([re]) => re.test(clean));
+      if (rule) patchedXml = clean.replace(rule[0], rule[1]);
+    }
+    if (!manifestXmlHasAsInvoker(patchedXml))
+      return { patched: false, reason: 'manifest-shape-unrecognized' };
+    entry.bin = toBin(patchedXml);
+  }
+  res.outputResource(exe);
+  const tmpPath = `${exePath}.${randomUUID()}.tmp`;
+  writeFileSync(tmpPath, Buffer.from(exe.generate()));
+  renameSync(tmpPath, exePath);
+  return { patched: true, reason };
+}
+
+export function peHasAsInvokerManifest(exePathOrBytes) {
+  const xml = readPeManifestXml(exePathOrBytes);
+  return xml ? manifestXmlHasAsInvoker(xml) : false;
 }

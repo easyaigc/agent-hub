@@ -438,8 +438,28 @@ public static partial class CodexManagePrivateStateSecurity
 
     private static void CheckOwner(RawSecurityDescriptor current, SecurityIdentifier sid)
     {
-        if (current.Owner == null || !current.Owner.Equals(sid))
+        if (current.Owner == null || sid == null)
             throw new UnauthorizedAccessException("WRONG_FILE_OWNER");
+        if (current.Owner.Equals(sid)) return;
+        string owner = current.Owner.Value;
+        if (owner != "S-1-5-18" && owner != "S-1-5-32-544")
+            throw new UnauthorizedAccessException("WRONG_FILE_OWNER");
+        // Non-user trusted owners (Administrators/SYSTEM) must already carry a trusted-only DACL
+        // with an effective AccessAllowed ACE for the current user before any read or DACL write.
+        CheckAccess(current, new[] { sid.Value, "S-1-5-18", "S-1-5-32-544" });
+        bool hasUserAce = false;
+        foreach (GenericAce entry in current.DiscretionaryAcl)
+        {
+            QualifiedAce ace = entry as QualifiedAce;
+            if (ace != null && ace.AceQualifier == AceQualifier.AccessAllowed &&
+                (ace.AceFlags & AceFlags.InheritOnly) == 0 && ace.AccessMask != 0 &&
+                ace.SecurityIdentifier.Equals(sid))
+            {
+                hasUserAce = true;
+                break;
+            }
+        }
+        if (!hasUserAce) throw new UnauthorizedAccessException("WRONG_FILE_OWNER");
     }
 
     [DllImport("kernel32.dll", EntryPoint = "GetCurrentProcessId")]
@@ -596,9 +616,9 @@ public static partial class CodexManagePrivateStateSecurity
         foreach (GenericAce entry in current.DiscretionaryAcl)
         {
             QualifiedAce ace = entry as QualifiedAce;
-            if (ace == null) throw new UnauthorizedAccessException("UNKNOWN_PRIVATE_ACE");
-            if (ace.AceQualifier == AceQualifier.AccessAllowed &&
-                Array.IndexOf(allowed, ace.SecurityIdentifier.Value) < 0)
+            if (ace == null || ace.AceQualifier != AceQualifier.AccessAllowed)
+                throw new UnauthorizedAccessException("UNKNOWN_PRIVATE_ACE");
+            if (Array.IndexOf(allowed, ace.SecurityIdentifier.Value) < 0)
                 throw new UnauthorizedAccessException("SHARED_PRIVATE_FILE");
         }
     }

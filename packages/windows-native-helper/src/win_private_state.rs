@@ -45,6 +45,7 @@ use windows_sys::Win32::{
 const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
+const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
 
 static LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -277,9 +278,30 @@ unsafe fn sddl_to_sd(sddl: &str) -> Result<OwnedSd, PrivateStateError> {
     }
 }
 
+unsafe fn is_trusted_private_sid(
+    sid: PSID,
+    user: &CurrentUser,
+) -> Result<bool, PrivateStateError> {
+    unsafe {
+        if sid.is_null() {
+            return Ok(false);
+        }
+        if EqualSid(sid, user.sid) != 0 {
+            return Ok(true);
+        }
+        let sid_str = sid_to_string(sid)?;
+        Ok(is_trusted_private_sid_str(&sid_str, &user.sid_string))
+    }
+}
+
+fn is_trusted_private_sid_str(sid: &str, user_sid: &str) -> bool {
+    !sid.is_empty() && (sid == user_sid || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID)
+}
+
 unsafe fn check_handle_security(
     handle: HANDLE,
     user: &CurrentUser,
+    require_protected: bool,
 ) -> Result<(), PrivateStateError> {
     unsafe {
         let mut owner: PSID = null_mut();
@@ -299,12 +321,13 @@ unsafe fn check_handle_security(
         if code != 0 || sd.is_null() {
             return Err(PrivateStateError::new("Win32Exception"));
         }
-        if owner.is_null() || EqualSid(owner, user.sid) == 0 {
+        if !is_trusted_private_sid(owner, user)? {
             return Err(PrivateStateError::with_step(
                 "UnauthorizedAccessException",
                 "owner-check",
             ));
         }
+        let owner_is_user = EqualSid(owner, user.sid) != 0;
         let mut present = 0;
         let mut defaulted = 0;
         let mut queried_dacl = null_mut();
@@ -318,6 +341,7 @@ unsafe fn check_handle_security(
             ));
         }
         let ace_count = (*queried_dacl).AceCount;
+        let mut has_user_ace = false;
         for index in 0..u32::from(ace_count) {
             let mut ace = null_mut();
             if GetAce(queried_dacl, index, &mut ace) == 0 || ace.is_null() {
@@ -334,25 +358,34 @@ unsafe fn check_handle_security(
                 ));
             }
             let ace_sid: PSID = (&allowed.SidStart as *const u32).cast_mut().cast();
-            if EqualSid(ace_sid, user.sid) == 0 {
-                let sid_str = sid_to_string(ace_sid)?;
-                if sid_str != SYSTEM_SID && sid_str != ADMINISTRATORS_SID {
-                    return Err(PrivateStateError::with_step(
-                        "UnauthorizedAccessException",
-                        "dacl-allow-subject-check",
-                    ));
+            if EqualSid(ace_sid, user.sid) != 0 {
+                if (allowed.Header.AceFlags & INHERIT_ONLY_ACE_FLAG) == 0 && allowed.Mask != 0 {
+                    has_user_ace = true;
                 }
+            } else if !is_trusted_private_sid(ace_sid, user)? {
+                return Err(PrivateStateError::with_step(
+                    "UnauthorizedAccessException",
+                    "dacl-allow-subject-check",
+                ));
             }
         }
-        let mut control = 0u16;
-        let mut revision = 0u32;
-        if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0
-            || (control & SE_DACL_PROTECTED) == 0
-        {
+        if !owner_is_user && !has_user_ace {
             return Err(PrivateStateError::with_step(
                 "UnauthorizedAccessException",
-                "dacl-protection-check",
+                "owner-check",
             ));
+        }
+        if require_protected {
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0
+                || (control & SE_DACL_PROTECTED) == 0
+            {
+                return Err(PrivateStateError::with_step(
+                    "UnauthorizedAccessException",
+                    "dacl-protection-check",
+                ));
+            }
         }
         Ok(())
     }
@@ -419,11 +452,17 @@ unsafe fn apply_private_dacl(
         if code != 0 || sd.is_null() || owner.is_null() {
             return Err(PrivateStateError::new("Win32Exception"));
         }
-        if EqualSid(owner, user.sid) == 0 {
+        if !is_trusted_private_sid(owner, user)? {
             return Err(PrivateStateError::with_step(
                 "UnauthorizedAccessException",
                 "owner-check",
             ));
+        }
+        // For non-user trusted owners (Administrators/SYSTEM), validate the existing DACL and
+        // effective user access on the same retained handle BEFORE any DACL mutation so `protect`
+        // can never adopt a BA/SYSTEM object that lacked user access or carried untrusted/DENY ACEs.
+        if EqualSid(owner, user.sid) == 0 {
+            check_handle_security(handle, user, false)?;
         }
 
         let desired_sd = sddl_to_sd(&build_private_sddl(&user.sid_string, is_dir))?;
@@ -450,7 +489,7 @@ unsafe fn apply_private_dacl(
                 && std::slice::from_raw_parts(current_dacl.cast::<u8>(), size)
                     == std::slice::from_raw_parts(desired_dacl.cast::<u8>(), size)
             {
-                return check_handle_security(handle, user);
+                return check_handle_security(handle, user, true);
             }
         }
         let set_code = SetSecurityInfo(
@@ -465,7 +504,7 @@ unsafe fn apply_private_dacl(
         if set_code != 0 {
             return Err(PrivateStateError::new("Win32Exception"));
         }
-        check_handle_security(handle, user)
+        check_handle_security(handle, user, true)
     }
 }
 
@@ -546,7 +585,7 @@ fn execute_action_extended(
     match action {
         "check" => unsafe {
             let (handle, _) = open_existing_handle(extended, READ_CONTROL | FILE_READ_ATTRIBUTES)?;
-            check_handle_security(handle.0, user)
+            check_handle_security(handle.0, user, false)
         },
         "protect" => unsafe {
             let (handle, is_dir) =
@@ -605,6 +644,113 @@ fn matching_protected_directory_needs_no_write_dac() {
     repeated.unwrap();
 }
 
+#[test]
+fn trusted_private_sid_allows_user_admin_system_and_rejects_foreign_subjects() {
+    let user = "S-1-5-21-3328826147-24651249-413153095-1001";
+    assert!(is_trusted_private_sid_str(user, user));
+    assert!(is_trusted_private_sid_str(ADMINISTRATORS_SID, user));
+    assert!(is_trusted_private_sid_str(SYSTEM_SID, user));
+    for untrusted in [
+        "",
+        "S-1-1-0",
+        "S-1-5-11",
+        "S-1-5-32-545",
+        "S-1-5-21-3328826147-24651249-413153095-1002",
+        "s-1-5-32-544",
+    ] {
+        assert!(!is_trusted_private_sid_str(untrusted, user));
+    }
+}
+
+#[test]
+fn check_rejects_shared_everyone_ace_and_unprotected_dacl() {
+    let path = std::env::temp_dir().join(format!("hub-sec-{}", generate_reservation_token()));
+    let raw = path.to_str().unwrap();
+    execute_once("create-directory", raw).unwrap();
+    assert_eq!(execute_once("check", raw).unwrap(), "PRIVATE_STATE_OK");
+
+    let user = unsafe { current_user().unwrap() };
+    let extended = normalize_extended_path(raw).unwrap();
+    let (handle, _) =
+        unsafe { open_existing_handle(&extended, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES).unwrap() };
+
+    // Shared Everyone (WD) ACE in protected DACL must fail dacl-allow-subject-check.
+    let shared_sddl = format!(
+        "D:P(A;OICI;FA;;;{})(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})(A;OICI;FR;;;WD)",
+        user.sid_string
+    );
+    unsafe {
+        let sd = sddl_to_sd(&shared_sddl).unwrap();
+        let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
+        assert_ne!(GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted), 0);
+        assert_eq!(
+            SetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            ),
+            0
+        );
+    }
+    let shared_err = execute_once("check", raw).unwrap_err();
+    assert_eq!(shared_err.step, Some("dacl-allow-subject-check"));
+
+    // Clear protection explicitly with UNPROTECTED_DACL_SECURITY_INFORMATION so the object
+    // actually loses SE_DACL_PROTECTED while carrying only trusted 3-subject ACEs.
+    use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
+    let inherited_trusted_sddl = format!(
+        "D:AI(A;OICI;FA;;;{})(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})",
+        user.sid_string
+    );
+    unsafe {
+        let sd = sddl_to_sd(&inherited_trusted_sddl).unwrap();
+        let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
+        assert_ne!(GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted), 0);
+        assert_eq!(
+            SetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            ),
+            0
+        );
+        let (mut before_sd, mut control, mut rev) = (null_mut(), 0u16, 0u32);
+        assert_eq!(
+            GetSecurityInfo(handle.0, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut before_sd),
+            0
+        );
+        let _before_guard = OwnedSd(before_sd);
+        assert_ne!(GetSecurityDescriptorControl(before_sd, &mut control, &mut rev), 0);
+        assert_eq!(control & SE_DACL_PROTECTED, 0);
+    }
+    assert_eq!(execute_once("check", raw).unwrap(), "PRIVATE_STATE_OK");
+
+    // Re-protect restores SE_DACL_PROTECTED and passes strict verification.
+    assert_eq!(execute_once("protect", raw).unwrap(), "PRIVATE_STATE_OK");
+    unsafe {
+        let (mut after_sd, mut control, mut rev) = (null_mut(), 0u16, 0u32);
+        assert_eq!(
+            GetSecurityInfo(handle.0, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut after_sd),
+            0
+        );
+        let _after_guard = OwnedSd(after_sd);
+        assert_ne!(GetSecurityDescriptorControl(after_sd, &mut control, &mut rev), 0);
+        assert_ne!(control & SE_DACL_PROTECTED, 0);
+        check_handle_security(handle.0, &user, true).unwrap();
+    }
+
+    drop(handle);
+    std::fs::remove_dir(path).unwrap();
+}
+
 fn create_private_file_receipt(
     raw_path: &str,
     leases: &Mutex<HashMap<String, OwnedHandle>>,
@@ -648,7 +794,7 @@ fn create_private_file_receipt(
         return Err(PrivateStateError::new("Win32Exception"));
     }
     let owned = OwnedHandle(handle);
-    unsafe { check_handle_security(owned.0, user)? };
+    unsafe { check_handle_security(owned.0, user, true)? };
 
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { core::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(owned.0, &mut info) } == 0 {

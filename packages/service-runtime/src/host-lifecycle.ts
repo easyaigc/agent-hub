@@ -144,14 +144,121 @@ export function resolveHostAutostartPlan(
   };
 }
 
-export function ensurePrivateDirectory(dirPath: string): void {
+const protectedWindowsDirs = new Set<string>();
+
+export function buildWindowsPrivateAclPowerShellScript(isDir: boolean): string {
+  const secType = isDir
+    ? '[Security.AccessControl.DirectorySecurity]'
+    : '[Security.AccessControl.FileSecurity]';
+  const ruleArgs = isDir
+    ? ",'FullControl','ContainerInherit,ObjectInherit','None','Allow'"
+    : ",'FullControl','Allow'";
+  const expectContainer = isDir ? '$true' : '$false';
+  return [
+    "$ErrorActionPreference='Stop';Set-StrictMode -Version Latest",
+    '$p=$env:AGENT_HUB_ACL_TARGET;if([string]::IsNullOrWhiteSpace($p)){throw "UNSAFE_PRIVATE_PATH"}',
+    `$i=Get-Item -LiteralPath $p -Force;if($i.PSIsContainer -ne ${expectContainer} -or (([int]$i.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)){throw "UNSAFE_PRIVATE_PATH"}`,
+    '$u=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$allowed=@($u,"S-1-5-18","S-1-5-32-544")',
+    'function Assert-Dacl($raw,[bool]$needProtected){if($null -eq $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0){throw "UNSAFE_PRIVATE_PERMISSIONS"};if($needProtected -and (([int]$raw.ControlFlags -band [int][Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0)){throw "UNSAFE_PRIVATE_PERMISSIONS"};$hasUser=$false;foreach($a in $raw.DiscretionaryAcl){if($a.AceType -ne "AccessAllowed" -or $a.SecurityIdentifier.Value -notin $allowed){throw "UNSAFE_PRIVATE_PERMISSIONS"};if($a.SecurityIdentifier.Value -ceq $u -and (([int]$a.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -eq 0) -and $a.AccessMask -ne 0){$hasUser=$true}};if(-not $hasUser){throw "UNSAFE_PRIVATE_PERMISSIONS"}}',
+    '$before=[Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $p).GetSecurityDescriptorBinaryForm(),0)',
+    '$owner=$before.Owner.Value;if($owner -notin $allowed){throw "UNSAFE_PRIVATE_PERMISSIONS"}',
+    'if($owner -cne $u){Assert-Dacl $before $false}',
+    `$acl=${secType}::new();$acl.SetAccessRuleProtection($true,$false)`,
+    `foreach($s in $allowed){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s)${ruleArgs}))}`,
+    'Set-Acl -LiteralPath $p -AclObject $acl',
+    '$after=[Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $p).GetSecurityDescriptorBinaryForm(),0)',
+    'if($after.Owner.Value -notin $allowed){throw "UNSAFE_PRIVATE_PERMISSIONS"};Assert-Dacl $after $true',
+  ].join(';');
+}
+
+export function protectWindowsPrivateEntry(
+  targetPath: string,
+  isDir: boolean,
+  options?: {
+    createDir?: boolean;
+    platform?: string;
+    resolveHelper?: () => string | undefined;
+    runExecFileSync?: typeof execFileSync;
+  },
+): void {
+  if ((options?.platform ?? process.platform) !== 'win32') return;
+  const run = options?.runExecFileSync ?? execFileSync;
+  const helper = (options?.resolveHelper ?? resolveWindowsNativeTaskHelper)();
+  if (helper) {
+    const action = isDir ? (options?.createDir ? 'create-directory' : 'protect') : 'protect-file';
+    run(helper, [action, targetPath], { stdio: 'pipe', windowsHide: true, timeout: 2_000 });
+    return;
+  }
+  const ps = join(
+    process.env.SystemRoot ?? 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  run(
+    ps,
+    ['-NoProfile', '-NonInteractive', '-Command', buildWindowsPrivateAclPowerShellScript(isDir)],
+    {
+      stdio: 'pipe',
+      windowsHide: true,
+      timeout: 5_000,
+      env: { ...process.env, AGENT_HUB_ACL_TARGET: targetPath },
+    },
+  );
+}
+
+function assertNotSymlink(targetPath: string, expectDir?: boolean): void {
+  let st;
+  try {
+    st = lstatSync(targetPath);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw e;
+  }
+  if (st.isSymbolicLink() || (expectDir !== undefined && st.isDirectory() !== expectDir))
+    throw Object.assign(new Error(`UNSAFE_PRIVATE_PATH: ${targetPath}`), {
+      code: 'UNSAFE_PRIVATE_PATH',
+    });
+}
+
+export function ensurePrivateDirectory(
+  dirPath: string,
+  options?: { platform?: string; protectWindowsPrivatePath?: (p: string, isDir: boolean) => void },
+): void {
+  const platform = options?.platform ?? process.platform;
+  assertNotSymlink(dirPath, true);
+  const existed = existsSync(dirPath);
+  if (
+    platform === 'win32' &&
+    !existed &&
+    !options?.protectWindowsPrivatePath &&
+    resolveWindowsNativeTaskHelper()
+  ) {
+    protectWindowsPrivateEntry(dirPath, true, { createDir: true, platform });
+    assertNotSymlink(dirPath, true);
+    protectedWindowsDirs.add(resolve(dirPath).toLowerCase());
+    return;
+  }
   mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') {
+  assertNotSymlink(dirPath, true);
+  if (platform !== 'win32') {
     try {
       chmodSync(dirPath, 0o700);
     } catch {
       /* Existing directory permissions managed by owner. */
     }
+    return;
+  }
+  const key = resolve(dirPath).toLowerCase();
+  const useCache = !options?.protectWindowsPrivatePath;
+  if (!existed) protectedWindowsDirs.delete(key);
+  if (!useCache || !existed || !protectedWindowsDirs.has(key)) {
+    (
+      options?.protectWindowsPrivatePath ??
+      ((p, d) => protectWindowsPrivateEntry(p, d, { platform }))
+    )(dirPath, true);
+    if (useCache) protectedWindowsDirs.add(key);
   }
 }
 
@@ -170,24 +277,47 @@ function sleepSyncBriefMs(ms: number): void {
 export function writeAtomicPrivateFile(
   filePath: string,
   content: string | Buffer,
-  options?: { beforeRename?: (tempPath: string) => void },
+  options?: {
+    beforeRename?: (tempPath: string) => void;
+    platform?: string;
+    protectWindowsPrivatePath?: (targetPath: string, isDirectory: boolean) => void;
+  },
 ): void {
+  const platform = options?.platform ?? process.platform;
   const dir = dirname(filePath);
-  ensurePrivateDirectory(dir);
+  ensurePrivateDirectory(dir, {
+    platform,
+    ...(options?.protectWindowsPrivatePath
+      ? { protectWindowsPrivatePath: options.protectWindowsPrivatePath }
+      : {}),
+  });
+  assertNotSymlink(filePath, false);
   const tmp = join(dir, `.${randomUUID()}.tmp`);
   const data = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
-  const fd = openSync(tmp, 'wx', 0o600);
+  let created = false;
   try {
-    let offset = 0;
-    while (offset < data.length) {
-      offset += writeSync(fd, data, offset, data.length - offset);
+    // Create an empty temp file and lock down its DACL/mode BEFORE writing any private bytes.
+    const initFd = openSync(tmp, 'wx', 0o600);
+    created = true;
+    closeSync(initFd);
+    if (platform !== 'win32') {
+      chmodSync(tmp, 0o600);
+    } else {
+      (
+        options?.protectWindowsPrivatePath ??
+        ((p, d) => protectWindowsPrivateEntry(p, d, { platform }))
+      )(tmp, false);
     }
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    if (process.platform !== 'win32') chmodSync(tmp, 0o600);
+    const fd = openSync(tmp, 'r+');
+    try {
+      let offset = 0;
+      while (offset < data.length) {
+        offset += writeSync(fd, data, offset, data.length - offset);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     options?.beforeRename?.(tmp);
     // On Windows, AV scanners or search indexers may transiently lock the target/temp file during rename.
     // Apply bounded exponential backoff retries (<1s total) before surfacing the error.
@@ -198,7 +328,7 @@ export function writeAtomicPrivateFile(
         break;
       } catch (renameErr) {
         const delayMs =
-          process.platform === 'win32' ? WINDOWS_ATOMIC_RENAME_RETRY_DELAYS_MS[attempt] : undefined;
+          platform === 'win32' ? WINDOWS_ATOMIC_RENAME_RETRY_DELAYS_MS[attempt] : undefined;
         if (delayMs === undefined || !isTransientWindowsFileLockError(renameErr)) {
           throw renameErr;
         }
@@ -207,10 +337,12 @@ export function writeAtomicPrivateFile(
       }
     }
   } catch (error) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      /* Best-effort cleanup. */
+    if (created) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* Best-effort cleanup. */
+      }
     }
     throw error;
   }

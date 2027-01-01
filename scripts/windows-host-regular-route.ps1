@@ -14,8 +14,16 @@ $item=Get-Item -LiteralPath $path -Force
 if($item.PSIsContainer -or ([int]$item.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0 -or $item.Length -gt 4096){throw 'HOST_REGULAR_ROUTE_FILE_REJECTED'}
 $user=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$allowed=@($user,'S-1-5-18','S-1-5-32-544')
 $acl=Get-Acl -LiteralPath $path
-if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $user -or -not $acl.AreAccessRulesProtected){throw 'HOST_REGULAR_ROUTE_OWNER_REJECTED'}
-foreach($rule in $acl.Access){if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw 'HOST_REGULAR_ROUTE_DACL_REJECTED'}}
+$owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+if($owner -notin $allowed -or -not $acl.AreAccessRulesProtected){throw 'HOST_REGULAR_ROUTE_OWNER_REJECTED'}
+$raw=[Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
+if($null -eq $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0){throw 'HOST_REGULAR_ROUTE_DACL_REJECTED'}
+$hasUser=$false
+foreach($ace in $raw.DiscretionaryAcl){
+    if($ace.AceType -ne 'AccessAllowed' -or $ace.SecurityIdentifier.Value -notin $allowed){throw 'HOST_REGULAR_ROUTE_DACL_REJECTED'}
+    if($ace.SecurityIdentifier.Value -ceq $user -and (([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -eq 0) -and $ace.AccessMask -ne 0){$hasUser=$true}
+}
+if($owner -cne $user -and -not $hasUser){throw 'HOST_REGULAR_ROUTE_OWNER_REJECTED'}
 $stream=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
 try{$reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true));$text=$reader.ReadToEnd();if($text.Length -gt 4096){throw 'HOST_REGULAR_ROUTE_BUDGET'};$value=ConvertFrom-Json $text
     $anchor=Join-Path $directory 'programs';$expected=Join-Path $anchor $value.runtimeSha256

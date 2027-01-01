@@ -284,8 +284,23 @@ export function verifyUpgradeLaunchers(
     privateDigest(oldAction.launcher, oldAction.launcherSha256);
     return;
   }
-  if (matches(oldRoute, oldAction)) signed(oldRoute, oldAction, true);
-  else privateDigest(oldAction.launcher, oldAction.launcherSha256);
+  if (basename(oldAction.launcher).toLowerCase() === 'agent-hub-win-launcher.exe') {
+    const oldProgram = matches(oldRoute, oldAction)
+      ? oldRoute
+      : (() => {
+          const program = dirname(dirname(oldAction.launcher));
+          const runtimeSha256 = basename(program);
+          if (
+            dirname(program).toLowerCase() !== dirname(oldRoute.program).toLowerCase() ||
+            !/^[a-f0-9]{64}$/.test(runtimeSha256)
+          )
+            fail('HOST_UPGRADE_LAUNCHER_PATH_CHANGED');
+          return { program, runtimeSha256 };
+        })();
+    signed(oldProgram, oldAction, true);
+  } else {
+    privateDigest(oldAction.launcher, oldAction.launcherSha256);
+  }
   privateDigest(newAction.launcher, newAction.launcherSha256);
   signed(newRoute, newAction, false);
 }
@@ -394,6 +409,28 @@ export function inspectUpgradePreparation(abandon = false) {
   }
   return result;
 }
+export function assertUpgradeLauncherSourceCompatibility({
+  bundled,
+  source,
+  currentProgram,
+  hashFile = sha,
+}) {
+  // Bundled signed launchers (agent-hub-win-launcher.exe) are independently verified via manifest,
+  // SHA-256, Authenticode, and ACL on both roots; only legacy locally compiled host-launcher.exe
+  // depends on the launcher/compilation/recovery C# sources (task helpers bind to `source`).
+  if (bundled) return;
+  for (const name of [
+    'host-launcher.cs',
+    'private-state-compilation.cs',
+    'private-state-recovery.cs',
+  ]) {
+    const relative = join('packages/codex-adapter/windows', name);
+    if (hashFile(join(source, relative)) !== hashFile(join(currentProgram, relative))) {
+      fail('HOST_UPGRADE_LAUNCHER_CHANGE_UNSUPPORTED');
+    }
+  }
+}
+
 export function prepareRegularUpgrade({
   source,
   runtimeSha256,
@@ -414,18 +451,12 @@ export function prepareRegularUpgrade({
   const manifest = verifyRegularRuntime(source, runtimeSha256);
   const installed = verifyRegularRuntime(current.program, current.runtimeSha256);
   checkpoint();
-  // Legacy, locally compiled launchers retain their original source contract.
-  for (const name of [
-    'host-launcher.cs',
-    'private-state.cs',
-    'private-state-compilation.cs',
-    'private-state-recovery.cs',
-  ]) {
-    const relative = join('packages/codex-adapter/windows', name);
-    if (sha(join(source, relative)) !== sha(join(current.program, relative)))
-      fail('HOST_UPGRADE_LAUNCHER_CHANGE_UNSUPPORTED');
-  }
   const bundled = basename(launcherPath).toLowerCase() === 'agent-hub-win-launcher.exe';
+  assertUpgradeLauncherSourceCompatibility({
+    bundled,
+    source,
+    currentProgram: current.program,
+  });
   const desiredLauncherSha256 = bundled ? manifest.files[bundledLauncher]?.sha256 : undefined;
   if (bundled && !desiredLauncherSha256) fail('HOST_UPGRADE_LAUNCHER_MISSING');
   const operationId = randomUUID();
@@ -455,6 +486,13 @@ export function prepareRegularUpgrade({
     verify: (program, digest) => {
       if (program === current.program && digest === current.runtimeSha256) return installed;
       if (program === plan.newRoute.program && digest === runtimeSha256) return manifest;
+      if (
+        dirname(program).toLowerCase() === dirname(current.program).toLowerCase() &&
+        /^[a-f0-9]{64}$/.test(digest) &&
+        basename(program) === digest
+      ) {
+        return verifyRegularRuntime(program, digest);
+      }
       fail('HOST_UPGRADE_LAUNCHER_PATH_CHANGED');
     },
   });

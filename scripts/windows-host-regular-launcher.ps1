@@ -24,19 +24,25 @@ foreach ($path in @($root, $program, $bin, $exe)) {
   }
   $acl = Get-Acl -LiteralPath $path
   $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-  if ($owner -ne $user -and -not (($Installed -or $path -eq $root) -and $owner -eq $admin)) {
+  if ($owner -notin $allowed) {
     throw 'UPGRADE_LAUNCHER_OWNER_REJECTED'
   }
-  if (-not $Installed -and $path -ne $root -and -not $acl.AreAccessRulesProtected) {
+  if (($path -eq $root -or -not $Installed) -and -not $acl.AreAccessRulesProtected) {
     throw 'UPGRADE_LAUNCHER_DACL_REJECTED'
   }
   $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
   if ($null -eq $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0) { throw 'UPGRADE_LAUNCHER_DACL_REJECTED' }
+  $hasUser = $false
   foreach ($ace in $raw.DiscretionaryAcl) {
-    if ($ace.AceType -eq 'AccessDenied') { continue }
     if ($ace.AceType -ne 'AccessAllowed' -or $ace.SecurityIdentifier.Value -notin $allowed) {
       throw 'UPGRADE_LAUNCHER_DACL_REJECTED'
     }
+    if ($ace.SecurityIdentifier.Value -ceq $user -and (([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -eq 0) -and $ace.AccessMask -ne 0) {
+      $hasUser = $true
+    }
+  }
+  if ($owner -cne $user -and -not $hasUser) {
+    throw 'UPGRADE_LAUNCHER_OWNER_REJECTED'
   }
 }
 $stream = [IO.File]::Open($exe, 'Open', 'Read', 'Read')

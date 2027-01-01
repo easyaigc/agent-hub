@@ -14,8 +14,10 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
 import {
+  ensurePeAsInvokerManifest,
   ensurePeLongPathAwareManifest,
   hasPeAuthenticodeSignature,
+  peHasAsInvokerManifest,
   readWindowsSigningConfig,
   signWindowsPeFile,
   verifyPeDigestWithOsslSigncode,
@@ -90,12 +92,16 @@ export function signWindowsSquirrelSetup({ setupExePath, makeDir, cacheDir, env 
 
     const signedFiles = [];
 
-    // 1. Sign top-level Update.exe inside DATA/131
+    // 1. Ensure asInvoker manifest & sign top-level Update.exe inside DATA/131
     const updateExe = join(outerDir, 'Update.exe');
     if (!existsSync(updateExe)) {
       throw new Error('Squirrel DATA/131 archive missing Update.exe');
     }
-    if (!hasPeAuthenticodeSignature(updateExe)) {
+    const updateManifest = ensurePeAsInvokerManifest(updateExe);
+    if (!peHasAsInvokerManifest(updateExe)) {
+      throw new Error('Squirrel DATA/131 Update.exe missing asInvoker execution level manifest');
+    }
+    if (updateManifest.patched || !hasPeAuthenticodeSignature(updateExe)) {
       signWindowsPeFile(updateExe, {
         config,
         label: resolveSigningLabel('Update.exe'),
@@ -104,7 +110,7 @@ export function signWindowsSquirrelSetup({ setupExePath, makeDir, cacheDir, env 
       signedFiles.push('Update.exe');
     }
 
-    // 2. Unpack full .nupkg, patch longPathAware, sign all unsigned PE binaries, and repack
+    // 2. Unpack full .nupkg, patch longPathAware + asInvoker, sign all unsigned PE binaries, and repack
     const nupkgName = readdirSync(outerDir).find((f) => f.endsWith('-full.nupkg'));
     if (!nupkgName) {
       throw new Error('Squirrel DATA/131 archive missing *-full.nupkg');
@@ -116,10 +122,22 @@ export function signWindowsSquirrelSetup({ setupExePath, makeDir, cacheDir, env 
     for (const file of walkFiles(nupkgDir)) {
       if (!PE_EXTENSIONS.test(file)) continue;
       const rel = relative(nupkgDir, file).replaceAll('\\', '/');
-      if (basename(file).toLowerCase() === 'agenthubhostmanager.exe') {
-        ensurePeLongPathAwareManifest(file);
+      const lower = basename(file).toLowerCase();
+      let manifestPatched = false;
+      if (
+        lower === 'agenthubhostmanager.exe' ||
+        lower === 'squirrel.exe' ||
+        lower === 'update.exe'
+      ) {
+        manifestPatched = ensurePeAsInvokerManifest(file).patched || manifestPatched;
+        if (!peHasAsInvokerManifest(file)) {
+          throw new Error(`Packaged PE missing asInvoker manifest: ${rel}`);
+        }
       }
-      if (!hasPeAuthenticodeSignature(file)) {
+      if (lower === 'agenthubhostmanager.exe') {
+        manifestPatched = ensurePeLongPathAwareManifest(file).patched || manifestPatched;
+      }
+      if (manifestPatched || !hasPeAuthenticodeSignature(file)) {
         signWindowsPeFile(file, {
           config,
           label: resolveSigningLabel(rel),
@@ -155,6 +173,13 @@ export function signWindowsSquirrelSetup({ setupExePath, makeDir, cacheDir, env 
     res.outputResource(exe);
     const rebuiltSetup = Buffer.from(exe.generate());
     writeFileSync(setupExePath, rebuiltSetup);
+
+    ensurePeAsInvokerManifest(setupExePath);
+    if (!peHasAsInvokerManifest(setupExePath)) {
+      throw new Error(
+        `Outer Setup.exe missing asInvoker execution level manifest: ${setupExePath}`,
+      );
+    }
 
     signWindowsPeFile(setupExePath, {
       config,

@@ -1210,7 +1210,7 @@ export async function executeAuthenticatedPeerRequest(
 
 export interface AntigravityConversationSummary {
   id: string;
-  title?: string;
+  title: string;
   runState: string;
   archived?: boolean;
   summary?: string;
@@ -1231,13 +1231,17 @@ export interface AntigravityProjectBrief {
   workspacePath?: string;
 }
 
+type RawAntigravityConversationItem = Omit<AntigravityConversationSummary, 'title'> & {
+  title?: string;
+};
+
 export interface AntigravityConversationsResponse {
   version: 2;
   hostId: string;
   mode: 'machine-v2' | 'bound-v1';
   ready: boolean;
   updatedAt: string | null;
-  conversations: AntigravityConversationSummary[];
+  conversations: RawAntigravityConversationItem[];
   nextCursor?: string | null;
   projects?: Array<{ id?: unknown; name?: unknown; workspacePath?: unknown }>;
 }
@@ -1691,7 +1695,7 @@ export async function listPeerAntigravityConversations(
   const maxPages = shouldScanAll ? 20 : 1;
   const pageLimit = shouldScanAll ? 100 : Math.max(limit, 50);
 
-  const collected: AntigravityConversationSummary[] = [];
+  const collected: RawAntigravityConversationItem[] = [];
   const seenIds = new Set<string>();
   const projectMap = new Map<string, AntigravityProjectBrief>();
   let cursor: string | undefined;
@@ -1762,7 +1766,7 @@ export async function listPeerAntigravityConversations(
         : row.summary;
     return {
       id: row.id,
-      ...(typeof row.title === 'string' && row.title ? { title: row.title } : {}),
+      title: typeof row.title === 'string' ? row.title : '',
       ...(summaryText ? { summary: summaryText } : {}),
       ...(row.projectId ? { projectId: row.projectId } : {}),
       ...(project?.name ? { projectName: project.name } : {}),

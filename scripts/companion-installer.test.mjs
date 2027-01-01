@@ -65,6 +65,8 @@ test('companion installer replaces dev-worktree symlink with standalone CLI, ato
     assert.equal(first.changedCli, true);
     assert.deepEqual(first.updatedSkills.sort(), ['agents', 'antigravity', 'claude', 'codex']);
     assert.equal(first.status.needsSync, false);
+    assert.equal(first.status.cli.installedVersion, first.status.bundledVersion);
+    assert.equal(before.cli.installedVersion, null);
     assert.equal(first.status.cli.upToDate, true);
     assert.equal(first.status.cli.pointsToDevWorktree, false);
     assert.equal(first.status.cli.onPath, true);
@@ -105,6 +107,18 @@ test('companion installer replaces dev-worktree symlink with standalone CLI, ato
     const parsed = JSON.parse(rawOut);
     assert.equal(parsed.cliVersion, first.status.bundledVersion);
     assert.equal(parsed.peerCount, 0);
+
+    // A different installed CLI must never be labelled with the manager's bundled version.
+    const options = { sourceDir: bundledCompanionDir, homeDir: fakeHome, platform: 'darwin' };
+    writeFileSync(
+      first.status.cli.runtimePath,
+      'const AGENT_HUB_CLI_VERSION = "0.0.9"; throw Error()',
+    );
+    const old = inspectCompanionStatus(options);
+    assert.equal(old.cli.upToDate, false);
+    assert.equal(old.cli.installedVersion, '0.0.9');
+    writeFileSync(first.status.cli.runtimePath, '// unknown legacy package');
+    assert.equal(inspectCompanionStatus(options).cli.installedVersion, null);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }

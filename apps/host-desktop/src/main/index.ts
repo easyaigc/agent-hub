@@ -2,7 +2,6 @@ import {
   app,
   BrowserWindow,
   clipboard,
-  dialog,
   ipcMain,
   Menu,
   MenuItem,
@@ -46,9 +45,10 @@ import {
 import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
 import {
   createStandaloneRescueUpdater,
-  runMainProcessRescueUpdateFlow,
-  type RescueUpdateReason,
+  type RendererReadiness,
+  type RescueUpdaterLike,
 } from './rescue-update.js';
+import { RescueWindows } from './rescue-window.js';
 import { HostDesktopServiceController } from './service-controller.js';
 import { handleWindowsSquirrelEvents } from './squirrel-events.js';
 import { DesktopManagerStore } from './store.js';
@@ -77,6 +77,7 @@ if (squirrelEvent.handled) {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let rescueWindows: RescueWindows | undefined;
 let tray: Tray | null = null;
 let isQuitting = false;
 const allowTestOverrides = !app.isPackaged;
@@ -267,6 +268,7 @@ function createTrayIcon(): Electron.NativeImage {
 }
 
 function showMainWindow(): void {
+  if (rescueWindows?.focus()) return;
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
@@ -296,6 +298,7 @@ function createMainWindow(): BrowserWindow {
   const preloadPath = resolve(import.meta.dirname, '../../dist-preload/preload/index.cjs');
   const iconPath = resolveWindowIconPath();
   const win = new BrowserWindow({
+    show: Boolean(acceptanceCaptureDir || prereleaseE2eConfig),
     width: 1080,
     height: 700,
     minWidth: 880,
@@ -351,12 +354,13 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
-  const rendererHtml = resolve(import.meta.dirname, '../renderer/index.html');
-  void win.loadFile(rendererHtml);
   return win;
 }
 
-function registerSecureIpc(controller: HostDesktopServiceController): void {
+function registerSecureIpc(
+  controller: HostDesktopServiceController,
+  readiness: RendererReadiness,
+): void {
   const handle = <Args extends unknown[], Result>(
     channel: string,
     fn: (...args: Args) => Promise<Result>,
@@ -480,16 +484,8 @@ function registerSecureIpc(controller: HostDesktopServiceController): void {
   handle(IPC_CHANNELS.openTrustedReleaseUrl, (url: string) =>
     controller.openTrustedReleaseUrl(String(url)),
   );
-  let confirmedReadyOnce = false;
   handle(IPC_CHANNELS.getUpdateState, () => controller.getUpdateState());
-  handle(IPC_CHANNELS.confirmRendererReady, async () => {
-    if (!confirmedReadyOnce) {
-      confirmedReadyOnce = true;
-      // Confirm update transaction readiness ONLY after renderer finishes its full initial refreshAll() bootstrap
-      controller.confirmAppReadyForReconciliation();
-    }
-    return { confirmed: true };
-  });
+  handle(IPC_CHANNELS.confirmRendererReady, async () => ({ confirmed: readiness.bootstrap() }));
   handle(IPC_CHANNELS.checkForUpdates, () => controller.checkForUpdates());
   handle(IPC_CHANNELS.downloadUpdate, () => controller.downloadUpdate());
   handle(IPC_CHANNELS.cancelUpdateDownload, () => controller.cancelUpdateDownload());
@@ -1270,49 +1266,15 @@ if (!squirrelEvent.handled) {
         process.platform === 'darwin' && app.isPackaged
           ? resolve(process.execPath, '../../..')
           : undefined;
-      let rescueDialogInFlight = false;
-      const triggerRescueUpdate = (
-        reason: RescueUpdateReason,
-        errorDetail: string | undefined,
-        updater: {
-          getState(): Promise<DesktopUpdateStateDto> | DesktopUpdateStateDto;
-          checkForUpdates(): Promise<DesktopUpdateStateDto>;
-          downloadUpdate(): Promise<DesktopUpdateStateDto>;
-          installDownloadedUpdate(): Promise<{ accepted: boolean; state: DesktopUpdateStateDto }>;
+      const rescueOptions = {
+        currentVersion: app.getVersion(),
+        disabled: Boolean(acceptanceCaptureDir || prereleaseE2eConfig),
+        isQuitting: () => isQuitting,
+        quitApp: () => {
+          isQuitting = true;
+          app.quit();
         },
-        reloadWindow?: () => void,
-      ) => {
-        if (acceptanceCaptureDir || prereleaseE2eConfig || isQuitting || rescueDialogInFlight) {
-          return;
-        }
-        rescueDialogInFlight = true;
-        void runMainProcessRescueUpdateFlow({
-          reason,
-          ...(errorDetail ? { errorDetail } : {}),
-          currentVersion: app.getVersion(),
-          updater,
-          showDialog: async (req) => {
-            const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
-            const res = parent
-              ? await dialog.showMessageBox(parent, req)
-              : await dialog.showMessageBox(req);
-            return { response: res.response };
-          },
-          openExternalUrl: async (url) => {
-            await shell.openExternal(url);
-          },
-          ...(reloadWindow ? { reloadWindow } : {}),
-          quitApp: () => {
-            isQuitting = true;
-            app.quit();
-          },
-        })
-          .catch(() => {})
-          .finally(() => {
-            rescueDialogInFlight = false;
-          });
       };
-
       let controller: HostDesktopServiceController;
       try {
         const storeDir =
@@ -1578,7 +1540,8 @@ if (!squirrelEvent.handled) {
             };
           },
           onUpdateStateChanged: (updateState) => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
+            rescueWindows?.update(updateState);
+            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
               mainWindow.webContents.send(IPC_CHANNELS.onUpdateStateChanged, updateState);
             }
             const updateReady = updateState.status === 'downloaded' && updateState.installReady;
@@ -1596,19 +1559,42 @@ if (!squirrelEvent.handled) {
             scheduleStateChangedBroadcast();
           },
         });
-      } catch (startupError) {
-        const rescueUpdater = createStandaloneRescueUpdater({
-          currentVersion: app.getVersion(),
-          requireSignedBundle: app.isPackaged,
-          ...(appBundlePath ? { appBundlePath } : {}),
-          requestAppQuit: () => {
-            isQuitting = true;
-            app.quit();
-          },
+      } catch {
+        let updater: RescueUpdaterLike;
+        let openDirectory = async () => false;
+        try {
+          const standalone = createStandaloneRescueUpdater({
+            currentVersion: app.getVersion(),
+            requireSignedBundle: app.isPackaged,
+            ...(appBundlePath ? { appBundlePath } : {}),
+            requestAppQuit: rescueOptions.quitApp,
+            onStateChanged: (state) => rescueWindows?.update(state),
+          });
+          updater = standalone;
+          openDirectory = async () => {
+            const dir = standalone.getUpdatesDir();
+            mkdirSync(dir, { recursive: true });
+            return !(await shell.openPath(dir));
+          };
+        } catch {
+          // Even an inaccessible update store must leave manual download available.
+          const unavailable = async (): Promise<never> => {
+            throw new Error('Updater unavailable');
+          };
+          updater = {
+            getState: unavailable,
+            checkForUpdates: unavailable,
+            downloadUpdate: unavailable,
+            installDownloadedUpdate: unavailable,
+          };
+        }
+        rescueWindows = new RescueWindows({
+          ...rescueOptions,
+          updater,
+          openDirectory,
+          confirmReady: () => {},
         });
-        const errorDetail =
-          startupError instanceof Error ? startupError.message : String(startupError);
-        triggerRescueUpdate('startup-error', errorDetail, rescueUpdater);
+        rescueWindows.fail('startup-error');
         return;
       }
 
@@ -1624,41 +1610,26 @@ if (!squirrelEvent.handled) {
         });
       }
 
-      registerSecureIpc(controller);
-      if (process.platform === 'win32') configureWindowsTitlebarMenu(controller);
-      mainWindow = createMainWindow();
-      const controllerRescueAdapter = {
-        getState: () => controller.getUpdateState(),
-        checkForUpdates: () => controller.checkForUpdates(),
-        downloadUpdate: () => controller.downloadUpdate(),
-        installDownloadedUpdate: () => controller.installDownloadedUpdate(),
-      };
-      const reloadMainWindow = () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.reloadIgnoringCache();
-        }
-      };
-      mainWindow.webContents.on('render-process-gone', (_event, details) => {
-        if (details.reason === 'clean-exit') return;
-        triggerRescueUpdate(
-          'renderer-gone',
-          `reason=${details.reason} (exitCode=${details.exitCode})`,
-          controllerRescueAdapter,
-          reloadMainWindow,
-        );
-      });
-      mainWindow.webContents.on(
-        'did-fail-load',
-        (_event, errorCode, errorDescription, _validatedUrl, isMainFrame) => {
-          if (!isMainFrame || errorCode === -3) return;
-          triggerRescueUpdate(
-            'load-failed',
-            `${errorDescription} (${errorCode})`,
-            controllerRescueAdapter,
-            reloadMainWindow,
-          );
+      rescueWindows = new RescueWindows({
+        ...rescueOptions,
+        confirmReady: () => controller.confirmAppReadyForReconciliation(),
+        openDirectory: async () => (await controller.openUpdateDirectory()).opened,
+        updater: {
+          getState: () => controller.getUpdateState(),
+          checkForUpdates: () => controller.checkForUpdates(),
+          downloadUpdate: () => controller.downloadUpdate(),
+          cancelDownload: () => controller.cancelUpdateDownload(),
+          installDownloadedUpdate: () => controller.installDownloadedUpdate(),
         },
-      );
+      });
+      try {
+        registerSecureIpc(controller, rescueWindows.readiness);
+        if (process.platform === 'win32') configureWindowsTitlebarMenu(controller);
+        mainWindow = createMainWindow();
+      } catch {
+        rescueWindows.fail('startup-error');
+        return;
+      }
       mainWindow.webContents.once('did-finish-load', () => {
         if (acceptanceCaptureDir) {
           void runVisualAcceptanceCapture(mainWindow!, acceptanceCaptureDir);
@@ -1669,6 +1640,7 @@ if (!squirrelEvent.handled) {
           void controller.discoverHosts({ durationMs: 6_000 }).catch(() => {});
         }
       });
+      rescueWindows.bind(mainWindow);
 
       if (!acceptanceCaptureDir && !prereleaseE2eConfig) {
         // Reconcile or auto-install local Host on normal launch (including after updater swaps).

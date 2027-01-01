@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { IPC_CHANNELS, type HostDesktopApi } from '../shared/ipc-contract.js';
 
+let failedDocument = false;
 const api: HostDesktopApi = {
   platform: process.platform,
   openWindowsTitlebarMenu: (menu, x, y) =>
@@ -52,7 +53,28 @@ const api: HostDesktopApi = {
   openUpdateDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.openUpdateDirectory),
   getUpdateRecoveryPrompt: (context) =>
     ipcRenderer.invoke(IPC_CHANNELS.getUpdateRecoveryPrompt, context),
-  confirmRendererReady: () => ipcRenderer.invoke(IPC_CHANNELS.confirmRendererReady),
+  // Give React a paint cycle to commit refreshAll() results or its error boundary.
+  confirmRendererReady: async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    return failedDocument
+      ? { confirmed: false }
+      : ipcRenderer.invoke(IPC_CHANNELS.confirmRendererReady);
+  },
+  reportRendererSurface: (surface) => {
+    if (surface !== 'app') failedDocument = true;
+    ipcRenderer.send(IPC_CHANNELS.rendererSurface, surface);
+  },
+  rescueAction: (action) => ipcRenderer.send(IPC_CHANNELS.rescueAction, action),
+  onRescueView: (listener) => {
+    const receive = (_event: Electron.IpcRendererEvent, view: Parameters<typeof listener>[0]) =>
+      listener(view);
+    ipcRenderer.on(IPC_CHANNELS.rescueView, receive);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.rescueView, receive);
+    };
+  },
   onUpdateStateChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
       listener(state);

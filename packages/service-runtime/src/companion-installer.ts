@@ -58,6 +58,7 @@ export interface CompanionStatus {
     pointsToDevWorktree: boolean;
     onPath: boolean;
     installedSha256: string | null;
+    installedVersion: string | null;
   };
   skills: CompanionSkillTargetStatus[];
   needsSync: boolean;
@@ -434,9 +435,21 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
   }
 
   let installedCliSha256: string | null = null;
+  let installedVersion: string | null = null;
   if (existsSync(paths.runtimePath)) {
     try {
-      installedCliSha256 = sha256Buffer(readFileSync(paths.runtimePath));
+      const bytes = readFileSync(paths.runtimePath);
+      installedCliSha256 = sha256Buffer(bytes);
+      // Match the packaged CLI marker without executing the local binary or following a dev shim.
+      if (shimMatches) {
+        installedVersion =
+          bundled && bundled.cliSha256 === installedCliSha256
+            ? bundled.version
+            : (bytes
+                .toString('utf8')
+                .match(/\bAGENT_HUB_CLI_VERSION\s*=\s*["'](\d+\.\d+\.\d+[-+.\w]*)["']/)?.[1] ??
+              null);
+      }
     } catch {
       installedCliSha256 = null;
     }
@@ -572,6 +585,7 @@ export function inspectCompanionStatus(options: CompanionInstallOptions = {}): C
       pointsToDevWorktree,
       onPath: isDirOnPath(paths.binDir, options.pathEnv ?? process.env.PATH ?? '', paths.platform),
       installedSha256: installedCliSha256,
+      installedVersion,
     },
     skills,
     needsSync,

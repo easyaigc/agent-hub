@@ -1,3 +1,4 @@
+import { NoticeDialog } from './NoticeDialog.js';
 import {
   useCallback,
   useEffect,
@@ -1151,10 +1152,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     );
   };
 
+  const unsupportedHosts = hosts.filter((h) => !h.supported || !h.reachable);
   const renderInspectorPanel = (isDrawer: boolean) => {
     const activeEntry = selectedEntry;
     const task = activeEntry?.task;
-    const unsupportedHosts = hosts.filter((h) => !h.supported || !h.reachable);
 
     return (
       <div className={`sched-inspector${isDrawer ? ' is-drawer' : ''}`}>
@@ -1309,15 +1310,6 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
               >
                 + 新建定时任务
               </button>
-              {unsupportedHosts.length > 0 && (
-                <div className="sched-host-warn-box">
-                  {unsupportedHosts.map((h) => (
-                    <div key={h.hostKey}>
-                      <strong>{h.hostName}</strong>：{h.error || '暂不支持定时任务'}
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
           ) : inspectorTab === 'detail' ? (
             <div className="sched-detail">
@@ -1562,6 +1554,18 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           </select>
         </div>
 
+        {unsupportedHosts.length > 0 && (
+          <NoticeDialog
+            title="部分电脑无法使用定时任务"
+            key={unsupportedHosts.map((h) => h.hostKey).join('|')}
+          >
+            {unsupportedHosts.map((h) => (
+              <div key={h.hostKey}>
+                <strong>{h.hostName}</strong> · {h.error || '暂不支持定时任务'}
+              </div>
+            ))}
+          </NoticeDialog>
+        )}
         <div className="sched-view-pill" role="tablist" aria-label="视图切换">
           {(
             [

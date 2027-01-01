@@ -1,3 +1,4 @@
+import { NoticeDialog } from './NoticeDialog.js';
 import { grantCopyBlock, grantReferences } from '../../shared/grant-display.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import { useState } from 'react';
@@ -209,19 +210,89 @@ export function AuthorizationPage({
     setAliasDraft('');
   };
 
+  const notices = [
+    ...new Set(
+      [
+        grants.syncNotice,
+        grants.legacyNotice,
+        grants.error,
+        inbound.legacyNotice && inbound.legacyNotice + '。升级 Host 后可查看和撤销实时授权。',
+        inbound.error,
+      ].filter(Boolean),
+    ),
+  ];
+  const noticeKey = JSON.stringify(notices);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+
   return (
     <div>
       {actionNotice && (
-        <div className="banner banner-info">
-          <div>{actionNotice}</div>
-        </div>
+        <NoticeDialog title="授权操作结果" onDismiss={() => setActionNotice(null)}>
+          {actionNotice}
+        </NoticeDialog>
+      )}
+      {notices.length > 0 && dismissed !== noticeKey && !actionNotice && (
+        <NoticeDialog
+          title="授权状态提示"
+          onDismiss={() => setDismissed(noticeKey)}
+          actions={
+            <>
+              {grants.syncNotice && grants.canRetrySync && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={retrying}
+                  onClick={async () => {
+                    setRetrying(true);
+                    try {
+                      await onRetrySync();
+                    } catch {
+                      setActionNotice('同步未完成，请检查本机服务。');
+                    } finally {
+                      setRetrying(false);
+                    }
+                  }}
+                >
+                  {retrying ? '正在同步…' : '重试同步 Host'}
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setDismissed(noticeKey)}
+              >
+                知道了
+              </button>
+            </>
+          }
+        >
+          {notices.map((message) => (
+            <div key={message}>{message}</div>
+          ))}
+        </NoticeDialog>
       )}
 
       {/* Card 1: 本机授权码（对外发放的永久 / 临时授权） */}
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">本机授权码（永久 / 临时）</h2>
+            <h2 className="card-title">
+              <span className="notice-anchor">
+                本机授权码（永久 / 临时）{' '}
+                {notices.length > 0 && (
+                  <button
+                    type="button"
+                    className="notice-indicator"
+                    title="查看授权状态提示"
+                    aria-label="查看授权状态提示"
+                    onClick={() => setDismissed(null)}
+                  >
+                    !
+                  </button>
+                )}
+              </span>
+            </h2>
             <div className="card-subtitle">
               可选择 Codex / Antigravity 范围与有效期；临时授权默认 24
               小时且支持多台设备共用，到期自动断开。
@@ -254,42 +325,6 @@ export function AuthorizationPage({
             )}
           </div>
         </div>
-
-        {grants.syncNotice && (
-          <div className="banner banner-warn">
-            <div>{grants.syncNotice}</div>
-            {grants.canRetrySync && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={retrying}
-                onClick={async () => {
-                  setRetrying(true);
-                  try {
-                    await onRetrySync();
-                  } catch {
-                    setActionNotice('同步未完成，请检查本机服务。');
-                  } finally {
-                    setRetrying(false);
-                  }
-                }}
-              >
-                {retrying ? '正在同步…' : '重试同步 Host'}
-              </button>
-            )}
-          </div>
-        )}
-        {grants.legacyNotice && (
-          <div className="banner banner-warn">
-            <div>{grants.legacyNotice}</div>
-          </div>
-        )}
-
-        {grants.error && (
-          <div className="banner banner-danger">
-            <div>{grants.error}</div>
-          </div>
-        )}
 
         {visibleGrants.length === 0 ? (
           <div className="empty-state">
@@ -447,23 +482,6 @@ export function AuthorizationPage({
             {inbound.supported && !inbound.stale ? '权威实时状态' : '只读快照 / 需运行 Host'}
           </span>
         </div>
-
-        {inbound.legacyNotice && (
-          <div className="banner banner-warn">
-            <div>
-              <strong>{inbound.legacyNotice}</strong>
-              <div>
-                仍保留本机接管、启停与既有运行能力；升级到新版 Host 后将启用实时本机授权列表与撤销。
-              </div>
-            </div>
-          </div>
-        )}
-
-        {inbound.error && (
-          <div className="banner banner-danger">
-            <div>{inbound.error}</div>
-          </div>
-        )}
 
         {inbound.bindings.length === 0 ? (
           <div className="empty-state">

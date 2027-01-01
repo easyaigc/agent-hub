@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { NoticeDialog } from './NoticeDialog.js';
 import type { DesktopUpdateStateDto } from '../../shared/ipc-contract.js';
 
 interface Props {
@@ -6,30 +7,26 @@ interface Props {
   dismissedVersion: string | null;
   installPending: boolean;
   hasActiveReconciledNotice: boolean;
-  onDownloadAndInstall: () => Promise<void>;
+  onDownload: () => Promise<DesktopUpdateStateDto | undefined>;
   onInstallUpdate: () => Promise<void>;
   onCancelUpdate: () => Promise<void>;
   onOpenManualUrl: (url: string) => Promise<void>;
   onDismissVersion: (version: string) => void;
 }
 
-/**
- * Early startup update prompt inspired by EasyWork's startup rescue update mode:
- * Surfaces available/ready updates immediately at the top of the app (even during initial loading
- * or when local Host setup has issues) so users can update to a fixed version before hitting later failures.
- */
 export function EarlyStartupUpdatePrompt({
   updateState,
   dismissedVersion,
   installPending,
   hasActiveReconciledNotice,
-  onDownloadAndInstall,
+  onDownload,
   onInstallUpdate,
   onCancelUpdate,
   onOpenManualUrl,
   onDismissVersion,
 }: Props) {
-  const [downloadAndInstallPending, setDownloadAndInstallPending] = useState(false);
+  const autoInstall = useRef(false);
+  const [pending, setPending] = useState(false);
 
   if (!updateState || hasActiveReconciledNotice) return null;
 
@@ -40,7 +37,7 @@ export function EarlyStartupUpdatePrompt({
   const isReadyToInstall = status === 'downloaded' && installReady;
   const isAvailableInApp = status === 'available' && available.deliveryMode === 'in_app';
   const isManualOnly =
-    (status === 'available' || status === 'downloaded') && available.deliveryMode === 'manual_only';
+    (status === 'available' || status === 'downloaded') && available.deliveryMode !== 'in_app';
   const isDownloading = status === 'downloading' || status === 'canceling';
   const isVerifying = status === 'verifying';
   const isInstalling = status === 'installing';
@@ -59,114 +56,153 @@ export function EarlyStartupUpdatePrompt({
   const percent = Math.max(0, Math.min(100, Math.round(progress?.percent ?? 0)));
   const manualUrl =
     available.releasePageUrl ?? updateState.releasePageUrl ?? updateState.manualFallbackUrl;
-  const busy = installPending || downloadAndInstallPending || isInstalling;
-
-  const handleOneClickDownloadAndInstall = async () => {
-    if (busy) return;
-    setDownloadAndInstallPending(true);
-    try {
-      await onDownloadAndInstall();
-    } finally {
-      setDownloadAndInstallPending(false);
-    }
+  const dismiss = () => {
+    autoInstall.current = false;
+    setPending(false);
+    onDismissVersion(available.version);
   };
 
+  const downloadAndInstall = async () => {
+    if (pending || installPending) return;
+    autoInstall.current = true;
+    setPending(true);
+    try {
+      const result = await onDownload();
+      if (
+        autoInstall.current &&
+        result?.available?.version === available.version &&
+        result.status === 'downloaded' &&
+        result.installReady
+      )
+        await onInstallUpdate();
+    } finally {
+      autoInstall.current = false;
+      setPending(false);
+    }
+  };
+  const title = isInstalling
+    ? '正在重启管理器'
+    : isReadyToInstall
+      ? '更新已就绪'
+      : isVerifying
+        ? '正在校验更新包'
+        : status === 'canceling'
+          ? '正在取消下载'
+          : isDownloading
+            ? '正在下载更新'
+            : '发现新版本';
+
   return (
-    <section
-      className="early-update-bar"
-      data-testid="early-startup-update-prompt"
-      role="status"
-      aria-live="polite"
+    <NoticeDialog
+      testId="early-startup-update-prompt"
+      title={title}
+      badge={'v' + available.version}
+      onDismiss={dismiss}
+      closable={!isInstalling}
+      actions={
+        <>
+          {status === 'downloading' && (
+            <button
+              type="button"
+              className="btn"
+              data-early-action="cancel-download"
+              onClick={() => {
+                autoInstall.current = false;
+                void onCancelUpdate();
+              }}
+            >
+              取消下载
+            </button>
+          )}
+          {!isInstalling && (
+            <button
+              type="button"
+              className={isDownloading || isVerifying ? 'btn btn-primary' : 'btn'}
+              data-early-action="dismiss-early-update"
+              onClick={dismiss}
+            >
+              {status === 'downloading'
+                ? '在后台下载'
+                : isVerifying
+                  ? '稍后重启'
+                  : status === 'canceling'
+                    ? '关闭'
+                    : '稍后提醒'}
+            </button>
+          )}
+          {isReadyToInstall && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-early-action="install-update"
+              disabled={pending || installPending}
+              onClick={() => void onInstallUpdate()}
+            >
+              重启并更新
+            </button>
+          )}
+          {isAvailableInApp && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-early-action="download-and-install"
+              disabled={pending || installPending}
+              onClick={() => void downloadAndInstall()}
+            >
+              {pending ? '正在准备…' : '下载并更新'}
+            </button>
+          )}
+          {isManualOnly && manualUrl && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-early-action="open-release"
+              onClick={() => void onOpenManualUrl(manualUrl)}
+            >
+              前往发布页
+            </button>
+          )}
+        </>
+      }
     >
-      <div className="early-update-copy">
-        <div className="early-update-title">
-          {isInstalling
-            ? `正在交接 v${available.version} 更新…`
-            : isReadyToInstall
-              ? `v${available.version} 已下载并校验，可重启更新`
-              : isVerifying
-                ? `正在校验新版本 v${available.version} 签名与完整性…`
-                : isDownloading
-                  ? status === 'canceling'
-                    ? `正在取消 v${available.version} 下载…`
-                    : `正在后台下载新版本 v${available.version}（${percent}%）`
-                  : isManualOnly
-                    ? `发现新版本 v${available.version}（当前环境需手动安装）`
-                    : `发现新版本 v${available.version}（当前 v${updateState.currentVersion}）`}
-        </div>
-        <div className="early-update-subtitle">
-          {isManualOnly
-            ? '前往受信发布页下载最新安装包覆盖安装，独立 Host 后台服务与已配对授权不受影响。'
-            : '管理器会从托盘退出，文件释放后开始安装。新版启动后确认升级结果，Host 切换进度请看总览。'}
-        </div>
-        {isDownloading && (
+      <div aria-live="polite">
+        {isInstalling
+          ? '管理器退出后将开始安装，请稍候。'
+          : isReadyToInstall
+            ? '更新包已通过校验，重启管理器后生效。'
+            : status === 'canceling'
+              ? '正在停止下载，请稍候。'
+              : isDownloading || isVerifying
+                ? pending
+                  ? '校验通过后将自动重启管理器。转到后台可稍后重启。'
+                  : isVerifying
+                    ? '正在核对签名与完整性，完成后可重启管理器。'
+                    : '下载完成后会自动校验，你可以稍后重启管理器。'
+                : isManualOnly
+                  ? '请从受信发布页下载安装包，手动完成更新。'
+                  : '当前版本 v' + updateState.currentVersion + ' · 校验通过后自动重启管理器。'}
+      </div>
+      {isDownloading && (
+        <div className="notice-meter">
           <div
-            className="update-progress-track early-update-progress"
+            className="update-progress-track"
             role="progressbar"
             aria-label="新版本下载进度"
             aria-valuenow={percent}
             aria-valuemin={0}
             aria-valuemax={100}
           >
-            <div className="update-progress-fill" style={{ width: `${percent}%` }} />
+            <div className="update-progress-fill" style={{ width: percent + '%' }} />
           </div>
-        )}
-      </div>
-
-      <div className="early-update-actions">
-        {isReadyToInstall && (
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            data-early-action="install-update"
-            disabled={busy}
-            onClick={() => void onInstallUpdate()}
-          >
-            {busy ? '正在准备更新…' : `立即重启更新至 v${available.version}`}
-          </button>
-        )}
-        {isAvailableInApp && (
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            data-early-action="download-and-install"
-            disabled={busy}
-            onClick={() => void handleOneClickDownloadAndInstall()}
-          >
-            {downloadAndInstallPending ? '正在下载…' : `立即下载并更新 v${available.version}`}
-          </button>
-        )}
-        {isManualOnly && manualUrl && (
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            data-early-action="open-release"
-            onClick={() => void onOpenManualUrl(manualUrl)}
-          >
-            前往受信发布页
-          </button>
-        )}
-        {status === 'downloading' && (
-          <button
-            type="button"
-            className="btn btn-sm"
-            data-early-action="cancel-download"
-            onClick={() => void onCancelUpdate()}
-          >
-            取消下载
-          </button>
-        )}
-        {!isInstalling && (
-          <button
-            type="button"
-            className="btn btn-sm"
-            data-early-action="dismiss-early-update"
-            onClick={() => onDismissVersion(available.version)}
-          >
-            稍后提醒
-          </button>
-        )}
-      </div>
-    </section>
+          <span>{percent}%</span>
+        </div>
+      )}
+      {(isReadyToInstall || isAvailableInApp) && available.releaseNotes && (
+        <details>
+          <summary>查看更新说明</summary>
+          <div className="notice-notes">{available.releaseNotes}</div>
+        </details>
+      )}
+    </NoticeDialog>
   );
 }

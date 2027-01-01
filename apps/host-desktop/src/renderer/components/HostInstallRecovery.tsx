@@ -21,9 +21,10 @@ export function HostInstallRecovery({
     }
   }
   return (
-    <section className="banner banner-warn host-install-recovery" aria-label="Host 安装帮助">
+    <section className="host-install-recovery" aria-label="Host 安装帮助">
       <div role="status">
-        <strong>本机 Host 安装未完成</strong>（{recovery.code}）<div>{recovery.detail}</div>
+        <div>{recovery.detail}</div>
+        <code>{recovery.code}</code>
       </div>
       <div className="host-install-actions">
         <span>

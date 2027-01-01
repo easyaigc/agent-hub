@@ -1,3 +1,4 @@
+import { cliStatus, cliVersion, hostVersion } from './component-versions.js';
 import { PeerTable, formatAntigravityMeta } from './PeerTable.js';
 import type {
   AgentInstallStateDto,
@@ -34,7 +35,7 @@ export {
 };
 
 interface Props {
-  installRecovery: React.ReactNode;
+  installRecovery: boolean;
   installation: LocalInstallationDto | null;
   networkSnapshot?: NetworkModeSnapshotDto | null;
   initialLoading?: boolean;
@@ -196,16 +197,28 @@ export function OverviewPage({
                     : installation.state === 'configuring' || busyAction === 'install'
                       ? '正在自动初始化本机 Host 服务...'
                       : installRecovery
-                        ? '请重试自动安装，或复制下方提示词请 Agent 协助。'
-                        : installation.warnings.length > 0
-                          ? installation.warnings[installation.warnings.length - 1]
-                          : '本机 Host 尚未安装，点击右侧即可自动初始化并启动。'}
+                        ? '本机 Host 安装未完成，可重试安装。'
+                        : '本机 Host 尚未安装，点击右侧即可自动初始化并启动。'}
               </div>
-              {installation?.programSyncNotice && (
-                <div role="status" className="card-subtitle" style={{ marginTop: 6 }}>
-                  {installation.programSyncNotice}
-                </div>
-              )}
+              <div className="overview-versions" data-testid="component-versions">
+                <span>
+                  Host <b>{hostVersion(installation)}</b>
+                </span>
+                <span>
+                  CLI <b>{cliVersion(companion)}</b>
+                  {companion?.cli.installed && (
+                    <span
+                      className={
+                        companion.cli.upToDate && companion.cli.onPath
+                          ? 'version-ready'
+                          : 'version-attention'
+                      }
+                    >
+                      {cliStatus(companion)}
+                    </span>
+                  )}
+                </span>
+              </div>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
@@ -254,7 +267,6 @@ export function OverviewPage({
           </div>
         </div>
 
-        {installRecovery}
         {/* Local Agents Visual Strip */}
         <div className="local-agent-strip">
           <div
@@ -528,7 +540,12 @@ export function OverviewPage({
                 ? '正在读取局域网与已保存电脑...'
                 : discovery.scanning
                   ? '正在查找其他电脑…'
-                  : [`共 ${groups.length} 台`, discovery.message].filter(Boolean).join(' · ')}
+                  : [
+                      `共 ${groups.length} 台`,
+                      discovery.permissionStatus === 'policy_denied' ? null : discovery.message,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
             </div>
           </div>
           {discovery.permissionStatus === 'policy_denied' && (

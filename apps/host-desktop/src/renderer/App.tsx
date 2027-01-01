@@ -1,3 +1,4 @@
+import { NoticeDialog } from './components/NoticeDialog.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AccessGrantsSnapshotDto,
@@ -18,7 +19,6 @@ import type {
 import { buildComputerLists } from '../shared/peer-groups.js';
 import { hostInstallationReady, hostInstallErrorCode } from '../shared/host-install.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
-import agentHubBrandIcon from './assets/agent-hub-icon.png';
 import { AgentInstallModal } from './components/AgentInstallModal.js';
 import { AgentSetupModal } from './components/AgentSetupModal.js';
 import { AuthorizationPage } from './components/AuthorizationPage.js';
@@ -43,10 +43,8 @@ import {
 import { PairingModal } from './components/PairingModal.js';
 import { ScheduledTasksPage } from './components/ScheduledTasksPage.js';
 import { SettingsPage } from './components/SettingsPage.js';
-import { SidebarUpdateControl } from './components/SidebarUpdateControl.js';
+import { Sidebar, type NavTab, type SettingsSection } from './components/Sidebar.js';
 import { WindowsTitlebar } from './components/WindowsTitlebar.js';
-
-type NavTab = 'overview' | 'service' | 'discovery' | 'schedules' | 'authorization' | 'settings';
 
 const INITIAL_DISCOVERY: DiscoverySessionDto = {
   scanning: false,
@@ -73,6 +71,12 @@ export function App() {
   const windowsChrome = window.hostDesktop.platform === 'win32';
   const [tab, setTab] = useState<NavTab>('overview');
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
+  const [section, setSection] = useState<SettingsSection>('general');
+  const selectSection = (next: SettingsSection) => {
+    setSection(next);
+    if (contentScrollRef.current) contentScrollRef.current.scrollTop = 0;
+    setContentScrolled(false);
+  };
   const [contentScrolled, setContentScrolled] = useState(false);
   const [installation, setInstallation] = useState<LocalInstallationDto | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
@@ -288,6 +292,7 @@ export function App() {
     });
     const unsubscribeFocusDownloads = window.hostDesktop.onOpenDownloadsFocus(() => {
       setFocusUpdateRequest((n) => n + 1);
+      setDismissedEarlyUpdateVersion(null);
     });
     const unsubscribeAgentInstall = window.hostDesktop.onAgentInstallStateChanged((next) => {
       setAgentInstallStates((prev) =>
@@ -812,6 +817,7 @@ export function App() {
   const handleCancelUpdate = async () => {
     try {
       const state = await window.hostDesktop.cancelUpdateDownload();
+      setUpdateState(state);
       if (state.status === 'available') {
         showToast('已取消更新下载', 'neutral');
       } else if (state.status === 'error') {
@@ -841,17 +847,18 @@ export function App() {
     }
   };
 
-  const handleEarlyDownloadAndInstall = async () => {
+  const showUpdate = () => setDismissedEarlyUpdateVersion(null);
+
+  const handleDownloadUpdate = async () => {
     if (installUpdateInFlight.current) return;
     setToast(null);
     try {
       const downloaded = await window.hostDesktop.downloadUpdate();
       setUpdateState(downloaded);
-      if (downloaded.status === 'downloaded' && downloaded.installReady) {
-        await handleInstallUpdate();
-      } else if (downloaded.status === 'error') {
+      if (downloaded.status === 'error') {
         showToast(downloaded.errorMessage ?? '下载更新失败，请重试或手动下载', 'danger');
       }
+      return downloaded;
     } catch (err) {
       showToast(formatUserVisibleError(err, '下载更新失败'), 'danger');
     }
@@ -940,20 +947,21 @@ export function App() {
     }
   };
 
-  const handleRetryCheckUpdates = async () => {
+  const handleRetryCheckUpdates = async (dismissNotice = true) => {
     if (updateRecoveryPending) return;
     setUpdateRecoveryPending('recheck');
+    showUpdate();
     try {
       const next = await window.hostDesktop.checkForUpdates();
       setUpdateState(next);
       if (next.status === 'available' || next.status === 'downloaded') {
-        setDismissedNoticeAt(updateState?.reconciledNotice?.observedAt ?? null);
+        if (dismissNotice) setDismissedNoticeAt(updateState?.reconciledNotice?.observedAt ?? null);
         showToast(
           next.available ? `发现可用版本 v${next.available.version}` : '已获取最新版本信息',
           'success',
         );
       } else if (next.status === 'up_to_date') {
-        setDismissedNoticeAt(updateState?.reconciledNotice?.observedAt ?? null);
+        if (dismissNotice) setDismissedNoticeAt(updateState?.reconciledNotice?.observedAt ?? null);
         showToast(`当前已是最新版本（v${next.currentVersion}）`, 'success');
       } else if (next.status === 'error') {
         showToast(next.errorMessage ?? '检查更新失败，请稍后重试', 'danger');
@@ -1104,145 +1112,41 @@ export function App() {
           ),
         };
       case 'settings':
-        return {
-          title: '设置',
-          subtitle:
-            '管理全局协作偏好与各目标 Agent 终端的新建派单默认模型，配置自动同步给 agent-hub CLI 与定时任务。',
-          actions: null,
-        };
+        return { title: '设置', subtitle: '', actions: null };
     }
   })();
 
   return (
     <div className={`app-shell${windowsChrome ? ' app-shell-windows' : ''}`}>
       {windowsChrome && <WindowsTitlebar />}
-      <aside className="sidebar" aria-label="主导航">
-        {!windowsChrome && <div className="sidebar-drag-region" />}
-        <div className="sidebar-brand">
-          <div className="sidebar-brand-row">
-            <img
-              src={agentHubBrandIcon}
-              alt="Agent Hub"
-              className="sidebar-brand-icon"
-              width={28}
-              height={28}
-            />
-            <div style={{ minWidth: 0 }}>
-              <div className="sidebar-brand-title">Agent Hub Host</div>
-              <div className="sidebar-brand-sub">桌面管理器</div>
-            </div>
-          </div>
-        </div>
+      <Sidebar
+        tab={tab}
+        onNavigate={setTab}
+        section={section}
+        onSection={selectSection}
+        installation={installation}
+        direct={currentNetworkMode === 'direct'}
+        counts={{
+          overview: overviewGroups.length,
+          discovery: discoveryGroups.length,
+          authorization: inbound.bindings.filter((binding) => !binding.revoked).length,
+          schedules: scheduledTaskCount,
+        }}
+        updates={{
+          updateState,
+          focusUpdateRequest,
+          installPending: installUpdatePending,
+          recoveryPending: updateRecoveryPending !== null,
+          onCheckUpdate: () => void handleRetryCheckUpdates(false),
+          onShowUpdate: showUpdate,
+          onDownloadUpdate: () => void handleDownloadUpdate(),
+          onCancelUpdate: () => void handleCancelUpdate(),
+          onInstallUpdate: () => void handleInstallUpdate(),
+          onOpenManualUrl: (url) => void handleOpenReleaseUrl(url),
+        }}
+      />
 
-        <nav className="sidebar-nav">
-          <button
-            type="button"
-            data-nav="overview"
-            className={`nav-item ${tab === 'overview' ? 'active' : ''}`}
-            onClick={() => setTab('overview')}
-          >
-            <span>总览</span>
-            {overviewGroups.length > 0 && (
-              <span className="nav-badge">{overviewGroups.length}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            data-nav="service"
-            className={`nav-item ${tab === 'service' ? 'active' : ''}`}
-            onClick={() => setTab('service')}
-          >
-            <span>本机服务</span>
-          </button>
-          <button
-            type="button"
-            data-nav="discovery"
-            className={`nav-item ${tab === 'discovery' ? 'active' : ''}`}
-            onClick={() => setTab('discovery')}
-          >
-            <span>
-              {networkSnapshot?.config.networkMode &&
-              networkSnapshot.config.networkMode !== 'direct'
-                ? '设备发现'
-                : '局域网发现'}
-            </span>
-            {discoveryGroups.length > 0 && (
-              <span className="nav-badge">{discoveryGroups.length}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            data-nav="schedules"
-            className={`nav-item ${tab === 'schedules' ? 'active' : ''}`}
-            onClick={() => setTab('schedules')}
-          >
-            <span>定时任务</span>
-            {scheduledTaskCount > 0 && <span className="nav-badge">{scheduledTaskCount}</span>}
-          </button>
-          <button
-            type="button"
-            data-nav="authorization"
-            className={`nav-item ${tab === 'authorization' ? 'active' : ''}`}
-            onClick={() => setTab('authorization')}
-          >
-            <span>授权管理</span>
-            {inbound.bindings.filter((b) => !b.revoked).length > 0 && (
-              <span className="nav-badge">{inbound.bindings.filter((b) => !b.revoked).length}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            data-nav="settings"
-            className={`nav-item ${tab === 'settings' ? 'active' : ''}`}
-            onClick={() => setTab('settings')}
-          >
-            <span>设置</span>
-          </button>
-        </nav>
-
-        <div className="sidebar-footer">
-          <SidebarUpdateControl
-            updateState={updateState}
-            focusUpdateRequest={focusUpdateRequest}
-            showDownloadProgress={!windowsChrome}
-            installPending={installUpdatePending}
-            onCancelUpdate={() => void handleCancelUpdate()}
-            onInstallUpdate={() => void handleInstallUpdate()}
-            onOpenManualUrl={(url) => void handleOpenReleaseUrl(url)}
-          />
-          <div className="sidebar-divider" />
-          <div className="sidebar-status-row">
-            <span
-              className={`dot ${
-                !installation
-                  ? 'dot-warn'
-                  : installation.running
-                    ? 'dot-success'
-                    : installation.state === 'needs_attention'
-                      ? 'dot-danger'
-                      : 'dot-neutral'
-              }`}
-            />
-            <span>
-              {!installation
-                ? '读取中'
-                : installation.running
-                  ? '监听中'
-                  : installation.installed
-                    ? '已停止'
-                    : '未安装'}
-            </span>
-          </div>
-          <div className="sidebar-status-meta">
-            {installation?.hostName ?? '本机 Host'}
-            {installation?.installed ? ` · :${installation.httpPort}` : ''}
-            <br />
-            关闭窗口保持后台运行
-          </div>
-        </div>
-      </aside>
-
-      <main className="main-area">
+      <main className={tab === 'settings' ? 'main-area settings-area' : 'main-area'}>
         {windowsChrome ? (
           <h1 className="sr-only">{pageHeader.title}</h1>
         ) : (
@@ -1253,21 +1157,6 @@ export function App() {
             <div className="header-actions">{pageHeader.actions}</div>
           </header>
         )}
-
-        <EarlyStartupUpdatePrompt
-          updateState={updateState}
-          dismissedVersion={dismissedEarlyUpdateVersion}
-          installPending={installUpdatePending}
-          hasActiveReconciledNotice={Boolean(
-            updateState?.reconciledNotice &&
-            dismissedNoticeAt !== updateState.reconciledNotice.observedAt,
-          )}
-          onDownloadAndInstall={handleEarlyDownloadAndInstall}
-          onInstallUpdate={handleInstallUpdate}
-          onCancelUpdate={handleCancelUpdate}
-          onOpenManualUrl={handleOpenReleaseUrl}
-          onDismissVersion={setDismissedEarlyUpdateVersion}
-        />
 
         <div
           className={`main-surface${contentScrolled ? ' is-scrolled' : ''}${tab === 'schedules' ? ' main-surface-fullbleed' : ''}`}
@@ -1283,7 +1172,7 @@ export function App() {
                 setContentScrolled((prev) => (prev === scrolled ? prev : scrolled));
               }}
             >
-              {windowsChrome && pageHeader.actions ? (
+              {tab === 'settings' ? null : windowsChrome && pageHeader.actions ? (
                 <div className="page-intro-bar" data-testid="windows-page-intro-bar">
                   <p className="page-intro">{pageHeader.subtitle}</p>
                   <div className="header-actions">{pageHeader.actions}</div>
@@ -1291,244 +1180,9 @@ export function App() {
               ) : (
                 <p className="page-intro">{pageHeader.subtitle}</p>
               )}
-              {updateState?.reconciledNotice &&
-                dismissedNoticeAt !== updateState.reconciledNotice.observedAt &&
-                (() => {
-                  const notice = updateState.reconciledNotice;
-                  const isSucceeded = notice.outcome === 'succeeded';
-                  const effectiveKind = isSucceeded
-                    ? null
-                    : (notice.recoveryKind ??
-                      (notice.outcome === 'failed' ? 'retry-update' : 'interrupted-recovery'));
-                  const title = isSucceeded
-                    ? `桌面管理器已升级（v${notice.fromVersion} → v${notice.targetVersion}）`
-                    : effectiveKind === 'cleanup-pending'
-                      ? `新版本 v${notice.targetVersion} 已启动，待完成收尾清理`
-                      : effectiveKind === 'metadata-invalid'
-                        ? '更新记录异常，需要重置'
-                        : effectiveKind === 'interrupted-recovery'
-                          ? '上次更新需要恢复'
-                          : '上次更新未能完成';
-                  const description = isSucceeded
-                    ? failureCode
-                      ? '本机 Host 安装未完成，请在本机 Host 卡片中重试安装。'
-                      : notice.message
-                    : notice.reasonCode?.startsWith('WIN_')
-                      ? notice.message
-                      : effectiveKind === 'cleanup-pending'
-                        ? '旧版本备份或暂存文件清理未完成，清理完成前暂无法继续后续更新。点击右侧「立即清理」即可自动处理。'
-                        : effectiveKind === 'metadata-invalid'
-                          ? `检测到更新记录损坏或路径校验未通过${notice.reasonCode ? `（${notice.reasonCode}）` : ''}，为保护本机文件未自动删除旧备份。点击右侧「重置更新记录」归档异常记录即可恢复正常更新。`
-                          : effectiveKind === 'interrupted-recovery'
-                            ? `上次从 v${notice.fromVersion} 更新至 v${notice.targetVersion} 中断或未完成终态确认，已保留原版本备份与状态。点击右侧「一键修复」自动核对并恢复。`
-                            : `上次从 v${notice.fromVersion} 更新至 v${notice.targetVersion} 未完成，当前仍稳定运行 v${updateState.currentVersion}。点击右侧「重新检查更新」重试，或前往发布页手动安装。`;
-                  const manualUrl =
-                    updateState.available?.releasePageUrl ??
-                    updateState.releasePageUrl ??
-                    updateState.manualFallbackUrl;
-                  const showResetAction =
-                    effectiveKind === 'metadata-invalid' ||
-                    Boolean(updateRecoveryFeedback?.canResetRecord);
-                  const showOpenDirAction =
-                    showResetAction || Boolean(updateRecoveryFeedback?.failed);
-                  const showCopyPromptAction =
-                    showResetAction ||
-                    effectiveKind === 'retry-update' ||
-                    Boolean(updateRecoveryFeedback?.failed);
-
-                  return (
-                    <div
-                      data-banner="reconciled-notice"
-                      className={`banner ${isSucceeded ? 'banner-success' : 'banner-warn'}`}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <strong>{title}</strong>
-                        <div>{description}</div>
-                        {updateRecoveryFeedback?.failed && (
-                          <div style={{ marginTop: 4, fontWeight: 500 }}>
-                            {updateRecoveryFeedback.message}
-                          </div>
-                        )}
-                      </div>
-                      <div
-                        style={{
-                          display: 'flex',
-                          gap: 6,
-                          flexShrink: 0,
-                          flexWrap: 'wrap',
-                          alignItems: 'center',
-                        }}
-                      >
-                        {!isSucceeded && effectiveKind === 'cleanup-pending' && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            data-action="recover-update"
-                            disabled={updateRecoveryPending !== null}
-                            onClick={() => void handleRecoverPendingUpdate(false)}
-                          >
-                            {updateRecoveryPending === 'recover'
-                              ? '正在清理…'
-                              : updateRecoveryFeedback?.failed
-                                ? '重试清理'
-                                : '立即清理'}
-                          </button>
-                        )}
-                        {!isSucceeded &&
-                          effectiveKind === 'interrupted-recovery' &&
-                          !showResetAction && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              data-action="recover-update"
-                              disabled={updateRecoveryPending !== null}
-                              onClick={() => void handleRecoverPendingUpdate(false)}
-                            >
-                              {updateRecoveryPending === 'recover'
-                                ? '正在修复…'
-                                : updateRecoveryFeedback?.failed
-                                  ? '重试修复'
-                                  : '一键修复'}
-                            </button>
-                          )}
-                        {!isSucceeded && showResetAction && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            data-action="reset-update-record"
-                            disabled={updateRecoveryPending !== null}
-                            onClick={() => void handleRecoverPendingUpdate(true)}
-                          >
-                            {updateRecoveryPending === 'reset' ? '正在重置…' : '重置更新记录'}
-                          </button>
-                        )}
-                        {!isSucceeded && effectiveKind === 'retry-update' && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              data-action="retry-check-update"
-                              disabled={updateRecoveryPending !== null}
-                              onClick={() => void handleRetryCheckUpdates()}
-                            >
-                              {updateRecoveryPending === 'recheck' ? '正在检查…' : '重新检查更新'}
-                            </button>
-                            {manualUrl && (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                data-action="open-update-release"
-                                onClick={() => void handleOpenReleaseUrl(manualUrl)}
-                              >
-                                前往发布页
-                              </button>
-                            )}
-                          </>
-                        )}
-                        {!isSucceeded && showCopyPromptAction && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            data-action="copy-update-recovery-prompt"
-                            disabled={updateRecoveryPending !== null}
-                            onClick={() => void handleCopyUpdateRecoveryPrompt()}
-                          >
-                            {copiedRecoveryPrompt ? '已复制提示词' : '复制提示词给 Agent 处理'}
-                          </button>
-                        )}
-                        {!isSucceeded && showOpenDirAction && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            data-action="open-update-dir"
-                            disabled={updateRecoveryPending !== null}
-                            onClick={() => void handleOpenUpdateDirectory()}
-                          >
-                            打开更新目录
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => setDismissedNoticeAt(notice.observedAt)}
-                        >
-                          知道了
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
-              {!updateState?.reconciledNotice &&
-                updateState?.status === 'error' &&
-                (updateState.errorKind === 'environment' ||
-                  updateState.errorKind === 'install' ||
-                  updateState.errorKind === 'integrity') &&
-                (() => {
-                  const errKey = `${updateState.errorCode ?? 'ERR'}:${updateState.errorMessage ?? ''}`;
-                  if (dismissedErrorKey === errKey) return null;
-                  const manualUrl =
-                    updateState.available?.releasePageUrl ??
-                    updateState.releasePageUrl ??
-                    updateState.manualFallbackUrl;
-                  return (
-                    <div data-banner="update-error-notice" className="banner banner-warn">
-                      <div style={{ minWidth: 0 }}>
-                        <strong>自动更新暂无法直接完成</strong>
-                        <div>
-                          {updateState.errorMessage ??
-                            '当前环境或权限限制导致自动更新失败，可复制提示词交给 Agent 软件协助处理，或前往发布页手动安装。'}
-                        </div>
-                      </div>
-                      <div
-                        style={{
-                          display: 'flex',
-                          gap: 6,
-                          flexShrink: 0,
-                          flexWrap: 'wrap',
-                          alignItems: 'center',
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          data-action="copy-update-recovery-prompt"
-                          onClick={() =>
-                            void handleCopyUpdateRecoveryPrompt({
-                              ...(updateState.errorMessage
-                                ? { lastErrorMessage: updateState.errorMessage }
-                                : {}),
-                              ...(updateState.errorCode
-                                ? { reasonCode: updateState.errorCode }
-                                : {}),
-                            })
-                          }
-                        >
-                          {copiedRecoveryPrompt ? '已复制提示词' : '复制提示词给 Agent 处理'}
-                        </button>
-                        {manualUrl && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            data-action="open-update-release"
-                            onClick={() => void handleOpenReleaseUrl(manualUrl)}
-                          >
-                            前往发布页
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => setDismissedErrorKey(errKey)}
-                        >
-                          知道了
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
               {tab === 'overview' && (
                 <OverviewPage
-                  installRecovery={installRecovery}
+                  installRecovery={Boolean(installRecovery)}
                   installation={installation}
                   networkSnapshot={networkSnapshot}
                   initialLoading={initialLoading}
@@ -1554,7 +1208,7 @@ export function App() {
 
               {tab === 'service' && (
                 <LocalServicePage
-                  installRecovery={installRecovery}
+                  installRecovery={Boolean(installRecovery)}
                   installation={installation}
                   networkSnapshot={networkSnapshot}
                   diagnostics={diagnostics}
@@ -1580,12 +1234,10 @@ export function App() {
                   peers={peers}
                   verifyStatuses={verifyStatuses}
                   checkingPeerIds={checkingPeerIds}
-                  onStartScan={() => void handleStartScan()}
                   onProbeManual={handleProbeManual}
                   onSelectPeer={handleSelectPeer}
                   onPeerAction={handlePeerAction}
                   onOpenPermissionGuide={() => setShowPermissionModal(true)}
-                  onOpenLocalNetworkSettings={() => void handleOpenLocalNetworkSettings()}
                 />
               )}
 
@@ -1612,7 +1264,21 @@ export function App() {
                 />
               )}
 
-              {tab === 'settings' && <SettingsPage onToast={showToast} />}
+              {tab === 'settings' && (
+                <SettingsPage
+                  section={section}
+                  onSection={selectSection}
+                  installation={installation}
+                  companion={companion}
+                  update={updateState}
+                  busyAction={busyAction}
+                  onToggleAutostart={handleToggleAutostart}
+                  onToggleListening={handleToggleListening}
+                  onCheck={() => void handleRetryCheckUpdates(false)}
+                  onShowUpdate={showUpdate}
+                  onToast={showToast}
+                />
+              )}
             </div>
           )}
         </div>
@@ -1633,6 +1299,259 @@ export function App() {
           </div>
         )}
       </main>
+
+      <EarlyStartupUpdatePrompt
+        updateState={updateState}
+        dismissedVersion={dismissedEarlyUpdateVersion}
+        installPending={installUpdatePending}
+        hasActiveReconciledNotice={Boolean(
+          updateState?.reconciledNotice &&
+          dismissedNoticeAt !== updateState.reconciledNotice.observedAt,
+        )}
+        onDownload={handleDownloadUpdate}
+        onInstallUpdate={handleInstallUpdate}
+        onCancelUpdate={handleCancelUpdate}
+        onOpenManualUrl={handleOpenReleaseUrl}
+        onDismissVersion={setDismissedEarlyUpdateVersion}
+      />
+
+      {updateState?.reconciledNotice &&
+        dismissedNoticeAt !== updateState.reconciledNotice.observedAt &&
+        (() => {
+          const notice = updateState.reconciledNotice;
+          const isSucceeded = notice.outcome === 'succeeded';
+          const effectiveKind = isSucceeded
+            ? null
+            : (notice.recoveryKind ??
+              (notice.outcome === 'failed' ? 'retry-update' : 'interrupted-recovery'));
+          const title = isSucceeded
+            ? `已更新至 v${notice.targetVersion}`
+            : effectiveKind === 'cleanup-pending'
+              ? `新版本 v${notice.targetVersion} 已启动，待完成收尾清理`
+              : effectiveKind === 'metadata-invalid'
+                ? '更新记录异常，需要重置'
+                : effectiveKind === 'interrupted-recovery'
+                  ? '上次更新需要恢复'
+                  : '上次更新未能完成';
+          const description = isSucceeded
+            ? failureCode
+              ? '本机 Host 安装未完成，请在本机 Host 卡片中重试安装。'
+              : notice.message
+            : notice.reasonCode?.startsWith('WIN_')
+              ? notice.message
+              : effectiveKind === 'cleanup-pending'
+                ? '旧版本备份或暂存文件清理未完成，清理完成前暂无法继续后续更新。点击「立即清理」即可自动处理。'
+                : effectiveKind === 'metadata-invalid'
+                  ? `检测到更新记录损坏或路径校验未通过${notice.reasonCode ? `（${notice.reasonCode}）` : ''}，为保护本机文件未自动删除旧备份。点击「重置更新记录」归档异常记录即可恢复正常更新。`
+                  : effectiveKind === 'interrupted-recovery'
+                    ? `上次从 v${notice.fromVersion} 更新至 v${notice.targetVersion} 中断或未完成终态确认，已保留原版本备份与状态。点击「一键修复」自动核对并恢复。`
+                    : `上次从 v${notice.fromVersion} 更新至 v${notice.targetVersion} 未完成，当前仍稳定运行 v${updateState.currentVersion}。点击「重新检查更新」重试，或前往发布页手动安装。`;
+          const manualUrl =
+            updateState.available?.releasePageUrl ??
+            updateState.releasePageUrl ??
+            updateState.manualFallbackUrl;
+          const showResetAction =
+            effectiveKind === 'metadata-invalid' || Boolean(updateRecoveryFeedback?.canResetRecord);
+          const showOpenDirAction = showResetAction || Boolean(updateRecoveryFeedback?.failed);
+          const showCopyPromptAction =
+            showResetAction ||
+            effectiveKind === 'retry-update' ||
+            Boolean(updateRecoveryFeedback?.failed);
+
+          return (
+            <NoticeDialog
+              key={notice.observedAt}
+              title={title}
+              onDismiss={() => setDismissedNoticeAt(notice.observedAt)}
+              testId="update-result-dialog"
+              actions={
+                <>
+                  {isSucceeded && manualUrl && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleOpenReleaseUrl(manualUrl)}
+                    >
+                      查看更新说明
+                    </button>
+                  )}
+                  {!isSucceeded && effectiveKind === 'cleanup-pending' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      data-action="recover-update"
+                      disabled={updateRecoveryPending !== null}
+                      onClick={() => void handleRecoverPendingUpdate(false)}
+                    >
+                      {updateRecoveryPending === 'recover'
+                        ? '正在清理…'
+                        : updateRecoveryFeedback?.failed
+                          ? '重试清理'
+                          : '立即清理'}
+                    </button>
+                  )}
+                  {!isSucceeded && effectiveKind === 'interrupted-recovery' && !showResetAction && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      data-action="recover-update"
+                      disabled={updateRecoveryPending !== null}
+                      onClick={() => void handleRecoverPendingUpdate(false)}
+                    >
+                      {updateRecoveryPending === 'recover'
+                        ? '正在修复…'
+                        : updateRecoveryFeedback?.failed
+                          ? '重试修复'
+                          : '一键修复'}
+                    </button>
+                  )}
+                  {!isSucceeded && showResetAction && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      data-action="reset-update-record"
+                      disabled={updateRecoveryPending !== null}
+                      onClick={() => void handleRecoverPendingUpdate(true)}
+                    >
+                      {updateRecoveryPending === 'reset' ? '正在重置…' : '重置更新记录'}
+                    </button>
+                  )}
+                  {!isSucceeded && effectiveKind === 'retry-update' && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        data-action="retry-check-update"
+                        disabled={updateRecoveryPending !== null}
+                        onClick={() => void handleRetryCheckUpdates()}
+                      >
+                        {updateRecoveryPending === 'recheck' ? '正在检查…' : '重新检查更新'}
+                      </button>
+                      {manualUrl && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          data-action="open-update-release"
+                          onClick={() => void handleOpenReleaseUrl(manualUrl)}
+                        >
+                          前往发布页
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {!isSucceeded && showCopyPromptAction && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-action="copy-update-recovery-prompt"
+                      disabled={updateRecoveryPending !== null}
+                      onClick={() => void handleCopyUpdateRecoveryPrompt()}
+                    >
+                      {copiedRecoveryPrompt ? '已复制提示词' : '复制提示词给 Agent 处理'}
+                    </button>
+                  )}
+                  {!isSucceeded && showOpenDirAction && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-action="open-update-dir"
+                      disabled={updateRecoveryPending !== null}
+                      onClick={() => void handleOpenUpdateDirectory()}
+                    >
+                      打开更新目录
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={isSucceeded ? 'btn btn-primary' : 'btn'}
+                    onClick={() => setDismissedNoticeAt(notice.observedAt)}
+                  >
+                    知道了
+                  </button>
+                </>
+              }
+            >
+              <div data-banner="reconciled-notice">{description}</div>
+              {updateRecoveryFeedback?.failed && (
+                <div role="alert">{updateRecoveryFeedback.message}</div>
+              )}
+            </NoticeDialog>
+          );
+        })()}
+      {(!updateState?.reconciledNotice ||
+        dismissedNoticeAt === updateState.reconciledNotice.observedAt) &&
+        updateState?.status === 'error' &&
+        (updateState.errorKind === 'environment' ||
+          updateState.errorKind === 'install' ||
+          updateState.errorKind === 'integrity') &&
+        (() => {
+          const errKey = `${updateState.errorCode ?? 'ERR'}:${updateState.errorMessage ?? ''}`;
+          if (dismissedErrorKey === errKey) return null;
+          const manualUrl =
+            updateState.available?.releasePageUrl ??
+            updateState.releasePageUrl ??
+            updateState.manualFallbackUrl;
+          return (
+            <NoticeDialog
+              title="自动更新暂无法直接完成"
+              onDismiss={() => setDismissedErrorKey(errKey)}
+              testId="update-error-dialog"
+              actions={
+                <>
+                  {' '}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    data-action="copy-update-recovery-prompt"
+                    onClick={() =>
+                      void handleCopyUpdateRecoveryPrompt({
+                        ...(updateState.errorMessage
+                          ? { lastErrorMessage: updateState.errorMessage }
+                          : {}),
+                        ...(updateState.errorCode ? { reasonCode: updateState.errorCode } : {}),
+                      })
+                    }
+                  >
+                    {copiedRecoveryPrompt ? '已复制提示词' : '复制提示词给 Agent 处理'}
+                  </button>
+                  {manualUrl && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-action="open-update-release"
+                      onClick={() => void handleOpenReleaseUrl(manualUrl)}
+                    >
+                      前往发布页
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setDismissedErrorKey(errKey)}
+                  >
+                    知道了
+                  </button>
+                </>
+              }
+            >
+              <div data-banner="update-error-notice">
+                {updateState.errorMessage ??
+                  '可复制提示词请 Agent 协助处理，或前往发布页手动安装。'}
+              </div>
+            </NoticeDialog>
+          );
+        })()}
+
+      {installRecovery && (
+        <NoticeDialog title="本机 Host 安装未完成" key={failureCode} testId="host-install-help">
+          {installRecovery}
+        </NoticeDialog>
+      )}
+      {!installRecovery && installation?.programSyncNotice && (
+        <NoticeDialog title="Host 程序同步" testId="host-sync-notice">
+          {installation.programSyncNotice}
+        </NoticeDialog>
+      )}
 
       {selectedPeer && (
         <HostDetailDrawer

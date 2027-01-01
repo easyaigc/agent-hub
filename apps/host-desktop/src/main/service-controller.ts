@@ -243,6 +243,7 @@ function toLocalInstallationDto(snap: HostInstallationSnapshot): LocalInstallati
     platform: snap.platform,
     arch: snap.arch,
     serviceLabel: snap.serviceLabel,
+    hostVersion: snap.installed ? readInstalledHostVersion(snap.programPath) : null,
     state: snap.state,
     installed: snap.installed,
     running: snap.running,

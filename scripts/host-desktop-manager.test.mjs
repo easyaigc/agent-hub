@@ -1418,6 +1418,45 @@ test('Blank-state macOS Host fresh install -> keep-state uninstall -> reinstall 
   }
 });
 
+test('installation snapshot reports the installed Host package independently from the manager', async (t) => {
+  const { HostDesktopServiceController } =
+    await import('../apps/host-desktop/dist/main/service-controller.js');
+  const dir = makeTempPrivateDir('host-desktop-version-');
+  try {
+    const store = new DesktopManagerStore(join(dir, 'store'), { allowPlaintextFallback: true });
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir: dir,
+      unifiedConfigDir: join(dir, 'unified'),
+      appVersion: '9.0.0',
+    });
+    const programPath = join(dir, 'dist', 'runtime-entry.js');
+    mkdirSync(join(dir, 'dist'));
+    writeFileSync(programPath, '');
+    const pkg = join(dir, 'package.json');
+    const snapshot = {
+      programPath,
+      installed: true,
+      running: false,
+      state: 'stopped',
+      autostartPlan: { mode: 'stopped' },
+      readiness: { easyWork: { detected: false } },
+      warnings: [],
+    };
+    t.mock.method(controller, 'inspectRawAsync', async () => snapshot);
+    t.mock.method(controller, 'probeLocalEasyWorkListening', async () => ({ listening: false }));
+    const read = async () => (await controller.inspectInstallation(true)).hostVersion;
+    assert.equal(await read(), null);
+    writeFileSync(pkg, JSON.stringify({ name: 'other', version: '8.1.0' }));
+    assert.equal(await read(), null);
+    writeFileSync(pkg, JSON.stringify({ name: '@codex-manage/host-agent', version: '1.2.3' }));
+    assert.equal(await read(), '1.2.3');
+    snapshot.installed = false;
+    assert.equal(await read(), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('getAgentSetupGuide returns unified one-click setup guides for Codex, Antigravity, and EasyWork', async () => {
   const { HostDesktopServiceController } =
     await import('../apps/host-desktop/dist/main/service-controller.js');

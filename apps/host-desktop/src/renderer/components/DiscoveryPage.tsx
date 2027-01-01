@@ -1,3 +1,4 @@
+import { NoticeDialog } from './NoticeDialog.js';
 import { useState } from 'react';
 import type { DiscoverySessionDto, PeerComputerDto } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
@@ -10,7 +11,6 @@ interface Props {
   peers: readonly PeerComputerDto[];
   verifyStatuses: Record<string, VerifyButtonStatus>;
   checkingPeerIds: ReadonlySet<string>;
-  onStartScan: () => void;
   onProbeManual: (url: string) => Promise<void>;
   onSelectPeer: (peer: PeerComputerDto, focus?: PeerAgentKind) => void;
   onPeerAction: (
@@ -19,7 +19,6 @@ interface Props {
     actionKind: PeerPrimaryActionKind,
   ) => void;
   onOpenPermissionGuide: () => void;
-  onOpenLocalNetworkSettings: () => void;
 }
 
 export function DiscoveryPage({
@@ -28,12 +27,10 @@ export function DiscoveryPage({
   peers,
   verifyStatuses,
   checkingPeerIds,
-  onStartScan,
   onProbeManual,
   onSelectPeer,
   onPeerAction,
   onOpenPermissionGuide,
-  onOpenLocalNetworkSettings,
 }: Props) {
   const [manualUrl, setManualUrl] = useState('');
   const [probing, setProbing] = useState(false);
@@ -56,33 +53,6 @@ export function DiscoveryPage({
 
   return (
     <div>
-      {discovery.permissionStatus === 'policy_denied' && (
-        <div className="banner banner-warn">
-          <div>
-            <strong>macOS 本地网络权限当前受限</strong>
-            <div>
-              请在「系统设置 → 隐私与安全性 → 本地网络」允许 Agent Hub Host Manager
-              后重新点击扫描；也可以直接使用下方已知 HTTPS 地址复测。
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={onOpenLocalNetworkSettings}
-            >
-              打开系统设置
-            </button>
-            <button type="button" className="btn btn-sm" onClick={onOpenPermissionGuide}>
-              配置引导
-            </button>
-            <button type="button" className="btn btn-sm" onClick={onStartScan}>
-              重新核验
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Manual HTTPS Probe */}
       <div className="card">
         <div className="card-header">
@@ -112,9 +82,9 @@ export function DiscoveryPage({
           </button>
         </form>
         {probeError && (
-          <div className="banner banner-danger" style={{ marginTop: 10, marginBottom: 0 }}>
-            <div>{probeError}</div>
-          </div>
+          <NoticeDialog title="手动探测失败" onDismiss={() => setProbeError(null)}>
+            {probeError}
+          </NoticeDialog>
         )}
       </div>
 
@@ -124,9 +94,19 @@ export function DiscoveryPage({
           <div>
             <h2 className="card-title">已发现的其他电脑</h2>
             <div className="card-subtitle">
-              {[`共 ${groups.length} 台`, discovery.message].filter(Boolean).join(' · ')}
+              {[
+                `共 ${groups.length} 台`,
+                discovery.permissionStatus === 'policy_denied' ? null : discovery.message,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </div>
           </div>
+          {discovery.permissionStatus === 'policy_denied' && (
+            <button type="button" className="btn btn-sm" onClick={onOpenPermissionGuide}>
+              本地网络权限受限 · 配置引导
+            </button>
+          )}
         </div>
 
         {groups.length === 0 ? (

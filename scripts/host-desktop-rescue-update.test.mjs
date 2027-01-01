@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -11,6 +12,8 @@ import {
 } from '../apps/host-desktop/dist/main/updater.js';
 import {
   createStandaloneRescueUpdater,
+  RendererReadiness,
+  RescueSession,
   resolveFallbackReleaseUrl,
   runMainProcessRescueUpdateFlow,
 } from '../apps/host-desktop/dist/main/rescue-update.js';
@@ -133,7 +136,7 @@ test('runMainProcessRescueUpdateFlow installs immediately when update is already
   assert.deepEqual(calls, ['dialog:立即重启并更新至 v0.1.35', 'install']);
 });
 
-test('runMainProcessRescueUpdateFlow falls back to trusted release page when install fails', async () => {
+test('native fallback opens the disclosed trusted page after download failure without a second prompt', async () => {
   const openedUrls = [];
   let dialogCount = 0;
   const availableState = makeAvailableState();
@@ -160,7 +163,7 @@ test('runMainProcessRescueUpdateFlow falls back to trusted release page when ins
   });
 
   assert.equal(outcome, 'install-failed');
-  assert.equal(dialogCount, 2);
+  assert.equal(dialogCount, 1);
   assert.deepEqual(openedUrls, [
     'https://qiniucloud.51easyai.com/agent-hub/host-desktop/releases/v0.1.35/index.html',
   ]);
@@ -326,5 +329,384 @@ test('fetchPeerScheduledTasks honors explicit short timeoutMs against hanging pe
   } finally {
     blackholeServer.close();
     rmSync(configDir, { recursive: true, force: true });
+  }
+});
+
+function rescueFixture(methods = {}, options = {}) {
+  const available = makeAvailableState();
+  const ready = makeAvailableState({
+    status: 'downloaded',
+    installReady: true,
+    stagedFileVerified: true,
+  });
+  const calls = [];
+  const views = [];
+  const updater = {
+    getState: () => available,
+    checkForUpdates: async () => available,
+    downloadUpdate: async () => ready,
+    cancelDownload: async () => available,
+    installDownloadedUpdate: async () => {
+      calls.push('install');
+      return { accepted: true, state: { ...ready, status: 'installing' } };
+    },
+    ...methods,
+  };
+  const settings = {
+    updater,
+    platform: 'darwin',
+    currentVersion: '0.1.34',
+    reason: 'renderer-gone',
+    failureCode: 11,
+    copy: (text) => calls.push(text),
+    openExternalUrl: async (url) => {
+      calls.push(url);
+    },
+    openDirectory: async () => {
+      calls.push('directory');
+      return true;
+    },
+    reloadWindow: () => calls.push('reload'),
+    quitApp: () => calls.push('quit'),
+    onChange: (view) => views.push(view),
+    ...options,
+  };
+  const session = new RescueSession(settings);
+  return {
+    settings,
+    session,
+    available,
+    ready,
+    calls,
+    views,
+    actions: () => session.view.actions.map((item) => item.id),
+  };
+}
+
+test('rescue state machine follows live updates, never restarts a background download and handles manual releases', async () => {
+  const { session, available, ready, calls, actions, views } = rescueFixture();
+  await session.start();
+  assert.equal(views[0].progress, null);
+  assert.deepEqual(actions(), ['reload', 'download']);
+  for (const status of [
+    'idle',
+    'checking',
+    'up_to_date',
+    'available',
+    'downloading',
+    'canceling',
+    'verifying',
+    'downloaded',
+    'installing',
+    'error',
+  ]) {
+    session.update({ ...ready, status });
+    assert.match(session.view.diagnostic, new RegExp('更新  ' + status));
+    assert.equal(actions().includes('install'), status === 'downloaded');
+    assert.equal(actions().includes('check'), ['idle', 'up_to_date', 'error'].includes(status));
+  }
+  session.update({ ...available, status: 'downloading' });
+  assert.equal(session.view.progress, null);
+  session.update({
+    ...available,
+    status: 'downloading',
+    progress: {
+      percent: 54.3,
+      totalBytes: 2000000,
+      transferredBytes: 1086000,
+      bytesPerSecond: 1200000,
+    },
+  });
+  assert.equal(session.view.progress, 54);
+  assert.match(session.view.description, /MB\/s.*等待确认/);
+  session.update(ready);
+  assert.equal(calls.length, 0);
+  session.update({ ...ready, stagedFileVerified: false });
+  await session.act('install');
+  for (const deliveryMode of ['manual_only', 'unsupported_platform']) {
+    session.update({ ...available, available: { ...available.available, deliveryMode } });
+    assert.deepEqual(actions(), ['reload', 'release']);
+    await session.act('download');
+    await session.act('install');
+    await session.act('release');
+  }
+  assert.deepEqual(calls, [available.available.releasePageUrl, available.available.releasePageUrl]);
+  session.update(ready);
+  await Promise.all([session.act('install'), session.act('install')]);
+  assert.equal(calls.filter((c) => c === 'install').length, 1);
+  assert.match(session.view.status, /启动更新/);
+  assert.doesNotMatch(JSON.stringify(session.view), /更新成功|已更新至/);
+});
+
+test('one-click update deduplicates download and install, pins release and honors later, cancel and close', async () => {
+  for (const decision of ['auto', 'later', 'cancel', 'close', 'unverified', 'changed']) {
+    const download = Promise.withResolvers();
+    let downloads = 0,
+      cancels = 0;
+    const { session, ready, available, calls } = rescueFixture({
+      downloadUpdate: () => {
+        downloads++;
+        return download.promise;
+      },
+      cancelDownload: async () => {
+        cancels++;
+        download.resolve(available);
+        return available;
+      },
+    });
+    await session.start();
+    const pending = session.act('download');
+    await session.act('download');
+    assert.equal(downloads, 1);
+    if (decision === 'cancel') {
+      await Promise.all([session.act('cancel'), session.act('cancel')]);
+      assert.equal(cancels, 1);
+      assert.match(session.view.feedback, /已取消/);
+    } else {
+      session.update({ ...available, status: 'verifying' });
+      if (decision === 'later') await session.act('later');
+      if (decision === 'close') session.dispose();
+      if (decision === 'unverified') ready.stagedFileVerified = false;
+      if (decision === 'changed') ready.available.sequence++;
+      download.resolve(ready);
+    }
+    await pending;
+    assert.deepEqual(calls, decision === 'auto' ? ['install'] : []);
+    if (decision === 'later') {
+      assert.match(session.view.status, /已通过校验/);
+      await session.act('install');
+      assert.deepEqual(calls, ['install']);
+    }
+  }
+});
+
+test('actual installer refusal and exception show recovery, never success, including one native fallback decision', async () => {
+  for (const throws of [false, true]) {
+    let installs = 0;
+    const { settings, session, ready, actions, calls, views } = rescueFixture(
+      {
+        installDownloadedUpdate: async () => {
+          installs++;
+          if (throws) throw Error('private installer command');
+          return {
+            accepted: false,
+            state: { ...ready, errorKind: 'install', errorMessage: 'private installer command' },
+          };
+        },
+      },
+      { platform: 'win32' },
+    );
+    await session.start();
+    await session.act('download');
+    assert.equal(installs, 1);
+    assert.equal(session.view.tone, 'error');
+    assert.match(session.view.status, /未能启动安装/);
+    assert.ok(actions().includes('check'));
+    assert.doesNotMatch(JSON.stringify(views), /private|更新成功/);
+    await session.act('check');
+    assert.ok(actions().includes('download'));
+    let dialogs = 0;
+    const result = await runMainProcessRescueUpdateFlow({
+      ...settings,
+      showDialog: async (req) => {
+        assert.match(req.detail, /完全退出/);
+        dialogs++;
+        return { response: 0 };
+      },
+    });
+    assert.equal(result, 'install-failed');
+    assert.equal(installs, 2);
+    assert.equal(dialogs, 1);
+    assert.deepEqual(calls, [ready.available.releasePageUrl]);
+  }
+});
+
+test(
+  'bounded state read and update check coalesce duplicates, allow retry and discard late results',
+  { timeout: 2000 },
+  async () => {
+    for (const hang of ['snapshot', 'check']) {
+      const slow = Promise.withResolvers();
+      let reads = 0,
+        checks = 0;
+      const { session, available, actions } = rescueFixture(
+        {
+          getState: () => {
+            reads++;
+            return hang === 'snapshot' ? slow.promise : makeAvailableState({ status: 'idle' });
+          },
+          checkForUpdates: async () => {
+            checks++;
+            if (hang === 'check' && checks === 1) return slow.promise;
+            return available;
+          },
+        },
+        { checkTimeoutMs: 25 },
+      );
+      await Promise.all([session.start(), session.start(), session.act('check')]);
+      assert.equal(reads, 1);
+      assert.equal(checks, hang === 'snapshot' ? 0 : 1);
+      assert.match(session.view.status, /超时/);
+      await Promise.all([session.act('check'), session.act('check')]);
+      slow.resolve({ ...available, status: 'up_to_date' });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(checks, hang === 'snapshot' ? 1 : 2);
+      assert.ok(actions().includes('download'));
+    }
+  },
+);
+
+test('only allowlisted diagnostics, fixed update directory and trusted URL leave the rescue bridge', async () => {
+  const unsafe = '--password secret /Users/private C:\\private https://example.com/?token=secret';
+  const { session, available, calls, views } = rescueFixture(
+    {},
+    { currentVersion: unsafe, errorDetail: unsafe },
+  );
+  await session.start();
+  session.update({
+    ...available,
+    status: 'error',
+    errorKind: 'integrity',
+    errorMessage: unsafe,
+    errorCode: unsafe,
+    manualFallbackUrl: unsafe,
+    available: {
+      ...available.available,
+      version: unsafe,
+      releasePageUrl: available.available.releasePageUrl + '?token=secret',
+    },
+  });
+  await session.act('copy');
+  await session.act('directory', unsafe);
+  await session.act('release', unsafe);
+  await session.act('arbitrary-command');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0], session.view.diagnostic);
+  assert.match(calls[0], /renderer-gone \(11\).*[\s\S]*integrity/);
+  assert.equal(calls[1], 'directory');
+  assert.equal(calls[2], resolveFallbackReleaseUrl(undefined, 'darwin'));
+  assert.doesNotMatch(JSON.stringify([views, calls]), /private|example\.com|password|token|secret/);
+});
+
+test('render failures and late confirmations never reconcile. Only a painted and bootstrapped app can confirm once', () => {
+  for (const first of ['paint', 'bootstrap']) {
+    let count = 0;
+    const gate = new RendererReadiness(() => count++);
+    for (const failed of ['rescue', 'failed']) {
+      gate.resetDocument();
+      if (first === 'paint') gate.surface('app');
+      else gate.bootstrap();
+      gate.surface(failed);
+      gate.surface('app');
+      assert.equal(gate.bootstrap(), false);
+      assert.equal(count, 0);
+    }
+    gate.resetDocument();
+    if (first === 'paint') gate.surface('app');
+    else gate.bootstrap();
+    assert.equal(count, 0);
+    gate.surface('app');
+    assert.equal(gate.bootstrap(), true);
+    gate.bootstrap();
+    assert.equal(count, 1);
+  }
+});
+
+// Exercise real window coordination without starting a second desktop manager.
+test('preload, process and navigation failures race into just one native dialog with no duplicate update check', async () => {
+  const fixture =
+    'data:text/javascript,' +
+    encodeURIComponent(`
+    import { EventEmitter } from 'node:events';
+    export const clipboard={}, nativeTheme={}, shell={}, dialog={};
+    export class BrowserWindow extends EventEmitter {
+      constructor(options){
+        super();
+        BrowserWindow.last=this;
+        this.options=options;
+        this.visible=false;
+        this.webContents=Object.assign(new EventEmitter(), {
+          ipc:new EventEmitter(), mainFrame:{}, setWindowOpenHandler(){},
+          throttled:true,
+          getBackgroundThrottling(){return this.throttled},
+          setBackgroundThrottling(allowed){this.throttled=allowed}
+        });
+      }
+      setMenu(){}
+      isVisible(){return this.visible}
+      isDestroyed(){return false}
+      show(){this.visible=true}
+      destroy(){this.emit('closed')}
+      loadURL(){return Promise.reject(Error('load failed'))}
+      async loadFile(){this.webContents.emit('did-finish-load')}
+    }
+  `);
+  const hooks = registerHooks({
+    resolve(name, ctx, next) {
+      return name === 'electron' ? { url: fixture, shortCircuit: true } : next(name, ctx);
+    },
+  });
+  try {
+    const { RescueWindows } = await import('../apps/host-desktop/dist/main/rescue-window.js');
+    const { BrowserWindow, dialog } = await import(fixture);
+    let prompts = 0,
+      checks = 0,
+      quits = 0;
+    dialog.showMessageBox = async () => {
+      prompts++;
+      return { response: 2 };
+    };
+    const { settings } = rescueFixture({
+      getState: () => makeAvailableState({ status: 'idle' }),
+      checkForUpdates: async () => {
+        checks++;
+        return makeAvailableState();
+      },
+    });
+    const windows = new RescueWindows({
+      ...settings,
+      quitApp: () => {
+        quits++;
+      },
+      isQuitting: () => quits > 0,
+      confirmReady: () => assert.fail('false readiness'),
+    });
+    windows.fail('startup-error');
+    const win = BrowserWindow.last;
+    assert.ok(win.options.webPreferences.sandbox && win.options.webPreferences.contextIsolation);
+    assert.equal(win.options.webPreferences.nodeIntegration, false);
+    assert.match(win.options.webPreferences.preload, /rescue\.cjs$/);
+    win.webContents.emit('preload-error');
+    win.webContents.emit('render-process-gone');
+    win.webContents.emit('did-fail-load');
+    windows.fail('load-failed');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(prompts, 1);
+    assert.equal(quits, 1);
+    assert.equal(checks, 1);
+    assert.equal(windows.readiness.bootstrap(), false);
+
+    // Hidden windows suspend animation frames across process replacements.
+    // Resume until the new top frame actually reports its surface.
+    let confirmations = 0;
+    const reload = new RescueWindows({
+      ...settings,
+      isQuitting: () => false,
+      confirmReady: () => confirmations++,
+    });
+    const main = new BrowserWindow();
+    reload.bind(main);
+    const wc = main.webContents;
+    assert.equal(wc.throttled, false);
+    assert.equal(reload.readiness.bootstrap(), false);
+    wc.ipc.emit('hostDesktop:rendererSurface', { senderFrame: {} }, 'app');
+    assert.equal(main.isVisible(), false);
+    assert.equal(confirmations, 0);
+    wc.ipc.emit('hostDesktop:rendererSurface', { senderFrame: wc.mainFrame }, 'app');
+    assert.equal(wc.throttled, true);
+    assert.equal(main.isVisible(), true);
+    assert.equal(confirmations, 1);
+  } finally {
+    hooks.deregister();
   }
 });

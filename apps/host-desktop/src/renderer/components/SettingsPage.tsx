@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import type {
   AgentModelCatalogsSnapshotDto,
+  LocalInstallationDto,
+  CompanionStatusDto,
+  DesktopUpdateStateDto,
   DefaultModelAgentId,
   UserSettingsSnapshotDto,
 } from '../../shared/ipc-contract.js';
@@ -18,34 +21,46 @@ import {
 } from '../../shared/settings-helpers.js';
 import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
 
+import type { SettingsSection } from './Sidebar.js';
+import { SidebarIcon } from './SidebarIcon.js';
+import { cliStatus, cliVersion, hostVersion, serviceStatus } from './component-versions.js';
+import { NoticeDialog } from './NoticeDialog.js';
+
 interface SettingsPageProps {
+  section: SettingsSection;
+  onSection: (section: SettingsSection) => void;
+  installation: LocalInstallationDto | null;
+  companion: CompanionStatusDto | null;
+  update: DesktopUpdateStateDto | null;
+  busyAction: string | null;
+  onToggleListening: (value: boolean) => void;
+  onToggleAutostart: (value: boolean) => void;
+  onCheck: () => void;
+  onShowUpdate: () => void;
   onToast: (text: string, tone?: 'success' | 'danger' | 'neutral') => void;
 }
 
-const AGENT_DISPLAY_META: Record<
-  DefaultModelAgentId,
-  {
-    label: string;
-    desc: string;
-    cliCommandHint: string;
-  }
-> = {
-  antigravity: {
-    label: 'Antigravity',
-    desc: '作用于 agent-hub antigravity create 及新建定时任务（默认不覆盖已有会话）',
-    cliCommandHint: 'agent-hub antigravity models',
-  },
-  codex: {
-    label: 'Codex',
-    desc: '作用于 agent-hub codex create 及新建定时任务（默认不覆盖已有会话）',
-    cliCommandHint: 'agent-hub codex models',
-  },
-  easywork: {
-    label: 'EasyWork',
-    desc: '作用于 agent-hub easywork create 及新建定时任务（默认不覆盖已有会话）',
-    cliCommandHint: 'agent-hub easywork models',
-  },
-};
+function Row({
+  label,
+  description,
+  children,
+}: {
+  label: ReactNode;
+  description?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="pref-row">
+      <div>
+        <div className="pref-label">{label}</div>
+        {description && <div className="pref-desc">{description}</div>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+const agentNames = { antigravity: 'Antigravity', codex: 'Codex', easywork: 'EasyWork' };
 
 function renderAgentIcon(agent: DefaultModelAgentId) {
   switch (agent) {
@@ -58,13 +73,26 @@ function renderAgentIcon(agent: DefaultModelAgentId) {
   }
 }
 
-export function SettingsPage({ onToast }: SettingsPageProps) {
+export function SettingsPage({
+  section,
+  onSection,
+  installation,
+  companion,
+  update,
+  busyAction,
+  onToggleAutostart,
+  onToggleListening,
+  onCheck,
+  onShowUpdate,
+  onToast,
+}: SettingsPageProps) {
   const [snapshot, setSnapshot] = useState<UserSettingsSnapshotDto | null>(null);
   const [draft, setDraft] = useState<DefaultModelsDraft>(() => createDraftFromSettings(null));
   const [catalogs, setCatalogs] = useState<AgentModelCatalogsSnapshotDto | null>(null);
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [loadingCatalogs, setLoadingCatalogs] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadUserSettings = useCallback(async () => {
@@ -115,10 +143,6 @@ export function SettingsPage({ onToast }: SettingsPageProps) {
 
   const hasValidSnapshot = Boolean(snapshot && !loadError);
   const dirty = hasValidSnapshot && isSettingsDraftDirty(draft, snapshot?.settings.defaultModels);
-  const validationError = hasValidSnapshot
-    ? validateSettingsDraft(draft, catalogs, snapshot?.settings.defaultModels)
-    : null;
-
   const handleModelChange = (agent: DefaultModelAgentId, nextModel: string) => {
     if (!hasValidSnapshot) return;
     const catalog = catalogs?.[agent];
@@ -156,7 +180,7 @@ export function SettingsPage({ onToast }: SettingsPageProps) {
     if (!snapshot || loadError) return;
     const errText = validateSettingsDraft(draft, catalogs, snapshot.settings.defaultModels);
     if (errText) {
-      onToast(errText, 'danger');
+      setSaveError(errText);
       return;
     }
     setSaving(true);
@@ -167,261 +191,337 @@ export function SettingsPage({ onToast }: SettingsPageProps) {
       setDraft(createDraftFromSettings(updated.settings.defaultModels));
       onToast('已保存默认模型设置，CLI 与定时任务即时生效');
     } catch (err) {
-      onToast(formatUserVisibleError(err, '保存设置失败'), 'danger');
+      setSaveError(formatUserVisibleError(err, '保存设置失败'));
     } finally {
       setSaving(false);
     }
   };
 
-  if (loadingSettings && !snapshot && !loadError) {
-    return <div className="empty-state">正在读取用户设置...</div>;
-  }
+  const listening = Boolean(installation?.intent.desiredListening);
+  const autostart = Boolean(installation?.intent.loginAutostartPreference);
+  const hostState = installation ? serviceStatus[installation.state][0] : '读取中';
+  const hasUpdate =
+    update?.available &&
+    (update.status === 'available' ||
+      update.status === 'downloading' ||
+      update.status === 'canceling' ||
+      update.status === 'verifying' ||
+      update.status === 'installing' ||
+      (update.status === 'downloaded' &&
+        (update.installReady || update.available.deliveryMode !== 'in_app')));
 
   return (
-    <div className="settings-page" data-page="settings">
-      {loadError && (
-        <div className="banner banner-danger" role="alert" data-banner="settings-load-error">
-          <div>
-            <strong>无法读取设置文件（已暂停编辑以保护现有配置）</strong>
-            <div>{loadError}</div>
-          </div>
-          <button type="button" className="btn btn-sm" onClick={() => void loadUserSettings()}>
-            重试读取
-          </button>
-        </div>
-      )}
-
-      {/* Primary Section: Default Models per Target Agent Terminal */}
-      {hasValidSnapshot && (
-        <section className="card" data-section="default-models-settings">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">新建派单默认模型</h2>
-              <div className="card-subtitle">
-                为 Antigravity、Codex、EasyWork 分别指定新建会话时的默认模型与推理强度。
-                所有模型选项均从在线终端实时拉取，未配置时跟随目标终端自身默认。
-              </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+    <div className="settings-page" data-page="settings" data-settings-section={section}>
+      {section === 'general' && (
+        <>
+          <section>
+            <h2>常规</h2>
+            <Row
+              label="本机监听服务"
+              description="允许已授权的设备连接本机。关闭窗口后，服务仍会在后台运行。"
+            >
               <button
                 type="button"
-                className="btn btn-sm"
-                data-action="refresh-model-catalogs"
-                disabled={loadingCatalogs}
-                onClick={() => void refreshModelCatalogs(true)}
-              >
-                {loadingCatalogs ? '刷新目录中...' : '刷新模型目录'}
+                role="switch"
+                aria-checked={listening}
+                aria-label="本机监听服务"
+                disabled={!installation?.installed || busyAction !== null}
+                className={'switch' + (listening ? ' checked' : '')}
+                onClick={() => onToggleListening(!listening)}
+              />
+            </Row>
+            <Row
+              label="登录时自动启动 Host"
+              description="下次登录系统时启动本机服务，当前会话保持不变。"
+            >
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autostart}
+                aria-label="登录时自动启动 Host"
+                disabled={!installation?.installed || busyAction !== null}
+                className={'switch' + (autostart ? ' checked' : '')}
+                onClick={() => onToggleAutostart(!autostart)}
+              />
+            </Row>
+            <Row label="版本与更新" description="查看桌面管理器、Host 和 CLI 的版本及运行状态。">
+              <button type="button" className="pref-link" onClick={() => onSection('updates')}>
+                {update ? 'v' + update.currentVersion : '查看'}
+                <SidebarIcon name="next" />
               </button>
-            </div>
+            </Row>
+          </section>
+          <section>
+            <h2>派单偏好</h2>
+            <Row label="默认模型" description="为新建会话和定时任务选择各终端的模型与推理强度。">
+              <button type="button" className="pref-link" onClick={() => onSection('models')}>
+                管理
+                <SidebarIcon name="next" />
+              </button>
+            </Row>
+            <Row label="生效规则" description="了解命令参数、派单偏好和终端默认设置的优先级。">
+              <button type="button" className="pref-link" onClick={() => onSection('rules')}>
+                查看
+                <SidebarIcon name="next" />
+              </button>
+            </Row>
+            {snapshot && (
+              <Row label="配置文件" description="仅当前用户可读写，保存时保留其他配置。">
+                <code className="pref-file">{snapshot.settingsFileLabel}</code>
+              </Row>
+            )}
+          </section>
+        </>
+      )}
+      {section === 'updates' && (
+        <>
+          <section>
+            <h2>版本与更新</h2>
+            <Row
+              label="桌面管理器"
+              description={
+                update
+                  ? 'Agent Hub Host · ' + (update.channel === 'beta' ? '测试版' : '稳定版')
+                  : '正在读取版本信息'
+              }
+            >
+              <span className="pref-value">{update && 'v' + update.currentVersion}</span>
+            </Row>
+            <Row
+              label={update?.status === 'up_to_date' ? '已是最新版本' : '软件更新'}
+              description={
+                update?.checkedAt
+                  ? '上次检查于 ' + new Date(update.checkedAt).toLocaleString()
+                  : '应用启动后自动检查更新。'
+              }
+            >
+              <button
+                type="button"
+                className="pref-button"
+                disabled={update?.status === 'checking'}
+                onClick={hasUpdate ? onShowUpdate : onCheck}
+              >
+                {update?.status === 'checking' ? '正在检查…' : hasUpdate ? '查看更新' : '检查更新'}
+              </button>
+            </Row>
+          </section>
+          <section>
+            <h2>本机组件</h2>
+            <Row
+              label="Host"
+              description={
+                hostState +
+                (installation?.installed
+                  ? ' · ' + installation.hostName + ':' + installation.httpPort
+                  : '')
+              }
+            >
+              <span className="pref-value">{hostVersion(installation)}</span>
+            </Row>
+            <Row
+              label="Agent Hub CLI"
+              description={
+                cliStatus(companion) +
+                (companion?.bundledVersion && !companion.cli.upToDate
+                  ? ' · 随应用提供 v' + companion.bundledVersion
+                  : '')
+              }
+            >
+              <span className="pref-value">{cliVersion(companion)}</span>
+            </Row>
+          </section>
+        </>
+      )}
+      {section === 'models' && (
+        <div data-section="default-models-settings">
+          <div className="pref-toolbar">
+            <h2>默认模型</h2>
+            <button
+              type="button"
+              className="pref-button"
+              data-action="refresh-model-catalogs"
+              disabled={loadingCatalogs || saving}
+              onClick={() => void refreshModelCatalogs(true)}
+            >
+              {loadingCatalogs ? '正在刷新…' : '刷新目录'}
+            </button>
+            <button
+              type="button"
+              className="pref-button"
+              data-action="reset-user-settings"
+              disabled={!dirty || saving}
+              onClick={handleResetDraft}
+            >
+              撤销更改
+            </button>
+            <button
+              type="button"
+              className="pref-button primary"
+              data-action="save-user-settings"
+              disabled={!dirty || saving}
+              onClick={() => void handleSave()}
+            >
+              {saving ? '保存中…' : '保存设置'}
+            </button>
           </div>
+          {saveError && (
+            <NoticeDialog title="暂时无法保存" onDismiss={() => setSaveError(null)}>
+              {saveError}
+            </NoticeDialog>
+          )}
+          {loadingSettings && !snapshot && <p>正在读取设置…</p>}
+          {loadError && (
+            <>
+              <button type="button" className="pref-button" onClick={() => void loadUserSettings()}>
+                重试读取设置
+              </button>
+              <NoticeDialog
+                title="无法读取设置文件"
+                actions={
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void loadUserSettings()}
+                  >
+                    重试读取
+                  </button>
+                }
+              >
+                <div data-banner="settings-load-error">{loadError}</div>已暂停编辑以保护现有配置。
+              </NoticeDialog>
+            </>
+          )}
+          {hasValidSnapshot && (
+            <>
+              {SETTINGS_AGENT_IDS.map((agent) => {
+                const name = agentNames[agent];
+                const catalog = catalogs?.[agent];
+                const agentDraft = draft[agent];
+                const savedCfg = snapshot?.settings.defaultModels[agent];
+                const modelOptions = buildModelSelectOptions(catalog, agentDraft.model);
+                const effortState = buildEffortSelectOptions(
+                  catalog,
+                  agentDraft.model,
+                  agentDraft.effort,
+                  agent,
+                  savedCfg?.effort,
+                );
+                const hasAnyValue = Boolean(agentDraft.model.trim() || agentDraft.effort.trim());
+                const effortDisabled =
+                  (agent === 'antigravity' && !agentDraft.model.trim()) ||
+                  (Boolean(catalog?.available) &&
+                    !effortState.hasCatalogEfforts &&
+                    !effortState.preservedOffline);
 
-          <div className="settings-agent-list">
-            {SETTINGS_AGENT_IDS.map((agent) => {
-              const meta = AGENT_DISPLAY_META[agent];
-              const catalog = catalogs?.[agent];
-              const agentDraft = draft[agent];
-              const savedCfg = snapshot?.settings.defaultModels[agent];
-              const modelOptions = buildModelSelectOptions(catalog, agentDraft.model);
-              const effortState = buildEffortSelectOptions(
-                catalog,
-                agentDraft.model,
-                agentDraft.effort,
-                agent,
-                savedCfg?.effort,
-              );
-              const hasAnyValue = Boolean(agentDraft.model.trim() || agentDraft.effort.trim());
-              const effortDisabled =
-                (agent === 'antigravity' && !agentDraft.model.trim()) ||
-                (Boolean(catalog?.available) &&
-                  !effortState.hasCatalogEfforts &&
-                  !effortState.preservedOffline);
+                const effortHint =
+                  agent === 'antigravity' && !agentDraft.model.trim()
+                    ? '请先选择具体模型后再设置推理强度'
+                    : effortState.lockedOfflinePair
+                      ? '终端当前离线，已保留原模型与推理强度配对（如需清空请点击“恢复终端默认”）'
+                      : effortState.requiresExplicitEffort && !agentDraft.effort.trim()
+                        ? '该模型需要选择一个支持的推理强度后才能保存'
+                        : catalog?.available &&
+                            agentDraft.model.trim() &&
+                            !effortState.hasCatalogEfforts &&
+                            !effortState.preservedOffline
+                          ? '所选模型当前未声明独立推理强度档位'
+                          : !catalog?.available && agentDraft.effort.trim()
+                            ? '终端当前离线，已完整保留原推理强度配置'
+                            : null;
 
-              const effortHint =
-                agent === 'antigravity' && !agentDraft.model.trim()
-                  ? '请先选择具体模型后再设置推理强度'
-                  : effortState.lockedOfflinePair
-                    ? '终端当前离线，已保留原模型与推理强度配对（如需清空请点击“恢复终端默认”）'
-                    : effortState.requiresExplicitEffort && !agentDraft.effort.trim()
-                      ? '该模型需要选择一个支持的推理强度后才能保存'
-                      : catalog?.available &&
-                          agentDraft.model.trim() &&
-                          !effortState.hasCatalogEfforts &&
-                          !effortState.preservedOffline
-                        ? '所选模型当前未声明独立推理强度档位'
-                        : !catalog?.available && agentDraft.effort.trim()
-                          ? '终端当前离线，已完整保留原推理强度配置'
-                          : null;
-
-              return (
-                <div key={agent} className="settings-agent-card" data-agent-setting={agent}>
-                  <div className="settings-agent-header">
-                    <div className="settings-agent-title-row">
+                return (
+                  <section key={agent} data-agent-setting={agent}>
+                    <div className="pref-agent">
                       {renderAgentIcon(agent)}
-                      <div>
-                        <div className="settings-agent-name">{meta.label}</div>
-                        <div className="settings-agent-desc">{meta.desc}</div>
-                      </div>
-                    </div>
-                    <div className="settings-agent-status-actions">
-                      {loadingCatalogs && !catalog ? (
-                        <span className="pill pill-neutral">正在拉取模型目录...</span>
-                      ) : catalog?.available ? (
-                        <span className="pill pill-success">
-                          在线目录 · {catalog.sourceLabel ?? '已连接'}（{catalog.models.length}）
-                        </span>
-                      ) : (
-                        <span className="pill pill-neutral" title={catalog?.error}>
-                          终端离线或未就绪 · 已保留配置
-                        </span>
-                      )}
+                      <h3>{name}</h3>
+                      <span title={catalog?.error ?? catalog?.sourceLabel ?? undefined}>
+                        {loadingCatalogs && !catalog
+                          ? '正在刷新…'
+                          : catalog?.available
+                            ? '在线 · ' + catalog.models.length + ' 个模型'
+                            : '终端离线 · 已保留配置'}
+                      </span>
                       <button
                         type="button"
-                        className="btn btn-sm"
-                        data-action={`clear-default-model-${agent}`}
-                        disabled={!hasAnyValue}
+                        data-action={'clear-default-model-' + agent}
+                        className="pref-button"
+                        disabled={!hasAnyValue || saving}
                         onClick={() => handleRestoreTerminalDefault(agent)}
                       >
                         恢复终端默认
                       </button>
                     </div>
-                  </div>
-
-                  <div className="settings-agent-controls">
-                    <div className="settings-field">
-                      <label htmlFor={`default-model-${agent}`}>默认模型（Model）</label>
+                    <Row
+                      label={<label htmlFor={'default-model-' + agent}>默认模型</label>}
+                      description={
+                        !catalog?.available && (savedCfg?.model || savedCfg?.effort) ? (
+                          <span data-offline-preserved={agent}>
+                            已保存 {savedCfg.model || '终端默认'} · {savedCfg.effort || '模型默认'}
+                            ，终端上线后可刷新目录。
+                          </span>
+                        ) : !catalog?.available && catalog?.error ? (
+                          catalog.error
+                        ) : (
+                          '用于新建 ' + name + ' 会话和定时任务。'
+                        )
+                      }
+                    >
                       <select
-                        id={`default-model-${agent}`}
-                        data-field={`default-model-${agent}`}
+                        id={'default-model-' + agent}
+                        data-field={'default-model-' + agent}
+                        disabled={saving}
                         value={agentDraft.model}
                         onChange={(e) => handleModelChange(agent, e.target.value)}
                       >
                         {modelOptions.map((opt) => (
-                          <option key={opt.value || '__default__'} value={opt.value}>
+                          <option key={opt.value} value={opt.value}>
                             {opt.label}
                           </option>
                         ))}
                       </select>
-                    </div>
-
-                    <div className="settings-field">
-                      <label htmlFor={`default-effort-${agent}`}>默认推理强度（Effort）</label>
+                    </Row>
+                    <Row
+                      label={<label htmlFor={'default-effort-' + agent}>推理强度</label>}
+                      description={effortHint ?? '未指定时沿用目标终端的推理设置。'}
+                    >
                       <select
-                        id={`default-effort-${agent}`}
-                        data-field={`default-effort-${agent}`}
+                        id={'default-effort-' + agent}
+                        data-field={'default-effort-' + agent}
                         value={agentDraft.effort}
-                        disabled={effortDisabled}
+                        disabled={effortDisabled || saving}
                         onChange={(e) => handleEffortChange(agent, e.target.value)}
                       >
                         {effortState.options.map((opt) => (
-                          <option key={opt.value || '__default__'} value={opt.value}>
+                          <option key={opt.value} value={opt.value}>
                             {opt.label}
                           </option>
                         ))}
                       </select>
-                      {effortHint && <div className="settings-field-hint">{effortHint}</div>}
-                    </div>
-                  </div>
-
-                  {!catalog?.available && (savedCfg?.model || savedCfg?.effort) && (
-                    <div className="settings-offline-note" data-offline-preserved={agent}>
-                      <span>
-                        已保存配置：模型{' '}
-                        <code className="mono">{savedCfg.model ?? '跟随终端默认'}</code>
-                        {' · '}推理强度{' '}
-                        <code className="mono">{savedCfg.effort ?? '跟随模型默认'}</code>
-                        （离线期间不会丢失，启动对应终端后可点击“刷新模型目录”切换其他模型）
-                      </span>
-                    </div>
-                  )}
-
-                  {!catalog?.available &&
-                    catalog?.error &&
-                    !savedCfg?.model &&
-                    !savedCfg?.effort && (
-                      <div className="settings-offline-note">
-                        <span>{catalog.error}</span>
-                      </div>
-                    )}
-                </div>
-              );
-            })}
-          </div>
-
-          {validationError && (
-            <div className="banner banner-warn" style={{ marginTop: 12 }}>
-              <div>{validationError}</div>
-            </div>
+                    </Row>
+                  </section>
+                );
+              })}
+            </>
           )}
-
-          <div className="settings-footer-bar">
-            <div className="settings-file-meta">
-              <span>配置文件：</span>
-              <code className="mono">
-                {snapshot?.settingsFileLabel ?? '~/.config/agent-hub/user-settings-v1.json'}
-              </code>
-              <span>（0600 私有权限，保留未知扩展字段）</span>
-            </div>
-            <div className="settings-footer-actions">
-              {dirty && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  data-action="reset-user-settings"
-                  disabled={saving}
-                  onClick={handleResetDraft}
-                >
-                  撤销未保存修改
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                data-action="save-user-settings"
-                disabled={!hasValidSnapshot || !dirty || saving || Boolean(validationError)}
-                onClick={() => void handleSave()}
-              >
-                {saving ? '保存中...' : '保存设置'}
-              </button>
-            </div>
-          </div>
+        </div>
+      )}
+      {section === 'rules' && (
+        <section data-section="settings-scope-info">
+          <h2>生效规则</h2>
+          <Row
+            label="新建会话与定时任务"
+            description="优先采用命令中明确指定的参数，其次采用这里设置的默认值，最后沿用目标终端的默认值。"
+          />
+          <Row
+            label="推理强度"
+            description="如果只传入 --model，且模型与这里的默认模型一致，系统会补充已设置的推理强度。显式传入的 --effort 始终优先。"
+          />
+          <Row
+            label="已有会话"
+            description="续聊时省略 --model 会保留当前模型。即时追加、执行排队消息，以及复用会话的定时任务，均保留已有会话的设置。"
+          />
         </section>
       )}
-
-      {/* Secondary Section: Precedence, Safety Boundaries & Future Extensibility */}
-      <section className="card" data-section="settings-scope-info">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">生效优先级与会话保护边界</h2>
-            <div className="card-subtitle">
-              明确 CLI 跨机派单、桌面定时任务与已有进行中会话的参数合并规则。
-            </div>
-          </div>
-          <span className="pill pill-neutral">安全边界</span>
-        </div>
-
-        <div className="settings-rules-grid">
-          <div className="settings-rule-item">
-            <div className="settings-rule-title">1. 三级优先级</div>
-            <div className="settings-rule-desc">
-              <strong>显式参数 &gt; 设置页默认 &gt; 目标终端原生默认</strong>。执行{' '}
-              <code className="mono">create</code> 或新建定时任务时，若显式传入{' '}
-              <code className="mono">--model</code> / <code className="mono">--effort</code>{' '}
-              始终以显式参数为准；仅传入与设置页一致的 <code className="mono">--model</code> 且省略{' '}
-              <code className="mono">--effort</code> 时自动合并设置页默认推理强度。
-            </div>
-          </div>
-          <div className="settings-rule-item">
-            <div className="settings-rule-title">2. 已有会话零篡改</div>
-            <div className="settings-rule-desc">
-              对已有会话执行 <code className="mono">send</code>（省略{' '}
-              <code className="mono">--model</code> 时沿用会话当前模型）、
-              <code className="mono">--mode steer</code> 与{' '}
-              <code className="mono">queue-execute</code>，以及复用已有会话的定时任务，
-              <strong>绝不注入</strong>设置页默认模型覆盖。
-            </div>
-          </div>
-        </div>
-      </section>
     </div>
   );
 }

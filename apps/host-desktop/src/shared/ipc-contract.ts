@@ -69,6 +69,9 @@ export const IPC_CHANNELS = {
   openUpdateDirectory: 'hostDesktop:openUpdateDirectory',
   getUpdateRecoveryPrompt: 'hostDesktop:getUpdateRecoveryPrompt',
   confirmRendererReady: 'hostDesktop:confirmRendererReady',
+  rendererSurface: 'hostDesktop:rendererSurface',
+  rescueAction: 'hostDesktop:rescueAction',
+  rescueView: 'hostDesktop:rescueView',
   onUpdateStateChanged: 'hostDesktop:onUpdateStateChanged',
   onOpenDownloadsFocus: 'hostDesktop:onOpenDownloadsFocus',
   openEasyWorkEntry: 'hostDesktop:openEasyWorkEntry',
@@ -366,6 +369,8 @@ export interface DiscoverySessionDto {
 }
 
 export interface LocalInstallationDto {
+  /** Installed Host package, independent of the manager version. */
+  hostVersion?: string | null;
   programSyncNotice?: string;
   installFailureCode?: string;
   platform: string;
@@ -637,6 +642,7 @@ export interface CompanionStatusDto {
     pointsToDevWorktree: boolean;
     onPath: boolean;
     installedSha256: string | null;
+    installedVersion?: string | null;
   };
   skills: readonly CompanionSkillTargetStatusDto[];
   needsSync: boolean;
@@ -795,6 +801,33 @@ export interface AgentModelCatalogsSnapshotDto {
   easywork: AgentModelCatalogDto;
 }
 
+export type RendererSurface = 'app' | 'rescue' | 'failed';
+export type RescueAction =
+  | 'check'
+  | 'download'
+  | 'install'
+  | 'cancel'
+  | 'later'
+  | 'release'
+  | 'copy'
+  | 'directory'
+  | 'reload'
+  | 'quit';
+
+/** Only display data crosses the rescue bridge. URLs, paths and raw exceptions stay in main. */
+export interface RescueView {
+  heading: string;
+  guidance: string;
+  status: string;
+  description: string;
+  tone: 'info' | 'success' | 'error';
+  progress?: number | null;
+  diagnostic: string;
+  feedback: string;
+  releaseLabel: string;
+  actions: { id: RescueAction; label: string; primary?: boolean }[];
+}
+
 export interface HostDesktopApi {
   readonly platform: string;
   openWindowsTitlebarMenu: (menu: WindowsTitlebarMenu, x: number, y: number) => Promise<void>;
@@ -881,6 +914,9 @@ export interface HostDesktopApi {
     reasonCode?: string;
   }) => Promise<{ prompt: string }>;
   confirmRendererReady: () => Promise<{ confirmed: boolean }>;
+  reportRendererSurface: (surface: RendererSurface) => void;
+  rescueAction: (action: RescueAction) => void;
+  onRescueView: (listener: (view: RescueView) => void) => () => void;
   onUpdateStateChanged: (listener: (state: DesktopUpdateStateDto) => void) => () => void;
   onOpenDownloadsFocus: (listener: () => void) => () => void;
   openEasyWorkEntry: () => Promise<{ opened: boolean; message: string }>;

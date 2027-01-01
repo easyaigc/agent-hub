@@ -1,3 +1,5 @@
+import { cliVersion } from './component-versions.js';
+import { NoticeDialog } from './NoticeDialog.js';
 import { useEffect, useState } from 'react';
 import type { NetworkMode } from '@codex-manage/protocol';
 import type {
@@ -14,7 +16,7 @@ import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
 import { FingerprintGroups } from './HostDetailDrawer.js';
 
 interface Props {
-  installRecovery: React.ReactNode;
+  installRecovery: boolean;
   installation: LocalInstallationDto | null;
   networkSnapshot: NetworkModeSnapshotDto | null;
   diagnostics: readonly DiagnosticEntryDto[];
@@ -290,17 +292,26 @@ export function LocalServicePage({
     return { label: '中继未启用', cls: 'pill-neutral' };
   })();
 
+  const warnings = [
+    ...new Set(
+      [
+        ...installation.warnings.filter((message) => message !== installation.programSyncNotice),
+        networkSnapshot?.hostNotice,
+        companion?.cli.installed && !companion.cli.onPath
+          ? '当前终端找不到 CLI。请将 ' + companion.cli.shimPath + ' 所在目录加入 PATH。'
+          : null,
+      ].filter(Boolean),
+    ),
+  ];
+
   return (
     <div>
-      {installation.warnings.length > 0 && (
-        <div className="banner banner-warn">
-          <div>
-            <strong>服务状态提示</strong>
-            {installation.warnings.map((w) => (
-              <div key={w}>{w}</div>
-            ))}
-          </div>
-        </div>
+      {warnings.length > 0 && !installRecovery && (
+        <NoticeDialog title="服务状态提示" key={warnings.join('|')}>
+          {warnings.map((message) => (
+            <div key={message}>{message}</div>
+          ))}
+        </NoticeDialog>
       )}
 
       {/* Listening & Autostart 4-State Controls */}
@@ -326,7 +337,6 @@ export function LocalServicePage({
           )}
         </div>
 
-        {installRecovery}
         <div className="setting-row">
           <div>
             <div className="setting-label">本机监听服务</div>
@@ -380,52 +390,50 @@ export function LocalServicePage({
         )}
 
         {confirmUninstallOpen && (
-          <div
-            className="banner banner-warn"
-            data-section="confirm-uninstall-host"
-            style={{ marginTop: 12, flexDirection: 'column', alignItems: 'stretch', gap: 10 }}
+          <NoticeDialog
+            title="确认卸载本机 Host？"
+            onDismiss={() => setConfirmUninstallOpen(false)}
+            actions={
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setConfirmUninstallOpen(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-action="confirm-uninstall-keep-state"
+                  className="btn btn-sm"
+                  disabled={busyAction === 'uninstall'}
+                  onClick={() => {
+                    setConfirmUninstallOpen(false);
+                    onUninstallHost(false);
+                  }}
+                >
+                  仅卸载服务（保留身份）
+                </button>
+                <button
+                  type="button"
+                  data-action="confirm-uninstall-purge-state"
+                  className="btn btn-sm btn-danger"
+                  disabled={busyAction === 'uninstall'}
+                  onClick={() => {
+                    setConfirmUninstallOpen(false);
+                    onUninstallHost(true);
+                  }}
+                >
+                  彻底卸载（清除全部状态）
+                </button>
+              </>
+            }
           >
-            <div>
-              <strong>确认卸载本机 Host？</strong>
-              <div>
-                “仅卸载服务”会停止监听并移除登录自启，但保留原 Host ID、TLS
-                证书与配对记录；“彻底卸载”会清除运行目录并回到未安装空白状态。
-              </div>
+            <div data-section="confirm-uninstall-host">
+              “仅卸载服务”会停止监听并移除登录自启，保留原 Host ID、TLS
+              证书与配对记录。“彻底卸载”会清除运行目录和全部状态。
             </div>
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => setConfirmUninstallOpen(false)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                data-action="confirm-uninstall-keep-state"
-                className="btn btn-sm"
-                disabled={busyAction === 'uninstall'}
-                onClick={() => {
-                  setConfirmUninstallOpen(false);
-                  onUninstallHost(false);
-                }}
-              >
-                仅卸载服务（保留身份）
-              </button>
-              <button
-                type="button"
-                data-action="confirm-uninstall-purge-state"
-                className="btn btn-sm btn-danger"
-                disabled={busyAction === 'uninstall'}
-                onClick={() => {
-                  setConfirmUninstallOpen(false);
-                  onUninstallHost(true);
-                }}
-              >
-                彻底卸载（清除全部状态）
-              </button>
-            </div>
-          </div>
+          </NoticeDialog>
         )}
       </div>
 
@@ -464,12 +472,6 @@ export function LocalServicePage({
               </button>
             ))}
           </div>
-
-          {networkSnapshot?.hostNotice && (
-            <div className="banner banner-warn" style={{ marginBottom: 12 }}>
-              <div>{networkSnapshot.hostNotice}</div>
-            </div>
-          )}
 
           {draftMode !== 'direct' && (
             <div
@@ -612,21 +614,17 @@ export function LocalServicePage({
           )}
 
           {networkError && (
-            <div className="banner banner-danger" style={{ marginBottom: 10 }}>
-              <div>{networkError}</div>
-            </div>
+            <NoticeDialog title="网络操作未完成" onDismiss={() => setNetworkError(null)}>
+              {networkError}
+            </NoticeDialog>
           )}
-
           {relayTestResult && (
-            <div
-              className={`banner ${relayTestResult.ok ? 'banner-info' : 'banner-danger'}`}
-              style={{ marginBottom: 10 }}
+            <NoticeDialog
+              title={relayTestResult.ok ? '中继测试通过' : '中继测试未通过'}
+              onDismiss={() => setRelayTestResult(null)}
             >
-              <div>
-                <strong>{relayTestResult.ok ? '中继测试通过' : '中继测试未通过'}</strong> ·{' '}
-                {relayTestResult.message}（{relayTestResult.latencyMs} ms）
-              </div>
-            </div>
+              {relayTestResult.message}（{relayTestResult.latencyMs} ms）
+            </NoticeDialog>
           )}
 
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
@@ -912,7 +910,7 @@ export function LocalServicePage({
               <div>
                 <div className="setting-label">
                   统一 CLI（<span className="mono">agent-hub</span>
-                  {companion.bundledVersion ? ` v${companion.bundledVersion}` : ''}）
+                  {cliVersion(companion)}）
                 </div>
                 <div className="setting-desc mono">{companion.cli.shimPath}</div>
               </div>
@@ -934,16 +932,6 @@ export function LocalServicePage({
                       : '未安装'}
               </span>
             </div>
-
-            {companion.cli.installed && !companion.cli.onPath && (
-              <div className="banner banner-warn">
-                <div>
-                  当前 Shell 的 <code className="mono">PATH</code> 未包含 CLI 所在目录，请将{' '}
-                  <code className="mono">{companion.cli.shimPath}</code> 所在目录加入{' '}
-                  <code className="mono">PATH</code>。
-                </div>
-              </div>
-            )}
 
             <div className="setting-row">
               <div>
@@ -969,9 +957,9 @@ export function LocalServicePage({
             </div>
 
             {companionNotice && (
-              <div className="setting-desc" style={{ color: 'var(--color-accent, #0a84ff)' }}>
+              <NoticeDialog title="CLI 与 SKILL 同步" onDismiss={() => setCompanionNotice(null)}>
                 {companionNotice}
-              </div>
+              </NoticeDialog>
             )}
           </div>
         ) : (

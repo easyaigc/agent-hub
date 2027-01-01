@@ -6,7 +6,9 @@ use std::env;
 
 #[cfg(windows)]
 fn run_windows(args: &[String]) -> i32 {
-    use agent_hub_windows_native_helper::{win_authenticode, win_private_state, win_task_scheduler};
+    use agent_hub_windows_native_helper::{
+        win_authenticode, win_mdns, win_private_state, win_task_scheduler,
+    };
 
     match args.first().map(String::as_str) {
         Some("update-handoff") if args.len() == 1 => {
@@ -19,6 +21,7 @@ fn run_windows(args: &[String]) -> i32 {
             println!("{HELPER_VERSION}");
             0
         }
+        Some("mdns-register") if args.len() == 1 => win_mdns::run_register(),
         Some("serve-shared") if args.len() == 5 => {
             agent_hub_windows_native_helper::win_shared_service::serve(&args[1..])
         }
@@ -107,7 +110,7 @@ fn run_windows(args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("USAGE: agent-hub-win-helper <serve|serve-shared|private-state|verify-authenticode|task-query|task-run|task-stop|task-set-enabled|task-delete|--version>");
+            eprintln!("USAGE: agent-hub-win-helper <serve|serve-shared|private-state|verify-authenticode|task-query|task-run|task-stop|task-set-enabled|task-delete|mdns-register|--version>");
             2
         }
     }

@@ -60,9 +60,21 @@ export function directBonjourAddresses(
       .filter((host) => isLocalLanAddress(host) && !isLoopbackAddress(host)),
   );
   const hosts = new Set<string>();
+  const bridgeFallbackHosts = new Set<string>();
   for (const [name, entries] of Object.entries(interfaces)) {
-    // Apple peer-to-peer auxiliary interfaces are separate from the ordinary LAN.
-    if (/^(awdl|llw)\d+$/i.test(name)) continue;
+    const trimmed = name.trim();
+    // Apple peer-to-peer auxiliary interfaces and explicit internal/NAT virtual switches
+    // are separate from the ordinary LAN. External Hyper-V switches (vEthernet (<switch>))
+    // or Linux bridges like br-lan are kept as fallback when no direct physical NIC carries an IP.
+    if (
+      /^(?:awdl|llw)\d+$/i.test(trimmed) ||
+      /^(?:wsl|hyper-v|docker|veth(?!ernet)|vmnet|vboxnet|virbr|hamachi|zerotier)/i.test(trimmed) ||
+      /\b(?:vmware|virtualbox|vmnet\d+|vboxnet\d+)\b/i.test(trimmed) ||
+      /^br-[0-9a-f]{12}$/i.test(trimmed) ||
+      /^vethernet\s*\((?:wsl|default switch|nat|dockernat|hyper-v\s+firewall)/i.test(trimmed)
+    )
+      continue;
+    const isFallbackBridge = /^(?:vethernet|br-)/i.test(trimmed);
     const addresses = (entries ?? [])
       .filter(({ internal, mac }) => !internal && mac !== '00:00:00:00:00:00')
       .map(({ address }) => interfaceHost(address));
@@ -70,14 +82,15 @@ export function directBonjourAddresses(
     if (!directlyBound.length) continue;
     const preferred = directlyBound.filter((host) => !isLinkLocalIPv4(host));
     // An APIPA-only interface may reach a different physical LAN.
-    for (const host of preferred.length ? preferred : directlyBound) hosts.add(host);
+    const bucket = isFallbackBridge ? bridgeFallbackHosts : hosts;
+    for (const host of preferred.length ? preferred : directlyBound) bucket.add(host);
     if (ipv6OnAllInterfaces) {
       for (const host of addresses) {
-        if (/^fe[89ab]/i.test(host)) hosts.add(host);
+        if (/^fe[89ab]/i.test(host)) bucket.add(host);
       }
     }
   }
-  return [...hosts];
+  return [...(hosts.size ? hosts : bridgeFallbackHosts)];
 }
 
 export function isLocalLanAddress(address: string): boolean {

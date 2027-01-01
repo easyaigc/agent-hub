@@ -27794,6 +27794,23 @@
         "packages/mobile-core/src/commonTest/kotlin/com/agenthub/core/AntigravityPolicyTest.kt": "331be2f012c5e8cc17c286489e5b25f74a77ae010bc69d9b784aeab60c220470",
         "scripts/antigravity-history-events.test.mjs": "c3d61161c02c8f8f30e6b23dd750dc543d271ede549269f8258f546248623bae"
       }
+    },
+    {
+      "id": "lan-discovery-and-windows-mdns-20270101",
+      "baseCommit": "5a4acbbfe0bc055c84d618a94fe826f5e9c52083",
+      "features": ["F06", "F57"],
+      "summary": "iOS 局域网子网自动发现及直连/配对会话统一绕过系统代理并新增 TCP 预筛选、按网段分端公平轮转与 32 并发扫描；Windows Host 过滤虚拟交换机与常见虚拟网卡、规范非 macOS 接口绑定并优先使用 Win32 DnsServiceRegister 原生广播（失败自动回退 JS Bonjour worker）。Android 端未改。",
+      "files": {
+        "apps/host-agent/src/direct-bonjour-worker.ts": "c9fa5384af9f67d6178f69a113ee5d08311619c81b846592fee4719f2e6e3ee1",
+        "apps/host-agent/src/direct-bonjour.ts": "edb38619e2cb05d1ec624f7b9351bbd343366db2c0166ee5afb0987ca258af13",
+        "apps/host-agent/src/direct-endpoints.ts": "af7d68f47f6f2ec0183d7eca2b7b958f0621ca7f5b8381fa4572822263e62e8a",
+        "apps/ios/Sources/CodexDiscovery.swift": "d479072b03fe10133fc78494e00c223009302d44770ef4b5c26881fe0696d940",
+        "apps/ios/Sources/EasyWorkDiscovery.swift": "f29231d56eee80a81138394de6dadad68a16626d9b619a4741355cdd26e31b7f",
+        "apps/ios/Sources/EasyWorkPairing.swift": "411fe71e7d863e5b4e955e661cca31b950228c3a070f55d927148280b54403de",
+        "apps/ios/Sources/EasyWorkTransport.swift": "17eab197bba21f201cf44d84be5912491f5a99ee974ed4878cbd7fa83d9fdc48",
+        "apps/ios/Sources/TaskHubClient.swift": "0123845dcca366577d7c9576040ca5d41ea1a48e76e9bf3c15e2abe40b0fe789",
+        "scripts/direct-bonjour.test.mjs": "7af9c1f3b426680bc4507fc2355406c377ca124f727ed2b8ecc0050c90f4c01b"
+      }
     }
   ]
 }

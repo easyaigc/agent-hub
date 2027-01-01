@@ -13,7 +13,7 @@ final class TaskHubClient: @unchecked Sendable {
     _ = try EasyWorkPairing.localEndpoint(binding.endpoint)
     guard binding.fingerprint.range(of: "^[a-fA-F0-9]{64}$", options: .regularExpression) != nil else { throw TaskHubError.changedIdentity }
     self.binding = binding; self.token = token; self.deviceId = deviceId
-    let config = URLSessionConfiguration.ephemeral
+    let config = CodexDiscoveryAPI.directSessionConfiguration()
     config.timeoutIntervalForRequest = 20; config.timeoutIntervalForResource = 180
     config.httpCookieStorage = nil; config.urlCredentialStorage = nil
     session = URLSession(configuration: config, delegate: PairedHostTrust(endpoint: binding.endpoint, fingerprint: binding.fingerprint), delegateQueue: nil)
@@ -26,7 +26,7 @@ final class TaskHubClient: @unchecked Sendable {
     let url = try EasyWorkPairing.localEndpoint(endpoint)
     let discovered = DiscoveredHostTrust(endpoint: url)
     let delegate: any URLSessionDelegate = pin.map { PairedHostTrust(endpoint: url.absoluteString, fingerprint: $0) } ?? discovered
-    let config = URLSessionConfiguration.ephemeral; config.timeoutIntervalForRequest = 5
+    let config = CodexDiscoveryAPI.directSessionConfiguration(timeout: 5)
     let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     defer { session.invalidateAndCancel() }
     let (data, response) = try await session.data(from: url.appendingPathComponent("api/v1/service"))

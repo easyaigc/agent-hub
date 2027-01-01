@@ -16,6 +16,8 @@ pub mod update_handoff;
 #[cfg(windows)]
 pub mod win_authenticode;
 #[cfg(windows)]
+pub mod win_mdns;
+#[cfg(windows)]
 pub mod win_private_state;
 #[cfg(windows)]
 pub mod win_task_scheduler;

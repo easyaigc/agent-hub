@@ -1,7 +1,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { isIP } from 'node:net';
 import { Bonjour } from 'bonjour-service';
-import { directBonjourFailureCode } from './direct-bonjour.js';
+import { directBonjourFailureCode, selectDirectBonjourOptions } from './direct-bonjour.js';
 
 // Only public discovery metadata enters this worker. No token, desktop RPC or HTTPS listener.
 const input = workerData as {
@@ -38,12 +38,16 @@ parentPort.on('message', (message: unknown) => {
   if (message && typeof message === 'object' && (message as { kind?: unknown }).kind === 'close')
     close();
 });
-const bonjour = new Bonjour(undefined, (error: { code?: unknown }) => {
-  if (closed) return;
-  const code = directBonjourFailureCode(error?.code);
-  publishState('failed', code);
-  close();
-});
+// bonjour-service forwards constructor opts directly to multicast-dns despite a narrower .d.ts type.
+const bonjour = new Bonjour(
+  selectDirectBonjourOptions(input.addresses) as ConstructorParameters<typeof Bonjour>[0],
+  (error: { code?: unknown }) => {
+    if (closed) return;
+    const code = directBonjourFailureCode(error?.code);
+    publishState('failed', code);
+    close();
+  },
+);
 const service = bonjour.publish({
   name: input.instanceName,
   host: input.dnsHost,

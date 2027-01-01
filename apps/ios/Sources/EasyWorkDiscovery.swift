@@ -194,10 +194,13 @@ extension EasyWorkPairing {
     }
     return Array(result.prefix(32))
   }
-  static func readHost(endpoint: String, fingerprint: String? = nil, target: EasyWorkTarget? = nil, publicKey: String? = nil, timeout: TimeInterval = 2) async throws -> EasyWorkHostDescriptor {
-    try await EasyWorkProbeBudget.shared.perform {
-      try await readHostWithinBudget(endpoint: endpoint, fingerprint: fingerprint, target: target, publicKey: publicKey, timeout: timeout)
+  static func readHost(endpoint: String, fingerprint: String? = nil, target: EasyWorkTarget? = nil, publicKey: String? = nil, timeout: TimeInterval = 2, useProbeBudget: Bool = true) async throws -> EasyWorkHostDescriptor {
+    if useProbeBudget {
+      return try await EasyWorkProbeBudget.shared.perform {
+        try await readHostWithinBudget(endpoint: endpoint, fingerprint: fingerprint, target: target, publicKey: publicKey, timeout: timeout)
+      }
     }
+    return try await readHostWithinBudget(endpoint: endpoint, fingerprint: fingerprint, target: target, publicKey: publicKey, timeout: timeout)
   }
   private static func readHostWithinBudget(endpoint: String, fingerprint: String?, target: EasyWorkTarget?, publicKey: String?, timeout: TimeInterval) async throws -> EasyWorkHostDescriptor {
     #if R2_REAL_DEV_ACCEPTANCE
@@ -208,9 +211,7 @@ extension EasyWorkPairing {
     let delegate: any URLSessionDelegate
     if let fingerprint { delegate = PairedHostTrust(endpoint: url.absoluteString, fingerprint: fingerprint) }
     else { delegate = discovered }
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = timeout
-    configuration.timeoutIntervalForResource = timeout
+    let configuration = CodexDiscoveryAPI.directSessionConfiguration(timeout: timeout)
     let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     defer { session.invalidateAndCancel() }
     let (data, response) = try await DiscoveryResponse.read(session, request: URLRequest(url: url.appendingPathComponent("host")))
@@ -255,7 +256,7 @@ extension EasyWorkPairing {
     let host = try await readHost(endpoint: endpoint, fingerprint: offer.fingerprint, target: offer.target, publicKey: offer.publicKey, timeout: 5)
     guard host.connectionMode == "automatic" else { throw HostServiceError.message(L10n.tr("这台电脑未提供自动直连。请扫描电脑上的配对二维码。")) }
     let identity = try EasyWorkIdentity.load()
-    let configuration = URLSessionConfiguration.ephemeral
+    let configuration = CodexDiscoveryAPI.directSessionConfiguration()
     configuration.timeoutIntervalForRequest = 15; configuration.timeoutIntervalForResource = 30
     let session = URLSession(configuration: configuration, delegate: PairedHostTrust(endpoint: url.absoluteString, fingerprint: host.fingerprint), delegateQueue: nil)
     defer { session.invalidateAndCancel() }

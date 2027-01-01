@@ -42,7 +42,7 @@ enum EasyWorkPairing {
         catch { lastError = error; continue }
       }
       let delegate = PairedHostTrust(endpoint: endpoint, fingerprint: offer.fingerprint)
-      let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+      let session = URLSession(configuration: CodexDiscoveryAPI.directSessionConfiguration(), delegate: delegate, delegateQueue: nil)
       defer { session.invalidateAndCancel() }
       do {
         let host = try await readHost(endpoint: endpoint, fingerprint: offer.fingerprint, target: offer.target, publicKey: offer.publicKey)

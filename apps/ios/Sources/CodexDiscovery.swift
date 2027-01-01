@@ -236,7 +236,7 @@ final class CodexHostRoutes: @unchecked Sendable {
       guard let url = request.url, let origin = origin(url), let fingerprint = pins[origin] else { return systemSession }
       let key = origin + "|" + fingerprint
       if let session = sessions[key] { return session }
-      let session = URLSession(configuration: .ephemeral, delegate: PairedHostTrust(endpoint: url.absoluteString, fingerprint: fingerprint), delegateQueue: nil)
+      let session = URLSession(configuration: CodexDiscoveryAPI.directSessionConfiguration(), delegate: PairedHostTrust(endpoint: url.absoluteString, fingerprint: fingerprint), delegateQueue: nil)
       sessions[key] = session; return session
     }
   }
@@ -442,13 +442,22 @@ enum CodexDiscoveryAPI {
       return values
     } catch { return [] } // Older Hosts have no routes endpoint; retain saved routes.
   }
-  static func read(_ endpoint: String, fingerprint: String?, target: AgentRuntimeTarget?, token: String = "", discover: Bool = false, timeout: TimeInterval = 2) async throws -> CodexHostDescriptor {
-    try await EasyWorkProbeBudget.shared.perform {
+  nonisolated static func directSessionConfiguration(timeout: TimeInterval? = nil) -> URLSessionConfiguration {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.connectionProxyDictionary = [:]
+    if let timeout {
+      configuration.timeoutIntervalForRequest = timeout
+      configuration.timeoutIntervalForResource = timeout
+    }
+    return configuration
+  }
+  static func read(_ endpoint: String, fingerprint: String?, target: AgentRuntimeTarget?, token: String = "", discover: Bool = false, timeout: TimeInterval = 2, useProbeBudget: Bool = true) async throws -> CodexHostDescriptor {
+    let performRead: @Sendable () async throws -> CodexHostDescriptor = {
       let url = try HostService.baseURL(endpoint)
       if fingerprint != nil || discover { _ = try EasyWorkPairing.localEndpoint(endpoint) }
       let discovered = DiscoveredHostTrust(endpoint: url)
       let delegate: any URLSessionDelegate = fingerprint.map { PairedHostTrust(endpoint: endpoint, fingerprint: $0) } ?? (discover ? discovered : CodexSystemTrust())
-      let configuration = URLSessionConfiguration.ephemeral
+      let configuration = (fingerprint != nil || discover) ? directSessionConfiguration(timeout: timeout) : URLSessionConfiguration.ephemeral
       configuration.timeoutIntervalForRequest = timeout; configuration.timeoutIntervalForResource = timeout
       let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
       defer { session.invalidateAndCancel() }
@@ -474,12 +483,12 @@ enum CodexDiscoveryAPI {
       if target != nil { value.discoveryNetworks = await networks(session, base: url, token: token, host: value) }
       return value
     }
+    return useProbeBudget ? try await EasyWorkProbeBudget.shared.perform(performRead) : try await performRead()
   }
   static func readPeers(_ endpoint: String, fingerprint: String, target: AgentRuntimeTarget) async throws -> VPNPeerSnapshot {
     try await EasyWorkProbeBudget.shared.perform {
       let base = try EasyWorkPairing.localEndpoint(endpoint)
-      let configuration = URLSessionConfiguration.ephemeral
-      configuration.timeoutIntervalForRequest = 6; configuration.timeoutIntervalForResource = 6
+      let configuration = directSessionConfiguration(timeout: 6)
       let session = URLSession(configuration: configuration, delegate: PairedHostTrust(endpoint: endpoint, fingerprint: fingerprint), delegateQueue: nil)
       defer { session.invalidateAndCancel() }
       var url = URLComponents(url: base.appendingPathComponent("discovery/peers"), resolvingAgainstBaseURL: false)!
@@ -511,7 +520,7 @@ enum CodexDiscoveryAPI {
     }
     let identity = try EasyWorkIdentity.load()
     struct Claim: Encodable { var version = 1; var target: AgentRuntimeTarget; var publicKey: String }
-    let configuration = URLSessionConfiguration.ephemeral
+    let configuration = directSessionConfiguration()
     configuration.timeoutIntervalForRequest = 15; configuration.timeoutIntervalForResource = 30
     let session = URLSession(configuration: configuration, delegate: PairedHostTrust(endpoint: endpoint, fingerprint: host.fingerprint), delegateQueue: nil)
     defer { session.invalidateAndCancel() }
@@ -599,7 +608,7 @@ enum CodexDiscoveryAPI {
       do {
         let host = try await read(candidate.endpoint, fingerprint: offer.fingerprint, target: offer.target, token: offer.token!)
         let merged = try EasyWorkPairing.directCandidates([candidate.endpoint] + host.endpoints + offer.endpoints, hints: (host.endpointHints ?? []) + (offer.endpointHints ?? []), fingerprint: host.fingerprint).map { value in var candidate = value; candidate.transportId = "codex-https"; return candidate }
-        let session = URLSession(configuration: .ephemeral, delegate: PairedHostTrust(endpoint: candidate.endpoint, fingerprint: offer.fingerprint), delegateQueue: nil)
+        let session = URLSession(configuration: directSessionConfiguration(), delegate: PairedHostTrust(endpoint: candidate.endpoint, fingerprint: offer.fingerprint), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: HostService.request(try HostService.baseURL(candidate.endpoint).appendingPathComponent("v1/workspace"), token: offer.token!))
         if (response as? HTTPURLResponse)?.statusCode == 401 {
@@ -1170,7 +1179,87 @@ enum LocalDiscoveryNetworks {
   private var active = false
   private var stoppedByUser = false
   private let localNetworks: () -> [HostDiscoveryNetwork]
-  init(localNetworks: @escaping () -> [HostDiscoveryNetwork] = LocalDiscoveryNetworks.read) { self.localNetworks = localNetworks }
+  private let tcpReachable: @Sendable (String, UInt16, TimeInterval) async -> Bool
+  private nonisolated static let tcpQueue = DispatchQueue(label: "agent-hub.office-tcp-probe")
+  private nonisolated static let scanConcurrency = 32
+  private nonisolated static let tcpProbeTimeout: TimeInterval = 0.65
+
+  init(
+    localNetworks: @escaping () -> [HostDiscoveryNetwork] = LocalDiscoveryNetworks.read,
+    tcpReachable: @escaping @Sendable (String, UInt16, TimeInterval) async -> Bool = { host, port, timeout in
+      await OfficeHostDiscovery.probeTCP(host: host, port: port, timeout: timeout)
+    }
+  ) {
+    self.localNetworks = localNetworks
+    self.tcpReachable = tcpReachable
+  }
+
+  nonisolated static func probeTCP(host: String, port: UInt16, timeout: TimeInterval) async -> Bool {
+    guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+    final class State: @unchecked Sendable {
+      private let lock = NSLock()
+      private var resumed = false
+      private var continuation: CheckedContinuation<Bool, Never>?
+      private var connection: NWConnection?
+      private var timer: Task<Void, Never>?
+
+      func attachAndStart(
+        continuation: CheckedContinuation<Bool, Never>,
+        connection: NWConnection,
+        queue: DispatchQueue,
+        timer: Task<Void, Never>
+      ) {
+        let shouldCancel = lock.withLock { () -> Bool in
+          if resumed { return true }
+          self.continuation = continuation
+          self.connection = connection
+          self.timer = timer
+          connection.start(queue: queue)
+          return false
+        }
+        if shouldCancel {
+          timer.cancel()
+          continuation.resume(returning: false)
+        }
+      }
+
+      func finish(_ value: Bool) {
+        let pending = lock.withLock { () -> (CheckedContinuation<Bool, Never>?, NWConnection?, Task<Void, Never>?) in
+          guard !resumed else { return (nil, nil, nil) }
+          resumed = true
+          let result = (continuation, connection, timer)
+          continuation = nil; connection = nil; timer = nil
+          return result
+        }
+        pending.2?.cancel()
+        pending.1?.cancel()
+        pending.0?.resume(returning: value)
+      }
+    }
+
+    let state = State()
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        let parameters = NWParameters.tcp
+        parameters.preferNoProxies = true
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
+        let timer = Task {
+          try? await Task.sleep(nanoseconds: UInt64(max(0.05, timeout) * 1_000_000_000))
+          state.finish(false)
+        }
+        connection.stateUpdateHandler = { status in
+          switch status {
+          case .ready: state.finish(true)
+          case .waiting, .failed, .cancelled: state.finish(false)
+          default: break
+          }
+        }
+        state.attachAndStart(continuation: continuation, connection: connection, queue: tcpQueue, timer: timer)
+      }
+    } onCancel: {
+      state.finish(false)
+    }
+  }
   func activate(_ store: SessionStore) {
     guard !active else { return }; active = true
     let monitor = NWPathMonitor(); self.monitor = monitor
@@ -1214,39 +1303,63 @@ enum LocalDiscoveryNetworks {
     }
   }
   private func scan(_ scopes: [OfficeDiscoveryScope], priority: [String], store: SessionStore, epoch: UUID) async {
-    struct Probe: Sendable { var endpoint: String; var codex: Bool }
+    struct Probe: Sendable { var address: String; var endpoint: String; var codex: Bool; var priority: Bool }
     enum Result: Sendable { case codex(String, CodexHostDescriptor), easywork(String, EasyWorkHostDescriptor) }
     // Iterate even a /8 in constant space. No peer-count truncation and no
     // request beyond the observed scopes. User cancellation stops it.
+    let tcpReachable = self.tcpReachable
     await withTaskGroup(of: Result?.self) { group in
-      var indices = scopes.map { _ in 0 }, nextScope = 0, priorityIndex = 0
+      var states = scopes.map { _ in (index: 0, codex: true) }
+      var nextScope = 0, priorityIndex = 0
       let prioritized = Set(priority)
       @MainActor func enqueue() {
         guard !Task.isCancelled, generation == epoch else { return }
-        let address: String, codex: Bool
+        let address: String, codex: Bool, isPriority: Bool
         if priorityIndex < priority.count * 2 {
-          address = priority[priorityIndex / 2]; codex = priorityIndex % 2 == 0; priorityIndex += 1
+          address = priority[priorityIndex / 2]; codex = priorityIndex % 2 == 0; priorityIndex += 1; isPriority = true
         } else {
-          // Round-robin scopes so a large legitimate network cannot starve a
-          // smaller learned LAN. Skip only addresses already scheduled above.
-          for slot in scopes.indices {
-            while indices[slot] < scopes[slot].addressCount * 2,
-              prioritized.contains(scopes[slot].address(at: indices[slot] / 2)) { indices[slot] += 1 }
+          // Within each scope, sweep Codex/Antigravity (:8796) before EasyWork (:4319),
+          // while round-robining across scopes so a large learned subnet cannot starve a small LAN's :4319.
+          func nextSweepTarget() -> (String, Bool)? {
+            for slot in scopes.indices {
+              while states[slot].index < scopes[slot].addressCount,
+                prioritized.contains(scopes[slot].address(at: states[slot].index)) {
+                states[slot].index += 1
+              }
+              if states[slot].index >= scopes[slot].addressCount && states[slot].codex {
+                states[slot] = (index: 0, codex: false)
+                while states[slot].index < scopes[slot].addressCount,
+                  prioritized.contains(scopes[slot].address(at: states[slot].index)) {
+                  states[slot].index += 1
+                }
+              }
+            }
+            guard let slot = (0..<scopes.count).map({ (nextScope + $0) % scopes.count })
+              .first(where: { states[$0].index < scopes[$0].addressCount }) else { return nil }
+            let idx = states[slot].index, isCodex = states[slot].codex
+            states[slot].index = idx + 1
+            if states[slot].index >= scopes[slot].addressCount && isCodex {
+              states[slot] = (index: 0, codex: false)
+            }
+            nextScope = (slot + 1) % scopes.count
+            return (scopes[slot].address(at: idx), isCodex)
           }
-          guard let slot = (0..<scopes.count).map({ (nextScope + $0) % scopes.count })
-            .first(where: { indices[$0] < scopes[$0].addressCount * 2 }) else { return }
-          let index = indices[slot]; indices[slot] += 1; nextScope = (slot + 1) % scopes.count
-          address = scopes[slot].address(at: index / 2); codex = index % 2 == 0
+          guard let found = nextSweepTarget() else { return }
+          (address, codex) = found; isPriority = false
         }
-        let probe = Probe(endpoint: "https://\(address):\(codex ? 8796 : 4319)", codex: codex)
+        let port: UInt16 = codex ? 8796 : 4319
+        let probe = Probe(address: address, endpoint: "https://\(address):\(port)", codex: codex, priority: isPriority)
         group.addTask {
           guard !Task.isCancelled else { return nil }
-          if probe.codex, let host = try? await CodexDiscoveryAPI.read(probe.endpoint, fingerprint: nil, target: nil, discover: true, timeout: 2) { return .codex(probe.endpoint, host) }
-          if !probe.codex, let host = try? await EasyWorkPairing.readHost(endpoint: probe.endpoint, timeout: 2) { return .easywork(probe.endpoint, host) }
+          if !probe.priority {
+            guard await tcpReachable(probe.address, port, Self.tcpProbeTimeout), !Task.isCancelled else { return nil }
+          }
+          if probe.codex, let host = try? await CodexDiscoveryAPI.read(probe.endpoint, fingerprint: nil, target: nil, discover: true, timeout: 2, useProbeBudget: false) { return .codex(probe.endpoint, host) }
+          if !probe.codex, let host = try? await EasyWorkPairing.readHost(endpoint: probe.endpoint, timeout: 2, useProbeBudget: false) { return .easywork(probe.endpoint, host) }
           return nil
         }
       }
-      for _ in 0..<4 { enqueue() }
+      for _ in 0..<Self.scanConcurrency { enqueue() }
       while let result = await group.next() {
         guard generation == epoch, !Task.isCancelled else { group.cancelAll(); return }
         completed += 1

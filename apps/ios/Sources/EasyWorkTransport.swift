@@ -206,7 +206,7 @@ actor LANAgentTransport: AgentTransport {
   init(candidate: AgentConnectionCandidate, bindingId: String, headers: [String: String] = [:]) throws {
     guard let pin = candidate.peerFingerprint, pin.count == 64, var url = URLComponents(string: candidate.endpoint), url.scheme == "https" else { throw HostServiceError.invalidAddress }
     let delegate = PairedHostTrust(endpoint: candidate.endpoint, fingerprint: pin)
-    session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+    session = URLSession(configuration: CodexDiscoveryAPI.directSessionConfiguration(), delegate: delegate, delegateQueue: nil)
     url.scheme = "wss"; url.path = "/channel"; url.queryItems = [URLQueryItem(name: "bindingId", value: bindingId)]
     guard let endpoint = url.url else { throw HostServiceError.invalidAddress }
     var request = URLRequest(url: endpoint)

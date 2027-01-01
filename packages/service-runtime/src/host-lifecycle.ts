@@ -17,7 +17,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   HOST_LIFECYCLE_INTENT_VERSION,
   type HostLifecycleIntent,
@@ -685,19 +685,39 @@ function buildPowerShellTaskQueryArgs(taskName: string): string[] {
   ];
 }
 
-function resolveWindowsNativeTaskHelper(): string | undefined {
-  const explicit = process.env.AGENT_HUB_WINDOWS_HELPER_EXE?.trim();
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  const candidates = [
-    ...(explicit ? [explicit] : []),
-    ...(resourcesPath ? [join(resourcesPath, 'windows-native', 'agent-hub-win-helper.exe')] : []),
-    join(import.meta.dirname, '..', '..', '..', 'bin', 'agent-hub-win-helper.exe'),
-    join(import.meta.dirname, '..', '..', '..', '..', 'bin', 'agent-hub-win-helper.exe'),
+/**
+ * Task Scheduler and Authenticode must never execute the private-state environment override.
+ * Packaged Electron uses only its own resources, even when the helper is missing.
+ */
+export function resolveWindowsManagerHelper(
+  nonPackagedDirs: readonly string[],
+): string | undefined {
+  const { resourcesPath, defaultApp } = process as NodeJS.Process & {
+    resourcesPath?: string;
+    defaultApp?: boolean;
+  };
+  const directories = [
+    ...(resourcesPath ? [join(resourcesPath, 'windows-native')] : []),
+    ...(!resourcesPath || defaultApp ? nonPackagedDirs : []),
   ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+  for (const dir of directories) {
+    try {
+      // lstat rejects redirected helper directories and executables (junctions/symlinks).
+      if (!isAbsolute(dir) || !lstatSync(dir).isDirectory()) continue;
+      const candidate = join(dir, 'agent-hub-win-helper.exe');
+      if (lstatSync(candidate).isFile()) return candidate;
+    } catch {
+      // Missing or inaccessible. Callers retain their platform-specific fallbacks.
+    }
   }
   return undefined;
+}
+
+function resolveWindowsNativeTaskHelper(): string | undefined {
+  return resolveWindowsManagerHelper([
+    join(import.meta.dirname, '..', '..', '..', 'bin'),
+    join(import.meta.dirname, '..', '..', '..', '..', 'bin'),
+  ]);
 }
 
 export function parseNativeWindowsTaskJson(raw: string): WindowsScheduledTaskStatus | null {

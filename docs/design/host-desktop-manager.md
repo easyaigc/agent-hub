@@ -164,6 +164,10 @@ Main 对每条连接或操作保留目标、稳定 ID、阶段、请求 ID 与�
 - Windows 原生打包使用当前 Node，跨平台打包将 `HOST_DESKTOP_WINDOWS_NODE` 指向同版本 Windows x64 `node.exe`。从仓库构建进程确定 Node 24 的完整版本，按该版本核对官方 `SHASUMS256.txt` 中的 `win-x64/node.exe`。冻结时读取实际入包文件的 PE 架构、文件版本和产品版本，版本与构建进程不一致即中止。签名后从最终 Setup 解出 `bin/node.exe`，再次核对官方摘要和运行清单。
 - Windows 对已有受保护安装继续使用正式升级流程：管理器将 `prepare` 与 `apply` 委托给位于 `%USERPROFILE%\.config\agent-hub\windows-host-v1\programs\` 下已核验的受保护旧程序执行（并从切换后的受保护新程序加载共享桌面环境配置），满足 `profile-v1` 的 `private-bootstrap.ps1` 源路径约束，不再从 `.local\share\agent-hub\manager-runtimes\` 直接触发 `UNSAFE_HOST_BOOTSTRAP_SOURCE`；同步失败时透传具体错误码而非笼统掩盖为 `HOST_MANAGER_SYNC_FAILED`。对尚未安装 Host 的 Windows 与 macOS 设备，桌面管理器启动后默认自动在后台以随包冻结运行包完成受保护目录初始化、首次 TLS 证书生成（无 OpenSSL 时回退至 Node 原生自签 X.509）、计划任务/LaunchAgent 注册（默认开启登录自启）及服务启停/卸载闭环，不再弹出首次安装多选确认框；用户主动卸载后暂停自动安装，可随时一键重新安装。随包 Node 在切换服务和桥接前对照清单核验自身版本，旧安装和回退目标仍按自身清单验证。
 
+Windows 管理器的更新验签和计划任务查询均忽略 `AGENT_HUB_WINDOWS_HELPER_EXE`，私有状态兼容入口保持原有行为。打包后只从 `resources/windows-native/agent-hub-win-helper.exe` 选择原生助手，拒绝指向其他位置的助手目录或文件链接。计划任务查询保留 `schtasks.exe` 和 PowerShell 兼容路径。
+
+下载后、复用缓存及启动安装器前使用相同的验签规则。助手缺失或无法执行时，调用系统 Windows PowerShell 5.1 的 `Get-AuthenticodeSignature`，只接受有效的内嵌签名。两个入口都要求签名证书的主体或简单名称与签名清单精确匹配。明确的签名拒绝、身份不匹配和用户取消均终止本次校验。`desktop-updates/update-diagnostics.log` 记录环境覆盖是否被忽略、助手执行错误类别或退出码、允许记录的标准错误类别和回退结果，省略本地路径与原始命令输出。
+
 1. **极简更新交互与早期救援更新**：
    - 状态机精简为 `idle → checking → up_to_date | available → downloading（可取消） → canceling | verifying → downloaded → installing | error`。
    - **尽早检查与提示（借鉴 EasyWork 救援更新模式）**：启动后立即触发首次后台更新检查（不再等待 15 秒，位于重型 Host 对账、局域网扫描与伴侣同步之前），运行期间每 6 小时及从休眠恢复时自动检查（休眠恢复检查与上次后台检查至少间隔 15 分钟）。应用菜单和系统托盘保留「检查更新」。一旦检测到可用或已就绪新版本，在主界面顶部立即可见早期更新提示条（加载期亦不阻塞），支持一键下载并更新或重启更新（可按版本号暂退「稍后提醒」）。

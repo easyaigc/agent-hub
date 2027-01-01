@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import childProcess, { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import {
   chmodSync,
@@ -16,11 +16,17 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
 
+import {
+  inspectHostInstallation,
+  inspectWindowsScheduledTaskAsync,
+} from '../packages/service-runtime/dist/host-lifecycle.js';
 import {
   acquireSwapMutexAsync,
   canonicalReleaseManifestBytes,
@@ -192,6 +198,243 @@ async function startTestReleaseServer(tls, routes) {
     close: () => new Promise((resolveClose) => server.close(() => resolveClose())),
   };
 }
+
+test('Windows manager isolates Authenticode and scheduled tasks from legacy helper overrides', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'ah-win-verify-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const resources = join(root, 'resources');
+  const bundled = join(resources, 'windows-native', 'agent-hub-win-helper.exe');
+  const legacy = join(root, 'private-state.exe');
+  const external = join(root, 'agent-hub-win-helper.exe');
+  mkdirSync(join(resources, 'windows-native'), { recursive: true });
+  for (const path of [bundled, legacy, external]) writeFileSync(path, 'fixture');
+
+  const bytes = Buffer.from('fixture setup');
+  const tls = generateLocalTlsCert(root);
+  const server = await startTestReleaseServer(
+    tls,
+    new Map([['/Setup.exe', (_req, res) => res.end(bytes)]]),
+  );
+  t.after(() => server.close());
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const asset = {
+    id: 'win-exe',
+    platform: 'win32',
+    arch: 'x64',
+    kind: 'setup-exe',
+    filename: 'Setup.exe',
+    url: server.baseUrl + '/Setup.exe',
+    sizeBytes: bytes.length,
+    sha256: sha256(bytes),
+    signatureIdentity: '测试发布者',
+  };
+  const manifest = createSignedManifest(
+    buildManifestPayload({ assets: [asset] }),
+    'test',
+    privateKey,
+  );
+  const valid = { Status: 'Valid', SimpleName: asset.signatureIdentity };
+  const nativeFailure = Object.assign(new Error('private data'), {
+    code: 1,
+    stderr: 'UNSAFE_WINDOWS_PRIVATE_STATE:ArgumentException\n' + legacy + ' secret-value',
+  });
+  const calls = [];
+  let nativeReply;
+  let psReply;
+  const original = { execFile: childProcess.execFile, execFileSync: childProcess.execFileSync };
+  const oldResources = process.resourcesPath;
+  const oldHelper = process.env.AGENT_HUB_WINDOWS_HELPER_EXE;
+  t.after(() => {
+    Object.assign(childProcess, original);
+    syncBuiltinESMExports();
+    if (oldResources === undefined) delete process.resourcesPath;
+    else process.resourcesPath = oldResources;
+    if (oldHelper === undefined) delete process.env.AGENT_HUB_WINDOWS_HELPER_EXE;
+    else process.env.AGENT_HUB_WINDOWS_HELPER_EXE = oldHelper;
+  });
+  process.resourcesPath = resources;
+  process.env.AGENT_HUB_WINDOWS_HELPER_EXE = legacy;
+  const taskQuery = (file, args) => {
+    calls.push([file, args]);
+    if (file !== bundled) throw nativeFailure;
+    return '{"installed":true,"running":true,"enabled":true}';
+  };
+  childProcess.execFileSync = taskQuery;
+  childProcess.execFile = (file, args, _options, callback) => callback(null, taskQuery(file, args));
+  childProcess.execFile[promisify.custom] = async (file, args, options) => {
+    calls.push([file, args, options]);
+    if (file === bundled) return { stdout: await nativeReply(options) };
+    if (file.endsWith('powershell.exe')) {
+      return { stdout: Buffer.from(JSON.stringify(await psReply())).toString('base64') };
+    }
+    throw nativeFailure;
+  };
+  syncBuiltinESMExports();
+
+  let updater;
+  let stateDir;
+  t.beforeEach(() => {
+    calls.length = 0;
+    process.env.AGENT_HUB_WINDOWS_HELPER_EXE = legacy;
+    nativeReply = () => JSON.stringify(valid);
+    psReply = () => ({ ...valid, SignatureType: 'Authenticode' });
+    stateDir = mkdtempSync(join(root, 'state-'));
+    updater = new HostDesktopUpdater({
+      currentVersion: '0.1.0',
+      channel: 'stable',
+      stateDir,
+      platform: 'win32',
+      arch: 'x64',
+      requireSignedBundle: true,
+      windowsLocalAppDataDir: root,
+      trustAnchors: [
+        {
+          keyId: 'test',
+          publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+        },
+      ],
+      loadManifestOverride: async () => manifest,
+      allowedHostnames: ['127.0.0.1'],
+      testCaCertPem: tls.cert,
+    });
+  });
+  const download = async () => {
+    assert.equal((await updater.checkForUpdates()).status, 'available');
+    return updater.downloadUpdate();
+  };
+  const log = () =>
+    readFileSync(join(stateDir, 'desktop-updates', 'update-diagnostics.log'), 'utf8');
+
+  await t.test('both task inspection paths run only the packaged task-query', async () => {
+    const name = 'fixture';
+    const snapshot = inspectHostInstallation({
+      stateDir,
+      homeDir: root,
+      platform: 'win32',
+      windowsTaskName: name,
+    });
+    assert.equal(snapshot.loginAutostartRegistered, true);
+    assert.equal((await inspectWindowsScheduledTaskAsync(name)).running, true);
+    assert.deepEqual(calls, [
+      [bundled, ['task-query', name]],
+      [bundled, ['task-query', name]],
+    ]);
+  });
+  await t.test(
+    'download, cache reuse and pre-launch recheck ignore even a matching external basename',
+    async () => {
+      assert.equal((await download()).installReady, true);
+      assert.match(log(), /已忽略 AGENT_HUB_WINDOWS_HELPER_EXE/);
+      assert.ok(!log().includes(root));
+      process.env.AGENT_HUB_WINDOWS_HELPER_EXE = external;
+      assert.equal((await updater.checkForUpdates()).installReady, true);
+      nativeReply = () => JSON.stringify({ ...valid, SimpleName: 'other' });
+      const result = await updater.installDownloadedUpdate();
+      assert.equal(result.accepted, false);
+      assert.equal(result.state.errorCode, 'AUTHENTICODE_IDENTITY_MISMATCH');
+      assert.deepEqual(
+        calls.map(([file, args]) => [file, args[0]]),
+        Array(3).fill([bundled, 'verify-authenticode']),
+      );
+    },
+  );
+  await t.test(
+    'native command failure uses system PowerShell and records only safe diagnostics',
+    async () => {
+      nativeReply = () => {
+        throw nativeFailure;
+      };
+      assert.equal((await download()).installReady, true);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0][0], bundled);
+      assert.match(calls[1][0], /System32[\\/]WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/i);
+      assert.match(calls[1][1].at(-1), /Get-AuthenticodeSignature -LiteralPath/);
+      assert.equal(calls[1][2].env.AGENT_HUB_VERIFY_SETUP_PATH, calls[0][1][1]);
+      assert.ok(!calls[1][1].at(-1).includes(root));
+      assert.match(log(), /exit=1.*UNSAFE_WINDOWS_PRIVATE_STATE:ArgumentException/);
+      assert.match(log(), /PowerShell/);
+      assert.doesNotMatch(log(), /secret-value|private data|ah-win-verify-/);
+    },
+  );
+  await t.test('native trust rejection never tries a more permissive verifier', async () => {
+    nativeReply = () => JSON.stringify({ Status: 'HashMismatch' });
+    assert.equal((await download()).errorCode, 'AUTHENTICODE_INVALID');
+    assert.equal(calls.length, 1);
+  });
+  await t.test('a nonzero exit cannot override an explicit native rejection', async () => {
+    nativeReply = () => {
+      throw Object.assign(new Error(), { code: 1, stdout: '{"Status":"Revoked"}' });
+    };
+    assert.equal((await download()).errorCode, 'AUTHENTICODE_INVALID');
+    assert.equal(calls.length, 1);
+  });
+  await t.test(
+    'unsupported command usage and timeout both recover via an independent check',
+    async () => {
+      nativeReply = () => 'USAGE: agent-hub-win-helper <serve|--version>';
+      assert.equal((await download()).installReady, true);
+      nativeReply = () => {
+        throw Object.assign(new Error(), { killed: true });
+      };
+      assert.equal((await updater.checkForUpdates()).installReady, true);
+      assert.match(log(), /timeout/);
+      assert.equal(calls.filter(([file]) => file.endsWith('powershell.exe')).length, 2);
+    },
+  );
+  await t.test('malformed native output cannot be treated as a valid verdict', async () => {
+    nativeReply = () => '{broken';
+    assert.equal((await download()).errorCode, 'AUTHENTICODE_CHECK_FAILED');
+    assert.equal(calls.length, 1);
+  });
+  await t.test('cancellation during native verification does not launch PowerShell', async () => {
+    nativeReply = ({ signal }) => {
+      void updater.cancelDownload();
+      signal.throwIfAborted();
+    };
+    assert.equal((await download()).status, 'available');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], bundled);
+  });
+  rmSync(bundled);
+  await t.test(
+    'a linked helper is skipped even if its target has the expected name',
+    { skip: process.platform === 'win32' },
+    async () => {
+      symlinkSync(external, bundled);
+      try {
+        assert.equal((await download()).installReady, true);
+        assert.equal(calls.length, 1);
+        assert.match(calls[0][0], /powershell\.exe$/i);
+      } finally {
+        rmSync(bundled);
+      }
+    },
+  );
+  for (const [reason, reply, errorCode] of [
+    ['untrusted', { Status: 'NotTrusted' }, 'AUTHENTICODE_INVALID'],
+    ['catalog', { ...valid, SignatureType: 'Catalog' }, 'AUTHENTICODE_INVALID'],
+    [
+      'wrong signer',
+      { Status: 'Valid', SignatureType: 'Authenticode', Subject: 'CN=other' },
+      'AUTHENTICODE_IDENTITY_MISMATCH',
+    ],
+    ['no verdict', {}, 'AUTHENTICODE_CHECK_FAILED'],
+    ['execution failure', nativeFailure, 'AUTHENTICODE_CHECK_FAILED'],
+  ]) {
+    await t.test('missing bundle rejects PowerShell ' + reason, async () => {
+      psReply = () => {
+        if (reply instanceof Error) throw reply;
+        return reply;
+      };
+      const state = await download();
+      assert.equal(state.installReady, false);
+      assert.equal(state.errorCode, errorCode);
+      assert.equal(calls.length, 1);
+      assert.match(calls[0][0], /powershell\.exe$/i);
+      assert.doesNotMatch(log(), /secret-value|private data|ah-win-verify-/);
+    });
+  }
+});
 
 test('compareSemver & selectAutoUpdateAsset strictly separate macOS darwin-zip from DMG manual fallback', () => {
   assert.equal(compareSemver('0.1.1', '0.1.0'), 1);

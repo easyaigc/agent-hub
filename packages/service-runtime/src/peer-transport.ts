@@ -4608,7 +4608,9 @@ export async function transferPeerFile(
     }
     if (receipt?.phase === 'completed' || status === 'completed') {
       const destPath =
-        receipt && typeof receipt.destinationPath === 'string' ? receipt.destinationPath : undefined;
+        receipt && typeof receipt.destinationPath === 'string'
+          ? receipt.destinationPath
+          : undefined;
       options.onProgress?.({
         operationId,
         hostId: peer.target.hostId,

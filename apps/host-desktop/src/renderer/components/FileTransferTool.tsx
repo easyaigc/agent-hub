@@ -105,7 +105,10 @@ export function FileTransferTool({
       if (p.agentId !== 'codex') continue;
       if (p.authorizationStatus !== 'authorized') continue;
       const existing = byHostId.get(p.target.hostId);
-      if (!existing || (p.connectionStatus === 'connected' && existing.connectionStatus !== 'connected')) {
+      if (
+        !existing ||
+        (p.connectionStatus === 'connected' && existing.connectionStatus !== 'connected')
+      ) {
         byHostId.set(p.target.hostId, p);
       }
     }
@@ -200,9 +203,7 @@ export function FileTransferTool({
         if (res.skipped.length > 0) {
           setNotice({
             title:
-              res.enqueuedCount > 0
-                ? '部分项目已跳过，其余文件正在发送'
-                : '所选项目暂时无法发送',
+              res.enqueuedCount > 0 ? '部分项目已跳过，其余文件正在发送' : '所选项目暂时无法发送',
             skipped: res.skipped,
           });
         }
@@ -271,7 +272,11 @@ export function FileTransferTool({
       const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       if (!mod || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'v') return;
       const tag = (document.activeElement as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || (document.activeElement as HTMLElement | null)?.isContentEditable) {
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        (document.activeElement as HTMLElement | null)?.isContentEditable
+      ) {
         return;
       }
       if (notice) return;
@@ -585,7 +590,8 @@ export function FileTransferTool({
         {subTab === 'sent' ? (
           outgoing.length === 0 ? (
             <div className="empty-state">
-              暂无发送记录。将本地文件拖入上方区域，或复制文件/截图后按 {pasteShortcutLabel} 即可直接发送。
+              暂无发送记录。将本地文件拖入上方区域，或复制文件/截图后按 {pasteShortcutLabel}{' '}
+              即可直接发送。
             </div>
           ) : (
             <div className="ft-list" data-testid="file-transfer-sent-list">
@@ -598,10 +604,16 @@ export function FileTransferTool({
                   item.status === 'uploading' ||
                   item.status === 'verifying';
                 return (
-                  <div key={item.operationId} className="ft-row" data-transfer-id={item.operationId}>
+                  <div
+                    key={item.operationId}
+                    className="ft-row"
+                    data-transfer-id={item.operationId}
+                  >
                     <div className="ft-row-main">
                       <div className="ft-row-top">
-                        <span className={`dot dot-${meta.tone === 'active' ? 'warn' : meta.tone}`} />
+                        <span
+                          className={`dot dot-${meta.tone === 'active' ? 'warn' : meta.tone}`}
+                        />
                         <span className="ft-row-name" title={item.name}>
                           {item.name}
                         </span>
@@ -725,7 +737,8 @@ export function FileTransferTool({
           </div>
         ) : received.length === 0 ? (
           <div className="empty-state">
-            本机暂未收到其他电脑或手机发来的文件。收到的文件会自动保存到 {saveDir || '默认下载目录'}。
+            本机暂未收到其他电脑或手机发来的文件。收到的文件会自动保存到 {saveDir || '默认下载目录'}
+            。
           </div>
         ) : (
           <div className="ft-list" data-testid="file-transfer-received-list">

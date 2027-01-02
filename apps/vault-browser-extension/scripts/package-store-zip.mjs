@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -21,7 +29,11 @@ try {
     // Chrome Web Store rejects new listings containing a custom manifest "key" field
     delete storeManifest.key;
   }
-  writeFileSync(join(stage, 'manifest.json'), JSON.stringify(storeManifest, null, 2) + '\n', 'utf8');
+  writeFileSync(
+    join(stage, 'manifest.json'),
+    JSON.stringify(storeManifest, null, 2) + '\n',
+    'utf8',
+  );
   if (existsSync(outZip)) rmSync(outZip, { force: true });
   mkdirSync(resolve(outZip, '..'), { recursive: true });
 

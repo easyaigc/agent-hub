@@ -1,6 +1,13 @@
 import { grantCopyBlock } from '../shared/grant-display.js';
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import {
@@ -4922,7 +4929,18 @@ export class HostDesktopServiceController {
         }
       }
     } else {
-      for (const sysRoot of ['/System', '/Library', '/usr', '/bin', '/sbin', '/etc', '/private/etc', '/dev', '/proc', '/sys']) {
+      for (const sysRoot of [
+        '/System',
+        '/Library',
+        '/usr',
+        '/bin',
+        '/sbin',
+        '/etc',
+        '/private/etc',
+        '/dev',
+        '/proc',
+        '/sys',
+      ]) {
         if (resolved === sysRoot || resolved.startsWith(sysRoot + '/')) {
           throw new Error('不能将系统目录设为文件保存位置');
         }
@@ -4946,7 +4964,11 @@ export class HostDesktopServiceController {
       while (true) {
         if (existsSync(cursor)) {
           const st = lstatSync(cursor);
-          if (st.isSymbolicLink() || !st.isDirectory() || realpathSync(cursor) !== resolve(cursor)) {
+          if (
+            st.isSymbolicLink() ||
+            !st.isDirectory() ||
+            realpathSync(cursor) !== resolve(cursor)
+          ) {
             throw new Error('所选路径的上级目录包含符号链接，请选择真实目录');
           }
           break;
@@ -5001,7 +5023,9 @@ export class HostDesktopServiceController {
           const res = await client.getFileTransferConfig(target);
           const result: FileTransferSettingsSnapshotDto = {
             effectiveDirectory: res.effectiveDirectory,
-            configuredDirectory: res.overriddenByEnv ? null : (res.configuredDirectory ?? configuredDirectory),
+            configuredDirectory: res.overriddenByEnv
+              ? null
+              : (res.configuredDirectory ?? configuredDirectory),
             defaultDirectory: res.defaultDirectory,
             overriddenByEnv: res.overriddenByEnv,
             writable: res.writable,
@@ -5070,9 +5094,8 @@ export class HostDesktopServiceController {
 
     let hostSupported = false;
     let hostRunning = false;
-    let hostResult:
-      | Awaited<ReturnType<HostLocalAdminClient['setFileTransferConfig']>>
-      | null = null;
+    let hostResult: Awaited<ReturnType<HostLocalAdminClient['setFileTransferConfig']>> | null =
+      null;
 
     try {
       const snap = await this.inspectRawAsync();

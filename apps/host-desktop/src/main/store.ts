@@ -233,7 +233,9 @@ export class DesktopManagerStore {
             toolId: entry.toolId,
             lastUsedAt: entry.lastUsedAt,
             useCount:
-              typeof entry.useCount === 'number' && Number.isInteger(entry.useCount) && entry.useCount > 0
+              typeof entry.useCount === 'number' &&
+              Number.isInteger(entry.useCount) &&
+              entry.useCount > 0
                 ? entry.useCount
                 : 1,
           });
@@ -249,9 +251,7 @@ export class DesktopManagerStore {
       }
     }
     const pinToolboxToOverview =
-      rawToolbox &&
-      typeof rawToolbox === 'object' &&
-      rawToolbox.pinToolboxToOverview === true;
+      rawToolbox && typeof rawToolbox === 'object' && rawToolbox.pinToolboxToOverview === true;
     const lastFileTransferPeerId =
       rawToolbox &&
       typeof rawToolbox === 'object' &&

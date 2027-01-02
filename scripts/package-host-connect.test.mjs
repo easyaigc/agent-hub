@@ -213,6 +213,12 @@ test(
       );
       await write('scripts/desktop-trace-retire.py', '# synthetic anchored retirement helper\n');
       const ciSources = {
+        'apps/host-desktop/native/macos/agent-hub-vault-nm-proxy.c': '// desktop source fixture\n',
+        'apps/host-desktop/native/macos/vault-autofill-helper.m': '// desktop source fixture\n',
+        'apps/vault-browser-extension/background.js': '// desktop source fixture\n',
+        'packages/windows-native-helper/Cargo.lock': '// desktop source fixture\n',
+        'packages/windows-native-helper/src/bin/agent_hub_vault_nm_proxy.rs':
+          '// desktop source fixture\n',
         'scripts/ci/Dockerfile': 'FROM scratch\n',
         'scripts/ci/legacy-bootstrap.bash': '# synthetic bootstrap\n',
         'scripts/ci/legacy-sdkmanager.bash': '# synthetic sdk compatibility\n',
@@ -418,12 +424,15 @@ test(
         'apps/android/src/androidTest/java/Unknown.java',
         'apps/android-inbox-examiner/src/main/java/com/agenthub/android/Unknown.java',
         'scripts/mobile/fixtures/Unknown.java',
+        'apps/host-desktop/native/macos/Unknown.c',
+        'apps/vault-browser-extension/Unknown.js',
+        'packages/windows-native-helper/src/Unknown.rs',
       ].entries()) {
         await write(unknown, '// not reviewed for distribution\n');
         const unknownOutput = join(tmp, 'unknown-' + index + '.zip');
         await assert.rejects(
           packageHostConnect({ repository, taskHubBundle, output: unknownOutput }),
-          /Review unknown source file.*Unknown\.java/,
+          /Review unknown source file.*Unknown\.(java|c|js|rs)$/,
         );
         await assert.rejects(readFile(unknownOutput), { code: 'ENOENT' });
         await rm(join(repository, unknown));

@@ -183,10 +183,9 @@ test('Clipboard parsers handle macOS XML plist and Windows CF_HDROP multi-file b
     'C:\\Users\\alice\\Desktop\\b.zip',
   ]);
 
-  assert.deepEqual(
-    parseWin32FileNameWBuffer(Buffer.from('D:\\Work\\single.png\0', 'utf16le')),
-    ['D:\\Work\\single.png'],
-  );
+  assert.deepEqual(parseWin32FileNameWBuffer(Buffer.from('D:\\Work\\single.png\0', 'utf16le')), [
+    'D:\\Work\\single.png',
+  ]);
 });
 
 test('Toolbox registry and DesktopManagerStore persist recent tools and pin-to-Overview state safely', async () => {

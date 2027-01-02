@@ -35,6 +35,14 @@ export default [
     },
   },
   {
+    files: ['apps/vault-browser-extension/background.js'],
+    languageOptions: { globals: { ...globals.serviceworker, chrome: 'readonly' } },
+  },
+  {
+    files: ['apps/vault-browser-extension/{content,popup}.js'],
+    languageOptions: { globals: { ...globals.browser, chrome: 'readonly' } },
+  },
+  {
     files: ['apps/host-desktop/src/renderer/**/*.{ts,tsx}'],
     languageOptions: { globals: { ...globals.browser, ...globals.es2023 } },
     rules: {

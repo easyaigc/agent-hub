@@ -212,7 +212,9 @@ export class DesktopFileTransferManager {
     const now = new Date().toISOString();
     const sentBytes = persisted.committedBytes ?? 0;
     const progress =
-      persisted.sizeBytes > 0 ? Math.min(99, Math.round((sentBytes / persisted.sizeBytes) * 100)) : 0;
+      persisted.sizeBytes > 0
+        ? Math.min(99, Math.round((sentBytes / persisted.sizeBytes) * 100))
+        : 0;
 
     const job: ActiveTransferJob = {
       operationId: id,
@@ -322,7 +324,9 @@ export class DesktopFileTransferManager {
       for (const entry of listLocalOutgoingFileTransfers(registry, 100)) {
         const status = mapPersistedStatus(entry.status, entry.hasContentSnapshot);
         const sentBytes =
-          status === 'completed' ? entry.sizeBytes : Math.min(entry.sizeBytes, entry.committedBytes ?? 0);
+          status === 'completed'
+            ? entry.sizeBytes
+            : Math.min(entry.sizeBytes, entry.committedBytes ?? 0);
         const progress =
           status === 'completed'
             ? 100

@@ -39,7 +39,11 @@ function assertAllowedTransferDirectoryPath(inputPath: string): string {
   }
   const resolved = resolve(trimmed);
   if (parse(resolved).root === resolved) {
-    throw new RuntimeError(400, '不能直接使用磁盘根目录作为文件保存位置', 'INVALID_TRANSFER_DIRECTORY');
+    throw new RuntimeError(
+      400,
+      '不能直接使用磁盘根目录作为文件保存位置',
+      'INVALID_TRANSFER_DIRECTORY',
+    );
   }
   if (process.platform === 'win32') {
     const lower = resolved.toLowerCase();
@@ -162,7 +166,11 @@ export class FileTransfers {
           { cause: error },
         );
       if (error instanceof RuntimeError) throw error;
-      if ((error as NodeJS.ErrnoException).code === 'EACCES' || (error as NodeJS.ErrnoException).code === 'EPERM' || (error as NodeJS.ErrnoException).code === 'EROFS') {
+      if (
+        (error as NodeJS.ErrnoException).code === 'EACCES' ||
+        (error as NodeJS.ErrnoException).code === 'EPERM' ||
+        (error as NodeJS.ErrnoException).code === 'EROFS'
+      ) {
         throw new RuntimeError(
           403,
           '当前账号没有该目录的写入权限，请选择其他文件夹',
@@ -557,7 +565,13 @@ export class FileTransfers {
       await this.directory(stagingDirectory);
       const staging = join(stagingDirectory, id + '.partial');
       await rm(staging, { force: true });
-      return await this.streamStageAndPublish(receipt, targetDirectory, stagingDirectory, staging, source);
+      return await this.streamStageAndPublish(
+        receipt,
+        targetDirectory,
+        stagingDirectory,
+        staging,
+        source,
+      );
     });
   }
 }

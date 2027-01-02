@@ -39,6 +39,28 @@ const sourceRoots = [
 // Nonstandard source paths require explicit review, rather than permitting all
 // JARs, properties, Dockerfiles or Bash scripts. The wrapper checksum stays fixed.
 const fixedSourceFiles = new Set([
+  // Desktop native helper sources, Cargo inputs and browser extension entry points.
+  'apps/host-desktop/native/macos/agent-hub-vault-nm-proxy.c',
+  'apps/host-desktop/native/macos/vault-autofill-helper.m',
+  'apps/vault-browser-extension/background.js',
+  'apps/vault-browser-extension/content.js',
+  'apps/vault-browser-extension/popup.js',
+  'packages/windows-native-helper/.gitignore',
+  'packages/windows-native-helper/Cargo.lock',
+  'packages/windows-native-helper/Cargo.toml',
+  'packages/windows-native-helper/src/bin/agent_hub_vault_nm_proxy.rs',
+  'packages/windows-native-helper/src/bin/agent_hub_win_helper.rs',
+  'packages/windows-native-helper/src/bin/agent_hub_win_launcher.rs',
+  'packages/windows-native-helper/src/lib.rs',
+  'packages/windows-native-helper/src/update_handoff.rs',
+  'packages/windows-native-helper/src/win_authenticode.rs',
+  'packages/windows-native-helper/src/win_autofill.rs',
+  'packages/windows-native-helper/src/win_mdns.rs',
+  'packages/windows-native-helper/src/win_private_state.rs',
+  'packages/windows-native-helper/src/win_private_state/manager_state.rs',
+  'packages/windows-native-helper/src/win_shared_service.rs',
+  'packages/windows-native-helper/src/win_task_scheduler.rs',
+  'packages/windows-native-helper/tests/serve.rs',
   // Reviewed task-owned Android acceptance helpers; these are source, not captured data.
   'apps/android/src/androidTest/java/com/agenthub/android/OwnedMainMigrationControlV4.java',
   'apps/android/src/androidTest/java/com/agenthub/android/OwnedMainMigrationDocuments.java',
@@ -220,6 +242,8 @@ async function sourceFiles(directory, prefix = '') {
       excluded.has(name) ||
       (name.startsWith('.env') && name !== '.env.example') ||
       /\.(log|tsbuildinfo|xcuserstate)$/.test(name) ||
+      relative === 'packages/windows-native-helper/target' ||
+      relative === 'apps/host-desktop/.cache/windows-signed' ||
       relative === 'apps/ios/AppStore' ||
       relative === 'docs/acceptance' ||
       // README demos can contain real conversations; they are not reusable source.

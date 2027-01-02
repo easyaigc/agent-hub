@@ -28095,6 +28095,23 @@
         "packages/codex-adapter/src/windows-shared-service.ts": "faf9d98694ce12b8b33a2d7697a0c2e68a7b6704f5b1ec42b3b9b31010b33efb",
         "scripts/windows-desktop-service.mjs": "4abdd64598cfa9fcda3853f4cfa7d2c65cd6ffb79846e7aaab2a7b371bed7d05"
       }
+    },
+    {
+      "id": "desktop-toolbox-file-transfer-20270102",
+      "baseCommit": "acc43073e7be3431cb4149c114a2422e119cd26f",
+      "features": ["F59"],
+      "summary": "桌面工具箱复用 Host 文件传输协议，支持选择接收目录并保留历史回执和在途传输。iOS 与 Android 沿用原传输入口，未修改移动端界面。统一接入包按文件名收录原生助手源码和浏览器扩展脚本，继续拒绝未登记的同类文件。",
+      "files": {
+        "apps/host-agent/src/file-transfers.ts": "a475e0853dc6e94b05d663a9b6d10da929338dcce642519047a2b8091c5a49ea",
+        "apps/host-agent/src/local-admin-ipc.ts": "0e6baea2a39b0a227f248975bfd163003b04e29cbbbffe24b8bf40207214c941",
+        "apps/host-agent/src/runtime-server.ts": "28e4c7c661dd04d9a259ade4f35633cd63031c1ddcf13091122a09ba4fd953fa",
+        "packages/protocol/src/host-local-admin.ts": "fdf5be65d4804610890d1d3eda320b79dacace2aa9294b5269c020917b1ba454",
+        "packages/service-runtime/src/host-local-admin-client.ts": "f5586f915ad1bbf7a6ff829e8e2dbc3f69ce62546929ec94095f08199f81584c",
+        "packages/service-runtime/src/peer-transport.ts": "10f3170b6aa94d694f39f91c54b2c05f83ed0f4c09967de1f106d8be5f2256c2",
+        "packages/service-runtime/src/user-settings.ts": "696839db38c830b27fe49898bd04a83b965fb80237265e85e71fce7f9a2933f9",
+        "scripts/package-host-connect.mjs": "2b15b22ddd25b7e95240b9a0f95c6a6b3078830f9610ef1e77f41f1a0309b483",
+        "scripts/package-host-connect.test.mjs": "949dbd6f31adf37a2dee062b51f5d394c39fb539b751fc1cd39003cb58089fce"
+      }
     }
   ]
 }

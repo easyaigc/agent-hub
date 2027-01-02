@@ -28,6 +28,7 @@
 
 ## 3. Privacy & Data Use Disclosure
 
+- **Public Privacy Policy URL**: `https://github.com/easyaigc/agent-hub/blob/main/apps/vault-browser-extension/PRIVACY.md`
 - **Does this extension collect or transmit user data to remote servers?** **No.** All vault data remains strictly on the user's local computer inside Agent Hub Host Manager's encrypted local vault file.
 - **Data types handled locally**: Authentication information (usernames, passwords, and TOTP codes) is exchanged solely over the local OS Native Messaging channel between the browser and the user's locally running desktop app, encrypted end-to-end after user-confirmed 6-digit pairing.
 - **No analytics, no tracking, no third-party ads, no remote code execution.**

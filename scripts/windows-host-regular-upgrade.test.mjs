@@ -10,11 +10,13 @@ import {
 } from '../packages/codex-adapter/dist/desktop-platform.js';
 import {
   assertUpgradeRuntimeIdentity,
+  buildInterruptedReceipt,
   configurationMatchesUpgradedPlan,
   probeUpgradeHealth,
   publishUpgradeRuntime,
   reconcileRegularUpgrade,
   replaceUpgradeFile,
+  rollbackRegularUpgrade,
 } from './windows-host-regular-upgrade.mjs';
 const digest = (b) => createHash('sha256').update(b).digest('hex');
 
@@ -471,7 +473,7 @@ test('slow upgrades use independent cooperative checkpoints before mutation, nev
     now += 10 * 60_000;
     assert.throws(check, new RegExp('HOST_UPGRADE_' + phase.toUpperCase() + '_TIMEOUT'));
   }
-  for (const action of ['stop', 'apply', 'restore', 'start', 'start-old']) {
+  for (const action of ['stop', 'apply', 'restore', 'start', 'start-old', 'enable-old']) {
     assert.equal(
       upgradeScriptTimeout('scripts/windows-host-regular-upgrade-task.ps1', ['-Action', action]),
       0,
@@ -486,5 +488,473 @@ test('slow upgrades use independent cooperative checkpoints before mutation, nev
       upgradeScriptTimeout('scripts/windows-host-regular-upgrade-task.ps1', ['-Action', action]) >
         60_000,
     );
+  }
+});
+
+test('buildInterruptedReceipt preserves exitCode, stage, real code and stderr tail instead of truncating command prefix', () => {
+  const longCmdPrefix =
+    'Command failed: C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe ' +
+    '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File ' +
+    'C:\\Users\\example\\.config\\agent-hub\\windows-host-v1\\programs\\' +
+    'a'.repeat(64) +
+    '\\scripts\\windows-host-task.ps1 -Action stop\n';
+  const taskStderr =
+    'WINDOWS_HOST_TASK_REJECTED HOST_PROCESS_QUERY_FAILED elapsedMs=5211 processQueries=1 ownerChecks=0\r\n';
+  const err = Object.assign(new Error(longCmdPrefix + taskStderr), {
+    status: 1,
+    stderr: taskStderr,
+  });
+  const receipt = buildInterruptedReceipt(err, 'stop');
+  assert.equal(receipt.stage, 'stop');
+  assert.equal(receipt.code, 'HOST_PROCESS_QUERY_FAILED');
+  assert.equal(receipt.exitCode, 1);
+  assert.match(receipt.stderrTail, /WINDOWS_HOST_TASK_REJECTED HOST_PROCESS_QUERY_FAILED/);
+  assert.ok(!receipt.stderrTail.includes('Command failed:'));
+
+  // Structured JSON stderr from windows-host-regular-upgrade-task.ps1
+  const jsonStderr =
+    '{"status":"rejected","code":"UPGRADE_TASK_NOT_STOPPED","errorType":"System.Exception","hresult":"0x80131501"}\n';
+  const taskErr = Object.assign(new Error(longCmdPrefix + jsonStderr), {
+    status: 1,
+    stderr: Buffer.from(jsonStderr, 'utf8'),
+  });
+  const taskReceipt = buildInterruptedReceipt(taskErr, 'task-apply');
+  assert.equal(taskReceipt.stage, 'task-apply');
+  assert.equal(taskReceipt.code, 'UPGRADE_TASK_NOT_STOPPED');
+  assert.equal(taskReceipt.exitCode, 1);
+  assert.match(taskReceipt.stderrTail, /UPGRADE_TASK_NOT_STOPPED/);
+
+  // Long stderr retains the trailing 512 chars where the root error sits.
+  const longStderr = 'noise '.repeat(200) + 'WINDOWS_HOST_TASK_REJECTED HOST_COMMAND_TIMEOUT';
+  const longReceipt = buildInterruptedReceipt(
+    Object.assign(new Error(longCmdPrefix), { status: 1, stderr: longStderr }),
+    'stop',
+  );
+  assert.equal(longReceipt.code, 'HOST_COMMAND_TIMEOUT');
+  assert.equal(longReceipt.stderrTail.length, 512);
+  assert.ok(longReceipt.stderrTail.endsWith('HOST_COMMAND_TIMEOUT'));
+
+  // UNAVAILABLE fallback uses WINDOWS_HOST_TASK_REJECTED rather than UNAVAILABLE.
+  const unavailReceipt = buildInterruptedReceipt(
+    Object.assign(new Error(longCmdPrefix), {
+      status: 1,
+      stderr: 'WINDOWS_HOST_TASK_REJECTED UNAVAILABLE elapsedMs=40 processQueries=0 ownerChecks=0',
+    }),
+    'stop',
+  );
+  assert.equal(unavailReceipt.code, 'WINDOWS_HOST_TASK_REJECTED');
+
+  // Plain JS error without stderr/exitCode keeps stage and code cleanly.
+  const healthReceipt = buildInterruptedReceipt(new Error('HOST_UPGRADE_HEALTH_TIMEOUT'), 'health');
+  assert.deepEqual(healthReceipt, { stage: 'health', code: 'HOST_UPGRADE_HEALTH_TIMEOUT' });
+
+  // Non-empty unstructured stderr still extracts code from message and redacts bearer/grant tokens.
+  const redactedReceipt = buildInterruptedReceipt(
+    Object.assign(new Error(longCmdPrefix + 'HOST_UPGRADE_TASK_CHANGED'), {
+      status: 1,
+      stderr: 'unexpected failure Authorization: Bearer secret123 token=aht_abc-123',
+    }),
+    'task-apply',
+  );
+  assert.equal(redactedReceipt.code, 'HOST_UPGRADE_TASK_CHANGED');
+  assert.ok(!redactedReceipt.stderrTail.includes('secret123'));
+  assert.ok(!redactedReceipt.stderrTail.includes('aht_abc-123'));
+  assert.match(redactedReceipt.stderrTail, /\[REDACTED\]/);
+});
+
+test('reconcileRegularUpgrade safely recovers stop-intent -> interrupted when old Host is intact and rejects unsafe states', async () => {
+  const base = resolve('.local/upgrade-stop-reconcile-' + randomUUID());
+  const opsDir = join(base, 'upgrades');
+  const lockPath = join(opsDir, 'active.json');
+  const pointerPath = join(base, 'current.json');
+  const configPath = join(base, 'windows-host.json');
+  const opId = randomUUID();
+  const hostId = randomUUID();
+  const opDir = join(opsDir, opId);
+  const oldRoute = {
+    format: 'windows-host-regular-installation-v1',
+    hostId,
+    runtimeSha256: '1'.repeat(64),
+    program: join(base, 'programs', '1'.repeat(64)),
+    state: join(base, 'state'),
+    configuration: configPath,
+  };
+  const newRoute = {
+    ...oldRoute,
+    operationId: opId,
+    runtimeSha256: '2'.repeat(64),
+    program: join(base, 'programs', '2'.repeat(64)),
+  };
+  const oldConfiguration = {
+    environment: {
+      CODEX_RUNTIME_MODE: 'desktop-runtime',
+      HOST_AGENT_STATE_DIR: join(base, 'state'),
+      HOST_AGENT_PORT: '8794',
+    },
+  };
+  const oldPointerBytes = JSON.stringify(oldRoute) + '\n';
+  const oldConfigBytes = JSON.stringify(oldConfiguration) + '\n';
+  const plan = {
+    operationId: opId,
+    expectedCurrentSha256: digest(oldPointerBytes),
+    expectedConfigurationSha256: digest(oldConfigBytes),
+    oldRoute,
+    newRoute,
+    oldConfiguration,
+    newConfiguration: oldConfiguration,
+  };
+  const readPlain = (p) => readFileSync(p);
+
+  try {
+    makePrivateDirectorySync(opDir);
+    writePrivateFileSync(pointerPath, oldPointerBytes);
+    writePrivateFileSync(configPath, oldConfigBytes);
+    writePrivateFileSync(join(opDir, 'original-pointer.json'), oldPointerBytes);
+    writePrivateFileSync(join(opDir, 'original-configuration.json'), oldConfigBytes);
+    writePrivateFileSync(join(opDir, 'snapshot.json'), JSON.stringify({ enabled: true }) + '\n');
+    writePrivateFileSync(join(opDir, 'prepared.json'), '{}\n');
+    writePrivateFileSync(join(opDir, 'stop-intent.json'), '{}\n');
+    writePrivateFileSync(
+      join(opDir, 'interrupted.json'),
+      JSON.stringify({ stage: 'stop', code: 'HOST_PROCESS_QUERY_FAILED', exitCode: 1 }) + '\n',
+    );
+    writePrivateFileSync(
+      lockPath,
+      JSON.stringify({
+        operationId: opId,
+        planSha256: '0'.repeat(64),
+        pointerSha256: plan.expectedCurrentSha256,
+        configuration: configPath,
+        configurationSha256: plan.expectedConfigurationSha256,
+        pid: 999999,
+      }) + '\n',
+    );
+
+    // 1. Exact ThinkPad scenario: old Task disabled after stop failure, single live old instance + healthy -> re-enable & release
+    const taskCalls = [];
+    const written = [];
+    let released = false;
+    const recovered = await reconcileRegularUpgrade({
+      lockPath,
+      operationsDir: opsDir,
+      pointerPath,
+      readPrivateFile: readPlain,
+      loadOperation: () => ({ directory: opDir, plan }),
+      verifyRuntime: (prog, sha) => {
+        assert.equal(prog, oldRoute.program);
+        assert.equal(sha, oldRoute.runtimeSha256);
+      },
+      runTask: (action) => {
+        taskCalls.push(action);
+        if (action === 'status')
+          return { route: 'old', enabled: false, running: true, instances: 1 };
+        if (action === 'enable-old')
+          return { route: 'old', enabled: true, running: true, instances: 1 };
+        throw new Error('UNEXPECTED_ACTION:' + action);
+      },
+      checkHealth: async (p) => {
+        assert.equal(p.newConfiguration.environment.HOST_AGENT_PORT, '8794');
+        return { hostId, connectionMode: 'desktop-runtime' };
+      },
+      writeReceipt: (_dir, phase, extra) => written.push({ phase, extra }),
+      releaseLock: () => {
+        released = true;
+        return {
+          operationId: opId,
+          directory: opDir,
+          hostId,
+          runtimeSha256: newRoute.runtimeSha256,
+        };
+      },
+    });
+    assert.deepEqual(taskCalls, ['status', 'enable-old']);
+    assert.equal(released, true);
+    assert.equal(recovered.status, 'reconciled-aborted-stop');
+    assert.equal(recovered.runtimeSha256, oldRoute.runtimeSha256);
+    assert.equal(recovered.taskReenabled, true);
+    assert.equal(written[0].phase, 'reconciled-aborted-stop');
+    assert.equal(written[0].extra.taskReenabled, true);
+
+    // 2. Already enabled by fixed windows-host-task.ps1 -> still calls enable-old to confirm old lineage & readback, taskReenabled=false
+    const calls2 = [];
+    const recoveredAlreadyEnabled = await reconcileRegularUpgrade({
+      lockPath,
+      operationsDir: opsDir,
+      pointerPath,
+      readPrivateFile: readPlain,
+      loadOperation: () => ({ directory: opDir, plan }),
+      verifyRuntime: () => {},
+      runTask: (action) => {
+        calls2.push(action);
+        return { route: 'old', enabled: true, running: true, instances: 1 };
+      },
+      checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+      writeReceipt: () => {},
+      releaseLock: () => ({ operationId: opId, directory: opDir, hostId }),
+    });
+    assert.deepEqual(calls2, ['status', 'enable-old']);
+    assert.equal(recoveredAlreadyEnabled.status, 'reconciled-aborted-stop');
+    assert.equal(recoveredAlreadyEnabled.taskReenabled, false);
+
+    // 3. Refuse when unhealthy, not running, duplicate instances, enable-old unconfirmed, or wrong route
+    for (const [label, overrides] of [
+      [
+        'unhealthy-old-host',
+        {
+          runTask: () => ({ route: 'old', enabled: false, running: true, instances: 1 }),
+          checkHealth: async () => {
+            throw new Error('HOST_UPGRADE_HEALTH_TIMEOUT');
+          },
+        },
+      ],
+      [
+        'task-not-running',
+        {
+          runTask: () => ({ route: 'old', enabled: false, running: false, instances: 0 }),
+          checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+        },
+      ],
+      [
+        'duplicate-instances',
+        {
+          runTask: () => ({ route: 'old', enabled: false, running: true, instances: 2 }),
+          checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+        },
+      ],
+      [
+        'enable-old-stopped-after-write',
+        {
+          runTask: (a) =>
+            a === 'status'
+              ? { route: 'old', enabled: false, running: true, instances: 1 }
+              : { route: 'old', enabled: true, running: false, instances: 0 },
+          checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+        },
+      ],
+      [
+        'wrong-route',
+        {
+          runTask: () => ({ route: 'new', enabled: false, running: true, instances: 1 }),
+          checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+        },
+      ],
+      [
+        'concurrent-pointer-drift-during-health',
+        {
+          runTask: (a) => {
+            if (a === 'enable-old') assert.fail('must not call enable-old after pointer drift');
+            return { route: 'old', enabled: true, running: true, instances: 1 };
+          },
+          checkHealth: async () => {
+            writePrivateFileSync(pointerPath, JSON.stringify(newRoute) + '\n');
+            return { hostId, connectionMode: 'desktop-runtime' };
+          },
+        },
+      ],
+    ]) {
+      writePrivateFileSync(pointerPath, oldPointerBytes);
+      await assert.rejects(
+        reconcileRegularUpgrade({
+          lockPath,
+          operationsDir: opsDir,
+          pointerPath,
+          readPrivateFile: readPlain,
+          loadOperation: () => ({ directory: opDir, plan }),
+          verifyRuntime: () => {},
+          writeReceipt: () => assert.fail(label + ' must not write receipt'),
+          releaseLock: () => assert.fail(label + ' must not release lock'),
+          ...overrides,
+        }),
+        /HOST_UPGRADE_RECONCILE_REQUIRED/,
+      );
+    }
+    writePrivateFileSync(pointerPath, oldPointerBytes);
+
+    // 4. Strict config digest: unswitched oldConfiguration rejects even CODEX_EXECUTABLE mutation
+    writePrivateFileSync(
+      configPath,
+      JSON.stringify({
+        environment: { ...oldConfiguration.environment, CODEX_EXECUTABLE: 'C:\\evil\\Codex.exe' },
+      }) + '\n',
+    );
+    await assert.rejects(
+      reconcileRegularUpgrade({
+        lockPath,
+        operationsDir: opsDir,
+        pointerPath,
+        readPrivateFile: readPlain,
+        loadOperation: () => ({ directory: opDir, plan }),
+        verifyRuntime: () => {},
+        runTask: () => ({ route: 'old', enabled: true, running: true, instances: 1 }),
+        checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+      }),
+      /HOST_UPGRADE_RECONCILE_REQUIRED/,
+    );
+    writePrivateFileSync(configPath, oldConfigBytes);
+
+    // 5. Refuse if original snapshot had enabled=false (never re-enable originally disabled task)
+    writePrivateFileSync(join(opDir, 'snapshot.json'), JSON.stringify({ enabled: false }) + '\n');
+    await assert.rejects(
+      reconcileRegularUpgrade({
+        lockPath,
+        operationsDir: opsDir,
+        pointerPath,
+        readPrivateFile: readPlain,
+        loadOperation: () => ({ directory: opDir, plan }),
+        verifyRuntime: () => {},
+        runTask: () => ({ route: 'old', enabled: false, running: true, instances: 1 }),
+        checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+        writeReceipt: () => assert.fail('must not write receipt'),
+        releaseLock: () => assert.fail('must not release lock'),
+      }),
+      /HOST_UPGRADE_RECONCILE_REQUIRED/,
+    );
+    writePrivateFileSync(join(opDir, 'snapshot.json'), JSON.stringify({ enabled: true }) + '\n');
+
+    // 6. rollbackRegularUpgrade: backup digest check, live rollback-intent lock guard,
+    // concurrent pointer drift & lock loss guards, in-place resume, and dead-instance start-old resume
+    writePrivateFileSync(join(opDir, 'original-pointer.json'), '{"corrupted":true}\n');
+    await assert.rejects(
+      rollbackRegularUpgrade(opDir, {
+        loadOperation: () => ({ directory: opDir, plan }),
+        lockPath,
+        pointerPath,
+        readPrivateFile: readPlain,
+        runTask: () => ({ route: 'old', enabled: false, running: true, instances: 1 }),
+        retireResponses: async () => {},
+        writeReceipt: () => assert.fail('must not write rollback-intent on corrupted backup'),
+      }),
+      /HOST_UPGRADE_ROLLBACK_POINTER_BACKUP_CHANGED/,
+    );
+    writePrivateFileSync(join(opDir, 'original-pointer.json'), oldPointerBytes);
+    // Live concurrent rollback-intent holder -> refuse HOST_UPGRADE_LOCK_BUSY
+    writePrivateFileSync(
+      join(opDir, 'rollback-intent.json'),
+      JSON.stringify({ pid: 777777 }) + '\n',
+    );
+    await assert.rejects(
+      rollbackRegularUpgrade(opDir, {
+        loadOperation: () => ({ directory: opDir, plan }),
+        lockPath,
+        pointerPath,
+        readPrivateFile: readPlain,
+        processAlive: () => true,
+      }),
+      /HOST_UPGRADE_LOCK_BUSY/,
+    );
+    // Concurrent pointer drift during rollback health check -> must not enable-old or release lock
+    await assert.rejects(
+      rollbackRegularUpgrade(opDir, {
+        loadOperation: () => ({ directory: opDir, plan }),
+        lockPath,
+        pointerPath,
+        readPrivateFile: readPlain,
+        processAlive: () => false,
+        runTask: (a) => {
+          if (a === 'enable-old') assert.fail('must not call enable-old after pointer drift');
+          return { route: 'old', enabled: false, running: true, instances: 1 };
+        },
+        retireResponses: async () => {},
+        checkHealth: async () => {
+          writePrivateFileSync(pointerPath, JSON.stringify(newRoute) + '\n');
+          return { hostId, connectionMode: 'desktop-runtime' };
+        },
+        releaseLock: () => assert.fail('must not release lock after drift'),
+      }),
+      /HOST_UPGRADE_ROLLBACK_CONFLICT/,
+    );
+    writePrivateFileSync(pointerPath, oldPointerBytes);
+    // Concurrent completion (lock removed during health failure) -> must not call stopHost
+    await assert.rejects(
+      rollbackRegularUpgrade(opDir, {
+        loadOperation: () => ({ directory: opDir, plan }),
+        lockPath,
+        pointerPath,
+        readPrivateFile: readPlain,
+        processAlive: () => false,
+        runTask: () => ({ route: 'old', enabled: false, running: true, instances: 1 }),
+        retireResponses: async () => {},
+        checkHealth: async () => {
+          rmSync(lockPath);
+          throw new Error('HOST_UPGRADE_HEALTH_TIMEOUT');
+        },
+        stopHost: () => assert.fail('must not stopHost after lock disappeared'),
+      }),
+      /HOST_UPGRADE_LOCK_CHANGED/,
+    );
+    writePrivateFileSync(
+      lockPath,
+      JSON.stringify({
+        operationId: opId,
+        planSha256: '0'.repeat(64),
+        pointerSha256: plan.expectedCurrentSha256,
+        configuration: configPath,
+        configurationSha256: plan.expectedConfigurationSha256,
+        pid: 999999,
+      }) + '\n',
+    );
+    // Dead rollback-intent when old Host is still healthy -> in-place enable-old recovery
+    const rbReceipts = [];
+    const rbRes = await rollbackRegularUpgrade(opDir, {
+      loadOperation: () => ({ directory: opDir, plan }),
+      lockPath,
+      pointerPath,
+      readPrivateFile: readPlain,
+      processAlive: () => false,
+      runTask: (a) =>
+        a === 'status'
+          ? { route: 'old', enabled: false, running: true, instances: 1 }
+          : { route: 'old', enabled: true, running: true, instances: 1 },
+      retireResponses: async () => {},
+      checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+      stopHost: () => assert.fail('pre-stop rollback must not recursively invoke stopHost'),
+      writeReceipt: (_d, phase, extra) => rbReceipts.push({ phase, extra }),
+      releaseLock: () => ({ operationId: opId, directory: opDir, hostId }),
+    });
+    assert.equal(rbRes.status, 'rolled-back');
+    assert.equal(rbRes.runtimeSha256, oldRoute.runtimeSha256);
+    assert.equal(rbReceipts.length, 1);
+    assert.equal(rbReceipts[0].phase, 'rolled-back');
+    assert.equal(rbReceipts[0].extra.preservedRunningOldHost, true);
+    // Dead rollback-intent when disabled old Host subsequently exited (instances=0) -> controlled start-old recovery
+    const startOldCalls = [];
+    const rbDeadRes = await rollbackRegularUpgrade(opDir, {
+      loadOperation: () => ({ directory: opDir, plan }),
+      lockPath,
+      pointerPath,
+      readPrivateFile: readPlain,
+      processAlive: () => false,
+      runTask: (a) => {
+        startOldCalls.push(a);
+        return { route: 'old', enabled: false, running: false, instances: 0 };
+      },
+      retireResponses: async () => {},
+      stopHost: () => startOldCalls.push('stopHost'),
+      checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+      writeReceipt: () => {},
+      releaseLock: () => ({ operationId: opId, directory: opDir, hostId }),
+    });
+    assert.equal(rbDeadRes.status, 'rolled-back');
+    assert.deepEqual(startOldCalls, ['status', 'stopHost', 'start-old']);
+
+    // 7. Refuse reconcile if stopped.json exists (mid-switch)
+    rmSync(join(opDir, 'rollback-intent.json'));
+    writePrivateFileSync(join(opDir, 'stopped.json'), '{}\n');
+    await assert.rejects(
+      reconcileRegularUpgrade({
+        lockPath,
+        operationsDir: opsDir,
+        pointerPath,
+        readPrivateFile: readPlain,
+        loadOperation: () => ({ directory: opDir, plan }),
+        verifyRuntime: () => {},
+        runTask: () => ({ route: 'old', enabled: true, running: true, instances: 1 }),
+        checkHealth: async () => ({ hostId, connectionMode: 'desktop-runtime' }),
+      }),
+      /HOST_UPGRADE_RECONCILE_REQUIRED/,
+    );
+  } finally {
+    closeWindowsPrivateStateBackend();
+    rmSync(base, { recursive: true, force: true });
   }
 });

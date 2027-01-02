@@ -1,5 +1,5 @@
 param(
- [ValidateSet('snapshot','apply','start','restore','start-old','status','verify-runtime')][string]$Action,
+ [ValidateSet('snapshot','apply','start','restore','start-old','enable-old','status','verify-runtime')][string]$Action,
  [string]$PlanPath,[string]$PlanSha256,[string]$SnapshotPath,[string]$SnapshotSha256,
  [string]$FixtureName
 )
@@ -18,31 +18,43 @@ function Upgrade-Xml([string]$Xml,[string]$Sddl,$ActionValue,[bool]$Enabled) {
 }
 function Upgrade-SameAction($Task,$Expected){$d=$Task.Definition;if($d.Actions.Count -ne 1){return $false};$a=$d.Actions.Item(1);return ([string]::Equals($a.Path,[string]$Expected.launcher,[StringComparison]::OrdinalIgnoreCase) -and $a.Arguments -ceq [string]$Expected.arguments -and [string]::Equals($a.WorkingDirectory,[string]$Expected.workingDirectory,[StringComparison]::OrdinalIgnoreCase))}
 function Upgrade-CommandPattern($Words,[string]$Suffix=''){$parts=@($Words|ForEach-Object{$x=[regex]::Escape([string]$_);'(?:"'+$x+'"|'+$x+')'});return '^\s*'+($parts -join '\s+')+$Suffix+'\s*$'}
-function Upgrade-VerifyRuntime($Plan,[string]$Sid) {
+function Upgrade-VerifyRuntime($Plan,[string]$Sid,[bool]$Old=$false) {
  $clock=[Diagnostics.Stopwatch]::StartNew();$held=@()
  try {
-  $port=[string]$Plan.newConfiguration.environment.HOST_AGENT_PORT;if($port -cnotmatch '^\d{1,5}$' -or [int]$port -lt 1 -or [int]$port -gt 65535){throw 'UPGRADE_RUNTIME_PORT_REJECTED'}
+  $cfg=if($Old){$Plan.oldConfiguration}else{$Plan.newConfiguration};$a=if($Old){$Plan.oldAction}else{$Plan.newAction}
+  $port=[string]$cfg.environment.HOST_AGENT_PORT;if($port -cnotmatch '^\d{1,5}$' -or [int]$port -lt 1 -or [int]$port -gt 65535){throw 'UPGRADE_RUNTIME_PORT_REJECTED'}
   $listeners=@(Get-NetTCPConnection -LocalPort ([int]$port) -State Listen -ErrorAction Stop|Where-Object{$_.LocalAddress -eq '127.0.0.1'});if($listeners.Count -ne 1){throw 'UPGRADE_RUNTIME_LISTENER_REJECTED'}
-  Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Security.Principal;
+  if(-not ('UpgradeProcessOwner' -as [type])){Add-Type -TypeDefinition @'
+using System;using System.ComponentModel;using System.Runtime.InteropServices;using System.Security.Principal;using System.Text;
+public sealed class UpgradeProcessRecord{public uint ParentProcessId;public DateTime CreationDate;public string ExecutablePath,CommandLine;}
 public static class UpgradeProcessOwner {
- [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr p,uint access,out IntPtr token);
+ [StructLayout(LayoutKind.Sequential)] struct US{public ushort Length,MaximumLength;public IntPtr Buffer;}
+ [StructLayout(LayoutKind.Sequential)] struct PBI{public IntPtr R0,R1,R2,R3,Pid,Ppid;}
+ [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr p,uint access,out IntPtr token);
  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr p,out long c,out long e,out long k,out long u);
+ [DllImport("kernel32.dll",EntryPoint="QueryFullProcessImageNameW",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryFullProcessImageNameW(IntPtr p,uint f,StringBuilder b,ref uint n);
+ [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr p,int c,out PBI b,uint l,out uint r);
+ [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr p,int c,IntPtr b,uint l,out uint r);
  public static string Read(IntPtr p){IntPtr t;if(!OpenProcessToken(p,8,out t))throw new Win32Exception(Marshal.GetLastWin32Error());try{using(var i=new WindowsIdentity(t))return i.User.Value;}finally{CloseHandle(t);}}
+ public static UpgradeProcessRecord Inspect(IntPtr p,uint pid){
+  PBI pbi;uint r;long c,x,k,u;if(NtQueryInformationProcess(p,0,out pbi,(uint)Marshal.SizeOf(typeof(PBI)),out r)!=0||(uint)pbi.Pid.ToInt64()!=pid||!GetProcessTimes(p,out c,out x,out k,out u))return null;
+  var sb=new StringBuilder(1024);uint n=(uint)sb.Capacity;while(!QueryFullProcessImageNameW(p,0,sb,ref n)){if(Marshal.GetLastWin32Error()!=122||sb.Capacity>=32768)return null;sb.EnsureCapacity(Math.Min(32768,sb.Capacity*2));n=(uint)sb.Capacity;}
+  string cmd=null;uint len=4096;int hdr=Marshal.SizeOf(typeof(US));
+  for(int i=0;i<4;i++){IntPtr buf=Marshal.AllocHGlobal((int)len);try{uint need;int st=NtQueryInformationProcess(p,60,buf,len,out need);if(st==0){if(need<hdr||need>len)return null;var us=(US)Marshal.PtrToStructure(buf,typeof(US));if(us.Length==0){cmd="";break;}if(us.Buffer==IntPtr.Zero||(us.Length&1)!=0||us.Length>us.MaximumLength)return null;long b=buf.ToInt64(),ptr=us.Buffer.ToInt64();if(ptr<b+hdr||ptr+us.Length>b+len)return null;cmd=Marshal.PtrToStringUni(us.Buffer,us.Length/2);break;}if((st==unchecked((int)0xC0000004)||st==unchecked((int)0xC0000023)||st==unchecked((int)0x80000005))&&need>len&&need<=1048576){len=need;continue;}return null;}finally{Marshal.FreeHGlobal(buf);}}
+  if(cmd==null)return null;return new UpgradeProcessRecord{ParentProcessId=(uint)pbi.Ppid.ToInt64(),CreationDate=DateTime.FromFileTime(c),ExecutablePath=sb.ToString(0,(int)n),CommandLine=cmd};
+ }
 }
-'@
+'@}
+  $readRecord={param($proc,$pidVal) $rec=[UpgradeProcessOwner]::Inspect($proc.Handle,$pidVal);if($null -ne $rec){return $rec};return (Get-CimInstance Win32_Process -Filter ('ProcessId='+$pidVal) -OperationTimeoutSec 8 -ErrorAction Stop)}
   $ids=@([uint32]$listeners[0].OwningProcess);$records=@()
   for($index=0;$index -lt 3;$index++){
    if($clock.ElapsedMilliseconds -ge 45000){throw 'UPGRADE_RUNTIME_TIMEOUT'}
-   $id=$ids[$index];$record=Get-CimInstance Win32_Process -Filter ('ProcessId='+$id) -OperationTimeoutSec 8 -ErrorAction Stop;if($null -eq $record){throw 'UPGRADE_RUNTIME_PROCESS_MISSING'}
-   $process=Get-Process -Id $id -ErrorAction Stop;$null=$process.Handle;$held+=,$process
+   $id=$ids[$index];$process=Get-Process -Id $id -ErrorAction Stop;$null=$process.Handle;$held+=,$process
+   $record=& $readRecord $process $id;if($null -eq $record){throw 'UPGRADE_RUNTIME_PROCESS_MISSING'}
    if($process.HasExited -or [Math]::Abs(($process.StartTime.ToUniversalTime()-$record.CreationDate.ToUniversalTime()).Ticks) -gt 10000 -or $process.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or [UpgradeProcessOwner]::Read($process.Handle) -cne $Sid){throw 'UPGRADE_RUNTIME_PROCESS_CHANGED'}
    $records+=,$record;if($index -lt 2){$ids+=,[uint32]$record.ParentProcessId}
   }
-  $a=$Plan.newAction
   if(-not [string]::Equals($records[0].ExecutablePath,$a.node,[StringComparison]::OrdinalIgnoreCase) -or
      -not [string]::Equals($records[1].ExecutablePath,$a.node,[StringComparison]::OrdinalIgnoreCase) -or
      -not [string]::Equals($records[2].ExecutablePath,$a.launcher,[StringComparison]::OrdinalIgnoreCase) -or
@@ -51,8 +63,8 @@ public static class UpgradeProcessOwner {
      $records[2].CommandLine -notmatch (Upgrade-CommandPattern @($a.launcher,$a.node,$a.worker,$a.configuration))){throw 'UPGRADE_RUNTIME_LINEAGE_REJECTED'}
   for($index=0;$index -lt 3;$index++){
    if($clock.ElapsedMilliseconds -ge 45000){throw 'UPGRADE_RUNTIME_TIMEOUT'}
-   $r=Get-CimInstance Win32_Process -Filter ('ProcessId='+$ids[$index]) -OperationTimeoutSec 8 -ErrorAction Stop
-   if($null -eq $r -or $held[$index].HasExited -or $r.CreationDate -ne $records[$index].CreationDate -or $r.ParentProcessId -ne $records[$index].ParentProcessId -or $r.ExecutablePath -cne $records[$index].ExecutablePath -or $r.CommandLine -cne $records[$index].CommandLine){throw 'UPGRADE_RUNTIME_PROCESS_CHANGED'}
+   $r=& $readRecord $held[$index] $ids[$index]
+   if($null -eq $r -or $held[$index].HasExited -or [Math]::Abs(($r.CreationDate.ToUniversalTime()-$records[$index].CreationDate.ToUniversalTime()).Ticks) -gt 10000 -or $r.ParentProcessId -ne $records[$index].ParentProcessId -or $r.ExecutablePath -cne $records[$index].ExecutablePath -or $r.CommandLine -cne $records[$index].CommandLine){throw 'UPGRADE_RUNTIME_PROCESS_CHANGED'}
   }
   $again=@(Get-NetTCPConnection -LocalPort ([int]$port) -State Listen -ErrorAction Stop|Where-Object{$_.LocalAddress -eq '127.0.0.1' -and $_.OwningProcess -eq $ids[0]});if($again.Count -ne 1 -or $clock.ElapsedMilliseconds -ge 45000){throw 'UPGRADE_RUNTIME_LISTENER_CHANGED'}
   $h=[Security.Cryptography.SHA256]::Create();try{$f=[IO.File]::OpenRead($a.launcher);try{$launcherSha=([BitConverter]::ToString($h.ComputeHash($f))).Replace('-','').ToLowerInvariant()}finally{$f.Dispose()}}finally{$h.Dispose()};if($launcherSha -cne $a.launcherSha256){throw 'UPGRADE_RUNTIME_LAUNCHER_CHANGED'}
@@ -74,7 +86,7 @@ try {
  }
  Add-Type -Path @((Join-Path $source 'private-state.cs'),(Join-Path $source 'private-state-compilation.cs'),(Join-Path $source 'private-state-recovery.cs')) -ReferencedAssemblies @('System.dll','System.Core.dll','System.Xml.dll','System.Runtime.Serialization.dll')
  $p=[CodexManagePrivateStateSecurity]::OpenRecoveryRead($PlanPath,1048576);$leases+=,$p;if($p.Sha256 -cne $PlanSha256){throw 'UPGRADE_PLAN_CHANGED'};$plan=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($p.Bytes))
- foreach($name in $sourceHashes.Keys){if([string]$plan.taskHelperSources.$name -cne $sourceHashes[$name]){throw 'UPGRADE_SOURCE_CHANGED'}}
+ if($Action -ne 'enable-old'){foreach($name in $sourceHashes.Keys){if([string]$plan.taskHelperSources.$name -cne $sourceHashes[$name]){throw 'UPGRADE_SOURCE_CHANGED'}}}
  if($plan.operationId -cnotmatch '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$'){throw 'UPGRADE_PLAN_REJECTED'}
  $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
  $scheduler=New-Object -ComObject 'Schedule.Service';$scheduler.Connect();$root=$scheduler.GetFolder('\');$task=$root.GetTask($taskName);$d=$task.Definition
@@ -92,6 +104,14 @@ try {
   $actual=Upgrade-Xml ([string]$d.XmlText) $sd $(if(Upgrade-SameAction $task $plan.oldAction){$plan.oldAction}else{$plan.newAction}) $false
   $old=(Upgrade-SameAction $task $plan.oldAction) -and $actual -ceq $oldXml;$new=(Upgrade-SameAction $task $plan.newAction) -and $actual -ceq $newXml
   if($Action -eq 'status'){$result=@{status='observed';route=$(if($old -and -not $new){'old'}elseif($new -and -not $old){'new'}else{'unknown'});stopped=($instances.Count -eq 0);running=($instances.Count -gt 0);enabled=[bool]$task.Enabled;instances=$instances.Count}}
+  elseif($Action -eq 'enable-old'){
+   if(-not $old -or -not $snap.enabled -or $instances.Count -ne 1){throw 'UPGRADE_TASK_CHANGED'}
+   $verified=Upgrade-VerifyRuntime $plan $sid $true
+   if(-not $task.Enabled){$task.Enabled=$true}
+   $updated=$root.GetTask($taskName);$updatedInstances=@($updated.GetInstances(0))
+   if(-not $updated.Enabled -or $updatedInstances.Count -ne 1 -or -not (Upgrade-SameAction $updated $plan.oldAction) -or [string]$updated.GetSecurityDescriptor(7) -cne $snap.sddl -or (Upgrade-Xml ([string]$updated.Definition.XmlText) $snap.sddl $plan.oldAction $false) -cne $oldXml){throw 'UPGRADE_TASK_WRITE_UNCONFIRMED'}
+   $result=@{status='enabled-old';route='old';enabled=$true;running=$true;instances=1;runtime=$verified}
+  }
   elseif($Action -eq 'verify-runtime') {if(-not $new -or -not $task.Enabled -or $instances.Count -ne 1){throw 'UPGRADE_RUNTIME_TASK_REJECTED'};$result=Upgrade-VerifyRuntime $plan $sid}
   else {
    if($task.Enabled -or $instances.Count -ne 0){throw 'UPGRADE_TASK_NOT_STOPPED'}

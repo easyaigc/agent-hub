@@ -642,6 +642,7 @@ writeFileSync(${JSON.stringify(workerSnapshot)}, JSON.stringify({
       'wrong-process-owner',
       'owner-query-failed',
       'batch-identity-drift',
+      'parent-drift',
       'wide-tree',
       'pid-reuse',
       'stop-timeout',
@@ -650,6 +651,11 @@ writeFileSync(${JSON.stringify(workerSnapshot)}, JSON.stringify({
       'wait-kernel-throw',
       'slow-queries',
       'command-budget',
+      'query-failed',
+      'query-failed-already-disabled',
+      'restore-task-swapped',
+      'restore-wd-changed',
+      'missing-root-cmdline',
       'late-child',
       'outer-recovery',
       'launcher-migration',
@@ -677,6 +683,9 @@ writeFileSync(${JSON.stringify(workerSnapshot)}, JSON.stringify({
         },
       );
       assert.equal(result.status, 0, result.stderr || String(result.error));
+      if (scenario === 'restore-task-swapped' || scenario === 'restore-wd-changed') {
+        assert.match(result.stderr, /taskRestoreFailed=true/);
+      }
       const output = JSON.parse(result.stdout);
       assert.equal(output.scenario, scenario);
       assert.equal(

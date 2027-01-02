@@ -28,5 +28,12 @@ try {
     $rejected = $false
     try { $null = [AgentHub.HostProcessIdentityV1]::Read([IntPtr]::Zero) } catch { $rejected = $true }
     if (-not $rejected) { throw 'Invalid process handle accepted' }
-    @{ passed = $true; native = $true; coldInitializerMs = $coldMs; reads = 100; readsMs = $readsMs; invalidHandleRejected = $true; schedulerMutations = 0; productProcessesStopped = 0 } | ConvertTo-Json -Compress
+    $selfRecords = @([AgentHub.HostProcessQueryV1]::Query(@(), @([uint32]$process.Id), @()))
+    if ($selfRecords.Count -ne 1 -or $selfRecords[0].ProcessId -ne [uint32]$process.Id -or
+        [Math]::Abs(($selfRecords[0].CreationDate.ToUniversalTime() - $process.StartTime.ToUniversalTime()).Ticks) -gt 10000 -or
+        $selfRecords[0].SessionId -ne [uint32]$process.SessionId -or [string]::IsNullOrWhiteSpace($selfRecords[0].ExecutablePath)) { throw 'Native process query mismatch' }
+    $emptyRejected = $false
+    try { $null = [AgentHub.HostProcessQueryV1]::Query(@(), @(), @()) } catch { $emptyRejected = $true }
+    if (-not $emptyRejected) { throw 'Empty process query filter accepted' }
+    @{ passed = $true; native = $true; coldInitializerMs = $coldMs; reads = 100; readsMs = $readsMs; invalidHandleRejected = $true; nativeProcessQueryVerified = $true; schedulerMutations = 0; productProcessesStopped = 0 } | ConvertTo-Json -Compress
 } finally { $process.Dispose() }

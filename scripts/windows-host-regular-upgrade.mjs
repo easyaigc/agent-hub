@@ -22,6 +22,7 @@ import {
   closeWindowsPrivateStateBackend,
 } from '../packages/codex-adapter/dist/desktop-platform.js';
 import { verifyRegularRuntime } from './windows-host-regular-runtime.mjs';
+import { protectedHostProgram } from './windows-host-regular-layout.mjs';
 import { planRegularUpgrade } from './windows-host-regular-upgrade-plan.mjs';
 import { withoutRetiredWindowsResponses } from './windows-host-environment.mjs';
 import { retireWindowsResponsesUrl } from './windows-response-suggestions-config.mjs';
@@ -100,7 +101,8 @@ export function upgradeScriptTimeout(script, args) {
   // Task mutation and atomic file replacement must return their own outcome.
   if (
     script.endsWith('response-config-replace.ps1') ||
-    (args[0] === '-Action' && ['stop', 'apply', 'start', 'start-old', 'restore'].includes(args[1]))
+    (args[0] === '-Action' &&
+      ['stop', 'apply', 'start', 'start-old', 'restore', 'enable-old'].includes(args[1]))
   )
     return 0;
   return 180_000;
@@ -120,6 +122,17 @@ function ps(script, args, root = repository, environment = {}) {
     },
   );
 }
+function resolveVerifiedHelperRoot(fallbackRoot, requireEnableOld = false) {
+  if (protectedHostProgram(repository)) {
+    verifyRegularRuntime(repository, basename(repository));
+    return repository;
+  }
+  verifyRegularRuntime(fallbackRoot, basename(fallbackRoot));
+  const script = join(fallbackRoot, 'scripts/windows-host-regular-upgrade-task.ps1');
+  if (requireEnableOld && !readFileSync(script, 'utf8').includes("'enable-old'"))
+    fail('HOST_UPGRADE_TASK_HELPER_UNSUPPORTED');
+  return fallbackRoot;
+}
 function task(action, directory) {
   const planPath = join(directory, 'plan.json');
   const planBytes = readPrivate(planPath);
@@ -132,6 +145,10 @@ function task(action, directory) {
     action === 'snapshot'
       ? undefined
       : JSON.parse(readPrivate(join(directory, 'snapshot.json'))).snapshotSha256;
+  const root =
+    action === 'enable-old'
+      ? resolveVerifiedHelperRoot(plan.newRoute.program, true)
+      : plan.newRoute.program;
   return JSON.parse(
     ps(
       'scripts/windows-host-regular-upgrade-task.ps1',
@@ -146,14 +163,18 @@ function task(action, directory) {
         snapshot,
         ...(action === 'snapshot' ? [] : ['-SnapshotSha256', expectedSnapshot]),
       ],
-      plan.newRoute.program,
+      root,
       { CODEX_MANAGE_WINDOWS_NATIVE_STORAGE: 'profile-v1' },
     ),
   );
 }
-function stop(action) {
+function stop(action, scriptRoot) {
   const root = dirname(dirname(action.worker));
   verifyRegularRuntime(root, root.split(/[\\/]/).at(-1));
+  if (scriptRoot && scriptRoot !== root) {
+    if (!protectedHostProgram(scriptRoot)) fail('HOST_UPGRADE_HELPER_UNTRUSTED');
+    verifyRegularRuntime(scriptRoot, basename(scriptRoot));
+  }
   return JSON.parse(
     ps(
       'scripts/windows-host-task.ps1',
@@ -169,9 +190,64 @@ function stop(action) {
         '-ConfigPath',
         action.configuration,
       ],
-      root,
+      scriptRoot || root,
     ),
   );
+}
+const CODE_RE =
+  /\b((?:(?:UNSAFE_|UNPROTECTED_|SHARED_)?(?:HOST|WINDOWS)|UPGRADE)_[A-Z0-9_]{2,70})\b/;
+const redactTail = (s) =>
+  s.replace(/\b(?:Bearer\s+\S+|(?:aht|ahp)_[A-Za-z0-9_-]+)/gi, '[REDACTED]').slice(-512);
+const isConfirmedOldTask = (t) =>
+  t?.route === 'old' && Boolean(t.enabled) && Boolean(t.running) && t.instances === 1;
+const isLiveOldTask = (t) => t?.route === 'old' && Boolean(t.running) && t.instances === 1;
+const postStopPhases = [
+  'stopped',
+  'task-replaced',
+  'configuration-replaced',
+  'pointer-replaced',
+  'run-intent',
+  'started',
+];
+const ownsActiveLock = (lockPath, opId, readFn) =>
+  existsSync(lockPath) && JSON.parse(readFn(lockPath)).operationId === opId;
+const isPreStopInterrupted = (dir) =>
+  existsSync(join(dir, 'stop-intent.json')) &&
+  existsSync(join(dir, 'interrupted.json')) &&
+  !existsSync(join(dir, 'rolled-back.json')) &&
+  !postStopPhases.some((p) => existsSync(join(dir, p + '.json')));
+const probeLiveOldHost = (plan, cfg, checkHealth) =>
+  checkHealth({ ...plan, newConfiguration: cfg }, { deadlineMs: 15_000 }).catch(() => null);
+
+export function buildInterruptedReceipt(error, stage = 'unknown') {
+  const raw = (
+    Buffer.isBuffer(error?.stderr) ? error.stderr.toString('utf8') : (error?.stderr ?? '')
+  )
+    .toString()
+    .trim();
+  const stripped = (typeof error?.message === 'string' ? error.message.trim() : '')
+    .replace(/^Command failed:[^\r\n]*(?:\r?\n)?/, '')
+    .trim();
+  const taskMatch = raw.match(/WINDOWS_HOST_TASK_REJECTED\s+([A-Z][A-Z0-9_]{1,80})/);
+  let code = taskMatch && taskMatch[1] !== 'UNAVAILABLE' ? taskMatch[1] : null;
+  if (!code && raw) {
+    try {
+      const parsed = JSON.parse(raw.split(/\r?\n/).at(-1)?.trim() || 'null');
+      if (/^[A-Z][A-Z0-9_]{1,80}$/.test(parsed?.code ?? '')) code = parsed.code;
+    } catch {
+      /* Non-JSON stderr. */
+    }
+  }
+  code ||=
+    raw.match(CODE_RE)?.[1] ??
+    stripped.match(CODE_RE)?.[1] ??
+    (/^[A-Z][A-Z0-9_]{1,80}$/.test(error?.code ?? '') ? error.code : null);
+  const entry = { stage, code: code || 'HOST_UPGRADE_INTERRUPTED' };
+  if (Number.isInteger(error?.status)) entry.exitCode = error.status;
+  if (typeof error?.signal === 'string' && error.signal) entry.signal = error.signal;
+  if (raw) entry.stderrTail = redactTail(raw);
+  else if (stripped && stripped !== entry.code) entry.detail = redactTail(stripped);
+  return entry;
 }
 function receipt(directory, phase, extra = {}) {
   writePrivateFileSync(
@@ -640,8 +716,8 @@ export async function probeUpgradeHealth(
   }
   fail(last.startsWith('HOST_UPGRADE_') ? last : 'HOST_UPGRADE_HEALTH_TIMEOUT');
 }
-async function health(plan) {
-  return probeUpgradeHealth(plan);
+async function health(plan, options) {
+  return probeUpgradeHealth(plan, options);
 }
 const WORKER_REFRESHED_CONFIG_ENV_KEYS = new Set([
   'CODEX_EXECUTABLE',
@@ -743,16 +819,54 @@ export async function reconcileRegularUpgrade(deps = {}) {
     return abandonPreparation();
   }
   const { plan } = loadOperation(directory);
-  const requiredPhases = [
-    'prepared',
-    'stop-intent',
-    'stopped',
-    'task-replaced',
-    'configuration-replaced',
-    'pointer-replaced',
-    'run-intent',
-    'started',
-  ];
+  if (hasPhase('prepared') && isPreStopInterrupted(directory) && !hasPhase('rollback-intent')) {
+    const origCfg = join(directory, 'original-configuration.json'),
+      snapFile = join(directory, 'snapshot.json'),
+      expPtr = plan.expectedCurrentSha256,
+      expCfg = plan.expectedConfigurationSha256;
+    const stillSafe = () =>
+      ownsActiveLock(lockPath, plan.operationId, readPrivateFile) &&
+      isPreStopInterrupted(directory) &&
+      !hasPhase('rollback-intent') &&
+      existsSync(origCfg) &&
+      existsSync(snapFile) &&
+      Boolean(expPtr && expCfg) &&
+      expPtr === lockValue.pointerSha256 &&
+      expCfg === lockValue.configurationSha256 &&
+      hash(readPrivateFile(pointerPath)) === expPtr &&
+      hash(readPrivateFile(plan.oldRoute.configuration)) === expCfg &&
+      hash(readPrivateFile(origCfg)) === expCfg;
+    if (!stillSafe()) fail('HOST_UPGRADE_RECONCILE_REQUIRED');
+    const snapshot = JSON.parse(readPrivateFile(snapFile));
+    verifyRuntime(plan.oldRoute.program, plan.oldRoute.runtimeSha256);
+    checkpoint();
+    const status = runTask('status', directory);
+    if (!isLiveOldTask(status) || (!status.enabled && snapshot?.enabled !== true))
+      fail('HOST_UPGRADE_RECONCILE_REQUIRED');
+    const result = await probeLiveOldHost(plan, plan.oldConfiguration, checkHealth);
+    if (
+      !result ||
+      !stillSafe() ||
+      !isConfirmedOldTask(runTask('enable-old', directory)) ||
+      !stillSafe()
+    )
+      fail('HOST_UPGRADE_RECONCILE_REQUIRED');
+    const taskReenabled = !status.enabled;
+    if (!hasPhase('reconciled-aborted-stop'))
+      writeReceipt(directory, 'reconciled-aborted-stop', {
+        ...result,
+        taskReenabled,
+        reconciled: true,
+      });
+    return {
+      ...result,
+      ...releaseLock(directory, plan),
+      runtimeSha256: plan.oldRoute.runtimeSha256,
+      status: 'reconciled-aborted-stop',
+      taskReenabled,
+    };
+  }
+  const requiredPhases = ['prepared', 'stop-intent', ...postStopPhases];
   if (!requiredPhases.every(hasPhase) || hasPhase('rollback-intent') || hasPhase('rolled-back')) {
     fail('HOST_UPGRADE_RECONCILE_REQUIRED');
   }
@@ -800,11 +914,14 @@ export async function applyRegularUpgrade(operation, progress = () => {}) {
   await retireWindowsResponsesUrl(plan.oldConfiguration.environment);
   progress('switch');
   receipt(directory, 'stop-intent');
+  let stage = 'stop';
   try {
-    stop(plan.oldAction);
+    stop(plan.oldAction, plan.newRoute.program);
     receipt(directory, 'stopped');
+    stage = 'task-apply';
     task('apply', directory);
     receipt(directory, 'task-replaced');
+    stage = 'replace-configuration';
     replaceUpgradeFile({
       target: plan.oldRoute.configuration,
       bytes: json(plan.newConfiguration),
@@ -813,6 +930,7 @@ export async function applyRegularUpgrade(operation, progress = () => {}) {
       name: 'configuration',
     });
     receipt(directory, 'configuration-replaced');
+    stage = 'replace-pointer';
     replaceUpgradeFile({
       target: pointer,
       bytes: json(plan.newRoute),
@@ -821,54 +939,61 @@ export async function applyRegularUpgrade(operation, progress = () => {}) {
       name: 'pointer',
     });
     receipt(directory, 'pointer-replaced');
+    stage = 'task-start';
     receipt(directory, 'run-intent');
     const started = task('start', directory);
     receipt(directory, 'started', { task: started });
+    stage = 'health';
     progress('health');
     const result = await health(plan);
+    stage = 'verify-runtime';
     const runtime = task('verify-runtime', directory);
     receipt(directory, 'runtime-verified', runtime);
     receipt(directory, 'healthy', result);
     return { ...release(directory, plan), status: 'healthy', ...result };
   } catch (error) {
-    receipt(directory, 'interrupted', { code: error.message.slice(0, 160) });
+    receipt(directory, 'interrupted', buildInterruptedReceipt(error, stage));
     // No automatic replay or blind rollback. Query exact Task/route and use the
     // explicit rollback entry only when every currently owned object matches.
     throw error;
   }
 }
-export async function rollbackRegularUpgrade(operation) {
-  const { directory, plan } = load(operation);
-  if (existsSync(join(directory, 'rollback-intent.json'))) fail('HOST_UPGRADE_REPLAY_REJECTED');
-  const currentPointer = hash(readPrivate(pointer));
-  const currentConfig = hash(readPrivate(plan.oldRoute.configuration));
-  const newPointer = hash(json(plan.newRoute)),
-    newConfig = hash(json(plan.newConfiguration));
-  if (
-    ![plan.expectedCurrentSha256, newPointer].includes(currentPointer) ||
-    ![plan.expectedConfigurationSha256, newConfig].includes(currentConfig)
-  )
+export async function rollbackRegularUpgrade(operation, d = {}) {
+  const rd = d.readPrivateFile ?? readPrivate,
+    runTask = d.runTask ?? task,
+    chkHealth = d.checkHealth ?? health,
+    wrReceipt = d.writeReceipt ?? receipt,
+    ptrPath = d.pointerPath ?? pointer,
+    lkPath = d.lockPath ?? lock,
+    alive = d.processAlive ?? isProcessAlive;
+  const { directory, plan } = (d.loadOperation ?? load)(operation);
+  const preStop =
+    isPreStopInterrupted(directory) && !existsSync(join(directory, 'rollback-run-intent.json'));
+  const rbIntentPath = join(directory, 'rollback-intent.json'),
+    hasRbIntent = existsSync(rbIntentPath);
+  if (hasRbIntent) {
+    const prev = JSON.parse(rd(rbIntentPath));
+    if (Number.isInteger(prev?.pid) && prev.pid > 0 && prev.pid !== process.pid && alive(prev.pid))
+      fail('HOST_UPGRADE_LOCK_BUSY');
+    if (!preStop) fail('HOST_UPGRADE_REPLAY_REJECTED');
+  }
+  const curPtr = hash(rd(ptrPath)),
+    curCfg = hash(rd(plan.oldRoute.configuration)),
+    newPtr = hash(json(plan.newRoute)),
+    newCfg = hash(json(plan.newConfiguration)),
+    expPtr = plan.expectedCurrentSha256,
+    expCfg = plan.expectedConfigurationSha256;
+  if (![expPtr, newPtr].includes(curPtr) || ![expCfg, newCfg].includes(curCfg))
     fail('HOST_UPGRADE_ROLLBACK_CONFLICT');
-  const status = task('status', directory);
+  const status = runTask('status', directory);
   if (!['old', 'new'].includes(status.route)) fail('HOST_UPGRADE_ROLLBACK_TASK_CONFLICT');
-  const originalConfiguration = readPrivate(join(directory, 'original-configuration.json'));
-  if (hash(originalConfiguration) !== plan.expectedConfigurationSha256)
-    fail('HOST_UPGRADE_ROLLBACK_CONFIG_BACKUP_CHANGED');
-  const currentEnvironment =
-    currentConfig === newConfig
-      ? plan.newConfiguration.environment
-      : plan.oldConfiguration.environment;
-  await retireWindowsResponsesUrl(currentEnvironment);
-  receipt(directory, 'rollback-intent');
-  stop(status.route === 'new' ? plan.newAction : plan.oldAction);
-  if (currentPointer === newPointer)
-    replaceUpgradeFile({
-      target: pointer,
-      bytes: readPrivate(join(directory, 'original-pointer.json')),
-      expected: newPointer,
-      directory,
-      name: 'rollback-pointer',
-    });
+  const originalPointer = rd(join(directory, 'original-pointer.json'));
+  if (hash(originalPointer) !== expPtr) fail('HOST_UPGRADE_ROLLBACK_POINTER_BACKUP_CHANGED');
+  const originalConfiguration = rd(join(directory, 'original-configuration.json'));
+  if (hash(originalConfiguration) !== expCfg) fail('HOST_UPGRADE_ROLLBACK_CONFIG_BACKUP_CHANGED');
+  await (d.retireResponses ?? retireWindowsResponsesUrl)(
+    curCfg === newCfg ? plan.newConfiguration.environment : plan.oldConfiguration.environment,
+  );
   const restoredConfiguration = {
     ...plan.oldConfiguration,
     environment: withoutRetiredWindowsResponses(plan.oldConfiguration.environment),
@@ -879,20 +1004,70 @@ export async function rollbackRegularUpgrade(operation) {
   )
     ? json(restoredConfiguration)
     : originalConfiguration;
-  if (currentConfig !== hash(restoredBytes))
-    replaceUpgradeFile({
+  const restoredSha = hash(restoredBytes);
+  const owns = () =>
+    ownsActiveLock(lkPath, plan.operationId, rd) &&
+    !existsSync(join(directory, 'rolled-back.json'));
+  const oldIntact = () =>
+    owns() && hash(rd(ptrPath)) === expPtr && hash(rd(plan.oldRoute.configuration)) === restoredSha;
+  const sameOldFiles = curPtr === expPtr && curCfg === restoredSha;
+  if (!hasRbIntent) wrReceipt(directory, 'rollback-intent', { pid: process.pid });
+  if (preStop && isLiveOldTask(status) && sameOldFiles) {
+    const liveOld = await probeLiveOldHost(plan, restoredConfiguration, chkHealth);
+    if (liveOld) {
+      if (!oldIntact() || !isConfirmedOldTask(runTask('enable-old', directory)) || !oldIntact())
+        fail('HOST_UPGRADE_ROLLBACK_CONFLICT');
+      wrReceipt(directory, 'rolled-back', { ...liveOld, preservedRunningOldHost: true });
+      return {
+        ...(d.releaseLock ?? release)(directory, plan),
+        runtimeSha256: plan.oldRoute.runtimeSha256,
+        status: 'rolled-back',
+      };
+    }
+    if (!owns()) fail('HOST_UPGRADE_LOCK_CHANGED');
+    if (hasRbIntent) fail('HOST_UPGRADE_REPLAY_REJECTED');
+  } else if (
+    hasRbIntent &&
+    !(
+      preStop &&
+      status.route === 'old' &&
+      !status.running &&
+      status.instances === 0 &&
+      sameOldFiles
+    )
+  )
+    fail('HOST_UPGRADE_REPLAY_REJECTED');
+  if (!owns()) fail('HOST_UPGRADE_LOCK_CHANGED');
+  (d.stopHost ?? stop)(
+    status.route === 'new' ? plan.newAction : plan.oldAction,
+    protectedHostProgram(repository) ? repository : undefined,
+  );
+  if (curPtr === newPtr)
+    (d.replaceFile ?? replaceUpgradeFile)({
+      target: ptrPath,
+      bytes: originalPointer,
+      expected: newPtr,
+      directory,
+      name: 'rollback-pointer',
+    });
+  if (curCfg !== restoredSha)
+    (d.replaceFile ?? replaceUpgradeFile)({
       target: plan.oldRoute.configuration,
       bytes: restoredBytes,
-      expected: currentConfig,
+      expected: curCfg,
       directory,
       name: 'rollback-configuration',
     });
-  if (status.route === 'new') task('restore', directory);
-  receipt(directory, 'rollback-run-intent');
-  task('start-old', directory);
-  const result = await health({ ...plan, newConfiguration: restoredConfiguration });
-  receipt(directory, 'rolled-back', result);
-  return { ...release(directory, plan), status: 'rolled-back' };
+  if (status.route === 'new') runTask('restore', directory);
+  wrReceipt(directory, 'rollback-run-intent');
+  runTask('start-old', directory);
+  const result = await chkHealth({ ...plan, newConfiguration: restoredConfiguration });
+  wrReceipt(directory, 'rolled-back', result);
+  return {
+    ...(d.releaseLock ?? release)(directory, plan),
+    runtimeSha256: plan.oldRoute.runtimeSha256,
+    status: 'rolled-back',
+  };
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {

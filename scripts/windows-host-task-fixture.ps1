@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$ScriptPath,
-    [ValidateSet('lifecycle', 'unrelated', 'wrong-owner', 'stop-tree', 'wrong-process-owner', 'owner-query-failed', 'batch-identity-drift', 'wide-tree', 'pid-reuse', 'stop-timeout', 'wait-kernel-signal', 'wait-kernel-timeout', 'wait-kernel-throw', 'slow-queries', 'command-budget', 'late-child', 'outer-recovery', 'launcher-migration', 'launcher-tree', 'unrelated-launcher', 'msix-paths', 'msix-other-root', 'msix-wrong-owner', 'msix-wrong-arguments')][string]$Scenario = 'lifecycle'
+    [ValidateSet('lifecycle', 'unrelated', 'wrong-owner', 'stop-tree', 'wrong-process-owner', 'owner-query-failed', 'batch-identity-drift', 'parent-drift', 'wide-tree', 'pid-reuse', 'stop-timeout', 'wait-kernel-signal', 'wait-kernel-timeout', 'wait-kernel-throw', 'slow-queries', 'command-budget', 'query-failed', 'query-failed-already-disabled', 'restore-task-swapped', 'restore-wd-changed', 'missing-root-cmdline', 'late-child', 'outer-recovery', 'launcher-migration', 'launcher-tree', 'unrelated-launcher', 'msix-paths', 'msix-other-root', 'msix-wrong-owner', 'msix-wrong-arguments')][string]$Scenario = 'lifecycle'
 )
 # Execute the real task script; only Windows identity and Task Scheduler calls are mocked.
 $ErrorActionPreference = 'Stop'
@@ -107,6 +107,11 @@ function Get-CimInstance($ClassName, $Filter, $Property, $OperationTimeoutSec) {
     Assert-Fixture ($Property -contains 'CreationDate' -and $Property -contains 'CommandLine') 'Identity properties missing'
     Assert-Fixture (-not [string]::IsNullOrWhiteSpace($Filter)) 'Full-machine scan is forbidden'
     $global:FixtureQueries++
+    if ($Scenario -in @('query-failed', 'query-failed-already-disabled', 'restore-task-swapped', 'restore-wd-changed')) {
+        if ($Scenario -eq 'restore-task-swapped') { $global:FixtureTask.Actions[0].Arguments = 'swapped-unrelated-worker' }
+        if ($Scenario -eq 'restore-wd-changed') { $global:FixtureTask.Actions[0].WorkingDirectory = 'C:\Other\Dir' }
+        throw 'CIM provider timeout'
+    }
     if ($Scenario -in @('slow-queries', 'command-budget', 'wide-tree')) { $global:FixtureElapsedMs += 2000 }
     $records = @($global:FixtureProcesses.Values | Where-Object { -not $_.Native.HasExited } | ForEach-Object { $_.Record })
     if ($Filter -eq "Name = 'node.exe' OR Name = 'host-launcher.exe' OR Name = 'agent-hub-win-launcher.exe'") {
@@ -120,6 +125,10 @@ function Get-CimInstance($ClassName, $Filter, $Property, $OperationTimeoutSec) {
             if ($Scenario -eq 'batch-identity-drift' -and $Filter -notmatch 'ParentProcessId' -and $record.ProcessId -eq 101) {
                 $record = $record | Select-Object *
                 $record.CommandLine += ' changed-after-handle-retained'
+            }
+            if ($Scenario -eq 'parent-drift' -and $Filter -notmatch 'ParentProcessId' -and $record.ProcessId -eq 101) {
+                $record = $record | Select-Object *
+                $record.ParentProcessId = [uint32]800
             }
             foreach ($clause in $clauses) {
                 if ($record.($clause.Groups[1].Value) -eq [uint32]$clause.Groups[2].Value) { $record; break }
@@ -150,7 +159,7 @@ function Start-Sleep($Milliseconds) {
 }
 function Add-FixtureProcess([int]$Id, [int]$Parent, [string]$Command, [string]$Executable, [string]$Sid = 'fixture-sid', [int]$Offset = 0) {
     $created = ([datetime]'2026-10-11T00:00:00Z').AddSeconds($Id)
-    $native = [pscustomobject]@{ Id = $Id; Handle = [IntPtr]$Id; HasExited = $false; KernelSignaled = $false; StartTime = $created.AddSeconds($Offset) }
+    $native = [pscustomobject]@{ Id = $Id; Handle = [IntPtr]$Id; HasExited = $false; KernelSignaled = $false; StartTime = $created.AddSeconds($Offset); SessionId = 1 }
     $native | Add-Member -MemberType ScriptMethod -Name Kill -Value {
         Assert-Fixture (-not $global:FixtureTask.Settings.Enabled) 'Disable must precede forced cleanup'
         Assert-Fixture ($global:FixtureProcesses[[int]$this.Id].Sid -eq 'fixture-sid') 'Cleanup touched an unrelated process owner'
@@ -397,7 +406,7 @@ if ($Scenario -eq 'launcher-tree') {
     exit 0
 }
 
-if ($Scenario -in @('stop-tree', 'wrong-process-owner', 'owner-query-failed', 'batch-identity-drift', 'wide-tree', 'pid-reuse', 'stop-timeout', 'slow-queries', 'command-budget', 'late-child')) {
+if ($Scenario -in @('stop-tree', 'wrong-process-owner', 'owner-query-failed', 'batch-identity-drift', 'parent-drift', 'wide-tree', 'pid-reuse', 'stop-timeout', 'slow-queries', 'command-budget', 'query-failed', 'query-failed-already-disabled', 'restore-task-swapped', 'restore-wd-changed', 'missing-root-cmdline', 'late-child')) {
     $null = Invoke-Fixture start
     $rootArguments = '"' + $node + '" "' + $worker + '" "' + $config + '"'
     Add-FixtureProcess 100 1 $rootArguments $node
@@ -409,14 +418,29 @@ if ($Scenario -in @('stop-tree', 'wrong-process-owner', 'owner-query-failed', 'b
     if ($Scenario -eq 'wide-tree') { foreach ($Id in 110..121) { Add-FixtureProcess $Id 101 'owned-private-helper' 'powershell.exe' } }
     if ($Scenario -eq 'wrong-process-owner') { $FixtureProcesses[101].Sid = 'other-sid' }
     if ($Scenario -eq 'pid-reuse') { $FixtureProcesses[101].Native.StartTime = $FixtureProcesses[101].Native.StartTime.AddSeconds(1) }
+    if ($Scenario -eq 'missing-root-cmdline') { $FixtureProcesses[100].Record.CommandLine = '' }
     if ($Scenario -eq 'command-budget') {
         $global:FixtureElapsedMs = 0
         $global:LASTEXITCODE = 0
         $null = & $ScriptPath -Action restart -NodePath $node -LauncherPath $launcher -WorkerPath $worker -ConfigPath $config -CommandBudgetMs 1000
         Assert-Fixture ($LASTEXITCODE -eq 1 -and $FixtureStarts -eq 1 -and $FixtureStops -eq 0) 'Expired command budget must fail before execution and prevent restart'
-        Assert-Fixture (-not $FixtureTask.Settings.Enabled) 'Budget failure must leave disabled task'
+        Assert-Fixture ($FixtureTask.Settings.Enabled) 'Pre-stop budget failure must restore original Enabled=True task state'
         Assert-Fixture (@($FixtureOrder | Where-Object { $_ -like 'kill-*' }).Count -eq 0) 'Expired budget killed a process'
-        @{ scenario = $Scenario; rejected = $true; restartPrevented = $true } | ConvertTo-Json -Compress
+        @{ scenario = $Scenario; rejected = $true; restartPrevented = $true; taskReenabled = [bool]$FixtureTask.Settings.Enabled } | ConvertTo-Json -Compress
+        exit 0
+    }
+    if ($Scenario -in @('query-failed', 'query-failed-already-disabled', 'restore-task-swapped', 'restore-wd-changed')) {
+        if ($Scenario -eq 'query-failed-already-disabled') { $FixtureTask.Settings.Enabled = $false }
+        $global:LASTEXITCODE = 0
+        $null = & $ScriptPath -Action stop -NodePath $node -LauncherPath $launcher -WorkerPath $worker -ConfigPath $config
+        Assert-Fixture ($LASTEXITCODE -eq 1 -and $FixtureStops -eq 0) 'Query failure must fail before stopping task'
+        Assert-Fixture (@($FixtureOrder | Where-Object { $_ -like 'kill-*' }).Count -eq 0) 'Query failure killed a process'
+        if ($Scenario -eq 'query-failed') {
+            Assert-Fixture ($FixtureTask.Settings.Enabled) 'Pre-stop query failure must restore original Enabled=True task state'
+        } else {
+            Assert-Fixture (-not $FixtureTask.Settings.Enabled) 'Pre-stop query failure must not enable a disabled or swapped task'
+        }
+        @{ scenario = $Scenario; rejected = $true; taskEnabled = [bool]$FixtureTask.Settings.Enabled } | ConvertTo-Json -Compress
         exit 0
     }
     if ($Scenario -eq 'stop-timeout') {
@@ -433,7 +457,7 @@ if ($Scenario -in @('stop-tree', 'wrong-process-owner', 'owner-query-failed', 'b
         $global:LASTEXITCODE = 0
         $null = & $ScriptPath -Action stop -NodePath $node -LauncherPath $launcher -WorkerPath $worker -ConfigPath $config
         Assert-Fixture ($LASTEXITCODE -eq 1) 'Unverified process must reject stop'
-        Assert-Fixture (-not $FixtureTask.Settings.Enabled -and $FixtureStops -eq 0) 'Rejected tree stop must remain disabled without stopping task'
+        Assert-Fixture ($FixtureTask.Settings.Enabled -and $FixtureStops -eq 0) 'Pre-stop rejected tree stop must restore original Enabled=True without stopping task'
         Assert-Fixture (@($FixtureOrder | Where-Object { $_ -like 'kill-*' }).Count -eq 0) 'Identity rejection killed a process'
         Assert-Fixture ((($FixtureOpenedHandles | Sort-Object) -join ',') -eq (($FixtureDisposedHandles | Sort-Object) -join ',')) 'Rejected batch leaked or double-disposed handles'
         @{ scenario = $Scenario; rejected = $true; mutations = 0 } | ConvertTo-Json -Compress

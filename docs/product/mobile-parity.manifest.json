@@ -28175,6 +28175,15 @@
       "files": {
         "scripts/windows-control-smoke.mjs": "9766d7e4eb7333c0b272927fc0b3ace63bdf7c18953d2156e8145be433a06ebe"
       }
+    },
+    {
+      "id": "win-transfer-eperm-and-helper-timeout-20270102",
+      "baseCommit": "cc53ba1d76be588879f38218c1aaf166f54e14f5",
+      "features": ["F59"],
+      "summary": "修复 Windows NTFS 下 publishVerifiedFile 以 O_RDONLY 句柄调用 fsync 触发 EPERM，并在 Windows native helper 中以严格语义等价判定替代原始字节序比对以消除 SetSecurityInfo 全树递归传播超时，同时收敛单次原子写入内的 helper 重复解析；未修改移动端界面或验收状态。",
+      "files": {
+        "apps/host-agent/src/file-transfers.ts": "e7137ae887244617a2cd1df5ee984a58adce8744adc94d47345897d07aff0abf"
+      }
     }
   ]
 }

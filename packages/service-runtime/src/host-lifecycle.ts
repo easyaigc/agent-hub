@@ -268,22 +268,35 @@ function assertNotSymlink(targetPath: string, expectDir?: boolean): void {
     });
 }
 
+type WinHelperExecOptions = {
+  resolveHelper?: () => string | undefined;
+  runExecFileSync?: typeof execFileSync;
+};
+
 export function ensurePrivateDirectory(
   dirPath: string,
-  options?: { platform?: string; protectWindowsPrivatePath?: (p: string, isDir: boolean) => void },
+  options?: WinHelperExecOptions & {
+    platform?: string;
+    protectWindowsPrivatePath?: (p: string, isDir: boolean) => void;
+  },
 ): void {
   const platform = options?.platform ?? process.platform;
   assertNotSymlink(dirPath, true);
   const existed = existsSync(dirPath);
+  const execOpts: WinHelperExecOptions = {
+    ...(options?.resolveHelper ? { resolveHelper: options.resolveHelper } : {}),
+    ...(options?.runExecFileSync ? { runExecFileSync: options.runExecFileSync } : {}),
+  };
   if (
     platform === 'win32' &&
     !existed &&
     !options?.protectWindowsPrivatePath &&
-    !mayHitLegacyWindowsUtf8SliceBug(dirPath)
+    (options?.resolveHelper !== undefined || !mayHitLegacyWindowsUtf8SliceBug(dirPath))
   ) {
-    const helper = resolveWindowsNativeTaskHelper();
+    const helper = (options?.resolveHelper ?? resolveWindowsNativeTaskHelper)();
     if (helper) {
       protectWindowsPrivateEntry(dirPath, true, {
+        ...execOpts,
         createDir: true,
         platform,
         resolveHelper: () => helper,
@@ -309,7 +322,7 @@ export function ensurePrivateDirectory(
   if (!useCache || !existed || !protectedWindowsDirs.has(key)) {
     (
       options?.protectWindowsPrivatePath ??
-      ((p, d) => protectWindowsPrivateEntry(p, d, { platform }))
+      ((p, d) => protectWindowsPrivateEntry(p, d, { ...execOpts, platform }))
     )(dirPath, true);
     if (useCache) protectedWindowsDirs.add(key);
   }
@@ -330,7 +343,7 @@ function sleepSyncBriefMs(ms: number): void {
 export function writeAtomicPrivateFile(
   filePath: string,
   content: string | Buffer,
-  options?: {
+  options?: WinHelperExecOptions & {
     beforeRename?: (tempPath: string) => void;
     platform?: string;
     protectWindowsPrivatePath?: (targetPath: string, isDirectory: boolean) => void;
@@ -338,14 +351,28 @@ export function writeAtomicPrivateFile(
 ): void {
   const platform = options?.platform ?? process.platform;
   const dir = dirname(filePath);
-  ensurePrivateDirectory(dir, {
+  const tmp = join(dir, `.${randomUUID()}.tmp`);
+  let cachedHelper: string | undefined | null = null;
+  const resolveHelper =
+    platform === 'win32' &&
+    !options?.protectWindowsPrivatePath &&
+    (options?.resolveHelper !== undefined ||
+      (!mayHitLegacyWindowsUtf8SliceBug(dir) && !mayHitLegacyWindowsUtf8SliceBug(tmp)))
+      ? () =>
+          cachedHelper === null
+            ? (cachedHelper = (options?.resolveHelper ?? resolveWindowsNativeTaskHelper)())
+            : cachedHelper
+      : undefined;
+  const sharedOpts = {
     platform,
     ...(options?.protectWindowsPrivatePath
       ? { protectWindowsPrivatePath: options.protectWindowsPrivatePath }
       : {}),
-  });
+    ...(resolveHelper ? { resolveHelper } : {}),
+    ...(options?.runExecFileSync ? { runExecFileSync: options.runExecFileSync } : {}),
+  };
+  ensurePrivateDirectory(dir, sharedOpts);
   assertNotSymlink(filePath, false);
-  const tmp = join(dir, `.${randomUUID()}.tmp`);
   const data = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
   let created = false;
   try {
@@ -358,7 +385,7 @@ export function writeAtomicPrivateFile(
     } else {
       (
         options?.protectWindowsPrivatePath ??
-        ((p, d) => protectWindowsPrivateEntry(p, d, { platform }))
+        ((p, d) => protectWindowsPrivateEntry(p, d, sharedOpts))
       )(tmp, false);
     }
     const fd = openSync(tmp, 'r+');

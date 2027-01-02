@@ -470,10 +470,15 @@ export class FileTransfers {
 
       if (linkedSameVolume) {
         try {
-          const stagedHandle = await open(staging, constants.O_RDONLY | constants.O_NOFOLLOW);
+          // On Windows NTFS, FlushFileBuffers (fsync) requires a writable handle; O_RDONLY throws EPERM.
+          const openFlags =
+            (process.platform === 'win32' ? constants.O_RDWR : constants.O_RDONLY) |
+            (constants.O_NOFOLLOW ?? 0);
+          const stagedHandle = await open(staging, openFlags);
           try {
             const stagedStat = await stagedHandle.stat({ bigint: true });
             if (
+              !stagedStat.isFile() ||
               stagedStat.ino !== srcStat.ino ||
               stagedStat.dev !== srcStat.dev ||
               stagedStat.size !== BigInt(receipt.sizeBytes)

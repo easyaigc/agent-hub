@@ -48,6 +48,8 @@ mod manager_state;
 const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
+const OBJECT_INHERIT_ACE_FLAG: u8 = 0x01;
+const CONTAINER_INHERIT_ACE_FLAG: u8 = 0x02;
 const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
 const INHERITED_ACE_FLAG: u8 = 0x10;
 const USER_PROTECT_PRECHECK_MASK: u32 = READ_CONTROL | WRITE_DAC;
@@ -500,6 +502,44 @@ unsafe fn apply_private_dacl(
     unsafe { apply_dacl(handle, user, is_dir, AclCheck::Protect) }
 }
 
+unsafe fn dacl_matches_desired(
+    current_dacl: *mut windows_sys::Win32::Security::ACL,
+    user: &CurrentUser,
+    is_dir: bool,
+) -> Result<bool, PrivateStateError> {
+    unsafe {
+        let expected_flags = if is_dir { OBJECT_INHERIT_ACE_FLAG | CONTAINER_INHERIT_ACE_FLAG } else { 0 };
+        let expected_mask = windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+        let (mut seen_user, mut seen_sys, mut seen_adm) =
+            (false, user.sid_string == SYSTEM_SID, user.sid_string == ADMINISTRATORS_SID);
+        for index in 0..u32::from((*current_dacl).AceCount) {
+            let mut ace = null_mut();
+            if GetAce(current_dacl, index, &mut ace) == 0 || ace.is_null() {
+                return Ok(false);
+            }
+            let allowed = &*(ace.cast::<ACCESS_ALLOWED_ACE>());
+            if allowed.Header.AceType != ACE_TYPE_ACCESS_ALLOWED
+                || allowed.Header.AceFlags != expected_flags
+                || allowed.Mask != expected_mask
+            {
+                return Ok(false);
+            }
+            let ace_sid: PSID = (&allowed.SidStart as *const u32).cast_mut().cast();
+            if EqualSid(ace_sid, user.sid) != 0 {
+                if seen_user { return Ok(false); }
+                seen_user = true;
+            } else {
+                match sid_to_string(ace_sid)?.as_str() {
+                    SYSTEM_SID if !seen_sys => seen_sys = true,
+                    ADMINISTRATORS_SID if !seen_adm => seen_adm = true,
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(seen_user && seen_sys && seen_adm)
+    }
+}
+
 unsafe fn apply_dacl(
     handle: HANDLE,
     user: &CurrentUser,
@@ -546,21 +586,18 @@ unsafe fn apply_dacl(
         {
             return Err(PrivateStateError::new("Win32Exception"));
         }
-        // As in the C# helper, avoid propagating an unchanged inheritable ACL
-        // over all historical receipts. Both descriptors stay live here.
+        // Avoid propagating an unchanged inheritable ACL over historical receipts,
+        // including protected DACLs written by PowerShell Set-Acl or icacls with different ACE order.
         let mut control = 0u16;
         let mut revision = 0u32;
         if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 {
             return Err(PrivateStateError::new("Win32Exception"));
         }
-        if control & SE_DACL_PROTECTED != 0 && !current_dacl.is_null() {
-            let size = usize::from((*desired_dacl).AclSize);
-            if size == usize::from((*current_dacl).AclSize)
-                && std::slice::from_raw_parts(current_dacl.cast::<u8>(), size)
-                    == std::slice::from_raw_parts(desired_dacl.cast::<u8>(), size)
-            {
-                return check_handle_security(handle, user, AclCheck::Protected);
-            }
+        if control & SE_DACL_PROTECTED != 0
+            && !current_dacl.is_null()
+            && dacl_matches_desired(current_dacl, user, is_dir)?
+        {
+            return check_handle_security(handle, user, AclCheck::Protected);
         }
         let set_code = SetSecurityInfo(
             handle,
@@ -732,8 +769,31 @@ fn matching_protected_directory_needs_no_write_dac() {
         assert!(is_dir);
         apply_private_dacl(handle.0, &user, is_dir)
     };
-    std::fs::remove_dir(path).unwrap();
     repeated.unwrap();
+
+    // Reordered protected DACL (as written by PowerShell Set-Acl / icacls) must also skip SetSecurityInfo.
+    let reordered = unsafe {
+        let user = current_user().unwrap();
+        let extended = normalize_extended_path(raw).unwrap();
+        let mut sddl = String::from("D:P");
+        if user.sid_string != ADMINISTRATORS_SID {
+            sddl.push_str(&format!("(A;OICI;FA;;;{ADMINISTRATORS_SID})"));
+        }
+        if user.sid_string != SYSTEM_SID {
+            sddl.push_str(&format!("(A;OICI;FA;;;{SYSTEM_SID})"));
+        }
+        sddl.push_str(&format!("(A;OICI;FA;;;{})", user.sid_string));
+        let sd = sddl_to_sd(&sddl).unwrap();
+        let (mut p, mut d, mut dacl) = (0, 0, null_mut());
+        assert_ne!(GetSecurityDescriptorDacl(sd.0, &mut p, &mut dacl, &mut d), 0);
+        let (rw, _) = open_existing_handle(&extended, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES).unwrap();
+        assert_eq!(SetSecurityInfo(rw.0, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null_mut(), null_mut(), dacl, null_mut()), 0);
+        drop(rw);
+        let (ro, is_dir) = open_existing_handle(&extended, READ_CONTROL | FILE_READ_ATTRIBUTES).unwrap();
+        apply_private_dacl(ro.0, &user, is_dir)
+    };
+    std::fs::remove_dir(path).unwrap();
+    reordered.unwrap();
 }
 
 #[test]

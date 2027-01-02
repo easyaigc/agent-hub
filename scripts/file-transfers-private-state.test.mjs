@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  open as realOpen,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -144,4 +155,137 @@ test('scoped staging refuses owner failures before writing and uses private crea
     2,
   );
   assert.deepEqual(await readFile(partial), bytes);
+});
+
+test('publishVerifiedFile opens staging handle writable on win32 so NTFS fsync never throws EPERM while preserving hard-link atomicity and ACL/inode checks', async (t) => {
+  const realFsPromises = await import('node:fs/promises');
+  const realAdapter = await import('../packages/codex-adapter/dist/index.js');
+  const runningOnWindows = process.platform === 'win32';
+  const openedStagingFlags = [];
+  let syncCalls = 0;
+  let protectedPaths = [];
+
+  const fsMock = t.mock.module('node:fs/promises', {
+    namedExports: {
+      ...realFsPromises,
+      async open(path, flags, mode) {
+        const handle = await realOpen(path, flags, mode);
+        if (typeof path === 'string' && path.endsWith('.partial')) {
+          openedStagingFlags.push({ path, flags });
+          const isNumericReadOnly =
+            typeof flags === 'number' &&
+            (flags & constants.O_RDWR) === 0 &&
+            (flags & constants.O_WRONLY) === 0;
+          const origSync = handle.sync.bind(handle);
+          handle.sync = async () => {
+            syncCalls += 1;
+            if (process.platform === 'win32' && isNumericReadOnly) {
+              throw Object.assign(new Error('EPERM: operation not permitted, fsync'), {
+                code: 'EPERM',
+              });
+            }
+            if (runningOnWindows && process.platform !== 'win32' && isNumericReadOnly) {
+              return;
+            }
+            return origSync();
+          };
+        }
+        return handle;
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+
+  let refuseProtect = false;
+  const adapterMock = t.mock.module('../packages/codex-adapter/dist/index.js', {
+    namedExports: {
+      ...realAdapter,
+      makePrivateDirectory: (path) => mkdir(path, { recursive: true, mode: 0o700 }),
+      openPrivateFile: (path, flags, mode) => realOpen(path, flags, mode),
+      renamePrivateFile: (from, to) => realFsPromises.rename(from, to),
+      protectWindowsStateFileAsync: async (path) => {
+        protectedPaths.push(path);
+        if (refuseProtect && path.endsWith('.partial')) {
+          throw Object.assign(new Error('Private storage refused'), {
+            code: 'UNSAFE_WINDOWS_PRIVATE_STATE',
+          });
+        }
+      },
+      assertPrivateFileAsync: async () => {},
+    },
+  });
+  t.after(() => adapterMock.restore());
+
+  const { FileTransfers } = await import(
+    `../apps/host-agent/dist/file-transfers.js?win32-publish-test=${Date.now()}`
+  );
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'transfer-win32-publish-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hostId = randomUUID();
+  const state = join(root, 'state');
+  const destination = join(root, 'received');
+  await mkdir(state, { mode: 0o700 });
+  const store = new FileTransfers(hostId, state, destination);
+
+  const bytes = Buffer.from('win32 ntfs flush-file-buffers regression payload');
+  const sourcePath = join(root, 'staged-source.bin');
+  await writeFile(sourcePath, bytes, { mode: 0o600 });
+  const srcStat = await lstat(sourcePath, { bigint: true });
+
+  const makeManifest = () => ({
+    hostId,
+    id: randomUUID(),
+    name: 'win32-report.bin',
+    mediaType: 'application/octet-stream',
+    sizeBytes: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  });
+
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'win32' });
+  try {
+    // 1. win32 happy path: opens with O_RDWR, fsync succeeds (no EPERM), preserves hard-link inode & ACL protection
+    const m1 = makeManifest();
+    await store.prepare(m1);
+    const done = await store.publishVerifiedFile(m1.id, sourcePath);
+    assert.equal(done.phase, 'completed');
+    assert.equal(openedStagingFlags.length, 1);
+    assert.notEqual(openedStagingFlags[0].flags & constants.O_RDWR, 0);
+    assert.equal(syncCalls, 1);
+    assert.ok(protectedPaths.some((p) => p.endsWith(`${m1.id}.partial`)));
+    const destStat = await lstat(done.destinationPath, { bigint: true });
+    assert.equal(destStat.ino, srcStat.ino);
+    assert.equal(destStat.dev, srcStat.dev);
+    assert.deepEqual(await readFile(done.destinationPath), bytes);
+    assert.deepEqual(await readdir(join(destination, '.incoming')), []);
+
+    // 2. win32 ACL refusal still aborts without publishing or stranding .partial scratch
+    const m2 = makeManifest();
+    await store.prepare(m2);
+    refuseProtect = true;
+    await assert.rejects(store.publishVerifiedFile(m2.id, sourcePath), {
+      code: 'UNSAFE_WINDOWS_PRIVATE_STATE',
+    });
+    assert.deepEqual(await readdir(join(destination, '.incoming')), []);
+    refuseProtect = false;
+
+    // 3. POSIX continues opening staging handle with O_RDONLY | O_NOFOLLOW (only run on non-Windows hosts
+    //    because store.prepare() also executes POSIX directory fsync when process.platform !== 'win32').
+    if (!runningOnWindows) {
+      Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'darwin' });
+      openedStagingFlags.length = 0;
+      const m3 = makeManifest();
+      await store.prepare(m3);
+      const donePosix = await store.publishVerifiedFile(m3.id, sourcePath);
+      assert.equal(donePosix.phase, 'completed');
+      assert.equal(openedStagingFlags.length, 1);
+      assert.equal(openedStagingFlags[0].flags & constants.O_RDWR, 0);
+      assert.equal(openedStagingFlags[0].flags & constants.O_WRONLY, 0);
+      if (typeof constants.O_NOFOLLOW === 'number' && constants.O_NOFOLLOW !== 0) {
+        assert.notEqual(openedStagingFlags[0].flags & constants.O_NOFOLLOW, 0);
+      }
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', originalPlatform);
+  }
 });

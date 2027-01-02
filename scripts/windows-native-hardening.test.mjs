@@ -1113,3 +1113,79 @@ test('protectWindowsPrivateEntry uses WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS (
   );
   assert.equal(attempts, 1);
 });
+
+test('writeAtomicPrivateFile resolves helper once per write, caches protected dirs, and re-protects recreated dirs with WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS', async () => {
+  const hostLifecycle = await import('../packages/service-runtime/dist/host-lifecycle.js');
+
+  const base = mkdtempSync(join(tmpdir(), 'agent-hub-helper-callcount-'));
+  try {
+    const helperBin = 'C:\\app\\agent-hub-win-helper.exe';
+    const targetDir = join(base, 'ops');
+    mkdirSync(targetDir, { recursive: true });
+
+    let resolveCount = 0;
+    const calls = [];
+    const runExecFileSync = (bin, args, opts) => {
+      calls.push({ bin, args, timeout: opts?.timeout });
+      if (args[0] === 'create-directory') {
+        mkdirSync(args[1], { recursive: true });
+      }
+      return Buffer.from('PRIVATE_STATE_OK');
+    };
+    const resolveHelper = () => {
+      resolveCount += 1;
+      return helperBin;
+    };
+
+    // First atomic write into pre-existing dir: 1 helper resolution, 1 protect(dir) + 1 protect-file(tmp), both 10_000ms
+    hostLifecycle.writeAtomicPrivateFile(join(targetDir, 'first.json'), '{"ok":1}\n', {
+      platform: 'win32',
+      resolveHelper,
+      runExecFileSync,
+    });
+    assert.equal(resolveCount, 1);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0], {
+      bin: helperBin,
+      args: ['protect', targetDir],
+      timeout: hostLifecycle.WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS,
+    });
+    assert.equal(calls[1].bin, helperBin);
+    assert.equal(calls[1].args[0], 'protect-file');
+    assert.equal(calls[1].timeout, hostLifecycle.WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS);
+
+    // Second atomic write into the SAME dir hits protectedWindowsDirs cache: only 1 protect-file(tmp) call
+    calls.length = 0;
+    resolveCount = 0;
+    hostLifecycle.writeAtomicPrivateFile(join(targetDir, 'second.json'), '{"ok":2}\n', {
+      platform: 'win32',
+      resolveHelper,
+      runExecFileSync,
+    });
+    assert.equal(resolveCount, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].args[0], 'protect-file');
+    assert.equal(calls[0].timeout, hostLifecycle.WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS);
+
+    // If the directory is removed and recreated, cache must invalidate and create-directory + protect-file both run
+    rmSync(targetDir, { recursive: true, force: true });
+    calls.length = 0;
+    resolveCount = 0;
+    hostLifecycle.writeAtomicPrivateFile(join(targetDir, 'third.json'), '{"ok":3}\n', {
+      platform: 'win32',
+      resolveHelper,
+      runExecFileSync,
+    });
+    assert.equal(resolveCount, 1);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0], {
+      bin: helperBin,
+      args: ['create-directory', targetDir],
+      timeout: hostLifecycle.WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS,
+    });
+    assert.equal(calls[1].args[0], 'protect-file');
+    assert.equal(calls[1].timeout, hostLifecycle.WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

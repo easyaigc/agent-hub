@@ -7,7 +7,7 @@ use std::env;
 #[cfg(windows)]
 fn run_windows(args: &[String]) -> i32 {
     use agent_hub_windows_native_helper::{
-        win_authenticode, win_mdns, win_private_state, win_task_scheduler,
+        win_authenticode, win_autofill, win_mdns, win_private_state, win_task_scheduler,
     };
 
     match args.first().map(String::as_str) {
@@ -20,6 +20,12 @@ fn run_windows(args: &[String]) -> i32 {
         Some("--version") => {
             println!("{HELPER_VERSION}");
             0
+        }
+        Some("vault-inspect-frontmost") if args.len() == 1 => win_autofill::inspect_frontmost(),
+        Some("vault-type-sequence") if args.len() == 1 => win_autofill::type_sequence(),
+        Some("vault-copy-concealed") if args.len() == 1 => win_autofill::copy_concealed(),
+        Some("vault-clear-clipboard-if-match") if args.len() == 1 => {
+            win_autofill::clear_clipboard_if_match()
         }
         Some("mdns-register") if args.len() == 1 => win_mdns::run_register(),
         Some("serve-shared") if args.len() == 5 => {

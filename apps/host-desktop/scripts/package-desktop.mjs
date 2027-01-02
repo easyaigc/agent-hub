@@ -85,13 +85,49 @@ try {
     },
   );
 
-  // 1. Compile macOS native NWBrowser helper only when targeting darwin on macOS
+  // 1. Compile all macOS native helpers only when targeting darwin on macOS
+  const macosNativeBinaries = [
+    'nw-bonjour-browser',
+    'vault-autofill-helper',
+    'agent-hub-vault-nm-proxy',
+  ];
   if (process.platform === 'darwin' && targetPlatform === 'darwin') {
     const nativeOutDir = join(appRoot, 'dist/native');
-    const swiftSrc = join(appRoot, 'native/macos/nw-bonjour-browser.swift');
-    const swiftBin = join(nativeOutDir, 'nw-bonjour-browser');
     mkdirSync(nativeOutDir, { recursive: true });
-    execFileSync('swiftc', ['-O', swiftSrc, '-o', swiftBin], { stdio: 'inherit' });
+    const nwSwiftSrc = join(appRoot, 'native/macos/nw-bonjour-browser.swift');
+    if (existsSync(nwSwiftSrc)) {
+      execFileSync('swiftc', ['-O', nwSwiftSrc, '-o', join(nativeOutDir, 'nw-bonjour-browser')], {
+        stdio: 'inherit',
+      });
+    }
+    const vaultAutofillSrc = join(appRoot, 'native/macos/vault-autofill-helper.m');
+    if (existsSync(vaultAutofillSrc)) {
+      execFileSync(
+        'clang',
+        [
+          '-O2',
+          '-fobjc-arc',
+          '-framework',
+          'AppKit',
+          '-framework',
+          'ApplicationServices',
+          '-framework',
+          'Carbon',
+          vaultAutofillSrc,
+          '-o',
+          join(nativeOutDir, 'vault-autofill-helper'),
+        ],
+        { stdio: 'inherit' },
+      );
+    }
+    const nmProxySrc = join(appRoot, 'native/macos/agent-hub-vault-nm-proxy.c');
+    if (existsSync(nmProxySrc)) {
+      execFileSync(
+        'clang',
+        ['-O2', nmProxySrc, '-o', join(nativeOutDir, 'agent-hub-vault-nm-proxy')],
+        { stdio: 'inherit' },
+      );
+    }
   }
 
   // 2. Stage clean production bundle in temp dir outside pnpm workspace
@@ -111,6 +147,10 @@ try {
 
   // Copy built assets, entitlements, and Forge config into clean stage
   cpSync(join(appRoot, 'dist'), join(stageDir, 'dist'), { recursive: true });
+  const vaultExtSrc = join(repoRoot, 'apps/vault-browser-extension');
+  if (existsSync(vaultExtSrc)) {
+    cpSync(vaultExtSrc, join(stageDir, 'dist/vault-browser-extension'), { recursive: true });
+  }
   // Never bundle macOS Mach-O native helper into non-darwin targets, nor Windows PE helpers into non-win32 targets
   if (targetPlatform !== 'darwin') {
     rmSync(join(stageDir, 'dist/native'), { recursive: true, force: true });
@@ -158,10 +198,11 @@ try {
   stagedPkg.productName = rootPkg.productName;
   writeFileSync(join(stageDir, 'package.json'), JSON.stringify(stagedPkg, null, 2) + '\n');
 
-  // Pre-sign native Swift helper before Forge bundles it into Resources
+  // Pre-sign all native macOS helpers before Forge bundles them into Resources
   if (process.platform === 'darwin' && targetPlatform === 'darwin' && signingIdentity) {
-    const stagedHelper = join(stageDir, 'dist/native/nw-bonjour-browser');
-    if (existsSync(stagedHelper)) {
+    for (const binName of macosNativeBinaries) {
+      const stagedHelper = join(stageDir, 'dist/native', binName);
+      if (!existsSync(stagedHelper)) continue;
       execFileSync(
         'codesign',
         [

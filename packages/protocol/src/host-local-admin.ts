@@ -40,6 +40,37 @@ export type HostAccessGrantStatus = 'pending' | 'active' | 'expired' | 'revoked'
 
 export const RECIPROCAL_PAIRING_CAPABILITY = 'private-connections:reciprocal:v1' as const;
 export const HOST_LOCAL_ADMIN_MODELS_CAPABILITY = 'models:read:v1' as const;
+export const HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY = 'file-transfers-config:v1' as const;
+
+export interface HostLocalAdminFileTransferConfigResult {
+  effectiveDirectory: string;
+  configuredDirectory: string | null;
+  defaultDirectory: string;
+  overriddenByEnv: boolean;
+  writable: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface HostLocalAdminReceivedFileTransferItem {
+  id: string;
+  hostId: string;
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  sha256: string;
+  phase: 'prepared' | 'completed';
+  destinationPath: string;
+  createdAt: string;
+  fileExists: boolean;
+  sourceAgent: 'codex' | 'antigravity';
+}
+
+export interface HostLocalAdminReceivedFileTransfersResult {
+  effectiveDirectory: string;
+  checkedAt: string;
+  files: readonly HostLocalAdminReceivedFileTransferItem[];
+}
 
 export interface HostLocalAdminModelOption {
   id: string;
@@ -353,6 +384,26 @@ export type HostLocalAdminRequest =
       requestId: string;
       operation: 'listModels';
       target: HostLocalAdminMachineTarget;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'getFileTransferConfig';
+      target: HostLocalAdminMachineTarget;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'setFileTransferConfig';
+      target: HostLocalAdminMachineTarget;
+      receiveDirectory: string | null;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'listReceivedFileTransfers';
+      target: HostLocalAdminMachineTarget;
+      limit?: number;
     };
 
 export type HostLocalAdminResponse =
@@ -392,7 +443,9 @@ export type HostLocalAdminResponse =
         | ScheduledTasksCalendarResult
         | { deleted: boolean; scheduleId: string }
         | { scheduleId: string; runs: readonly ScheduledTaskRunRecord[] }
-        | HostLocalAdminModelsResult;
+        | HostLocalAdminModelsResult
+        | HostLocalAdminFileTransferConfigResult
+        | HostLocalAdminReceivedFileTransfersResult;
     }
   | {
       version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
@@ -1016,6 +1069,70 @@ export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminReques
       requestId,
       operation: 'listModels',
       target: parseHostLocalAdminMachineTarget(raw.target),
+    };
+  }
+  if (operation === 'getFileTransferConfig') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'getFileTransferConfig',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+    };
+  }
+  if (operation === 'setFileTransferConfig') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target', 'receiveDirectory']);
+    let receiveDirectory: string | null;
+    if (raw.receiveDirectory === null) {
+      receiveDirectory = null;
+    } else if (typeof raw.receiveDirectory === 'string') {
+      const trimmed = raw.receiveDirectory.trim();
+      if (!trimmed) {
+        receiveDirectory = null;
+      } else {
+        if (trimmed.length > 1024) {
+          throw new Error('Invalid receiveDirectory');
+        }
+        for (let i = 0; i < trimmed.length; i++) {
+          const code = trimmed.charCodeAt(i);
+          if (code < 32 || code === 127) {
+            throw new Error('Invalid receiveDirectory');
+          }
+        }
+        receiveDirectory = trimmed;
+      }
+    } else {
+      throw new Error('Invalid receiveDirectory');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'setFileTransferConfig',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      receiveDirectory,
+    };
+  }
+  if (operation === 'listReceivedFileTransfers') {
+    const allowed = new Set(['version', 'requestId', 'operation', 'target', 'limit']);
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      Array.isArray(raw) ||
+      Object.keys(raw).some((key) => !allowed.has(key)) ||
+      !('target' in raw)
+    ) {
+      throw new Error('Invalid listReceivedFileTransfers object');
+    }
+    const limit = raw.limit === undefined ? undefined : Number(raw.limit);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 200)) {
+      throw new Error('Invalid limit');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'listReceivedFileTransfers',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      ...(limit !== undefined ? { limit } : {}),
     };
   }
   throw new Error('Unsupported local admin operation');

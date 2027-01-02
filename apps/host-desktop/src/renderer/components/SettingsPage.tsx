@@ -5,7 +5,9 @@ import type {
   CompanionStatusDto,
   DesktopUpdateStateDto,
   DefaultModelAgentId,
+  FileTransferSettingsSnapshotDto,
   UserSettingsSnapshotDto,
+  VaultSnapshotDto,
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import {
@@ -38,6 +40,8 @@ interface SettingsPageProps {
   onCheck: () => void;
   onShowUpdate: () => void;
   onToast: (text: string, tone?: 'success' | 'danger' | 'neutral') => void;
+  vaultSnapshot?: VaultSnapshotDto | null;
+  onVaultSnapshotChange?: (next: VaultSnapshotDto) => void;
 }
 
 function Row({
@@ -85,6 +89,8 @@ export function SettingsPage({
   onCheck,
   onShowUpdate,
   onToast,
+  vaultSnapshot,
+  onVaultSnapshotChange,
 }: SettingsPageProps) {
   const [snapshot, setSnapshot] = useState<UserSettingsSnapshotDto | null>(null);
   const [draft, setDraft] = useState<DefaultModelsDraft>(() => createDraftFromSettings(null));
@@ -94,6 +100,46 @@ export function SettingsPage({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [transferSettings, setTransferSettings] = useState<FileTransferSettingsSnapshotDto | null>(
+    null,
+  );
+  const [savingTransferDir, setSavingTransferDir] = useState(false);
+  const [transferDirError, setTransferDirError] = useState<string | null>(null);
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [customExtId, setCustomExtId] = useState('');
+  const [pairingCodeInfo, setPairingCodeInfo] = useState<{
+    code: string;
+    expiresAt: string;
+  } | null>(null);
+
+  const refreshVaultAutofill = useCallback(async () => {
+    try {
+      await window.hostDesktop.vaultGetAutofillStatus();
+      const snap = await window.hostDesktop.vaultGetSnapshot();
+      onVaultSnapshotChange?.(snap);
+      if (snap.autofill.pendingPairingCode) {
+        setPairingCodeInfo(snap.autofill.pendingPairingCode);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [onVaultSnapshotChange]);
+
+  useEffect(() => {
+    if (section === 'passwordVault') {
+      void refreshVaultAutofill();
+    }
+  }, [section, refreshVaultAutofill]);
+
+  const loadTransferSettings = useCallback(async () => {
+    try {
+      const next = await window.hostDesktop.getFileTransferSettings();
+      setTransferSettings(next);
+    } catch {
+      /* Non-blocking initial read; user can retry in File Transfer settings. */
+    }
+  }, []);
 
   const loadUserSettings = useCallback(async () => {
     setLoadingSettings(true);
@@ -139,7 +185,63 @@ export function SettingsPage({
   useEffect(() => {
     void loadUserSettings();
     void refreshModelCatalogs(false);
-  }, [loadUserSettings, refreshModelCatalogs]);
+    void loadTransferSettings();
+  }, [loadUserSettings, refreshModelCatalogs, loadTransferSettings]);
+
+  const handlePickTransferDirectory = async () => {
+    if (savingTransferDir) return;
+    try {
+      const picked = await window.hostDesktop.pickFileTransferDirectory();
+      if (picked.canceled || !picked.directoryPath) return;
+      setSavingTransferDir(true);
+      const updated = await window.hostDesktop.updateFileTransferSettings({
+        receiveDirectory: picked.directoryPath,
+      });
+      setTransferSettings(updated);
+      onToast(
+        updated.hostSynced
+          ? '本地保存位置已更新，本机 Host 已即时生效'
+          : (updated.syncNote ?? '已保存文件接收目录设置'),
+      );
+    } catch (err) {
+      setTransferDirError(formatUserVisibleError(err, '更改本地文件保存位置失败'));
+    } finally {
+      setSavingTransferDir(false);
+    }
+  };
+
+  const handleResetTransferDirectory = async () => {
+    if (savingTransferDir) return;
+    setSavingTransferDir(true);
+    try {
+      const updated = await window.hostDesktop.updateFileTransferSettings({
+        receiveDirectory: null,
+      });
+      setTransferSettings(updated);
+      onToast(
+        updated.hostSynced ? '已恢复默认保存位置，本机 Host 已即时生效' : '已恢复默认保存位置设置',
+      );
+    } catch (err) {
+      setTransferDirError(formatUserVisibleError(err, '恢复默认保存位置失败'));
+    } finally {
+      setSavingTransferDir(false);
+    }
+  };
+
+  const handleOpenTransferDirectory = async () => {
+    if (!transferSettings?.effectiveDirectory) return;
+    try {
+      const res = await window.hostDesktop.openLocalTransferPath({
+        targetPath: transferSettings.effectiveDirectory,
+        revealInFolder: false,
+      });
+      if (!res.opened && res.message) {
+        onToast(res.message, 'neutral');
+      }
+    } catch (err) {
+      onToast(formatUserVisibleError(err, '打开保存目录失败'), 'danger');
+    }
+  };
 
   const hasValidSnapshot = Boolean(snapshot && !loadError);
   const dirty = hasValidSnapshot && isSettingsDraftDirty(draft, snapshot?.settings.defaultModels);
@@ -244,6 +346,38 @@ export function SettingsPage({
                 onClick={() => onToggleAutostart(!autostart)}
               />
             </Row>
+            <Row
+              label="文件互传保存位置"
+              description={
+                transferSettings
+                  ? `当前保存至 ${transferSettings.effectiveDirectory}`
+                  : '设置其他电脑或手机发来文件的默认保存文件夹。'
+              }
+            >
+              <button
+                type="button"
+                className="pref-link"
+                data-action="open-file-transfer-settings"
+                onClick={() => onSection('fileTransfer')}
+              >
+                管理
+                <SidebarIcon name="next" />
+              </button>
+            </Row>
+            <Row
+              label="密码箱安全与自动回填"
+              description="管理自动锁定、防截屏、本地 App 快捷键与浏览器扩展连接。"
+            >
+              <button
+                type="button"
+                className="pref-link"
+                data-action="open-vault-settings-shortcut"
+                onClick={() => onSection('passwordVault')}
+              >
+                管理
+                <SidebarIcon name="next" />
+              </button>
+            </Row>
             <Row label="版本与更新" description="查看桌面管理器、Host 和 CLI 的版本及运行状态。">
               <button type="button" className="pref-link" onClick={() => onSection('updates')}>
                 {update ? 'v' + update.currentVersion : '查看'}
@@ -272,6 +406,493 @@ export function SettingsPage({
             )}
           </section>
         </>
+      )}
+      {section === 'fileTransfer' && (
+        <div data-section="file-transfer-settings">
+          <section>
+            <h2>文件互传</h2>
+            <Row
+              label="本地文件保存位置"
+              description="其他电脑或手机发送到本机的文件，将自动保存到此文件夹。"
+            >
+              {transferSettings && (
+                <span
+                  className={`pill ${
+                    transferSettings.overriddenByEnv
+                      ? 'pill-warn'
+                      : transferSettings.hostSupported && transferSettings.hostSynced
+                        ? 'pill-success'
+                        : 'pill-neutral'
+                  }`}
+                >
+                  {transferSettings.overriddenByEnv
+                    ? '环境变量覆盖'
+                    : transferSettings.hostSupported && transferSettings.hostSynced
+                      ? '已即时生效'
+                      : transferSettings.hostRunning && !transferSettings.hostSupported
+                        ? '旧版 Host'
+                        : '待 Host 启动生效'}
+                </span>
+              )}
+            </Row>
+            <div className="pref-dir-box">
+              <code className="pref-dir-path" data-testid="transfer-save-dir-path">
+                {transferSettings?.effectiveDirectory ?? '正在读取…'}
+              </code>
+              {transferSettings?.syncNote && (
+                <div className="pref-desc" style={{ marginTop: 6 }}>
+                  {transferSettings.syncNote}
+                </div>
+              )}
+              {transferSettings?.error && (
+                <div className="pref-desc" style={{ marginTop: 6, color: 'var(--danger)' }}>
+                  {transferSettings.error}
+                </div>
+              )}
+              <div className="pref-dir-actions">
+                <button
+                  type="button"
+                  className="pref-button primary"
+                  data-action="change-transfer-dir"
+                  disabled={
+                    savingTransferDir || !transferSettings || transferSettings.overriddenByEnv
+                  }
+                  onClick={() => void handlePickTransferDirectory()}
+                >
+                  {savingTransferDir ? '保存中…' : '更改文件夹…'}
+                </button>
+                <button
+                  type="button"
+                  className="pref-button"
+                  data-action="open-transfer-dir-settings"
+                  disabled={!transferSettings}
+                  onClick={() => void handleOpenTransferDirectory()}
+                >
+                  打开文件夹
+                </button>
+                <button
+                  type="button"
+                  className="pref-button"
+                  data-action="reset-transfer-dir"
+                  disabled={
+                    savingTransferDir ||
+                    !transferSettings ||
+                    transferSettings.overriddenByEnv ||
+                    transferSettings.configuredDirectory === null
+                  }
+                  onClick={() => void handleResetTransferDirectory()}
+                >
+                  恢复默认
+                </button>
+              </div>
+            </div>
+          </section>
+          <section>
+            <h2>说明</h2>
+            <Row
+              label="热更新生效"
+              description="更改文件夹后会即时同步到正在运行的本机 Host，无需重启服务；历史已接收文件与正在进行的传输不受影响。"
+            />
+            <Row
+              label="防覆盖命名"
+              description="为避免覆盖已有同名文件，接收到的文件会自动在扩展名前附加唯一传输编号。"
+            />
+          </section>
+          {transferDirError && (
+            <NoticeDialog
+              title="无法更改保存位置"
+              onDismiss={() => setTransferDirError(null)}
+              testId="transfer-dir-error-dialog"
+            >
+              {transferDirError}
+            </NoticeDialog>
+          )}
+        </div>
+      )}
+      {section === 'passwordVault' && (
+        <div data-section="password-vault-settings">
+          <section>
+            <h2>密码箱安全策略</h2>
+            <Row
+              label="自动锁定时间"
+              description="无操作超过设定时长后自动清空内存密钥并锁定密码箱。"
+            >
+              <select
+                value={String(vaultSnapshot?.settings.autoLockMinutes ?? 15)}
+                disabled={!vaultSnapshot || vaultSnapshot.locked || vaultBusy}
+                onChange={(e) => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({ autoLockMinutes: Number(e.target.value) })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已更新自动锁定时间');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                <option value="5">5 分钟</option>
+                <option value="15">15 分钟（推荐）</option>
+                <option value="30">30 分钟</option>
+                <option value="0">仅休眠/锁屏或手动锁定</option>
+              </select>
+            </Row>
+            <Row
+              label="剪贴板自动清除"
+              description="安全复制密码或 2FA 验证码后，按系统序列号校验归属并定时清空。"
+            >
+              <select
+                value={String(vaultSnapshot?.settings.clipboardClearSeconds ?? 30)}
+                disabled={!vaultSnapshot || vaultSnapshot.locked || vaultBusy}
+                onChange={(e) => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({ clipboardClearSeconds: Number(e.target.value) })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已更新剪贴板清除时长');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                <option value="15">15 秒</option>
+                <option value="30">30 秒（推荐）</option>
+                <option value="60">60 秒</option>
+              </select>
+            </Row>
+            <Row
+              label="查看密码箱时开启防截屏保护"
+              description="尽力启用系统窗口防截屏标记（macOS NSWindowSharingNone / Windows WDA_EXCLUDEFROMCAPTURE）。"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(vaultSnapshot?.settings.contentProtectionEnabled ?? true)}
+                disabled={!vaultSnapshot || vaultSnapshot.locked || vaultBusy}
+                onChange={(e) => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({ contentProtectionEnabled: e.target.checked })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast(
+                        e.target.checked ? '已开启防截屏保护' : '已关闭防截屏保护',
+                        'neutral',
+                      );
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              />
+            </Row>
+            {vaultSnapshot?.biometricSupported && (
+              <Row
+                label="同会话 Touch ID 快捷再解锁"
+                description="冷启动仍要求主密码；解锁后在当前会话内存保留临时包装密钥（永不写盘或 Keychain）。"
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(vaultSnapshot.settings.sessionTouchIdEnabled)}
+                  disabled={vaultSnapshot.locked || vaultBusy}
+                  onChange={(e) => {
+                    setVaultBusy(true);
+                    void window.hostDesktop
+                      .vaultUpdateSettings({ sessionTouchIdEnabled: e.target.checked })
+                      .then((next) => {
+                        onVaultSnapshotChange?.(next);
+                        onToast('已更新生物识别设置');
+                      })
+                      .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                      .finally(() => setVaultBusy(false));
+                  }}
+                />
+              </Row>
+            )}
+          </section>
+
+          <section>
+            <h2>本地 App 自动回填（Quick Fill）</h2>
+            <Row
+              label="全局唤起快捷键"
+              description="在任意本地应用登录框按下后弹出 Quick Fill 浮窗，核对目标后回车安全键入。"
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                <code className="pref-file" style={{ whiteSpace: 'nowrap' }}>
+                  {(vaultSnapshot?.autofill.quickFillShortcut ?? 'CommandOrControl+Shift+\\')
+                    .replace(
+                      'CommandOrControl',
+                      window.hostDesktop.platform === 'darwin' ? '⌘' : 'Ctrl',
+                    )
+                    .replace('Shift', window.hostDesktop.platform === 'darwin' ? '⇧' : 'Shift')}
+                </code>
+                <span
+                  className={`pill ${vaultSnapshot?.autofill.quickFillRegistered ? 'pill-success' : 'pill-warn'}`}
+                  style={{ whiteSpace: 'nowrap' }}
+                >
+                  {vaultSnapshot?.autofill.quickFillRegistered ? '已注册' : '未注册'}
+                </span>
+              </div>
+            </Row>
+            {window.hostDesktop.platform === 'darwin' && (
+              <Row
+                label="macOS 辅助功能权限"
+                description="用于读取前景窗口与安全键入 Unicode 文本；未授权时自动降级为手动安全复制。"
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span
+                    className={`pill ${vaultSnapshot?.autofill.accessibilityTrusted ? 'pill-success' : 'pill-warn'}`}
+                  >
+                    {vaultSnapshot?.autofill.accessibilityTrusted ? '已授权' : '待开启'}
+                  </span>
+                  <button
+                    type="button"
+                    className="pref-button"
+                    onClick={() =>
+                      void window.hostDesktop
+                        .vaultOpenAccessibilitySettings()
+                        .then((res) => onToast(res.message, res.opened ? 'success' : 'neutral'))
+                    }
+                  >
+                    打开系统设置
+                  </button>
+                </div>
+              </Row>
+            )}
+          </section>
+
+          <section>
+            <h2>网站自动回填（浏览器扩展 · Native Messaging）</h2>
+            <Row
+              label="原生通道代理"
+              description="通过浏览器 Native Messaging 私有通道连接桌面端，绝不开放 localhost HTTP 端口。"
+            >
+              <span
+                className={`pill ${vaultSnapshot?.autofill.nmProxyInstalled ? 'pill-success' : 'pill-neutral'}`}
+              >
+                {vaultSnapshot?.autofill.nmProxyInstalled ? '代理已安装' : '尚未注册'}
+              </span>
+            </Row>
+            <div className="pref-dir-box">
+              <div className="pref-desc" style={{ marginBottom: 6 }}>
+                扩展源码目录（可在 Chrome / Edge 扩展页加载已解压扩展）：
+              </div>
+              <code className="pref-dir-path">
+                {vaultSnapshot?.autofill.extensionDirPath ?? 'apps/vault-browser-extension'}
+              </code>
+              <div
+                style={{
+                  marginTop: 8,
+                  display: 'flex',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                }}
+              >
+                <input
+                  type="text"
+                  className="vault-input"
+                  style={{ maxWidth: 260 }}
+                  placeholder="可选：额外 Chromium 扩展 ID（32位小写）"
+                  value={customExtId}
+                  onChange={(e) => setCustomExtId(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="pref-button primary"
+                  data-action="register-vault-nm"
+                  disabled={vaultBusy}
+                  onClick={() => {
+                    setVaultBusy(true);
+                    const extras = customExtId.trim() ? [customExtId.trim()] : [];
+                    void window.hostDesktop
+                      .vaultRegisterNativeMessaging(extras)
+                      .then((res) => {
+                        onVaultSnapshotChange?.(res.snapshot);
+                        onToast('已安装稳定路径原生代理并注册浏览器清单');
+                      })
+                      .catch((err) =>
+                        setVaultError(formatUserVisibleError(err, '注册 Native Messaging 失败')),
+                      )
+                      .finally(() => setVaultBusy(false));
+                  }}
+                >
+                  注册 / 修复浏览器通道
+                </button>
+                <button
+                  type="button"
+                  className="pref-button"
+                  disabled={vaultBusy}
+                  onClick={() => {
+                    setVaultBusy(true);
+                    void window.hostDesktop
+                      .vaultUnregisterNativeMessaging()
+                      .then((res) => {
+                        onVaultSnapshotChange?.(res.snapshot);
+                        onToast('已清理浏览器 Native Messaging 清单', 'neutral');
+                      })
+                      .catch((err) => setVaultError(formatUserVisibleError(err, '清理失败')))
+                      .finally(() => setVaultBusy(false));
+                  }}
+                >
+                  清理注册
+                </button>
+              </div>
+              {vaultSnapshot && vaultSnapshot.autofill.browsers.length > 0 && (
+                <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {vaultSnapshot.autofill.browsers.map((b) => (
+                    <span
+                      key={b.browserId}
+                      className={`pill ${b.registered ? 'pill-success' : 'pill-neutral'}`}
+                    >
+                      {b.label}：{b.registered ? '已注册' : '未注册'}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <Row
+              label="浏览器扩展双向配对"
+              description="生成一次性 6 位配对码，在浏览器扩展弹窗内输入完成 X25519 端到端加密配对。"
+            >
+              <button
+                type="button"
+                className="pref-button"
+                data-action="create-vault-pairing-code"
+                onClick={() => {
+                  void window.hostDesktop
+                    .vaultCreatePairingCode()
+                    .then((res) => {
+                      setPairingCodeInfo({ code: res.code, expiresAt: res.expiresAt });
+                      onVaultSnapshotChange?.(res.snapshot);
+                      onToast('已生成 6 位配对码（3 分钟内有效）');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '生成配对码失败')));
+                }}
+              >
+                生成 6 位配对码
+              </button>
+            </Row>
+            {pairingCodeInfo && (
+              <div className="pref-dir-box" data-testid="vault-pairing-code-box">
+                <div className="pref-desc">请在浏览器扩展中输入以下配对码（3 分钟内有效）：</div>
+                <div
+                  style={{
+                    fontSize: 22,
+                    fontWeight: 700,
+                    letterSpacing: 4,
+                    marginTop: 4,
+                    fontFamily: 'monospace',
+                  }}
+                >
+                  {pairingCodeInfo.code}
+                </div>
+              </div>
+            )}
+            {vaultSnapshot && vaultSnapshot.autofill.pairedClients.length > 0 && (
+              <div className="pref-dir-box">
+                <div className="pref-desc" style={{ marginBottom: 6 }}>
+                  已配对的浏览器扩展（{vaultSnapshot.autofill.pairedClients.length}）：
+                </div>
+                {vaultSnapshot.autofill.pairedClients.map((client) => (
+                  <div
+                    key={client.clientId}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '4px 0',
+                      fontSize: 12,
+                    }}
+                  >
+                    <span>
+                      {client.browserName} · <code>{client.clientId.slice(0, 8)}</code>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        void window.hostDesktop
+                          .vaultRevokeBrowserClient(client.clientId)
+                          .then((next) => {
+                            onVaultSnapshotChange?.(next);
+                            onToast('已撤销该浏览器扩展配对', 'neutral');
+                          })
+                      }
+                    >
+                      撤销
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section>
+            <h2>导入与加密备份</h2>
+            <Row
+              label="导入已有密码"
+              description="支持 Chrome / Edge CSV、Bitwarden JSON/CSV、1Password CSV 自动识别导入。"
+            >
+              <button
+                type="button"
+                className="pref-button"
+                disabled={!vaultSnapshot || vaultSnapshot.locked || vaultBusy}
+                onClick={() => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultImportFromFile('auto')
+                    .then((res) => {
+                      if (!res.canceled) {
+                        onVaultSnapshotChange?.(res.snapshot);
+                        onToast(
+                          `已导入 ${res.importedCount} 条密码（格式：${res.detectedFormat}）`,
+                        );
+                      }
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '导入失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                导入 CSV / JSON…
+              </button>
+            </Row>
+            <Row
+              label="导出加密备份 (.ahvault)"
+              description="导出经当前主密码 AES-256-GCM 加密的完整离线备份文件。"
+            >
+              <button
+                type="button"
+                className="pref-button primary"
+                disabled={!vaultSnapshot?.initialized || vaultBusy}
+                onClick={() => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultExportEncryptedBackup()
+                    .then((res) => {
+                      if (!res.canceled) {
+                        onToast('已导出加密备份文件');
+                      }
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '导出备份失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                导出加密备份…
+              </button>
+            </Row>
+          </section>
+          {vaultError && (
+            <NoticeDialog
+              title="密码箱设置提示"
+              onDismiss={() => setVaultError(null)}
+              testId="vault-settings-error-dialog"
+            >
+              {vaultError}
+            </NoticeDialog>
+          )}
+        </div>
       )}
       {section === 'updates' && (
         <>

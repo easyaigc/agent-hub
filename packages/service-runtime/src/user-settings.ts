@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
 import { assertSafePrivateRead, resolveAgentHubConfigDir } from './peer-registry.js';
 
@@ -21,10 +22,15 @@ export interface DefaultModelsSettings {
   easywork: AgentDefaultModelConfig;
 }
 
+export interface FileTransferUserSettings {
+  receiveDirectory: string | null;
+}
+
 export interface UserSettingsV1 {
   schemaVersion: typeof USER_SETTINGS_SCHEMA_VERSION;
   updatedAt: string;
   defaultModels: DefaultModelsSettings;
+  fileTransfer: FileTransferUserSettings;
 }
 
 export interface AgentDefaultModelPatch {
@@ -32,8 +38,17 @@ export interface AgentDefaultModelPatch {
   effort?: string | null;
 }
 
+export interface FileTransferUserSettingsPatch {
+  receiveDirectory?: string | null;
+}
+
 export interface UpdateUserSettingsInput {
   defaultModels?: Partial<Record<DefaultModelAgentId, AgentDefaultModelPatch>>;
+  fileTransfer?: FileTransferUserSettingsPatch;
+}
+
+export function resolveDefaultFileTransferDirectory(homeDir?: string): string {
+  return resolve(join(homeDir ?? homedir(), 'Downloads', 'Agent Hub'));
 }
 
 export interface UserSettingsStoreOptions {
@@ -189,6 +204,17 @@ function parseStoredAgentDefaultModel(raw: unknown): AgentDefaultModelConfig {
   return { model, effort };
 }
 
+function parseStoredFileTransferSettings(raw: unknown): FileTransferUserSettings {
+  if (!isPlainObject(raw)) {
+    return { receiveDirectory: null };
+  }
+  const receiveDirectory =
+    typeof raw.receiveDirectory === 'string' && raw.receiveDirectory.trim()
+      ? normalizeOptionalSettingString(raw.receiveDirectory, 'fileTransfer.receiveDirectory', 1024)
+      : null;
+  return { receiveDirectory };
+}
+
 /**
  * Returns default user settings with ZERO hardcoded model IDs.
  * Every agent defaults to `{ model: null, effort: null }` (follow target terminal default).
@@ -201,6 +227,9 @@ export function defaultUserSettings(): UserSettingsV1 {
       antigravity: { model: null, effort: null },
       codex: { model: null, effort: null },
       easywork: { model: null, effort: null },
+    },
+    fileTransfer: {
+      receiveDirectory: null,
     },
   };
 }
@@ -341,6 +370,7 @@ export class UserSettingsStore {
         codex: parseStoredAgentDefaultModel(rawDefaultModels.codex),
         easywork: parseStoredAgentDefaultModel(rawDefaultModels.easywork),
       },
+      fileTransfer: parseStoredFileTransferSettings(raw.fileTransfer),
     };
   }
 
@@ -390,12 +420,36 @@ export class UserSettingsStore {
       };
     }
 
+    const existingFileTransferRaw = isPlainObject(existingRaw.fileTransfer)
+      ? existingRaw.fileTransfer
+      : {};
+    const currentFileTransfer = parseStoredFileTransferSettings(existingFileTransferRaw);
+    const patchFileTransfer = input.fileTransfer;
+    if (patchFileTransfer !== undefined && !isPlainObject(patchFileTransfer)) {
+      throw Object.assign(new Error('INVALID_USER_SETTINGS: fileTransfer must be an object'), {
+        code: 'INVALID_USER_SETTINGS',
+      });
+    }
+    const nextReceiveDirectory =
+      patchFileTransfer && Object.hasOwn(patchFileTransfer, 'receiveDirectory')
+        ? normalizeOptionalSettingString(
+            patchFileTransfer.receiveDirectory,
+            'fileTransfer.receiveDirectory',
+            1024,
+          )
+        : currentFileTransfer.receiveDirectory;
+    const nextFileTransferRaw: Record<string, unknown> = {
+      ...existingFileTransferRaw,
+      receiveDirectory: nextReceiveDirectory,
+    };
+
     const updatedAt = new Date().toISOString();
     const nextRaw: Record<string, unknown> = {
       ...existingRaw,
       schemaVersion: USER_SETTINGS_SCHEMA_VERSION,
       updatedAt,
       defaultModels: nextDefaultModelsRaw,
+      fileTransfer: nextFileTransferRaw,
     };
 
     this.assertConfigDirShapeIfPresent();
@@ -417,6 +471,7 @@ export class UserSettingsStore {
         codex: parseStoredAgentDefaultModel(nextDefaultModelsRaw.codex),
         easywork: parseStoredAgentDefaultModel(nextDefaultModelsRaw.easywork),
       },
+      fileTransfer: parseStoredFileTransferSettings(nextFileTransferRaw),
     };
   }
 }

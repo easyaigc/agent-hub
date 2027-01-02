@@ -6,17 +6,27 @@ const appleId = process.env.APPLE_ID;
 const appleIdPassword = process.env.APPLE_APP_SPECIFIC_PASSWORD;
 const appleTeamId = process.env.APPLE_TEAM_ID;
 
-const nwHelperBinary = join(import.meta.dirname, 'dist/native/nw-bonjour-browser');
+const nativeDir = join(import.meta.dirname, 'dist/native');
 const windowsNativeDir = join(import.meta.dirname, 'dist/windows-native');
 const companionBundleDir = join(import.meta.dirname, 'dist/companion');
 const hostRuntimeBundleDir = join(import.meta.dirname, 'dist/host-runtime');
+const vaultExtDir = join(import.meta.dirname, 'dist/vault-browser-extension');
 const windowIconPng = join(import.meta.dirname, 'build/icon.png');
 const windowIconIco = join(import.meta.dirname, 'build/icon.ico');
 const extraResource = [
-  ...(existsSync(nwHelperBinary) ? [nwHelperBinary] : []),
+  ...(existsSync(join(nativeDir, 'nw-bonjour-browser'))
+    ? [join(nativeDir, 'nw-bonjour-browser')]
+    : []),
+  ...(existsSync(join(nativeDir, 'vault-autofill-helper'))
+    ? [join(nativeDir, 'vault-autofill-helper')]
+    : []),
+  ...(existsSync(join(nativeDir, 'agent-hub-vault-nm-proxy'))
+    ? [join(nativeDir, 'agent-hub-vault-nm-proxy')]
+    : []),
   ...(existsSync(windowsNativeDir) ? [windowsNativeDir] : []),
   ...(existsSync(companionBundleDir) ? [companionBundleDir] : []),
   ...(existsSync(hostRuntimeBundleDir) ? [hostRuntimeBundleDir] : []),
+  ...(existsSync(vaultExtDir) ? [vaultExtDir] : []),
   ...(existsSync(windowIconPng) ? [windowIconPng] : []),
   ...(existsSync(windowIconIco) ? [windowIconIco] : []),
 ];

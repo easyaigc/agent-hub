@@ -5,16 +5,20 @@ import type {
   AgentInstallStateDto,
   CompanionStatusDto,
   CreateAccessGrantInputDto,
+  DesktopToolIdDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
   DiscoverySessionDto,
+  FileTransferSnapshotDto,
   InboundBindingsSnapshotDto,
   InstallableAgentId,
   LocalInstallationDto,
   NetworkModeSnapshotDto,
   PairHostInput,
   PeerComputerDto,
+  ToolboxStateDto,
   UpdateNetworkModeInputDto,
+  VaultSnapshotDto,
 } from '../shared/ipc-contract.js';
 import { buildComputerLists } from '../shared/peer-groups.js';
 import { hostInstallationReady, hostInstallErrorCode } from '../shared/host-install.js';
@@ -44,6 +48,7 @@ import { PairingModal } from './components/PairingModal.js';
 import { ScheduledTasksPage } from './components/ScheduledTasksPage.js';
 import { SettingsPage } from './components/SettingsPage.js';
 import { Sidebar, type NavTab, type SettingsSection } from './components/Sidebar.js';
+import { ToolboxPage } from './components/ToolboxPage.js';
 import { WindowsTitlebar } from './components/WindowsTitlebar.js';
 
 const INITIAL_DISCOVERY: DiscoverySessionDto = {
@@ -90,6 +95,13 @@ export function App() {
   const [inbound, setInbound] = useState<InboundBindingsSnapshotDto>(INITIAL_INBOUND);
   const [grants, setGrants] = useState<AccessGrantsSnapshotDto>(INITIAL_GRANTS);
   const [scheduledTaskCount, setScheduledTaskCount] = useState<number>(0);
+  const [toolboxState, setToolboxState] = useState<ToolboxStateDto | null>(null);
+  const [activeTool, setActiveTool] = useState<DesktopToolIdDto | null>(null);
+  const [fileTransferSnapshot, setFileTransferSnapshot] = useState<FileTransferSnapshotDto | null>(
+    null,
+  );
+  const [vaultSnapshot, setVaultSnapshot] = useState<VaultSnapshotDto | null>(null);
+  const [vaultOpenGeneratorSignal, setVaultOpenGeneratorSignal] = useState(0);
   const [showCreateGrantModal, setShowCreateGrantModal] = useState(false);
   const [diagnostics, setDiagnostics] = useState<readonly DiagnosticEntryDto[]>([]);
   const [updateState, setUpdateState] = useState<DesktopUpdateStateDto | null>(null);
@@ -208,6 +220,9 @@ export function App() {
       agentInstallsRes,
       companionRes,
       networkRes,
+      toolboxRes,
+      fileTransferRes,
+      vaultRes,
     ] = await Promise.allSettled([
       safe(() => window.hostDesktop.inspectInstallation()),
       safe(() => window.hostDesktop.getPeersSnapshot()),
@@ -217,6 +232,9 @@ export function App() {
       safe(() => window.hostDesktop.getAgentInstallStates()),
       safe(() => window.hostDesktop.getCompanionStatus()),
       safe(() => window.hostDesktop.getNetworkModeSnapshot()),
+      safe(() => window.hostDesktop.getToolboxState()),
+      safe(() => window.hostDesktop.getFileTransferSnapshot()),
+      safe(() => window.hostDesktop.vaultGetSnapshot()),
     ]);
     if (instRes.status === 'fulfilled' && read === installationRead.current) {
       setInstallation(instRes.value);
@@ -247,6 +265,9 @@ export function App() {
     if (agentInstallsRes.status === 'fulfilled') setAgentInstallStates(agentInstallsRes.value);
     if (companionRes.status === 'fulfilled') setCompanion(companionRes.value);
     if (networkRes.status === 'fulfilled') setNetworkSnapshot(networkRes.value);
+    if (toolboxRes.status === 'fulfilled') setToolboxState(toolboxRes.value);
+    if (fileTransferRes.status === 'fulfilled') setFileTransferSnapshot(fileTransferRes.value);
+    if (vaultRes.status === 'fulfilled') setVaultSnapshot(vaultRes.value);
     setInitialLoading(false);
   }, [probePeersInBackground, refreshScheduledTaskCount]);
 
@@ -301,10 +322,33 @@ export function App() {
           : ({ [next.agentId]: next } as Record<InstallableAgentId, AgentInstallStateDto>),
       );
     });
+    const unsubscribeFileTransfers = window.hostDesktop.onFileTransferStateChanged((next) => {
+      setFileTransferSnapshot(next);
+    });
+    const unsubscribeVault = window.hostDesktop.onVaultStateChanged((next) => {
+      setVaultSnapshot(next);
+    });
+    const unsubscribeOpenVaultGen = window.hostDesktop.onOpenVaultGenerator(() => {
+      setTab('toolbox');
+      setActiveTool('password-vault');
+      setVaultOpenGeneratorSignal((n) => n + 1);
+    });
+    const unsubscribeOpenTool = window.hostDesktop.onOpenToolFocus((toolId) => {
+      setTab('toolbox');
+      setActiveTool(toolId);
+      void window.hostDesktop
+        .recordToolUsage(toolId)
+        .then(setToolboxState)
+        .catch(() => {});
+    });
     return () => {
       unsubscribeState();
       unsubscribeFocusDownloads();
       unsubscribeAgentInstall();
+      unsubscribeFileTransfers();
+      unsubscribeVault();
+      unsubscribeOpenVaultGen();
+      unsubscribeOpenTool();
     };
   }, [refreshAll]);
 
@@ -1005,6 +1049,35 @@ export function App() {
     setContentScrolled(false);
   }, [tab]);
 
+  const activeTransferCount = useMemo(
+    () =>
+      (fileTransferSnapshot?.outgoing ?? []).filter(
+        (item) =>
+          item.status === 'queued' ||
+          item.status === 'hashing' ||
+          item.status === 'preparing' ||
+          item.status === 'uploading' ||
+          item.status === 'verifying',
+      ).length,
+    [fileTransferSnapshot],
+  );
+
+  const handleOpenTool = useCallback((toolId: DesktopToolIdDto) => {
+    setTab('toolbox');
+    setActiveTool(toolId);
+    void window.hostDesktop
+      .recordToolUsage(toolId)
+      .then(setToolboxState)
+      .catch(() => {});
+  }, []);
+
+  const handleNavigateTab = useCallback((nextTab: NavTab) => {
+    if (nextTab === 'toolbox') {
+      setActiveTool(null);
+    }
+    setTab(nextTab);
+  }, []);
+
   const pageHeader = (() => {
     switch (tab) {
       case 'overview':
@@ -1089,6 +1162,22 @@ export function App() {
             '统一管理本机与已配对电脑上的 Antigravity、Codex、EasyWork 后台定时任务，关窗不断、无需手动点击启动。',
           actions: null,
         };
+      case 'toolbox':
+        return {
+          title:
+            activeTool === 'file-transfer'
+              ? '文件互传'
+              : activeTool === 'password-vault'
+                ? '密码箱'
+                : '工具箱',
+          subtitle:
+            activeTool === 'file-transfer'
+              ? '选择已配对电脑，拖入或复制粘贴文件与截图直接发送，并查看本机收到的文件。'
+              : activeTool === 'password-vault'
+                ? '本地零知识加密保存账号密码与 2FA，支持规则生成强密码及网站/本地应用自动回填。'
+                : '聚合桌面与跨电脑常用效率小工具，点击卡片即可打开使用。',
+          actions: null,
+        };
       case 'authorization':
         return {
           title: '授权管理',
@@ -1121,7 +1210,7 @@ export function App() {
       {windowsChrome && <WindowsTitlebar />}
       <Sidebar
         tab={tab}
-        onNavigate={setTab}
+        onNavigate={handleNavigateTab}
         section={section}
         onSection={selectSection}
         installation={installation}
@@ -1131,6 +1220,7 @@ export function App() {
           discovery: discoveryGroups.length,
           authorization: inbound.bindings.filter((binding) => !binding.revoked).length,
           schedules: scheduledTaskCount,
+          toolbox: activeTransferCount,
         }}
         updates={{
           updateState,
@@ -1203,6 +1293,37 @@ export function App() {
                   onOpenAgentSetup={handleOpenAgentSetup}
                   onOpenInstalledAgentApp={(id) => void handleOpenInstalledAgentApp(id)}
                   onOpenPermissionGuide={() => setShowPermissionModal(true)}
+                  toolboxState={toolboxState}
+                  activeTransferCount={activeTransferCount}
+                  vaultSnapshot={vaultSnapshot}
+                  onOpenTool={handleOpenTool}
+                  onOpenToolbox={() => handleNavigateTab('toolbox')}
+                />
+              )}
+
+              {tab === 'toolbox' && (
+                <ToolboxPage
+                  activeTool={activeTool}
+                  activeTransferCount={activeTransferCount}
+                  peers={peers}
+                  fileTransferSnapshot={fileTransferSnapshot}
+                  vaultSnapshot={vaultSnapshot}
+                  vaultOpenGeneratorSignal={vaultOpenGeneratorSignal}
+                  onSelectTool={handleOpenTool}
+                  onBackToToolbox={() => setActiveTool(null)}
+                  onFileTransferSnapshotChange={setFileTransferSnapshot}
+                  onVaultSnapshotChange={setVaultSnapshot}
+                  onOpenFileTransferSettings={() => {
+                    setTab('settings');
+                    selectSection('fileTransfer');
+                  }}
+                  onOpenVaultSettings={() => {
+                    setTab('settings');
+                    selectSection('passwordVault');
+                  }}
+                  onOpenDiscovery={() => setTab('discovery')}
+                  onCopyText={handleCopyText}
+                  onToast={showToast}
                 />
               )}
 
@@ -1277,6 +1398,8 @@ export function App() {
                   onCheck={() => void handleRetryCheckUpdates(false)}
                   onShowUpdate={showUpdate}
                   onToast={showToast}
+                  vaultSnapshot={vaultSnapshot}
+                  onVaultSnapshotChange={setVaultSnapshot}
                 />
               )}
             </div>

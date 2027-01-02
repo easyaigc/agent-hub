@@ -13,9 +13,11 @@ import {
   type HostAccessGrantSummary,
   type HostAccessGrantType,
   type HostLocalAdminBindingSummary,
+  type HostLocalAdminFileTransferConfigResult,
   type HostLocalAdminHealthResult,
   type HostLocalAdminMachineTarget,
   type HostLocalAdminModelsResult,
+  type HostLocalAdminReceivedFileTransfersResult,
   type HostLocalAdminRequest,
   type HostLocalAdminResponse,
   type HostLocalAdminRevokeReceipt,
@@ -744,5 +746,63 @@ export class HostLocalAdminClient {
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
     return res.result as HostLocalAdminModelsResult;
+  }
+
+  async getFileTransferConfig(
+    target: HostLocalAdminMachineTarget,
+  ): Promise<HostLocalAdminFileTransferConfigResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getFileTransferConfig',
+        target,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminFileTransferConfigResult;
+  }
+
+  async setFileTransferConfig(
+    target: HostLocalAdminMachineTarget,
+    receiveDirectory: string | null,
+  ): Promise<HostLocalAdminFileTransferConfigResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'setFileTransferConfig',
+        target,
+        receiveDirectory,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminFileTransferConfigResult;
+  }
+
+  async listReceivedFileTransfers(
+    target: HostLocalAdminMachineTarget,
+    limit = 100,
+  ): Promise<HostLocalAdminReceivedFileTransfersResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listReceivedFileTransfers',
+        target,
+        limit,
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as HostLocalAdminReceivedFileTransfersResult;
   }
 }

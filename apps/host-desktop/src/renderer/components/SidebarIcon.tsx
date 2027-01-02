@@ -25,6 +25,26 @@ const icons = {
       <path d="M12 6.6v5.8l3.9 2.2" />
     </>
   ),
+  toolbox: (
+    <>
+      <path d="M3 10a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8Z" />
+      <path d="M8 8V6a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+      <path d="M3 13h18M10 13v2h4v-2" />
+    </>
+  ),
+  fileTransfer: (
+    <>
+      <path d="M12 15.5V4.5m0 0-4 4m4-4 4 4" />
+      <path d="M4 16.5v1.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-1.2" />
+    </>
+  ),
+  passwordVault: (
+    <>
+      <rect x="4" y="11" width="16" height="10" rx="2.2" />
+      <path d="M7.5 11V7.5a4.5 4.5 0 0 1 9 0V11" />
+      <circle cx="12" cy="16" r="1.2" fill="currentColor" stroke="none" />
+    </>
+  ),
   authorization: (
     <>
       <path d="M12 2.1C9.8 3.8 6.7 4.9 3.9 5.5v5.7c0 5 3.7 8.7 8.1 10.6 4.4-1.9 8.1-5.6 8.1-10.6V5.5C17.4 4.9 14.1 3.8 12 2.1Z" />

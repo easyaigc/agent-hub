@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import {
+  HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY,
   HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES,
   HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES,
   HOST_LOCAL_ADMIN_MODELS_CAPABILITY,
@@ -13,9 +14,11 @@ import {
   SCHEDULED_TASKS_CAPABILITY,
   type HostAccessGrantAgent,
   type HostAccessGrantType,
+  type HostLocalAdminFileTransferConfigResult,
   type HostLocalAdminHealthResult,
   type HostLocalAdminMachineTarget,
   type HostLocalAdminModelsResult,
+  type HostLocalAdminReceivedFileTransfersResult,
   type HostLocalAdminRequest,
   type HostLocalAdminResponse,
   type HostReciprocalBindingIssuedResult,
@@ -43,6 +46,7 @@ export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   'relay-config:v1',
   SCHEDULED_TASKS_CAPABILITY,
   HOST_LOCAL_ADMIN_MODELS_CAPABILITY,
+  HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY,
 ] as const;
 
 export function resolveHostLocalAdminEndpoint(directory: string, hostId: string): string {
@@ -124,6 +128,12 @@ export interface HostLocalAdminModelsProvider {
   listModels: () => Promise<HostLocalAdminModelsResult>;
 }
 
+export interface HostLocalAdminFileTransfersController {
+  getConfig: () => Promise<HostLocalAdminFileTransferConfigResult>;
+  setConfig: (receiveDirectory: string | null) => Promise<HostLocalAdminFileTransferConfigResult>;
+  listReceived: (limit?: number) => Promise<HostLocalAdminReceivedFileTransfersResult>;
+}
+
 /**
  * Authoritative same-process local admin IPC server for Host Desktop Manager.
  * macOS/POSIX binds a 0600 Unix socket inside the 0700 private state dir.
@@ -137,6 +147,7 @@ export async function startHostLocalAdminServer(options: {
   relay?: HostLocalAdminRelayController;
   scheduledTasks?: ScheduledTaskEngine;
   models?: HostLocalAdminModelsProvider;
+  fileTransfers?: HostLocalAdminFileTransfersController;
   target: () => RuntimeTarget;
   endpoint?: string | undefined;
 }): Promise<HostLocalAdminServerHandle> {
@@ -186,6 +197,8 @@ export async function startHostLocalAdminServer(options: {
           if (c === 'relay-config:v1' && !options.relay) return false;
           if (c === SCHEDULED_TASKS_CAPABILITY && !options.scheduledTasks) return false;
           if (c === HOST_LOCAL_ADMIN_MODELS_CAPABILITY && !options.models) return false;
+          if (c === HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY && !options.fileTransfers)
+            return false;
           return true;
         });
         const result: HostLocalAdminHealthResult = {
@@ -408,6 +421,51 @@ export async function startHostLocalAdminServer(options: {
           requestId,
           ok: true,
           result: await options.models.listModels(),
+        };
+      }
+      if (req.operation === 'getFileTransferConfig') {
+        if (!options.fileTransfers) {
+          throw new RuntimeError(
+            501,
+            '此 Host 未启用文件保存目录配置能力',
+            'FILE_TRANSFERS_CONFIG_UNSUPPORTED',
+          );
+        }
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: await options.fileTransfers.getConfig(),
+        };
+      }
+      if (req.operation === 'setFileTransferConfig') {
+        if (!options.fileTransfers) {
+          throw new RuntimeError(
+            501,
+            '此 Host 未启用文件保存目录配置能力',
+            'FILE_TRANSFERS_CONFIG_UNSUPPORTED',
+          );
+        }
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: await options.fileTransfers.setConfig(req.receiveDirectory),
+        };
+      }
+      if (req.operation === 'listReceivedFileTransfers') {
+        if (!options.fileTransfers) {
+          throw new RuntimeError(
+            501,
+            '此 Host 未启用已接收文件列表能力',
+            'FILE_TRANSFERS_CONFIG_UNSUPPORTED',
+          );
+        }
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: await options.fileTransfers.listReceived(req.limit),
         };
       }
       if (!options.grants) {

@@ -14,7 +14,7 @@ if (!rescueCss || !styles.includes('/* End rescue screen */'))
 const icon = readFileSync(resolve(source, 'renderer/assets/agent-hub-icon.png')).toString('base64');
 
 // Independent builds: sandboxed preloads cannot require shared chunks or the renderer bundle.
-for (const entry of ['index', 'rescue']) {
+for (const entry of ['index', 'rescue', 'quick-fill']) {
   await build({
     configFile: false,
     logLevel: 'warn',

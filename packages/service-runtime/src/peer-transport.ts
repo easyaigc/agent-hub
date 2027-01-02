@@ -6,6 +6,7 @@ import {
   existsSync,
   lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -4359,6 +4360,41 @@ function isTransientOutcomeError(error: unknown): boolean {
   );
 }
 
+export interface FileTransferProgressEvent {
+  operationId: string;
+  hostId: string;
+  phase: 'hashing' | 'preparing' | 'uploading' | 'verifying' | 'completed';
+  protocol: 'resumable-upload-v1' | 'legacy-file-transfer-v1';
+  sentBytes: number;
+  totalBytes: number;
+  transportUsed?: RelayTransportKind | undefined;
+  endpointUsed?: string | undefined;
+  destinationPath?: string | undefined;
+}
+
+export interface LocalOutgoingFileTransferSummary {
+  operationId: string;
+  hostId: string;
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  sha256: string;
+  protocol: 'resumable-upload-v1' | 'legacy-file-transfer-v1';
+  createdAt: string;
+  updatedAt: string;
+  status: string;
+  endpointUsed?: string;
+  destinationPath?: string;
+  committedBytes?: number;
+  hasContentSnapshot: boolean;
+}
+
+function throwIfTransferAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw Object.assign(new Error('已取消文件传输'), { code: 'TRANSFER_ABORTED' });
+  }
+}
+
 export async function transferPeerFile(
   registry: UnifiedPeerRegistry,
   selector: string,
@@ -4367,6 +4403,8 @@ export async function transferPeerFile(
     operationId?: string;
     filePath?: string;
     mediaType?: string;
+    onProgress?: (event: FileTransferProgressEvent) => void;
+    signal?: AbortSignal;
   },
 ): Promise<{
   operation: 'send' | 'status' | 'resume';
@@ -4374,6 +4412,8 @@ export async function transferPeerFile(
   operationId: string;
   endpointUsed: string;
   status: string;
+  protocol: 'resumable-upload-v1' | 'legacy-file-transfer-v1';
+  transportUsed?: RelayTransportKind;
   receipt?: Record<string, unknown>;
 }> {
   const action = options.action;
@@ -4481,6 +4521,15 @@ export async function transferPeerFile(
     }
     let copied: { sizeBytes: number; sha256: string };
     try {
+      throwIfTransferAborted(options.signal);
+      options.onProgress?.({
+        operationId,
+        hostId: peer.target.hostId,
+        phase: 'hashing',
+        protocol: negotiatedProtocol,
+        sentBytes: 0,
+        totalBytes: stat.size,
+      });
       copied = await streamCopyAndHashPrivateFile(options.filePath, contentPath, stat.size);
     } catch (err) {
       if (!existsSync(intentPath)) {
@@ -4532,6 +4581,10 @@ export async function transferPeerFile(
     }
   }
 
+  const resolvedProtocol: 'resumable-upload-v1' | 'legacy-file-transfer-v1' =
+    saved.protocol === 'resumable-upload-v1' ? 'resumable-upload-v1' : 'legacy-file-transfer-v1';
+  let lastReportedTransport: RelayTransportKind | undefined;
+
   const finalize = (status: string, endpointUsed: string, receipt?: Record<string, unknown>) => {
     const out = {
       operation: action,
@@ -4539,14 +4592,34 @@ export async function transferPeerFile(
       operationId,
       endpointUsed,
       status,
+      protocol: resolvedProtocol,
+      ...(lastReportedTransport ? { transportUsed: lastReportedTransport } : {}),
       ...(receipt ? { receipt } : {}),
     };
     writeAtomicPrivateFile(
       receiptPath,
       JSON.stringify({ ...out, checkedAt: new Date().toISOString() }, null, 2) + '\n',
     );
-    if ((receipt?.phase === 'completed' || status === 'completed') && existsSync(contentPath)) {
+    if (
+      (receipt?.phase === 'completed' || status === 'completed' || status === 'cancelled') &&
+      existsSync(contentPath)
+    ) {
       rmSync(contentPath, { force: true });
+    }
+    if (receipt?.phase === 'completed' || status === 'completed') {
+      const destPath =
+        receipt && typeof receipt.destinationPath === 'string' ? receipt.destinationPath : undefined;
+      options.onProgress?.({
+        operationId,
+        hostId: peer.target.hostId,
+        phase: 'completed',
+        protocol: resolvedProtocol,
+        sentBytes: saved.manifest.sizeBytes,
+        totalBytes: saved.manifest.sizeBytes,
+        ...(lastReportedTransport ? { transportUsed: lastReportedTransport } : {}),
+        endpointUsed,
+        ...(destPath ? { destinationPath: destPath } : {}),
+      });
     }
     return out;
   };
@@ -4858,6 +4931,17 @@ export async function transferPeerFile(
       }
 
       if (!uploadReceipt) {
+        throwIfTransferAborted(options.signal);
+        options.onProgress?.({
+          operationId,
+          hostId: peer.target.hostId,
+          phase: 'preparing',
+          protocol: 'resumable-upload-v1',
+          sentBytes: 0,
+          totalBytes: saved.manifest.sizeBytes,
+          transportUsed,
+          endpointUsed,
+        });
         const prepQs = new URLSearchParams({
           hostId: peer.target.hostId,
           target: targetParam,
@@ -4914,6 +4998,17 @@ export async function transferPeerFile(
         transportUsed === 'relay' ? legacyChunkCap : (directMaxChunkBytes ?? legacyChunkCap);
       let committedBytes =
         typeof uploadReceipt.committedBytes === 'number' ? uploadReceipt.committedBytes : 0;
+      lastReportedTransport = transportUsed;
+      options.onProgress?.({
+        operationId,
+        hostId: peer.target.hostId,
+        phase: 'uploading',
+        protocol: 'resumable-upload-v1',
+        sentBytes: committedBytes,
+        totalBytes: saved.manifest.sizeBytes,
+        transportUsed,
+        endpointUsed,
+      });
       const busyDelays = [500, 1000, 2000, 2000, 2000];
       const recoveryDelays = [300, 1000, 2000];
 
@@ -4942,6 +5037,7 @@ export async function transferPeerFile(
         };
 
         while (committedBytes < saved.manifest.sizeBytes) {
+          throwIfTransferAborted(options.signal);
           const activeChunkSize =
             transportUsed === 'relay' ? Math.min(chunkSize, UPLOAD_CHUNK_BYTES) : chunkSize;
           const chunkLen = Math.min(activeChunkSize, saved.manifest.sizeBytes - committedBytes);
@@ -5053,12 +5149,23 @@ export async function transferPeerFile(
 
             endpointUsed = chunkRes.endpointUsed;
             transportUsed = chunkRes.transportUsed;
+            lastReportedTransport = transportUsed;
             if (chunkRes.statusCode === 200) {
               const updated = JSON.parse(chunkRes.bodyText) as Record<string, unknown>;
               committedBytes =
                 typeof updated.committedBytes === 'number'
                   ? updated.committedBytes
                   : committedBytes + current.bytes.byteLength;
+              options.onProgress?.({
+                operationId,
+                hostId: peer.target.hostId,
+                phase: 'uploading',
+                protocol: 'resumable-upload-v1',
+                sentBytes: committedBytes,
+                totalBytes: saved.manifest.sizeBytes,
+                transportUsed,
+                endpointUsed,
+              });
               chunkCommitted = true;
               break;
             }
@@ -5173,6 +5280,17 @@ export async function transferPeerFile(
         await fh.close();
       }
 
+      throwIfTransferAborted(options.signal);
+      options.onProgress?.({
+        operationId,
+        hostId: peer.target.hostId,
+        phase: 'verifying',
+        protocol: 'resumable-upload-v1',
+        sentBytes: saved.manifest.sizeBytes,
+        totalBytes: saved.manifest.sizeBytes,
+        transportUsed,
+        endpointUsed,
+      });
       const completeTimeoutMs = Math.max(
         60_000,
         Math.min(600_000, Math.ceil(saved.manifest.sizeBytes / (16 * 1024 * 1024)) * 1000),
@@ -5334,6 +5452,18 @@ export async function transferPeerFile(
     }
   }
 
+  throwIfTransferAborted(options.signal);
+  options.onProgress?.({
+    operationId,
+    hostId: peer.target.hostId,
+    phase: 'uploading',
+    protocol: 'legacy-file-transfer-v1',
+    sentBytes: 0,
+    totalBytes: saved.manifest.sizeBytes,
+    transportUsed: queryRes.result.transportUsed,
+    endpointUsed: queryRes.result.endpointUsed,
+  });
+  lastReportedTransport = queryRes.result.transportUsed;
   const legacyUploadTimeoutMs = Math.max(
     60_000,
     Math.min(1_800_000, Math.ceil(saved.manifest.sizeBytes / (2 * 1024 * 1024)) * 1000),
@@ -5360,6 +5490,176 @@ export async function transferPeerFile(
     completedResult.endpointUsed,
     completedResult.receipt,
   );
+}
+
+export async function cancelPeerFileTransfer(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  operationId: string,
+): Promise<{
+  operationId: string;
+  hostId: string;
+  status: 'cancelled' | 'completed' | 'not-found';
+  endpointUsed?: string;
+  receipt?: Record<string, unknown>;
+}> {
+  const id = operationId.toLowerCase();
+  if (!UUID_PATTERN.test(id)) {
+    throw Object.assign(new Error('INVALID_OPERATION_ID'), { code: 'INVALID_OPERATION_ID' });
+  }
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const transferDir = join(registry.configDir, 'file-transfers', id);
+  const intentPath = join(transferDir, 'intent.json');
+  const contentPath = join(transferDir, 'content.bin');
+  const receiptPath = join(transferDir, 'receipt.json');
+
+  let saved: SavedFileTransferIntent | null = null;
+  if (existsSync(intentPath)) {
+    assertSafePrivateRead(intentPath);
+    saved = JSON.parse(readFileSync(intentPath, 'utf8')) as SavedFileTransferIntent;
+  }
+
+  let remoteStatus: 'cancelled' | 'completed' | 'not-found' = 'cancelled';
+  let endpointUsed: string | undefined;
+  let remoteReceipt: Record<string, unknown> | undefined;
+
+  if (saved?.protocol === 'resumable-upload-v1') {
+    const uploadTarget = stripRelayMachineTarget(saved.target ?? peer.target);
+    const qs = new URLSearchParams({
+      hostId: peer.target.hostId,
+      target: JSON.stringify(uploadTarget),
+      id,
+    }).toString();
+    try {
+      const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+        path: `/v1/uploads/cancel?${qs}`,
+        method: 'POST',
+        timeoutMs: 12_000,
+      });
+      endpointUsed = result.endpointUsed;
+      if (result.statusCode === 200) {
+        const parsed = JSON.parse(result.bodyText) as Record<string, unknown>;
+        remoteReceipt = parsed;
+        if (parsed.phase === 'completed') {
+          remoteStatus = 'completed';
+        }
+      } else if (result.statusCode === 404) {
+        remoteStatus = 'not-found';
+      }
+    } catch {
+      /* Local cancellation still cleans up snapshot and marks cancelled. */
+    }
+  }
+
+  if (existsSync(contentPath)) {
+    rmSync(contentPath, { force: true });
+  }
+  if (existsSync(transferDir)) {
+    writeAtomicPrivateFile(
+      receiptPath,
+      JSON.stringify(
+        {
+          operation: 'cancel',
+          hostId: peer.target.hostId,
+          operationId: id,
+          ...(endpointUsed ? { endpointUsed } : {}),
+          status: remoteStatus === 'completed' ? 'completed' : 'cancelled',
+          ...(remoteReceipt ? { receipt: remoteReceipt } : {}),
+          checkedAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+  }
+  return {
+    operationId: id,
+    hostId: peer.target.hostId,
+    status: remoteStatus,
+    ...(endpointUsed ? { endpointUsed } : {}),
+    ...(remoteReceipt ? { receipt: remoteReceipt } : {}),
+  };
+}
+
+export function listLocalOutgoingFileTransfers(
+  registry: UnifiedPeerRegistry,
+  limit = 100,
+): LocalOutgoingFileTransferSummary[] {
+  const transfersRoot = join(registry.configDir, 'file-transfers');
+  if (!existsSync(transfersRoot)) return [];
+  const entries = readdirSync(transfersRoot, { withFileTypes: true });
+  const results: LocalOutgoingFileTransferSummary[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !UUID_PATTERN.test(entry.name)) continue;
+    const dir = join(transfersRoot, entry.name);
+    const intentPath = join(dir, 'intent.json');
+    if (!existsSync(intentPath)) continue;
+    try {
+      assertSafePrivateRead(intentPath);
+      const intent = JSON.parse(readFileSync(intentPath, 'utf8')) as SavedFileTransferIntent;
+      if (intent.version !== 1 || !intent.manifest?.id) continue;
+      const receiptPath = join(dir, 'receipt.json');
+      const contentPath = join(dir, 'content.bin');
+      let status = 'interrupted';
+      let endpointUsed: string | undefined;
+      let destinationPath: string | undefined;
+      let committedBytes: number | undefined;
+      let updatedAt = intent.createdAt;
+      if (existsSync(receiptPath)) {
+        try {
+          assertSafePrivateRead(receiptPath);
+          const rec = JSON.parse(readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+          if (typeof rec.status === 'string') status = rec.status;
+          if (typeof rec.endpointUsed === 'string') endpointUsed = rec.endpointUsed;
+          if (typeof rec.checkedAt === 'string') updatedAt = rec.checkedAt;
+          const inner =
+            rec.receipt && typeof rec.receipt === 'object'
+              ? (rec.receipt as Record<string, unknown>)
+              : undefined;
+          if (typeof inner?.destinationPath === 'string') destinationPath = inner.destinationPath;
+          if (typeof inner?.committedBytes === 'number') committedBytes = inner.committedBytes;
+          if (typeof inner?.phase === 'string' && inner.phase === 'completed') status = 'completed';
+        } catch {
+          /* Keep intent-only fallback if receipt cannot be read. */
+        }
+      }
+      results.push({
+        operationId: intent.manifest.id,
+        hostId: intent.manifest.hostId,
+        name: intent.manifest.name,
+        mediaType: intent.manifest.mediaType,
+        sizeBytes: intent.manifest.sizeBytes,
+        sha256: intent.manifest.sha256,
+        protocol:
+          intent.protocol === 'resumable-upload-v1'
+            ? 'resumable-upload-v1'
+            : 'legacy-file-transfer-v1',
+        createdAt: intent.createdAt,
+        updatedAt,
+        status,
+        ...(endpointUsed ? { endpointUsed } : {}),
+        ...(destinationPath ? { destinationPath } : {}),
+        ...(committedBytes !== undefined ? { committedBytes } : {}),
+        hasContentSnapshot: existsSync(contentPath),
+      });
+    } catch {
+      /* Skip malformed transfer directories cleanly. */
+    }
+  }
+  results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return results.slice(0, Math.max(1, Math.min(200, limit)));
+}
+
+export function dismissLocalOutgoingFileTransfer(
+  registry: UnifiedPeerRegistry,
+  operationId: string,
+): boolean {
+  const id = operationId.toLowerCase();
+  if (!UUID_PATTERN.test(id)) return false;
+  const dir = join(registry.configDir, 'file-transfers', id);
+  if (!existsSync(dir)) return false;
+  rmSync(dir, { recursive: true, force: true });
+  return true;
 }
 
 async function requestPeerScheduledTasksJson<T>(

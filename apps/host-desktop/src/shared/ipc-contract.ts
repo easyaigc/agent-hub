@@ -6,7 +6,9 @@ import type {
   HostAccessGrantSummary,
   HostAccessGrantType,
   HostLocalAdminBindingSummary,
+  HostLocalAdminFileTransferConfigResult,
   HostLocalAdminMachineTarget,
+  HostLocalAdminReceivedFileTransferItem,
   HostLocalAdminRevokeReceipt,
   HostLocalAdminUnknownReceipt,
   HostLifecycleIntent,
@@ -23,6 +25,20 @@ import type {
   ScheduledTaskTriggerSource,
   UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
+import type {
+  FrontmostAppContext,
+  ImportFormat,
+  PassphraseOptions,
+  PasswordStrengthResult,
+  RandomPasswordOptions,
+  TotpCodeResult,
+  VaultAppBinding,
+  VaultHealthReport,
+  VaultItemCategory,
+  VaultItemSummary,
+  VaultSettings,
+  VaultUrlRule,
+} from './vault-types.js';
 
 export const IPC_CHANNELS = {
   openWindowsTitlebarMenu: 'hostDesktop:openWindowsTitlebarMenu',
@@ -109,6 +125,53 @@ export const IPC_CHANNELS = {
   getUserSettings: 'hostDesktop:getUserSettings',
   updateUserSettings: 'hostDesktop:updateUserSettings',
   listAgentModelCatalogs: 'hostDesktop:listAgentModelCatalogs',
+  getToolboxState: 'hostDesktop:getToolboxState',
+  recordToolUsage: 'hostDesktop:recordToolUsage',
+  getFileTransferSnapshot: 'hostDesktop:getFileTransferSnapshot',
+  pickLocalFilesForTransfer: 'hostDesktop:pickLocalFilesForTransfer',
+  enqueueFileTransfers: 'hostDesktop:enqueueFileTransfers',
+  enqueueClipboardFileTransfers: 'hostDesktop:enqueueClipboardFileTransfers',
+  resumeFileTransfer: 'hostDesktop:resumeFileTransfer',
+  cancelFileTransfer: 'hostDesktop:cancelFileTransfer',
+  dismissFileTransferRecord: 'hostDesktop:dismissFileTransferRecord',
+  getFileTransferSettings: 'hostDesktop:getFileTransferSettings',
+  pickFileTransferDirectory: 'hostDesktop:pickFileTransferDirectory',
+  updateFileTransferSettings: 'hostDesktop:updateFileTransferSettings',
+  openLocalTransferPath: 'hostDesktop:openLocalTransferPath',
+  onFileTransferStateChanged: 'hostDesktop:onFileTransferStateChanged',
+  onOpenToolFocus: 'hostDesktop:onOpenToolFocus',
+  // Password Vault (main window)
+  vaultGetSnapshot: 'hostDesktop:vaultGetSnapshot',
+  vaultInitialize: 'hostDesktop:vaultInitialize',
+  vaultUnlock: 'hostDesktop:vaultUnlock',
+  vaultUnlockSessionBiometric: 'hostDesktop:vaultUnlockSessionBiometric',
+  vaultLock: 'hostDesktop:vaultLock',
+  vaultChangeMasterPassword: 'hostDesktop:vaultChangeMasterPassword',
+  vaultUpsertItem: 'hostDesktop:vaultUpsertItem',
+  vaultDeleteItem: 'hostDesktop:vaultDeleteItem',
+  vaultRestoreItem: 'hostDesktop:vaultRestoreItem',
+  vaultPurgeItem: 'hostDesktop:vaultPurgeItem',
+  vaultToggleFavorite: 'hostDesktop:vaultToggleFavorite',
+  vaultRevealSecret: 'hostDesktop:vaultRevealSecret',
+  vaultGetTotp: 'hostDesktop:vaultGetTotp',
+  vaultCopyField: 'hostDesktop:vaultCopyField',
+  vaultClearClipboardNow: 'hostDesktop:vaultClearClipboardNow',
+  vaultGeneratePassword: 'hostDesktop:vaultGeneratePassword',
+  vaultGeneratePassphrase: 'hostDesktop:vaultGeneratePassphrase',
+  vaultEstimateStrength: 'hostDesktop:vaultEstimateStrength',
+  vaultUpdateSettings: 'hostDesktop:vaultUpdateSettings',
+  vaultImportFromFile: 'hostDesktop:vaultImportFromFile',
+  vaultExportEncryptedBackup: 'hostDesktop:vaultExportEncryptedBackup',
+  vaultRestoreEncryptedBackup: 'hostDesktop:vaultRestoreEncryptedBackup',
+  vaultGetAutofillStatus: 'hostDesktop:vaultGetAutofillStatus',
+  vaultOpenAccessibilitySettings: 'hostDesktop:vaultOpenAccessibilitySettings',
+  vaultRegisterNativeMessaging: 'hostDesktop:vaultRegisterNativeMessaging',
+  vaultUnregisterNativeMessaging: 'hostDesktop:vaultUnregisterNativeMessaging',
+  vaultCreatePairingCode: 'hostDesktop:vaultCreatePairingCode',
+  vaultRevokeBrowserClient: 'hostDesktop:vaultRevokeBrowserClient',
+  vaultTriggerQuickFill: 'hostDesktop:vaultTriggerQuickFill',
+  onVaultStateChanged: 'hostDesktop:onVaultStateChanged',
+  onOpenVaultGenerator: 'hostDesktop:onOpenVaultGenerator',
   onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
   onStateChanged: 'hostDesktop:onStateChanged',
 } as const;
@@ -758,10 +821,15 @@ export interface DefaultModelsSettingsDto {
   easywork: AgentDefaultModelConfigDto;
 }
 
+export interface FileTransferUserSettingsDto {
+  receiveDirectory: string | null;
+}
+
 export interface UserSettingsDto {
   schemaVersion: 1;
   updatedAt: string;
   defaultModels: DefaultModelsSettingsDto;
+  fileTransfer: FileTransferUserSettingsDto;
 }
 
 export interface UserSettingsSnapshotDto {
@@ -773,7 +841,220 @@ export interface UpdateUserSettingsInputDto {
   defaultModels?: Partial<
     Record<DefaultModelAgentId, { model?: string | null; effort?: string | null }>
   >;
+  fileTransfer?: {
+    receiveDirectory?: string | null;
+  };
 }
+
+export type DesktopToolIdDto = 'file-transfer' | 'password-vault';
+
+export interface VaultClipboardStatusDto {
+  active: boolean;
+  label?: string;
+  expiresAt?: string;
+}
+
+export interface VaultBrowserPairingDto {
+  clientId: string;
+  browserName: string;
+  createdAt: string;
+  lastUsedAt?: string | undefined;
+}
+
+export interface VaultNativeMessagingBrowserStatusDto {
+  browserId: 'chrome' | 'edge' | 'brave' | 'arc' | 'firefox';
+  label: string;
+  registered: boolean;
+  manifestPath: string;
+}
+
+export interface VaultAutofillStatusDto {
+  platform: 'darwin' | 'win32' | 'other';
+  helperAvailable: boolean;
+  accessibilityTrusted: boolean | null;
+  quickFillShortcut: string;
+  quickFillRegistered: boolean;
+  nmProxyInstalled: boolean;
+  nmProxyPath: string | null;
+  extensionDirPath: string;
+  browsers: readonly VaultNativeMessagingBrowserStatusDto[];
+  pairedClients: readonly VaultBrowserPairingDto[];
+  pendingPairingCode?: {
+    code: string;
+    expiresAt: string;
+  } | null;
+}
+
+export interface VaultSnapshotDto {
+  initialized: boolean;
+  locked: boolean;
+  canBiometricReunlock: boolean;
+  biometricSupported: boolean;
+  vaultFileLabel: string;
+  itemCount: number;
+  settings: VaultSettings;
+  items: readonly VaultItemSummary[];
+  health: VaultHealthReport;
+  clipboard: VaultClipboardStatusDto;
+  autofill: VaultAutofillStatusDto;
+}
+
+export interface VaultUpsertItemInputDto {
+  id?: string | undefined;
+  category: VaultItemCategory;
+  title: string;
+  favorite?: boolean | undefined;
+  username: string;
+  password: string;
+  totpSecret?: string | undefined;
+  urls: VaultUrlRule[];
+  apps: VaultAppBinding[];
+  autoTypeSequence?: string | undefined;
+  notes?: string | undefined;
+  tags?: string[] | undefined;
+}
+
+export interface VaultRevealedSecretDto {
+  id: string;
+  password: string;
+  totpSecret?: string | undefined;
+  notes: string;
+  passwordHistory: ReadonlyArray<{ password: string; changedAt: string }>;
+}
+
+export interface VaultImportResultDto {
+  canceled?: boolean | undefined;
+  detectedFormat?: string | undefined;
+  importedCount: number;
+  skipped: number;
+  snapshot: VaultSnapshotDto;
+}
+
+export type VaultCopyFieldKind = 'username' | 'password' | 'totp';
+
+export interface QuickFillContextDto {
+  locked: boolean;
+  initialized: boolean;
+  canBiometricReunlock: boolean;
+  frontmost: FrontmostAppContext | null;
+  matchedIds: readonly string[];
+  items: readonly VaultItemSummary[];
+}
+
+export interface QuickFillExecuteInputDto {
+  itemId: string;
+  mode: 'sequence' | 'username-only' | 'password-only' | 'totp-only' | 'copy-password';
+}
+
+export interface QuickFillExecuteResultDto {
+  ok: boolean;
+  fallbackCopied?: boolean | undefined;
+  errorCode?: string | undefined;
+  message: string;
+}
+
+export const QUICK_FILL_IPC_CHANNELS = {
+  getContext: 'hostDesktopQuickFill:getContext',
+  unlockWithPassword: 'hostDesktopQuickFill:unlockWithPassword',
+  unlockWithBiometric: 'hostDesktopQuickFill:unlockWithBiometric',
+  execute: 'hostDesktopQuickFill:execute',
+  dismiss: 'hostDesktopQuickFill:dismiss',
+  onContextUpdated: 'hostDesktopQuickFill:onContextUpdated',
+} as const;
+
+export interface QuickFillApi {
+  getContext: () => Promise<QuickFillContextDto>;
+  unlockWithPassword: (masterPassword: string) => Promise<QuickFillContextDto>;
+  unlockWithBiometric: () => Promise<QuickFillContextDto>;
+  execute: (input: QuickFillExecuteInputDto) => Promise<QuickFillExecuteResultDto>;
+  dismiss: () => Promise<void>;
+  onContextUpdated: (listener: (ctx: QuickFillContextDto) => void) => () => void;
+}
+
+export interface ToolboxRecentToolEntryDto {
+  toolId: DesktopToolIdDto;
+  lastUsedAt: string;
+  useCount: number;
+}
+
+export interface ToolboxStateDto {
+  recentTools: readonly ToolboxRecentToolEntryDto[];
+  lastFileTransferPeerId?: string;
+}
+
+export type OutgoingFileTransferStatus =
+  | 'queued'
+  | 'hashing'
+  | 'preparing'
+  | 'uploading'
+  | 'verifying'
+  | 'completed'
+  | 'interrupted'
+  | 'failed'
+  | 'cancelled'
+  | 'outcome-unknown';
+
+export interface OutgoingFileTransferItemDto {
+  operationId: string;
+  peerId: string;
+  hostId: string;
+  peerName: string;
+  name: string;
+  sizeBytes: number;
+  sentBytes: number;
+  bytesPerSecond: number;
+  progress: number;
+  status: OutgoingFileTransferStatus;
+  protocol: 'resumable-upload-v1' | 'legacy-file-transfer-v1';
+  transportLabel?: string;
+  endpointUsed?: string;
+  destinationPath?: string;
+  error?: string;
+  canResume: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FileTransferSettingsSnapshotDto {
+  effectiveDirectory: string;
+  configuredDirectory: string | null;
+  defaultDirectory: string;
+  overriddenByEnv: boolean;
+  writable: boolean;
+  hostSupported: boolean;
+  hostSynced: boolean;
+  hostRunning: boolean;
+  syncNote?: string;
+  error?: string;
+  checkedAt: string;
+}
+
+export type ReceivedFileTransferItemDto = HostLocalAdminReceivedFileTransferItem;
+
+export interface FileTransferSnapshotDto {
+  checkedAt: string;
+  outgoing: readonly OutgoingFileTransferItemDto[];
+  received: readonly ReceivedFileTransferItemDto[];
+  receivedSupported: boolean;
+  receivedError?: string;
+  settings: FileTransferSettingsSnapshotDto;
+  lastPeerId?: string;
+}
+
+export interface EnqueueFileTransferSkippedDto {
+  name: string;
+  reason: string;
+}
+
+export interface EnqueueFileTransfersResultDto {
+  enqueuedCount: number;
+  skipped: readonly EnqueueFileTransferSkippedDto[];
+  clipboardEmpty?: boolean;
+  sourceLabel?: string;
+  snapshot: FileTransferSnapshotDto;
+}
+
+export type { HostLocalAdminFileTransferConfigResult };
 
 export interface AgentModelOptionDto {
   id: string;
@@ -992,6 +1273,100 @@ export interface HostDesktopApi {
   listAgentModelCatalogs: (options?: {
     agent?: DefaultModelAgentId;
   }) => Promise<AgentModelCatalogsSnapshotDto>;
+  getToolboxState: () => Promise<ToolboxStateDto>;
+  recordToolUsage: (toolId: DesktopToolIdDto) => Promise<ToolboxStateDto>;
+  getFileTransferSnapshot: () => Promise<FileTransferSnapshotDto>;
+  pickLocalFilesForTransfer: () => Promise<{ canceled: boolean; filePaths: readonly string[] }>;
+  enqueueFileTransfers: (input: {
+    peerId: string;
+    filePaths: readonly string[];
+  }) => Promise<EnqueueFileTransfersResultDto>;
+  enqueueClipboardFileTransfers: (input: {
+    peerId: string;
+  }) => Promise<EnqueueFileTransfersResultDto>;
+  resumeFileTransfer: (input: {
+    operationId: string;
+    peerId?: string;
+  }) => Promise<FileTransferSnapshotDto>;
+  cancelFileTransfer: (input: {
+    operationId: string;
+    peerId?: string;
+  }) => Promise<FileTransferSnapshotDto>;
+  dismissFileTransferRecord: (operationId: string) => Promise<FileTransferSnapshotDto>;
+  getFileTransferSettings: () => Promise<FileTransferSettingsSnapshotDto>;
+  pickFileTransferDirectory: () => Promise<{ canceled: boolean; directoryPath?: string }>;
+  updateFileTransferSettings: (input: {
+    receiveDirectory: string | null;
+  }) => Promise<FileTransferSettingsSnapshotDto>;
+  openLocalTransferPath: (input: {
+    targetPath: string;
+    revealInFolder?: boolean;
+  }) => Promise<{ opened: boolean; message?: string }>;
+  getPathForDroppedFile: (file: File) => string;
+  onFileTransferStateChanged: (listener: (snapshot: FileTransferSnapshotDto) => void) => () => void;
+  onOpenToolFocus: (listener: (toolId: DesktopToolIdDto) => void) => () => void;
+  vaultGetSnapshot: () => Promise<VaultSnapshotDto>;
+  vaultInitialize: (masterPassword: string) => Promise<VaultSnapshotDto>;
+  vaultUnlock: (masterPassword: string) => Promise<VaultSnapshotDto>;
+  vaultUnlockSessionBiometric: () => Promise<VaultSnapshotDto>;
+  vaultLock: (clearSessionBiometric?: boolean) => Promise<VaultSnapshotDto>;
+  vaultChangeMasterPassword: (input: {
+    currentMasterPassword: string;
+    newMasterPassword: string;
+  }) => Promise<VaultSnapshotDto>;
+  vaultUpsertItem: (
+    input: VaultUpsertItemInputDto,
+  ) => Promise<{ itemId: string; snapshot: VaultSnapshotDto }>;
+  vaultDeleteItem: (itemId: string) => Promise<VaultSnapshotDto>;
+  vaultRestoreItem: (itemId: string) => Promise<VaultSnapshotDto>;
+  vaultPurgeItem: (itemId: string) => Promise<VaultSnapshotDto>;
+  vaultToggleFavorite: (itemId: string) => Promise<VaultSnapshotDto>;
+  vaultRevealSecret: (itemId: string) => Promise<VaultRevealedSecretDto>;
+  vaultGetTotp: (itemId: string) => Promise<TotpCodeResult | null>;
+  vaultCopyField: (input: {
+    itemId: string;
+    field: VaultCopyFieldKind;
+  }) => Promise<{ copied: boolean; clipboard: VaultClipboardStatusDto }>;
+  vaultClearClipboardNow: () => Promise<VaultClipboardStatusDto>;
+  vaultGeneratePassword: (options?: Partial<RandomPasswordOptions>) => Promise<{
+    password: string;
+    strength: PasswordStrengthResult;
+  }>;
+  vaultGeneratePassphrase: (options?: Partial<PassphraseOptions>) => Promise<{
+    password: string;
+    strength: PasswordStrengthResult;
+  }>;
+  vaultEstimateStrength: (password: string) => Promise<PasswordStrengthResult>;
+  vaultUpdateSettings: (partial: Partial<VaultSettings>) => Promise<VaultSnapshotDto>;
+  vaultImportFromFile: (format?: ImportFormat) => Promise<VaultImportResultDto>;
+  vaultExportEncryptedBackup: () => Promise<{
+    canceled: boolean;
+    path?: string;
+    revision?: number;
+  }>;
+  vaultRestoreEncryptedBackup: (
+    backupMasterPassword: string,
+  ) => Promise<{ canceled: boolean; snapshot?: VaultSnapshotDto }>;
+  vaultGetAutofillStatus: () => Promise<VaultAutofillStatusDto>;
+  vaultOpenAccessibilitySettings: () => Promise<{ opened: boolean; message: string }>;
+  vaultRegisterNativeMessaging: (customExtensionIds?: readonly string[]) => Promise<{
+    proxyPath: string;
+    browsers: readonly VaultNativeMessagingBrowserStatusDto[];
+    snapshot: VaultSnapshotDto;
+  }>;
+  vaultUnregisterNativeMessaging: () => Promise<{
+    browsers: readonly VaultNativeMessagingBrowserStatusDto[];
+    snapshot: VaultSnapshotDto;
+  }>;
+  vaultCreatePairingCode: () => Promise<{
+    code: string;
+    expiresAt: string;
+    snapshot: VaultSnapshotDto;
+  }>;
+  vaultRevokeBrowserClient: (clientId: string) => Promise<VaultSnapshotDto>;
+  vaultTriggerQuickFill: () => Promise<{ triggered: boolean }>;
+  onVaultStateChanged: (listener: (snapshot: VaultSnapshotDto) => void) => () => void;
+  onOpenVaultGenerator: (listener: () => void) => () => void;
   onAgentInstallStateChanged: (listener: (state: AgentInstallStateDto) => void) => () => void;
   onStateChanged: (listener: () => void) => () => void;
 }

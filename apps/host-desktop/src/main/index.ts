@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   ipcMain,
   Menu,
   MenuItem,
@@ -33,6 +34,7 @@ import {
   type DesktopScheduledTaskTargetRequestDto,
   type DesktopScheduledTaskToggleRequestDto,
   type DesktopScheduledTaskUpdateRequestDto,
+  type DesktopToolIdDto,
   type DesktopUpdateStateDto,
   type LocalInstallationDto,
   type InstallableAgentId,
@@ -41,7 +43,18 @@ import {
   type RelayConnectionTestInputDto,
   type UpdateNetworkModeInputDto,
   type UpdateUserSettingsInputDto,
+  type VaultCopyFieldKind,
+  type VaultUpsertItemInputDto,
 } from '../shared/ipc-contract.js';
+import { isKnownDesktopToolId } from '../shared/toolbox-registry.js';
+import type {
+  ImportFormat,
+  PassphraseOptions,
+  RandomPasswordOptions,
+  VaultSettings,
+} from './vault-core/index.js';
+import { extractClipboardFilesForTransfer } from './clipboard-files.js';
+import { QuickFillWindowController } from './quick-fill-window.js';
 import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
 import {
   createStandaloneRescueUpdater,
@@ -52,6 +65,7 @@ import { RescueWindows } from './rescue-window.js';
 import { HostDesktopServiceController } from './service-controller.js';
 import { handleWindowsSquirrelEvents } from './squirrel-events.js';
 import { DesktopManagerStore } from './store.js';
+import { VaultService } from './vault-service.js';
 import { detectWindowsProcessElevated } from './windows-elevation.js';
 
 // Handle Windows Squirrel lifecycle flags FIRST so install/update/uninstall never touch independent Host
@@ -360,6 +374,8 @@ function createMainWindow(): BrowserWindow {
 function registerSecureIpc(
   controller: HostDesktopServiceController,
   readiness: RendererReadiness,
+  vaultService: VaultService,
+  quickFill: QuickFillWindowController,
 ): void {
   const handle = <Args extends unknown[], Result>(
     channel: string,
@@ -616,6 +632,248 @@ function registerSecureIpc(
     }
     return controller.listAgentModelCatalogs(agent ? { agent } : undefined);
   });
+  handle(IPC_CHANNELS.getToolboxState, () => controller.getToolboxState());
+  handle(IPC_CHANNELS.recordToolUsage, (toolId: DesktopToolIdDto) => {
+    if (!isKnownDesktopToolId(toolId)) {
+      throw new Error('Unsupported desktop tool');
+    }
+    return controller.recordToolUsage(toolId);
+  });
+  handle(IPC_CHANNELS.getFileTransferSnapshot, () => controller.getFileTransferSnapshot());
+  handle(IPC_CHANNELS.pickLocalFilesForTransfer, async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { canceled: true, filePaths: [] };
+    }
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要发送的文件',
+      properties: ['openFile', 'multiSelections'],
+    });
+    return { canceled: res.canceled, filePaths: res.filePaths };
+  });
+  handle(
+    IPC_CHANNELS.enqueueFileTransfers,
+    (input: { peerId: string; filePaths: readonly string[] }) => {
+      if (!input || typeof input.peerId !== 'string' || !Array.isArray(input.filePaths)) {
+        throw new Error('Invalid file transfer request');
+      }
+      return controller.enqueueFileTransfers({
+        peerId: input.peerId,
+        filePaths: input.filePaths,
+        sourceLabel: '拖入',
+      });
+    },
+  );
+  handle(IPC_CHANNELS.enqueueClipboardFileTransfers, async (input: { peerId: string }) => {
+    if (!input || typeof input.peerId !== 'string') {
+      throw new Error('Invalid clipboard file transfer request');
+    }
+    const extracted = await extractClipboardFilesForTransfer(
+      clipboard,
+      join(app.getPath('temp'), 'agent-hub-clipboard'),
+    );
+    if (extracted.kind === 'empty' || extracted.paths.length === 0) {
+      return {
+        enqueuedCount: 0,
+        skipped: [],
+        clipboardEmpty: true,
+        snapshot: await controller.getFileTransferSnapshot(),
+      };
+    }
+    return await controller.enqueueFileTransfers({
+      peerId: input.peerId,
+      filePaths: extracted.paths,
+      cleanupPaths: extracted.cleanupPaths,
+      sourceLabel: extracted.sourceLabel,
+    });
+  });
+  handle(IPC_CHANNELS.resumeFileTransfer, (input: { operationId: string; peerId?: string }) =>
+    controller.resumeFileTransfer(input),
+  );
+  handle(IPC_CHANNELS.cancelFileTransfer, (input: { operationId: string; peerId?: string }) =>
+    controller.cancelFileTransfer(input),
+  );
+  handle(IPC_CHANNELS.dismissFileTransferRecord, (operationId: string) =>
+    controller.dismissFileTransferRecord(operationId),
+  );
+  handle(IPC_CHANNELS.getFileTransferSettings, () => controller.getFileTransferSettings());
+  handle(IPC_CHANNELS.pickFileTransferDirectory, async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { canceled: true };
+    }
+    const current = await controller.getFileTransferSettings().catch(() => null);
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择本地文件保存位置',
+      ...(current?.effectiveDirectory && existsSync(current.effectiveDirectory)
+        ? { defaultPath: current.effectiveDirectory }
+        : {}),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true };
+    }
+    return { canceled: false, directoryPath: res.filePaths[0] };
+  });
+  handle(IPC_CHANNELS.updateFileTransferSettings, (input: { receiveDirectory: string | null }) =>
+    controller.updateFileTransferSettings(input),
+  );
+  handle(
+    IPC_CHANNELS.openLocalTransferPath,
+    (input: { targetPath: string; revealInFolder?: boolean }) =>
+      controller.openLocalTransferPath(input),
+  );
+
+  // ==================== PASSWORD VAULT IPC ====================
+  handle(IPC_CHANNELS.vaultGetSnapshot, async () => vaultService.getSnapshot());
+  handle(IPC_CHANNELS.vaultInitialize, (masterPassword: string) =>
+    vaultService.initialize(String(masterPassword ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultUnlock, (masterPassword: string) =>
+    vaultService.unlock(String(masterPassword ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultUnlockSessionBiometric, () => vaultService.unlockWithSessionBiometric());
+  handle(IPC_CHANNELS.vaultLock, async (clearSessionBiometric?: boolean) =>
+    vaultService.lock(Boolean(clearSessionBiometric)),
+  );
+  handle(
+    IPC_CHANNELS.vaultChangeMasterPassword,
+    (input: { currentMasterPassword: string; newMasterPassword: string }) =>
+      vaultService.changeMasterPassword(
+        String(input?.currentMasterPassword ?? ''),
+        String(input?.newMasterPassword ?? ''),
+      ),
+  );
+  handle(IPC_CHANNELS.vaultUpsertItem, async (input: VaultUpsertItemInputDto) =>
+    vaultService.upsertItem(input),
+  );
+  handle(IPC_CHANNELS.vaultDeleteItem, async (itemId: string) =>
+    vaultService.deleteItem(String(itemId ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultRestoreItem, async (itemId: string) =>
+    vaultService.restoreItem(String(itemId ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultPurgeItem, async (itemId: string) =>
+    vaultService.purgeItem(String(itemId ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultToggleFavorite, async (itemId: string) =>
+    vaultService.toggleFavorite(String(itemId ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultRevealSecret, async (itemId: string) =>
+    vaultService.revealSecret(String(itemId ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultGetTotp, async (itemId: string) =>
+    vaultService.getTotp(String(itemId ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultCopyField, (input: { itemId: string; field: VaultCopyFieldKind }) =>
+    vaultService.copyFieldByItemId(String(input?.itemId ?? ''), input?.field),
+  );
+  handle(IPC_CHANNELS.vaultClearClipboardNow, () => vaultService.clearClipboardNow());
+  handle(IPC_CHANNELS.vaultGeneratePassword, async (options?: Partial<RandomPasswordOptions>) =>
+    vaultService.generatePassword(options),
+  );
+  handle(IPC_CHANNELS.vaultGeneratePassphrase, async (options?: Partial<PassphraseOptions>) =>
+    vaultService.generatePassphrase(options),
+  );
+  handle(IPC_CHANNELS.vaultEstimateStrength, async (password: string) =>
+    vaultService.estimateStrength(String(password ?? '')),
+  );
+  handle(IPC_CHANNELS.vaultUpdateSettings, async (partial: Partial<VaultSettings>) =>
+    vaultService.updateSettings(partial),
+  );
+  handle(IPC_CHANNELS.vaultImportFromFile, async (format?: ImportFormat) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { canceled: true, importedCount: 0, skipped: 0, snapshot: vaultService.getSnapshot() };
+    }
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要导入的密码文件（Chrome / Bitwarden / 1Password CSV 或 JSON）',
+      filters: [
+        { name: '密码导出文件', extensions: ['csv', 'json'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true, importedCount: 0, skipped: 0, snapshot: vaultService.getSnapshot() };
+    }
+    const rawText = readFileSync(res.filePaths[0], 'utf8');
+    return vaultService.importFromText(rawText, format ?? 'auto');
+  });
+  handle(IPC_CHANNELS.vaultExportEncryptedBackup, async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { canceled: true };
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: '导出密码箱加密备份',
+      defaultPath: `agent-hub-vault-backup-${stamp}.ahvault`,
+      filters: [{ name: 'Agent Hub 加密密码库', extensions: ['ahvault'] }],
+    });
+    if (res.canceled || !res.filePath) {
+      return { canceled: true };
+    }
+    const exported = vaultService.exportEncryptedBackupToPath(res.filePath);
+    return { canceled: false, ...exported };
+  });
+  handle(IPC_CHANNELS.vaultRestoreEncryptedBackup, async (backupMasterPassword: string) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { canceled: true };
+    }
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择加密密码库备份文件 (.ahvault)',
+      filters: [{ name: 'Agent Hub 加密密码库', extensions: ['ahvault'] }],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true };
+    }
+    const snapshot = await vaultService.restoreEncryptedBackupFromPath(
+      res.filePaths[0],
+      String(backupMasterPassword ?? ''),
+    );
+    return { canceled: false, snapshot };
+  });
+  handle(IPC_CHANNELS.vaultGetAutofillStatus, () => vaultService.refreshAutofillStatus());
+  handle(IPC_CHANNELS.vaultOpenAccessibilitySettings, async () => {
+    if (process.platform === 'darwin') {
+      try {
+        await shell.openExternal(
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+        );
+        return {
+          opened: true,
+          message: '已打开 macOS「隐私与安全性 → 辅助功能」，请勾选 Agent Hub Host Manager 后返回',
+        };
+      } catch {
+        // Fallback below
+      }
+    }
+    return {
+      opened: false,
+      message: '请手动在系统设置中开启辅助功能权限',
+    };
+  });
+  handle(
+    IPC_CHANNELS.vaultRegisterNativeMessaging,
+    async (customExtensionIds?: readonly string[]) => {
+      const res = vaultService.nmServer.installStableProxyAndRegisterManifests(customExtensionIds);
+      return { ...res, snapshot: vaultService.getSnapshot() };
+    },
+  );
+  handle(IPC_CHANNELS.vaultUnregisterNativeMessaging, async () => {
+    const browsers = vaultService.nmServer.unregisterManifests();
+    return { browsers, snapshot: vaultService.getSnapshot() };
+  });
+  handle(IPC_CHANNELS.vaultCreatePairingCode, async () => {
+    const pending = vaultService.nmServer.createPairingCode();
+    return { ...pending, snapshot: vaultService.getSnapshot() };
+  });
+  handle(IPC_CHANNELS.vaultRevokeBrowserClient, async (clientId: string) => {
+    vaultService.nmServer.revokeClient(String(clientId ?? ''));
+    return vaultService.getSnapshot();
+  });
+  handle(IPC_CHANNELS.vaultTriggerQuickFill, async () => {
+    await quickFill.trigger();
+    return { triggered: true };
+  });
 }
 
 function configureWindowsTitlebarMenu(controller: HostDesktopServiceController): void {
@@ -672,6 +930,9 @@ function configureWindowsTitlebarMenu(controller: HostDesktopServiceController):
 
 let trayInstallation: LocalInstallationDto | undefined;
 
+let activeVaultService: VaultService | null = null;
+let activeQuickFillController: QuickFillWindowController | null = null;
+
 async function updateTrayMenu(
   controller: HostDesktopServiceController,
   updateOnly?: DesktopUpdateStateDto,
@@ -709,6 +970,55 @@ async function updateTrayMenu(
       },
     },
     {
+      label: '快速工具',
+      submenu: [
+        {
+          label: '文件互传',
+          click: () => {
+            showMainWindow();
+            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'file-transfer');
+            }
+          },
+        },
+        {
+          label: '密码箱',
+          click: () => {
+            showMainWindow();
+            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'password-vault');
+            }
+          },
+        },
+        {
+          label:
+            process.platform === 'darwin' ? '快速回填浮窗 (⌘⇧\\)' : '快速回填浮窗 (Ctrl+Shift+\\)',
+          click: () => {
+            void activeQuickFillController?.trigger();
+          },
+        },
+        {
+          label: '生成强密码',
+          click: () => {
+            showMainWindow();
+            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'password-vault');
+              mainWindow.webContents.send(IPC_CHANNELS.onOpenVaultGenerator);
+            }
+          },
+        },
+        { type: 'separator' },
+        {
+          label: '立即锁定密码箱',
+          enabled: Boolean(activeVaultService && !activeVaultService.isLocked()),
+          click: () => {
+            activeVaultService?.lock(true);
+            void updateTrayMenu(controller).catch(() => {});
+          },
+        },
+      ],
+    },
+    {
       label: inst.running ? '停止本机监听' : '启动本机监听',
       enabled: inst.installed,
       click: () => {
@@ -744,6 +1054,177 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
     const img = await win.webContents.capturePage();
     writeFileSync(join(outDir, filename), img.toPNG());
   };
+
+  if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_VAULT_ONLY === '1') {
+    const waitFor = async (expr: string, timeoutMs = 10_000) => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        const ok = await win.webContents.executeJavaScript(`Boolean(${expr})`);
+        if (ok) return true;
+        await wait(120);
+      }
+      throw new Error(`Timed out waiting for: ${expr}`);
+    };
+
+    const readLayoutRects = async () =>
+      (await win.webContents.executeJavaScript(`(() => {
+        const pick = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
+        };
+        return {
+          header: pick('[data-testid="main-header"], .windows-titlebar, .ft-breadcrumb-bar'),
+          workspace: pick('[data-testid="vault-workspace"]'),
+          listPane: pick('[data-testid="vault-list-pane"]'),
+          detailPane: pick('[data-testid="vault-detail-pane"]'),
+        };
+      })()`)) as Record<string, { x: number; y: number; w: number; h: number } | null>;
+
+    win.setContentSize(1080, 700);
+    await wait(500);
+    await waitFor(`document.querySelector('[data-testid="overview-tool-card-password-vault"]')`);
+    await capture('vault-01-overview.png');
+
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-nav="toolbox"]')?.click()`,
+    );
+    await waitFor(`document.querySelector('[data-testid="toolbox-card-password-vault"]')`);
+    await capture('vault-02-toolbox.png');
+
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="toolbox-card-password-vault"]')?.click()`,
+    );
+    await waitFor(`document.querySelector('[data-testid="vault-init-password"]')`);
+
+    // Initialize vault through real UI + IPC (using test-only master password)
+    await win.webContents.executeJavaScript(`(async () => {
+      await window.hostDesktop.vaultInitialize('VaultAccept#2027!');
+      await window.hostDesktop.vaultUpsertItem({
+        category: 'web',
+        title: 'GitHub 企业账号',
+        favorite: true,
+        username: 'dev@example.com',
+        password: 'K9#mP2$vL8@xQ4!nR7wZ',
+        totpSecret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+        urls: [{ url: 'https://github.com', matchMode: 'origin' }],
+        apps: [],
+        notes: '研发仓库与发布审批',
+      });
+      await window.hostDesktop.vaultUpsertItem({
+        category: 'app',
+        title: 'Navicat 生产只读库',
+        favorite: false,
+        username: 'db_readonly',
+        password: 'R7$cV3!hJ9@pM5#zB2xF',
+        urls: [],
+        apps: [{ platform: window.hostDesktop.platform === 'win32' ? 'win32' : 'darwin', appIdentifier: window.hostDesktop.platform === 'win32' ? 'navicat.exe' : 'com.premiumsoft.NavicatPremium', displayName: 'Navicat' }],
+        notes: '只读审计',
+      });
+    })()`);
+    await waitFor(`document.querySelector('[data-testid="vault-workspace"]')`);
+    await wait(350);
+    await capture('vault-03-workspace-1080.png');
+
+    // Measure zero-shift across modal open/close & clipboard copy at 1080x700
+    const rects1080Before = await readLayoutRects();
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="vault-new-item-btn"]')?.click()`,
+    );
+    await waitFor(`document.querySelector('[data-testid="vault-item-modal"]')`);
+    const modalChecks = await win.webContents.executeJavaScript(`(async () => {
+      const passInput = document.querySelector('[data-testid="vault-form-password"]');
+      const details = document.querySelector('[data-testid="vault-form-more-details"]');
+      const maskedByDefault = passInput?.getAttribute('type') === 'password';
+      const moreCollapsedByDefault = details?.open === false;
+      const genBtn = document.querySelector('[data-testid="vault-inline-generate-btn"]');
+      genBtn?.click();
+      await new Promise((r) => setTimeout(r, 250));
+      return {
+        maskedByDefault,
+        moreCollapsedByDefault,
+        inlineGeneratedLength: passInput?.value?.length ?? 0,
+      };
+    })()`);
+    await capture('vault-04-create-modal-inline-gen.png');
+
+    // Close modal via Escape & verify 0px layout shift
+    await win.webContents.executeJavaScript(
+      `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`,
+    );
+    await wait(250);
+    // Trigger password copy -> clipboard pill appears in fixed top bar (verify 0px shift)
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="vault-copy-password-btn"]')?.click()`,
+    );
+    await wait(300);
+    const rects1080After = await readLayoutRects();
+
+    // Check minimum window 880x560 layout & zero-shift
+    win.setContentSize(880, 560);
+    await wait(450);
+    const rects880Before = await readLayoutRects();
+    await capture('vault-05-workspace-880.png');
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="vault-open-generator-btn"]')?.click()`,
+    );
+    await waitFor(`document.querySelector('[data-testid="vault-generator-modal"]')`);
+    await wait(200);
+    await win.webContents.executeJavaScript(
+      `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`,
+    );
+    await wait(250);
+    const rects880After = await readLayoutRects();
+
+    // Settings -> Password Vault page
+    win.setContentSize(1080, 700);
+    await wait(300);
+    await win.webContents.executeJavaScript(
+      `document.querySelector('[data-action="open-vault-settings"]')?.click()`,
+    );
+    await waitFor(`document.querySelector('[data-section="password-vault-settings"]')`);
+    await capture('vault-06-settings.png');
+
+    const diffRects = (a: typeof rects1080Before, b: typeof rects1080After) => {
+      const diffs: Record<string, number> = {};
+      for (const key of Object.keys(a)) {
+        const ra = a[key];
+        const rb = b[key];
+        if (!ra || !rb) {
+          diffs[key] = -1;
+        } else {
+          diffs[key] = Math.max(
+            Math.abs(ra.x - rb.x),
+            Math.abs(ra.y - rb.y),
+            Math.abs(ra.w - rb.w),
+            Math.abs(ra.h - rb.h),
+          );
+        }
+      }
+      return diffs;
+    };
+
+    const report = {
+      ok: true,
+      platform: process.platform,
+      modalChecks,
+      rects1080Before,
+      rects1080After,
+      shift1080Px: diffRects(rects1080Before, rects1080After),
+      rects880Before,
+      rects880After,
+      shift880Px: diffRects(rects880Before, rects880After),
+      capturedAt: new Date().toISOString(),
+    };
+    writeFileSync(
+      join(outDir, 'desktop-vault-acceptance.json'),
+      JSON.stringify(report, null, 2) + '\n',
+    );
+    isQuitting = true;
+    app.quit();
+    return;
+  }
 
   if (allowTestOverrides && process.env.HOST_DESKTOP_ACCEPTANCE_SCHEDULES_ONLY === '1') {
     win.setContentSize(1240, 800);
@@ -1380,6 +1861,10 @@ if (!squirrelEvent.handled) {
             const errMsg = await shell.openPath(dirPath);
             if (errMsg) throw new Error(errMsg);
           },
+          revealItemInFolder: async (filePath) => {
+            if (acceptanceCaptureDir) return;
+            shell.showItemInFolder(filePath);
+          },
           requestAppQuit: () => {
             isQuitting = true;
             app.quit();
@@ -1555,6 +2040,11 @@ if (!squirrelEvent.handled) {
               mainWindow.webContents.send(IPC_CHANNELS.onAgentInstallStateChanged, installState);
             }
           },
+          onFileTransferStateChanged: (snapshot) => {
+            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.onFileTransferStateChanged, snapshot);
+            }
+          },
           onStateChanged: () => {
             scheduleStateChangedBroadcast();
           },
@@ -1622,8 +2112,51 @@ if (!squirrelEvent.handled) {
           installDownloadedUpdate: () => controller.installDownloadedUpdate(),
         },
       });
+      const vaultStateDir = join(
+        prereleaseE2eConfig?.storeDir ??
+          (allowTestOverrides ? process.env.HOST_DESKTOP_STORE_DIR : undefined) ??
+          join(app.getPath('userData'), 'manager-state'),
+        'vault',
+      );
+      const vaultConfigDir =
+        prereleaseE2eConfig || acceptanceCaptureDir
+          ? join(vaultStateDir, 'config')
+          : allowTestOverrides && process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
+            ? process.env.HOST_DESKTOP_UNIFIED_CONFIG_DIR
+            : resolveAgentHubConfigDir();
+      let quickFill: QuickFillWindowController | null = null;
+      const vaultService: VaultService = new VaultService({
+        stateDir: vaultStateDir,
+        configDir: vaultConfigDir,
+        onStateChanged: (snapshot) => {
+          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+            mainWindow.webContents.send(IPC_CHANNELS.onVaultStateChanged, snapshot);
+          }
+          void updateTrayMenu(controller).catch(() => {});
+        },
+        onQuickFillShortcutChanged: (shortcut): boolean =>
+          quickFill ? quickFill.registerShortcut(shortcut) : false,
+        onContentProtectionChanged: (enabled) => {
+          // Preserve capturePage() visibility during automated visual acceptance runs
+          if (acceptanceCaptureDir || !mainWindow || mainWindow.isDestroyed()) return;
+          mainWindow.setContentProtection(Boolean(enabled));
+        },
+      });
+      quickFill = new QuickFillWindowController(vaultService);
+      activeVaultService = vaultService;
+      activeQuickFillController = quickFill;
+      quickFill.registerIpc();
+      void vaultService.start().catch(() => {});
+      if (!acceptanceCaptureDir && !prereleaseE2eConfig) {
+        quickFill.registerShortcut(vaultService.getSnapshot().settings.quickFillShortcut);
+      }
+      app.once('before-quit', () => {
+        quickFill.destroy();
+        void vaultService.stop().catch(() => {});
+      });
+
       try {
-        registerSecureIpc(controller, rescueWindows.readiness);
+        registerSecureIpc(controller, rescueWindows.readiness, vaultService, quickFill);
         if (process.platform === 'win32') configureWindowsTitlebarMenu(controller);
         mainWindow = createMainWindow();
       } catch {

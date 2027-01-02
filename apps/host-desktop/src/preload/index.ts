@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { IPC_CHANNELS, type HostDesktopApi } from '../shared/ipc-contract.js';
 
 let failedDocument = false;
@@ -135,6 +135,94 @@ const api: HostDesktopApi = {
   updateUserSettings: (input) => ipcRenderer.invoke(IPC_CHANNELS.updateUserSettings, input),
   listAgentModelCatalogs: (options) =>
     ipcRenderer.invoke(IPC_CHANNELS.listAgentModelCatalogs, options),
+  getToolboxState: () => ipcRenderer.invoke(IPC_CHANNELS.getToolboxState),
+  recordToolUsage: (toolId) => ipcRenderer.invoke(IPC_CHANNELS.recordToolUsage, toolId),
+  getFileTransferSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.getFileTransferSnapshot),
+  pickLocalFilesForTransfer: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalFilesForTransfer),
+  enqueueFileTransfers: (input) => ipcRenderer.invoke(IPC_CHANNELS.enqueueFileTransfers, input),
+  enqueueClipboardFileTransfers: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.enqueueClipboardFileTransfers, input),
+  resumeFileTransfer: (input) => ipcRenderer.invoke(IPC_CHANNELS.resumeFileTransfer, input),
+  cancelFileTransfer: (input) => ipcRenderer.invoke(IPC_CHANNELS.cancelFileTransfer, input),
+  dismissFileTransferRecord: (operationId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.dismissFileTransferRecord, operationId),
+  getFileTransferSettings: () => ipcRenderer.invoke(IPC_CHANNELS.getFileTransferSettings),
+  pickFileTransferDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.pickFileTransferDirectory),
+  updateFileTransferSettings: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.updateFileTransferSettings, input),
+  openLocalTransferPath: (input) => ipcRenderer.invoke(IPC_CHANNELS.openLocalTransferPath, input),
+  getPathForDroppedFile: (file) => webUtils.getPathForFile(file),
+  onFileTransferStateChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: Parameters<typeof listener>[0]) =>
+      listener(snapshot);
+    ipcRenderer.on(IPC_CHANNELS.onFileTransferStateChanged, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.onFileTransferStateChanged, handler);
+    };
+  },
+  onOpenToolFocus: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, toolId: Parameters<typeof listener>[0]) =>
+      listener(toolId);
+    ipcRenderer.on(IPC_CHANNELS.onOpenToolFocus, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.onOpenToolFocus, handler);
+    };
+  },
+  vaultGetSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.vaultGetSnapshot),
+  vaultInitialize: (masterPassword) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultInitialize, masterPassword),
+  vaultUnlock: (masterPassword) => ipcRenderer.invoke(IPC_CHANNELS.vaultUnlock, masterPassword),
+  vaultUnlockSessionBiometric: () => ipcRenderer.invoke(IPC_CHANNELS.vaultUnlockSessionBiometric),
+  vaultLock: (clearSessionBiometric) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultLock, clearSessionBiometric),
+  vaultChangeMasterPassword: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultChangeMasterPassword, input),
+  vaultUpsertItem: (input) => ipcRenderer.invoke(IPC_CHANNELS.vaultUpsertItem, input),
+  vaultDeleteItem: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultDeleteItem, itemId),
+  vaultRestoreItem: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultRestoreItem, itemId),
+  vaultPurgeItem: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultPurgeItem, itemId),
+  vaultToggleFavorite: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultToggleFavorite, itemId),
+  vaultRevealSecret: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultRevealSecret, itemId),
+  vaultGetTotp: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultGetTotp, itemId),
+  vaultCopyField: (input) => ipcRenderer.invoke(IPC_CHANNELS.vaultCopyField, input),
+  vaultClearClipboardNow: () => ipcRenderer.invoke(IPC_CHANNELS.vaultClearClipboardNow),
+  vaultGeneratePassword: (options) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultGeneratePassword, options),
+  vaultGeneratePassphrase: (options) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultGeneratePassphrase, options),
+  vaultEstimateStrength: (password) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultEstimateStrength, password),
+  vaultUpdateSettings: (partial) => ipcRenderer.invoke(IPC_CHANNELS.vaultUpdateSettings, partial),
+  vaultImportFromFile: (format) => ipcRenderer.invoke(IPC_CHANNELS.vaultImportFromFile, format),
+  vaultExportEncryptedBackup: () => ipcRenderer.invoke(IPC_CHANNELS.vaultExportEncryptedBackup),
+  vaultRestoreEncryptedBackup: (backupMasterPassword) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultRestoreEncryptedBackup, backupMasterPassword),
+  vaultGetAutofillStatus: () => ipcRenderer.invoke(IPC_CHANNELS.vaultGetAutofillStatus),
+  vaultOpenAccessibilitySettings: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultOpenAccessibilitySettings),
+  vaultRegisterNativeMessaging: (customExtensionIds) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultRegisterNativeMessaging, customExtensionIds),
+  vaultUnregisterNativeMessaging: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultUnregisterNativeMessaging),
+  vaultCreatePairingCode: () => ipcRenderer.invoke(IPC_CHANNELS.vaultCreatePairingCode),
+  vaultRevokeBrowserClient: (clientId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultRevokeBrowserClient, clientId),
+  vaultTriggerQuickFill: () => ipcRenderer.invoke(IPC_CHANNELS.vaultTriggerQuickFill),
+  onVaultStateChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: Parameters<typeof listener>[0]) =>
+      listener(snapshot);
+    ipcRenderer.on(IPC_CHANNELS.onVaultStateChanged, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.onVaultStateChanged, handler);
+    };
+  },
+  onOpenVaultGenerator: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on(IPC_CHANNELS.onOpenVaultGenerator, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.onOpenVaultGenerator, handler);
+    };
+  },
   onAgentInstallStateChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
       listener(state);

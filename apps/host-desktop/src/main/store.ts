@@ -9,12 +9,16 @@ import {
   writeAtomicPrivateFile,
 } from '@codex-manage/service-runtime';
 import type {
+  DesktopToolIdDto,
   DiagnosticEntryDto,
   InboundBindingViewDto,
   PeerComputerDto,
   PeerRelayRouteDto,
   PeerRouteDto,
+  ToolboxRecentToolEntryDto,
+  ToolboxStateDto,
 } from '../shared/ipc-contract.js';
+import { isKnownDesktopToolId } from '../shared/toolbox-registry.js';
 import { redactDiagnosticText } from '../shared/redaction.js';
 
 export interface SecretProtector {
@@ -137,6 +141,10 @@ export interface DesktopManagerPersistedState {
     minAcceptedSequence: number;
     minSecurityVersion?: string;
   };
+  toolbox?: {
+    recentTools: ToolboxRecentToolEntryDto[];
+    lastFileTransferPeerId?: string;
+  };
   diagnostics: DiagnosticEntryDto[];
 }
 
@@ -208,6 +216,35 @@ export class DesktopManagerStore {
       compareSemver(parsed.manifestPolicy.minSecurityVersion, '0.0.0');
       minSecurityVersion = parsed.manifestPolicy.minSecurityVersion.trim();
     }
+    const rawToolbox = parsed.toolbox;
+    const recentTools: ToolboxRecentToolEntryDto[] = [];
+    if (rawToolbox && typeof rawToolbox === 'object' && Array.isArray(rawToolbox.recentTools)) {
+      for (const entry of rawToolbox.recentTools) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          isKnownDesktopToolId(entry.toolId) &&
+          typeof entry.lastUsedAt === 'string' &&
+          Number.isFinite(Date.parse(entry.lastUsedAt))
+        ) {
+          recentTools.push({
+            toolId: entry.toolId,
+            lastUsedAt: entry.lastUsedAt,
+            useCount:
+              typeof entry.useCount === 'number' && Number.isInteger(entry.useCount) && entry.useCount > 0
+                ? entry.useCount
+                : 1,
+          });
+        }
+      }
+    }
+    const lastFileTransferPeerId =
+      rawToolbox &&
+      typeof rawToolbox === 'object' &&
+      typeof rawToolbox.lastFileTransferPeerId === 'string' &&
+      rawToolbox.lastFileTransferPeerId.trim()
+        ? rawToolbox.lastFileTransferPeerId.trim()
+        : undefined;
     return {
       version: 1,
       ...(typeof parsed.hostStateDir === 'string' ? { hostStateDir: parsed.hostStateDir } : {}),
@@ -221,6 +258,14 @@ export class DesktopManagerStore {
         minAcceptedSequence: seq,
         ...(minSecurityVersion ? { minSecurityVersion } : {}),
       },
+      ...(recentTools.length > 0 || lastFileTransferPeerId
+        ? {
+            toolbox: {
+              recentTools,
+              ...(lastFileTransferPeerId ? { lastFileTransferPeerId } : {}),
+            },
+          }
+        : {}),
       diagnostics: Array.isArray(parsed.diagnostics)
         ? parsed.diagnostics.slice(0, MAX_DIAGNOSTICS)
         : [],
@@ -552,6 +597,51 @@ export class DesktopManagerStore {
       /* Diagnostics must not throw when storage is locked/corrupted. */
     }
     return safe;
+  }
+
+  getToolboxState(): ToolboxStateDto {
+    const tb = this.state.toolbox;
+    return {
+      recentTools: tb ? [...tb.recentTools] : [],
+      ...(tb?.lastFileTransferPeerId ? { lastFileTransferPeerId: tb.lastFileTransferPeerId } : {}),
+    };
+  }
+
+  recordToolUsage(toolId: DesktopToolIdDto): ToolboxStateDto {
+    const now = new Date().toISOString();
+    const prev = this.state.toolbox?.recentTools ?? [];
+    const existing = prev.find((item) => item.toolId === toolId);
+    const nextEntry: ToolboxRecentToolEntryDto = {
+      toolId,
+      lastUsedAt: now,
+      useCount: (existing?.useCount ?? 0) + 1,
+    };
+    const nextList = [nextEntry, ...prev.filter((item) => item.toolId !== toolId)].slice(0, 16);
+    this.state.toolbox = {
+      ...(this.state.toolbox ?? { recentTools: [] }),
+      recentTools: nextList,
+    };
+    try {
+      this.persist();
+    } catch {
+      /* Tool usage telemetry must not fail UX if storage is locked. */
+    }
+    return this.getToolboxState();
+  }
+
+  setLastFileTransferPeerId(peerId: string): void {
+    const trimmed = peerId.trim();
+    if (!trimmed) return;
+    if (this.state.toolbox?.lastFileTransferPeerId === trimmed) return;
+    this.state.toolbox = {
+      recentTools: this.state.toolbox?.recentTools ?? [],
+      lastFileTransferPeerId: trimmed,
+    };
+    try {
+      this.persist();
+    } catch {
+      /* Non-fatal preference update. */
+    }
   }
 
   getDiagnostics(): readonly DiagnosticEntryDto[] {

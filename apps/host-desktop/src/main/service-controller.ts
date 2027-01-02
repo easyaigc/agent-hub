@@ -1,11 +1,12 @@
 import { grantCopyBlock } from '../shared/grant-display.js';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import {
   canonicalRelayOrigin,
   formatRelayInviteUri,
+  HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY,
   HOST_LOCAL_ADMIN_MODELS_CAPABILITY,
   machineRuntimeTargetKey,
   parseRelayInviteUri,
@@ -47,6 +48,7 @@ import {
   probeUnifiedPeer,
   readLifecycleOperation,
   reportPeerScheduledTaskRun,
+  resolveDefaultFileTransferDirectory,
   resolveHostAutostartPlan,
   runPeerScheduledTask,
   sendPeerAntigravityMessage,
@@ -91,11 +93,15 @@ import type {
   DesktopScheduledTaskToggleRequestDto,
   DesktopScheduledTaskUpdateRequestDto,
   DesktopScheduledTasksSnapshotDto,
+  DesktopToolIdDto,
   DesktopUpdateRecoveryResultDto,
   DesktopUpdateStateDto,
   DiagnosticEntryDto,
   DiscoverySessionDto,
   DownloadsSnapshotDto,
+  EnqueueFileTransfersResultDto,
+  FileTransferSettingsSnapshotDto,
+  FileTransferSnapshotDto,
   HostAccessGrantCreatedDto,
   InboundBindingsSnapshotDto,
   InboundBindingViewDto,
@@ -109,15 +115,18 @@ import type {
   PeerAntigravitySendResultDto,
   PeerAntigravitySummaryDto,
   PeerComputerDto,
+  ReceivedFileTransferItemDto,
   RelayConnectionTestInputDto,
   RelayConnectionTestResultDto,
   RelayInviteUriResultDto,
   ScheduledTaskHostSummaryDto,
+  ToolboxStateDto,
   UpdateNetworkModeInputDto,
   UpdateUserSettingsInputDto,
   UserSettingsSnapshotDto,
 } from '../shared/ipc-contract.js';
 import { isWorkspaceUnavailable } from '../shared/peer-status.js';
+import { DesktopFileTransferManager } from './file-transfer-manager.js';
 import { hostInstallErrorCode } from '../shared/host-install.js';
 import { AgentInstallerManager } from './agent-installer.js';
 import {
@@ -197,6 +206,7 @@ export interface ServiceControllerOptions {
   openExternalUrl?: (url: string) => Promise<void>;
   openInstallerPath?: (filePath: string) => Promise<void>;
   openDirectoryPath?: (dirPath: string) => Promise<void>;
+  revealItemInFolder?: (filePath: string) => Promise<void>;
   openEasyWorkApp?: () => Promise<{ opened: boolean; message: string }>;
   openAntigravityApp?: () => Promise<{ opened: boolean; message: string }>;
   openInstalledAgentApp?: (
@@ -207,6 +217,7 @@ export interface ServiceControllerOptions {
   onStateChanged?: () => void;
   onUpdateStateChanged?: (state: DesktopUpdateStateDto) => void;
   onAgentInstallStateChanged?: (state: AgentInstallStateDto) => void;
+  onFileTransferStateChanged?: (snapshot: FileTransferSnapshotDto) => void;
 }
 
 function detectExistingHostStateDir(
@@ -429,6 +440,10 @@ export class HostDesktopServiceController {
   private readonly unifiedRegistry?: UnifiedPeerRegistry;
   private readonly networkConfigStore: SharedNetworkConfigStore;
   private readonly userSettingsStore: UserSettingsStore;
+  private readonly fileTransferManager: DesktopFileTransferManager;
+  private cachedReceivedFiles: readonly ReceivedFileTransferItemDto[] = [];
+  private cachedFileTransferSettings: FileTransferSettingsSnapshotDto | null = null;
+  private fileTransferBroadcastPending = false;
   private relayCandidates: PeerComputerDto[] = [];
   private relayDiscoveryError: string | null = null;
   private relayDiscoveryGeneration = 0;
@@ -512,6 +527,32 @@ export class HostDesktopServiceController {
     });
     this.userSettingsStore = new UserSettingsStore({
       ...(options.unifiedConfigDir !== undefined ? { configDir: options.unifiedConfigDir } : {}),
+    });
+    this.fileTransferManager = new DesktopFileTransferManager({
+      resolveRegistry: () => this.resolveUnifiedRegistry(),
+      resolvePeerName: (hostId, fallbackPeer) => {
+        if (fallbackPeer) return fallbackPeer.alias || fallbackPeer.name;
+        const reg = this.unifiedRegistry ?? new UnifiedPeerRegistry();
+        const found = reg
+          .listPeers()
+          .find((p) => p.agentId === 'codex' && p.target.hostId === hostId);
+        if (found) return found.alias || found.name;
+        const stored = this.store
+          .listPeers()
+          .find((p) => p.agentId === 'codex' && p.target.hostId === hostId);
+        return stored?.alias || stored?.name || hostId.slice(0, 8);
+      },
+      resolvePeerIdForHost: (hostId) => {
+        const reg = this.unifiedRegistry ?? new UnifiedPeerRegistry();
+        const found = reg
+          .listPeers()
+          .find((p) => p.agentId === 'codex' && p.target.hostId === hostId);
+        if (found) return found.id;
+        return hostId;
+      },
+      onChanged: () => {
+        this.emitFileTransferUpdate();
+      },
     });
     try {
       this.networkConfigStore.reconcilePendingTransaction();
@@ -4833,5 +4874,366 @@ export class HostDesktopServiceController {
       codex,
       easywork,
     };
+  }
+
+  private emitFileTransferUpdate(): void {
+    if (!this.options.onFileTransferStateChanged || this.fileTransferBroadcastPending) return;
+    this.fileTransferBroadcastPending = true;
+    void this.buildLightweightFileTransferSnapshot()
+      .then((snap) => {
+        this.options.onFileTransferStateChanged?.(snap);
+      })
+      .catch(() => {
+        /* Best-effort push; renderer can always pull fresh snapshot. */
+      })
+      .finally(() => {
+        this.fileTransferBroadcastPending = false;
+      });
+  }
+
+  private async buildLightweightFileTransferSnapshot(): Promise<FileTransferSnapshotDto> {
+    const settings = this.cachedFileTransferSettings ?? (await this.getFileTransferSettings());
+    const toolbox = this.store.getToolboxState();
+    return {
+      checkedAt: new Date().toISOString(),
+      outgoing: this.fileTransferManager.listOutgoing(),
+      received: this.cachedReceivedFiles,
+      receivedSupported: settings.hostSupported,
+      settings,
+      ...(toolbox.lastFileTransferPeerId ? { lastPeerId: toolbox.lastFileTransferPeerId } : {}),
+    };
+  }
+
+  private validateLocalSaveDirectoryCandidate(inputPath: string): string {
+    const trimmed = inputPath.trim();
+    if (!trimmed || !isAbsolute(trimmed)) {
+      throw new Error('文件保存位置必须是绝对路径');
+    }
+    const resolved = resolve(trimmed);
+    if (parse(resolved).root === resolved) {
+      throw new Error('不能直接使用磁盘根目录作为文件保存位置');
+    }
+    if (process.platform === 'win32') {
+      const lower = resolved.toLowerCase();
+      for (const seg of ['\\windows', '\\program files', '\\program files (x86)']) {
+        const idx = lower.indexOf(seg);
+        if (idx >= 0 && (lower.length === idx + seg.length || lower[idx + seg.length] === '\\')) {
+          throw new Error('不能将系统目录设为文件保存位置');
+        }
+      }
+    } else {
+      for (const sysRoot of ['/System', '/Library', '/usr', '/bin', '/sbin', '/etc', '/private/etc', '/dev', '/proc', '/sys']) {
+        if (resolved === sysRoot || resolved.startsWith(sysRoot + '/')) {
+          throw new Error('不能将系统目录设为文件保存位置');
+        }
+      }
+    }
+    if (existsSync(resolved)) {
+      const st = lstatSync(resolved);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error('所选路径包含符号链接或不是有效目录，请选择真实的本地文件夹');
+      }
+      if (realpathSync(resolved) !== resolved) {
+        throw new Error('所选路径或其上级目录包含符号链接，请选择真实目录');
+      }
+      try {
+        accessSync(resolved, fsConstants.R_OK | fsConstants.W_OK);
+      } catch {
+        throw new Error('当前账号没有该目录的写入权限，请选择其他文件夹');
+      }
+    } else {
+      let cursor = dirname(resolved);
+      while (true) {
+        if (existsSync(cursor)) {
+          const st = lstatSync(cursor);
+          if (st.isSymbolicLink() || !st.isDirectory() || realpathSync(cursor) !== resolve(cursor)) {
+            throw new Error('所选路径的上级目录包含符号链接，请选择真实目录');
+          }
+          break;
+        }
+        const parent = dirname(cursor);
+        if (parent === cursor) break;
+        cursor = parent;
+      }
+    }
+    return resolved;
+  }
+
+  async getToolboxState(): Promise<ToolboxStateDto> {
+    return this.store.getToolboxState();
+  }
+
+  async recordToolUsage(toolId: DesktopToolIdDto): Promise<ToolboxStateDto> {
+    const next = this.store.recordToolUsage(toolId);
+    this.options.onStateChanged?.();
+    return next;
+  }
+
+  async getFileTransferSettings(): Promise<FileTransferSettingsSnapshotDto> {
+    const checkedAt = new Date().toISOString();
+    const defaultDirectory = resolveDefaultFileTransferDirectory();
+    let configuredDirectory: string | null;
+    try {
+      configuredDirectory = this.userSettingsStore.read().fileTransfer.receiveDirectory;
+    } catch {
+      configuredDirectory = null;
+    }
+
+    let hostRunning = false;
+    try {
+      const snap = await this.inspectRawAsync();
+      hostRunning = snap.running;
+      if (snap.localAdminEndpoint) {
+        const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+        if (capabilities.includes(HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY)) {
+          const res = await client.getFileTransferConfig(target);
+          const result: FileTransferSettingsSnapshotDto = {
+            effectiveDirectory: res.effectiveDirectory,
+            configuredDirectory: res.overriddenByEnv ? null : (res.configuredDirectory ?? configuredDirectory),
+            defaultDirectory: res.defaultDirectory,
+            overriddenByEnv: res.overriddenByEnv,
+            writable: res.writable,
+            hostSupported: true,
+            hostSynced: true,
+            hostRunning: true,
+            ...(res.overriddenByEnv
+              ? { syncNote: '当前由环境变量 HOST_AGENT_TRANSFER_DIR 固定指定' }
+              : { syncNote: '已即时生效（本机 Host 已同步）' }),
+            ...(res.error ? { error: res.error } : {}),
+            checkedAt: res.checkedAt,
+          };
+          this.cachedFileTransferSettings = result;
+          return result;
+        }
+        const fallbackDir = resolve(configuredDirectory ?? defaultDirectory);
+        const legacyResult: FileTransferSettingsSnapshotDto = {
+          effectiveDirectory: defaultDirectory,
+          configuredDirectory,
+          defaultDirectory,
+          overriddenByEnv: false,
+          writable: true,
+          hostSupported: false,
+          hostSynced: configuredDirectory === null,
+          hostRunning: true,
+          syncNote:
+            configuredDirectory !== null
+              ? `已保存偏好（${fallbackDir}），更新本机 Host 后立即生效`
+              : '当前运行中的 Host 版本较旧，暂不支持在线更改保存目录',
+          checkedAt,
+        };
+        this.cachedFileTransferSettings = legacyResult;
+        return legacyResult;
+      }
+    } catch {
+      /* Local Host stopped or local admin temporarily unavailable. */
+    }
+
+    const effectiveDirectory = resolve(configuredDirectory ?? defaultDirectory);
+    const offlineResult: FileTransferSettingsSnapshotDto = {
+      effectiveDirectory,
+      configuredDirectory,
+      defaultDirectory,
+      overriddenByEnv: false,
+      writable: true,
+      hostSupported: false,
+      hostSynced: false,
+      hostRunning,
+      syncNote: hostRunning
+        ? '本机 Host 管理通道暂不可用，已读取本地保存配置'
+        : '本机 Host 当前未运行，配置将在下次启动监听后自动生效',
+      checkedAt,
+    };
+    this.cachedFileTransferSettings = offlineResult;
+    return offlineResult;
+  }
+
+  async updateFileTransferSettings(input: {
+    receiveDirectory: string | null;
+  }): Promise<FileTransferSettingsSnapshotDto> {
+    const normalized =
+      input.receiveDirectory === null || !input.receiveDirectory.trim()
+        ? null
+        : this.validateLocalSaveDirectoryCandidate(input.receiveDirectory);
+    const defaultDirectory = resolveDefaultFileTransferDirectory();
+
+    let hostSupported = false;
+    let hostRunning = false;
+    let hostResult:
+      | Awaited<ReturnType<HostLocalAdminClient['setFileTransferConfig']>>
+      | null = null;
+
+    try {
+      const snap = await this.inspectRawAsync();
+      hostRunning = snap.running;
+      if (snap.localAdminEndpoint) {
+        const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+        if (capabilities.includes(HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY)) {
+          hostSupported = true;
+          hostResult = await client.setFileTransferConfig(target, normalized);
+        }
+      }
+    } catch (err) {
+      if (hostSupported) {
+        throw err;
+      }
+    }
+
+    this.userSettingsStore.update({
+      fileTransfer: { receiveDirectory: normalized },
+    });
+    this.options.onStateChanged?.();
+
+    const checkedAt = new Date().toISOString();
+    const result: FileTransferSettingsSnapshotDto = hostResult
+      ? {
+          effectiveDirectory: hostResult.effectiveDirectory,
+          configuredDirectory: normalized,
+          defaultDirectory: hostResult.defaultDirectory,
+          overriddenByEnv: hostResult.overriddenByEnv,
+          writable: hostResult.writable,
+          hostSupported: true,
+          hostSynced: true,
+          hostRunning: true,
+          syncNote: '已即时生效（本机 Host 已同步）',
+          ...(hostResult.error ? { error: hostResult.error } : {}),
+          checkedAt: hostResult.checkedAt,
+        }
+      : {
+          effectiveDirectory: resolve(normalized ?? defaultDirectory),
+          configuredDirectory: normalized,
+          defaultDirectory,
+          overriddenByEnv: false,
+          writable: true,
+          hostSupported: false,
+          hostSynced: false,
+          hostRunning,
+          syncNote: hostRunning
+            ? '已保存偏好，更新或重启本机 Host 后生效'
+            : '已保存设置，本机 Host 下次启动监听时自动生效',
+          checkedAt,
+        };
+    this.cachedFileTransferSettings = result;
+    this.emitFileTransferUpdate();
+    return result;
+  }
+
+  async getFileTransferSnapshot(): Promise<FileTransferSnapshotDto> {
+    const checkedAt = new Date().toISOString();
+    const settings = await this.getFileTransferSettings();
+    let received: readonly ReceivedFileTransferItemDto[] = [];
+    let receivedSupported = false;
+    let receivedError: string | undefined;
+
+    try {
+      const snap = await this.inspectRawAsync();
+      if (snap.localAdminEndpoint) {
+        const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+        if (capabilities.includes(HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY)) {
+          receivedSupported = true;
+          const res = await client.listReceivedFileTransfers(target, 100);
+          received = res.files;
+        }
+      }
+    } catch (err) {
+      receivedError = err instanceof Error ? err.message : '读取本机已接收文件失败';
+    }
+
+    this.cachedReceivedFiles = received;
+    const toolbox = this.store.getToolboxState();
+    return {
+      checkedAt,
+      outgoing: this.fileTransferManager.listOutgoing(),
+      received,
+      receivedSupported,
+      ...(receivedError ? { receivedError } : {}),
+      settings,
+      ...(toolbox.lastFileTransferPeerId ? { lastPeerId: toolbox.lastFileTransferPeerId } : {}),
+    };
+  }
+
+  async enqueueFileTransfers(input: {
+    peerId: string;
+    filePaths: readonly string[];
+    cleanupPaths?: readonly string[];
+    sourceLabel?: string;
+  }): Promise<EnqueueFileTransfersResultDto> {
+    this.store.recordToolUsage('file-transfer');
+    this.store.setLastFileTransferPeerId(input.peerId);
+    const { enqueuedCount, skipped } = this.fileTransferManager.enqueueFiles({
+      peerId: input.peerId,
+      filePaths: input.filePaths,
+      ...(input.cleanupPaths ? { cleanupPaths: input.cleanupPaths } : {}),
+    });
+    const snapshot = await this.getFileTransferSnapshot();
+    return {
+      enqueuedCount,
+      skipped,
+      ...(input.sourceLabel ? { sourceLabel: input.sourceLabel } : {}),
+      snapshot,
+    };
+  }
+
+  async resumeFileTransfer(input: {
+    operationId: string;
+    peerId?: string;
+  }): Promise<FileTransferSnapshotDto> {
+    this.store.recordToolUsage('file-transfer');
+    this.fileTransferManager.resumeTransfer(input.operationId, input.peerId);
+    return await this.getFileTransferSnapshot();
+  }
+
+  async cancelFileTransfer(input: {
+    operationId: string;
+    peerId?: string;
+  }): Promise<FileTransferSnapshotDto> {
+    await this.fileTransferManager.cancelTransfer(input.operationId, input.peerId);
+    return await this.getFileTransferSnapshot();
+  }
+
+  async dismissFileTransferRecord(operationId: string): Promise<FileTransferSnapshotDto> {
+    this.fileTransferManager.dismissRecord(operationId);
+    return await this.getFileTransferSnapshot();
+  }
+
+  async openLocalTransferPath(input: {
+    targetPath: string;
+    revealInFolder?: boolean;
+  }): Promise<{ opened: boolean; message?: string }> {
+    const requested = resolve(input.targetPath.trim());
+    const snap = await this.getFileTransferSnapshot();
+    const allowedDirs = new Set([
+      resolve(snap.settings.effectiveDirectory),
+      resolve(snap.settings.defaultDirectory),
+      ...(snap.settings.configuredDirectory ? [resolve(snap.settings.configuredDirectory)] : []),
+    ]);
+    const allowedFiles = new Set(snap.received.map((f) => resolve(f.destinationPath)));
+
+    if (allowedDirs.has(requested)) {
+      if (!existsSync(requested)) {
+        return { opened: false, message: '目录尚未创建（收到首个文件后会自动创建）' };
+      }
+      if (this.options.openDirectoryPath) {
+        await this.options.openDirectoryPath(requested);
+        return { opened: true };
+      }
+      return { opened: false, message: '当前环境不支持打开文件夹' };
+    }
+
+    if (allowedFiles.has(requested)) {
+      if (!existsSync(requested)) {
+        return { opened: false, message: '该文件已被移动或删除' };
+      }
+      if (input.revealInFolder && this.options.revealItemInFolder) {
+        await this.options.revealItemInFolder(requested);
+        return { opened: true };
+      }
+      if (this.options.openInstallerPath) {
+        await this.options.openInstallerPath(requested);
+        return { opened: true };
+      }
+      return { opened: false, message: '当前环境不支持打开文件' };
+    }
+
+    throw new Error('仅允许打开本机文件互传接收目录或已接收的文件');
   }
 }

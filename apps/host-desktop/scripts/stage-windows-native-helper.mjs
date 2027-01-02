@@ -18,6 +18,7 @@ const signCacheDir = join(appRoot, '.cache/windows-signed');
 const BINARIES = [
   ['agent-hub-win-helper.exe', 'Agent Hub Windows Native Helper'],
   ['agent-hub-win-launcher.exe', 'Agent Hub Windows Host Launcher'],
+  ['agent-hub-vault-nm-proxy.exe', 'Agent Hub Vault Native Messaging Proxy'],
 ];
 
 function resolveRustupTool(name) {

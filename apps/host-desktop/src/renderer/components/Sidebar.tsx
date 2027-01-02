@@ -6,7 +6,7 @@ import { SidebarIcon } from './SidebarIcon.js';
 import { SidebarUpdateControl, type SidebarUpdateProps } from './SidebarUpdateControl.js';
 
 export type NavTab =
-  'overview' | 'service' | 'discovery' | 'authorization' | 'schedules' | 'settings';
+  'overview' | 'service' | 'discovery' | 'authorization' | 'schedules' | 'toolbox' | 'settings';
 
 const settingsGroups = [
   {
@@ -17,6 +17,18 @@ const settingsGroups = [
         icon: 'settings',
         label: '常规',
         keywords: '设置 登录 自启 自动启动 本机服务 监听 后台 配置文件',
+      },
+      {
+        id: 'fileTransfer',
+        icon: 'fileTransfer',
+        label: '文件互传',
+        keywords: '文件 互传 保存 位置 目录 文件夹 下载 接收 路径',
+      },
+      {
+        id: 'passwordVault',
+        icon: 'passwordVault',
+        label: '密码箱',
+        keywords: '密码 密码箱 安全 锁定 回填 自动回填 浏览器 扩展 快捷键 导入 备份 2FA TOTP',
       },
       {
         id: 'updates',
@@ -48,7 +60,7 @@ interface Props {
   onSection: (next: SettingsSection) => void;
   installation: LocalInstallationDto | null;
   direct: boolean;
-  counts: Record<'overview' | 'discovery' | 'authorization' | 'schedules', number>;
+  counts: Record<'overview' | 'discovery' | 'authorization' | 'schedules' | 'toolbox', number>;
   updates: SidebarUpdateProps;
 }
 
@@ -172,6 +184,7 @@ export function Sidebar({
     { id: 'discovery', label: direct ? '局域网发现' : '设备发现', count: counts.discovery },
     { id: 'authorization', label: '授权管理', count: counts.authorization },
     { id: 'schedules', label: '定时任务', count: counts.schedules },
+    { id: 'toolbox', label: '工具箱', count: counts.toolbox },
     { id: 'settings', label: '设置' },
   ];
 

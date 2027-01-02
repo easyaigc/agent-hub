@@ -10,9 +10,10 @@ const PRE_URL_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /agenthub:\/\/[^\s"'`]+/gi,
   /ahrelay:\/\/[^\s"'`]+/gi,
+  /otpauth:\/\/[^\s"'`]+/gi,
   /ah[pt]_[A-Za-z0-9_-]{20,}/g,
   /(?:easyWorkCode|pairingCode)["'\s:=]+[0-9]{6}/gi,
-  /(?:hostKey|roomSecret|accessToken|token|privateKey|ciphertext|secret|authorization)["'\s:=]+[A-Za-z0-9_+/=-]{12,}/gi,
+  /(?:hostKey|roomSecret|accessToken|token|privateKey|ciphertext|secret|authorization|masterPassword|totpSecret|passphrase|vaultKey|recoveryKey)["'\s:=]+[^\s"',;}\]]{6,}/gi,
 ];
 
 const HTTPS_URL_PATTERN = /https:\/\/[^\s"'`<>()]*/g;
@@ -83,6 +84,12 @@ export function sanitizeDiagnosticRecord<T extends Record<string, unknown>>(
     'ciphertext',
     'secret',
     'password',
+    'masterpassword',
+    'totpsecret',
+    'passphrase',
+    'vaultkey',
+    'recoverykey',
+    'otpauth',
     'rawbody',
     'prompt',
     'message',

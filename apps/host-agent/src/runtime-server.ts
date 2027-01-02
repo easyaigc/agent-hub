@@ -67,10 +67,12 @@ import {
 import {
   createEasyWorkThread,
   fetchEasyWorkHistory,
+  resolveDefaultFileTransferDirectory,
   sendEasyWorkMessage,
   setEasyWorkThreadArchived,
   summarizeNetworkConfig,
   UnifiedPeerRegistry,
+  UserSettingsStore,
 } from '@codex-manage/service-runtime';
 import { ScheduledTaskEngine, type ScheduledTaskDispatcher } from './scheduled-tasks.js';
 import {
@@ -287,11 +289,20 @@ export async function startRuntimeServer() {
       process.env.CODEX_HOME ??
       dirname(dirname(process.env.CODEX_SOCKET ?? join(homedir(), '.codex', 'ipc', 'ipc.sock'))),
   });
-  const fileTransfers = new FileTransfers(
-    session.hostId,
-    directory,
-    resolve(process.env.HOST_AGENT_TRANSFER_DIR ?? join(homedir(), 'Downloads', 'Agent Hub')),
+  const defaultTransferDirectory = resolveDefaultFileTransferDirectory();
+  const envTransferDirectory = process.env.HOST_AGENT_TRANSFER_DIR?.trim() || null;
+  let configuredTransferDirectory: string | null = null;
+  if (!envTransferDirectory) {
+    try {
+      configuredTransferDirectory = new UserSettingsStore().read().fileTransfer.receiveDirectory;
+    } catch {
+      /* Ignore unreadable/uninitialized user settings at startup and fall back to default directory. */
+    }
+  }
+  const initialTransferDirectory = resolve(
+    envTransferDirectory ?? configuredTransferDirectory ?? defaultTransferDirectory,
   );
+  const fileTransfers = new FileTransfers(session.hostId, directory, initialTransferDirectory);
   const uploadTarget = session.readingTarget();
   const uploadScope = createHash('sha256')
     .update(
@@ -484,7 +495,7 @@ export async function startRuntimeServer() {
       antigravityFileTransfers = new FileTransfers(
         session.hostId,
         agyStateDir,
-        resolve(process.env.HOST_AGENT_TRANSFER_DIR ?? join(homedir(), 'Downloads', 'Agent Hub')),
+        fileTransfers.destinationDirectory,
       );
       const agyUploadScope = createHash('sha256')
         .update(
@@ -3320,6 +3331,70 @@ export async function startRuntimeServer() {
               };
             }
             return { checkedAt, codex, antigravity: agy };
+          },
+        },
+        fileTransfers: {
+          getConfig: async () => {
+            const check = await fileTransfers.checkDestinationWritable();
+            return {
+              effectiveDirectory: fileTransfers.destinationDirectory,
+              configuredDirectory: envTransferDirectory ? null : configuredTransferDirectory,
+              defaultDirectory: defaultTransferDirectory,
+              overriddenByEnv: Boolean(envTransferDirectory),
+              writable: check.writable,
+              checkedAt: new Date().toISOString(),
+              ...(check.error ? { error: check.error } : {}),
+            };
+          },
+          setConfig: async (receiveDirectory) => {
+            if (envTransferDirectory) {
+              throw new RuntimeError(
+                409,
+                '当前保存位置由环境变量 HOST_AGENT_TRANSFER_DIR 固定指定，界面修改暂不生效',
+                'TRANSFER_DIR_OVERRIDDEN_BY_ENV',
+              );
+            }
+            const nextTarget = receiveDirectory ?? defaultTransferDirectory;
+            const applied = await fileTransfers.setDestinationDirectory(nextTarget);
+            if (antigravityFileTransfers) {
+              await antigravityFileTransfers.setDestinationDirectory(applied);
+            }
+            configuredTransferDirectory = receiveDirectory ? applied : null;
+            const check = await fileTransfers.checkDestinationWritable();
+            return {
+              effectiveDirectory: applied,
+              configuredDirectory: configuredTransferDirectory,
+              defaultDirectory: defaultTransferDirectory,
+              overriddenByEnv: false,
+              writable: check.writable,
+              checkedAt: new Date().toISOString(),
+              ...(check.error ? { error: check.error } : {}),
+            };
+          },
+          listReceived: async (limit = 100) => {
+            const bounded = Math.max(1, Math.min(200, limit));
+            const codexFiles = (await fileTransfers.listLocalReceived(bounded)).map((item) => ({
+              ...item,
+              sourceAgent: 'codex' as const,
+            }));
+            const agyFiles = antigravityFileTransfers
+              ? (await antigravityFileTransfers.listLocalReceived(bounded)).map((item) => ({
+                  ...item,
+                  sourceAgent: 'antigravity' as const,
+                }))
+              : [];
+            const byId = new Map<string, (typeof codexFiles)[number] | (typeof agyFiles)[number]>();
+            for (const item of [...codexFiles, ...agyFiles]) {
+              if (!byId.has(item.id)) byId.set(item.id, item);
+            }
+            const merged = [...byId.values()]
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+              .slice(0, bounded);
+            return {
+              effectiveDirectory: fileTransfers.destinationDirectory,
+              checkedAt: new Date().toISOString(),
+              files: merged,
+            };
           },
         },
         target: () => session.readingTarget(),

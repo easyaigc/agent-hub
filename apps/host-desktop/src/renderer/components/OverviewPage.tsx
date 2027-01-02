@@ -3,12 +3,16 @@ import { PeerTable, formatAntigravityMeta } from './PeerTable.js';
 import type {
   AgentInstallStateDto,
   CompanionStatusDto,
+  DesktopToolIdDto,
   DiscoverySessionDto,
   InstallableAgentId,
   LocalInstallationDto,
   NetworkModeSnapshotDto,
   PeerComputerDto,
+  ToolboxStateDto,
+  VaultSnapshotDto,
 } from '../../shared/ipc-contract.js';
+import { resolveRecentTools } from '../../shared/toolbox-registry.js';
 import {
   AntigravityIcon,
   CodexIcon,
@@ -16,6 +20,7 @@ import {
   EasyWorkIcon,
   type DeviceStatusTone,
 } from './BrandIcons.js';
+import { ToolCard } from './ToolCard.js';
 import {
   peerAvatarStatusTone,
   resolvePeerRowPresentation,
@@ -60,6 +65,11 @@ interface Props {
   onOpenAgentSetup: (agentId: InstallableAgentId) => void;
   onOpenInstalledAgentApp: (agentId: InstallableAgentId) => void;
   onOpenPermissionGuide: () => void;
+  toolboxState: ToolboxStateDto | null;
+  activeTransferCount: number;
+  vaultSnapshot?: VaultSnapshotDto | null;
+  onOpenTool: (toolId: DesktopToolIdDto) => void;
+  onOpenToolbox: () => void;
 }
 
 function serviceStatePill(state: LocalInstallationDto['state']): { label: string; cls: string } {
@@ -103,7 +113,13 @@ export function OverviewPage({
   onOpenAgentSetup,
   onOpenInstalledAgentApp,
   onOpenPermissionGuide,
+  toolboxState,
+  activeTransferCount,
+  vaultSnapshot,
+  onOpenTool,
+  onOpenToolbox,
 }: Props) {
+  const recentTools = resolveRecentTools(toolboxState?.recentTools ?? [], 4);
   const pill = installation
     ? serviceStatePill(installation.state)
     : { label: '读取中', cls: 'pill-neutral' };
@@ -580,6 +596,46 @@ export function OverviewPage({
             onSelectPeer={onSelectPeer}
           />
         )}
+      </div>
+
+      {/* Recently Used Tools Card */}
+      <div className="card" data-testid="overview-recent-tools-card">
+        <div className="card-header" style={{ marginBottom: 12 }}>
+          <div>
+            <h2 className="card-title">最近使用的工具</h2>
+            <div className="card-subtitle">快捷进入常用跨电脑工具</div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            data-testid="overview-all-tools-btn"
+            onClick={onOpenToolbox}
+          >
+            全部工具
+          </button>
+        </div>
+        <div className="tool-card-grid">
+          {recentTools.map((tool) => {
+            const vaultBadge =
+              tool.id === 'password-vault' && vaultSnapshot
+                ? vaultSnapshot.initialized
+                  ? vaultSnapshot.locked
+                    ? { text: '已锁定', tone: 'neutral' as const }
+                    : { text: '已解锁', tone: 'success' as const }
+                  : { text: '未设置', tone: 'neutral' as const }
+                : null;
+            return (
+              <ToolCard
+                key={tool.id}
+                tool={tool}
+                activeCount={tool.id === 'file-transfer' ? activeTransferCount : 0}
+                statusBadge={vaultBadge}
+                onClick={() => onOpenTool(tool.id)}
+                testId={`overview-tool-card-${tool.id}`}
+              />
+            );
+          })}
+        </div>
       </div>
     </div>
   );

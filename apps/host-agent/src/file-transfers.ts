@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
-import { open, readFile, readdir, rm, realpath, lstat, link } from 'node:fs/promises';
-import { join, resolve, extname, basename } from 'node:path';
+import { access, open, readFile, readdir, rm, realpath, lstat, link } from 'node:fs/promises';
+import { dirname, isAbsolute, join, parse, resolve, extname, basename } from 'node:path';
 import {
   parseFileTransferManifest,
   type FileTransferManifest,
@@ -17,16 +17,160 @@ import {
   assertPrivateFileAsync,
 } from '@codex-manage/codex-adapter';
 
-/** Host-owned, fixed destination. This service never submits an Agent command. */
+const FORBIDDEN_SYSTEM_ROOTS_POSIX = [
+  '/System',
+  '/Library',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/etc',
+  '/private/etc',
+  '/dev',
+  '/proc',
+  '/sys',
+];
+
+const FORBIDDEN_SYSTEM_ROOTS_WIN = ['\\windows', '\\program files', '\\program files (x86)'];
+
+function assertAllowedTransferDirectoryPath(inputPath: string): string {
+  const trimmed = inputPath.trim();
+  if (!trimmed || !isAbsolute(trimmed)) {
+    throw new RuntimeError(400, '文件保存位置必须是绝对路径', 'INVALID_TRANSFER_DIRECTORY');
+  }
+  const resolved = resolve(trimmed);
+  if (parse(resolved).root === resolved) {
+    throw new RuntimeError(400, '不能直接使用磁盘根目录作为文件保存位置', 'INVALID_TRANSFER_DIRECTORY');
+  }
+  if (process.platform === 'win32') {
+    const lower = resolved.toLowerCase();
+    for (const seg of FORBIDDEN_SYSTEM_ROOTS_WIN) {
+      const idx = lower.indexOf(seg);
+      if (idx >= 0 && (lower.length === idx + seg.length || lower[idx + seg.length] === '\\')) {
+        throw new RuntimeError(400, '不能将系统目录设为文件保存位置', 'INVALID_TRANSFER_DIRECTORY');
+      }
+    }
+  } else {
+    for (const sysRoot of FORBIDDEN_SYSTEM_ROOTS_POSIX) {
+      if (resolved === sysRoot || resolved.startsWith(sysRoot + '/')) {
+        throw new RuntimeError(400, '不能将系统目录设为文件保存位置', 'INVALID_TRANSFER_DIRECTORY');
+      }
+    }
+  }
+  return resolved;
+}
+
+/** Host-owned destination with hot-reload support. This service never submits an Agent command. */
 export class FileTransfers {
   private readonly records: string;
   private readonly active = new Set<string>();
+  private currentDestinationDirectory: string;
   constructor(
     private readonly hostId: string,
     stateDirectory: string,
-    readonly destinationDirectory: string,
+    destinationDirectory: string,
   ) {
     this.records = join(stateDirectory, 'file-transfers');
+    this.currentDestinationDirectory = resolve(destinationDirectory);
+  }
+  get destinationDirectory(): string {
+    return this.currentDestinationDirectory;
+  }
+  async setDestinationDirectory(nextDirectory: string): Promise<string> {
+    const resolved = assertAllowedTransferDirectoryPath(nextDirectory);
+    await this.ensureDestinationDirectory(resolved);
+    this.currentDestinationDirectory = resolved;
+    return resolved;
+  }
+  async checkDestinationWritable(): Promise<{ writable: boolean; error?: string }> {
+    try {
+      await this.ensureDestinationDirectory(this.currentDestinationDirectory);
+      return { writable: true };
+    } catch (error) {
+      return {
+        writable: false,
+        error: error instanceof Error ? error.message : '文件接收目录不可写',
+      };
+    }
+  }
+  private async assertAncestorsNotSymlink(targetPath: string): Promise<void> {
+    let cursor = targetPath;
+    while (true) {
+      try {
+        const st = await lstat(cursor);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new RuntimeError(
+            409,
+            '文件接收目录已变化或包含符号链接，请在电脑上检查',
+            'TRANSFER_DESTINATION_UNSAFE',
+          );
+        }
+        if ((await realpath(cursor)) !== resolve(cursor)) {
+          throw new RuntimeError(
+            409,
+            '文件接收目录已变化或包含符号链接，请在电脑上检查',
+            'TRANSFER_DESTINATION_UNSAFE',
+          );
+        }
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          const parent = dirname(cursor);
+          if (parent === cursor) return;
+          cursor = parent;
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+  private async ensureDestinationDirectory(path: string): Promise<void> {
+    const resolved = resolve(path);
+    try {
+      let existing;
+      try {
+        existing = await lstat(resolved);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        existing = null;
+      }
+      if (!existing) {
+        await this.assertAncestorsNotSymlink(dirname(resolved));
+        await makePrivateDirectory(resolved);
+      } else if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new RuntimeError(
+          409,
+          '文件接收目录已变化或包含符号链接，请在电脑上检查',
+          'TRANSFER_DESTINATION_UNSAFE',
+        );
+      }
+      if (!(await lstat(resolved)).isDirectory() || (await realpath(resolved)) !== resolved) {
+        throw new RuntimeError(
+          409,
+          '文件接收目录已变化或包含符号链接，请在电脑上检查',
+          'TRANSFER_DESTINATION_UNSAFE',
+        );
+      }
+      await access(resolved, constants.R_OK | constants.W_OK);
+    } catch (error) {
+      if ((error as { code?: string }).code === 'UNSAFE_WINDOWS_PRIVATE_STATE')
+        throw Object.assign(
+          new RuntimeError(
+            409,
+            '文件接收目录已变化或包含符号链接，请在电脑上检查',
+            'TRANSFER_DESTINATION_UNSAFE',
+          ),
+          { cause: error },
+        );
+      if (error instanceof RuntimeError) throw error;
+      if ((error as NodeJS.ErrnoException).code === 'EACCES' || (error as NodeJS.ErrnoException).code === 'EPERM' || (error as NodeJS.ErrnoException).code === 'EROFS') {
+        throw new RuntimeError(
+          403,
+          '当前账号没有该目录的写入权限，请选择其他文件夹',
+          'TRANSFER_DESTINATION_NOT_WRITABLE',
+        );
+      }
+      throw error;
+    }
   }
   private async directory(path: string) {
     try {
@@ -57,13 +201,13 @@ export class FileTransfers {
       throw new RuntimeError(400, '无效传输 ID', 'INVALID_TRANSFER_ID');
     return join(this.records, id + '.json');
   }
-  private destination(manifest: FileTransferManifest) {
+  private expectedFilename(manifest: FileTransferManifest) {
     const extension = extname(manifest.name);
     // Stable unique names avoid replacing existing files, including after a lost response.
-    return join(
-      this.destinationDirectory,
-      `${basename(manifest.name, extension)} (${manifest.id})${extension}`,
-    );
+    return `${basename(manifest.name, extension)} (${manifest.id})${extension}`;
+  }
+  private destination(manifest: FileTransferManifest) {
+    return join(this.currentDestinationDirectory, this.expectedFilename(manifest));
   }
   private async save(receipt: FileTransferReceipt) {
     await this.directory(this.records);
@@ -113,7 +257,10 @@ export class FileTransfers {
       this.manifest(manifest);
       if (
         !['prepared', 'completed'].includes(phase) ||
-        destinationPath !== this.destination(manifest) ||
+        typeof destinationPath !== 'string' ||
+        !isAbsolute(destinationPath) ||
+        resolve(destinationPath) !== destinationPath ||
+        basename(destinationPath) !== this.expectedFilename(manifest) ||
         !Number.isFinite(Date.parse(createdAt))
       )
         throw new Error('Invalid transfer receipt');
@@ -144,6 +291,34 @@ export class FileTransfers {
       files,
     };
   }
+  async listLocalReceived(
+    limit = 100,
+  ): Promise<Array<FileTransferReceipt & { fileExists: boolean }>> {
+    await this.directory(this.records);
+    const items: FileTransferReceipt[] = [];
+    for (const name of await readdir(this.records)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        items.push(await this.status(name.slice(0, -5)));
+      } catch {
+        /* Skip corrupted individual receipt so inbox stays readable. */
+      }
+    }
+    items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const bounded = items.slice(0, Math.max(1, Math.min(200, limit)));
+    return await Promise.all(
+      bounded.map(async (item) => {
+        let fileExists: boolean;
+        try {
+          const st = await lstat(item.destinationPath);
+          fileExists = st.isFile() && !st.isSymbolicLink();
+        } catch {
+          fileExists = false;
+        }
+        return { ...item, fileExists };
+      }),
+    );
+  }
   async prepare(input: unknown): Promise<FileTransferReceipt> {
     const manifest = this.manifest(input);
     return this.exclusive(manifest.id, async () => {
@@ -163,7 +338,7 @@ export class FileTransfers {
       } catch (error) {
         if (!(error instanceof RuntimeError) || error.status !== 404) throw error;
       }
-      await this.directory(this.destinationDirectory);
+      await this.ensureDestinationDirectory(this.currentDestinationDirectory);
       const receipt: FileTransferReceipt = {
         ...manifest,
         phase: 'prepared',
@@ -175,7 +350,7 @@ export class FileTransfers {
     });
   }
   private async verify(receipt: FileTransferReceipt): Promise<boolean> {
-    await this.directory(this.destinationDirectory);
+    await this.ensureDestinationDirectory(dirname(receipt.destinationPath));
     let file;
     let checked;
     try {
@@ -259,9 +434,10 @@ export class FileTransfers {
     return this.exclusive(id, async () => {
       const receipt = await this.reconcile(await this.read(id));
       if (receipt.phase === 'completed') return receipt;
+      const targetDirectory = dirname(receipt.destinationPath);
       await this.directory(this.records);
-      await this.directory(this.destinationDirectory);
-      const stagingDirectory = join(this.destinationDirectory, '.incoming');
+      await this.ensureDestinationDirectory(targetDirectory);
+      const stagingDirectory = join(targetDirectory, '.incoming');
       await this.directory(stagingDirectory);
       const staging = join(stagingDirectory, id + '.partial');
       await rm(staging, { force: true });
@@ -300,7 +476,7 @@ export class FileTransfers {
             await stagedHandle.close();
           }
           await protectWindowsStateFileAsync(staging);
-          await this.directory(this.destinationDirectory);
+          await this.ensureDestinationDirectory(targetDirectory);
           await this.directory(stagingDirectory);
           try {
             await link(staging, receipt.destinationPath);
@@ -309,7 +485,7 @@ export class FileTransfers {
             if (!(await this.verify(receipt)))
               throw new RuntimeError(409, '接收位置已被占用', 'TRANSFER_DESTINATION_OCCUPIED');
           }
-          await this.syncDirectory(this.destinationDirectory);
+          await this.syncDirectory(targetDirectory);
           receipt.phase = 'completed';
           await this.save(receipt);
           return receipt;
@@ -320,6 +496,7 @@ export class FileTransfers {
 
       return await this.streamStageAndPublish(
         receipt,
+        targetDirectory,
         stagingDirectory,
         staging,
         createReadStream(sourcePath, { highWaterMark: 1024 * 1024 }),
@@ -328,6 +505,7 @@ export class FileTransfers {
   }
   private async streamStageAndPublish(
     receipt: FileTransferReceipt,
+    targetDirectory: string,
     stagingDirectory: string,
     staging: string,
     source: AsyncIterable<Buffer>,
@@ -348,7 +526,7 @@ export class FileTransfers {
         throw new RuntimeError(400, '上传文件大小或完整性校验失败', 'TRANSFER_HASH_MISMATCH');
       await file.sync();
       await file.close();
-      await this.directory(this.destinationDirectory);
+      await this.ensureDestinationDirectory(targetDirectory);
       await this.directory(stagingDirectory);
       try {
         await link(staging, receipt.destinationPath);
@@ -357,7 +535,7 @@ export class FileTransfers {
         if (!(await this.verify(receipt)))
           throw new RuntimeError(409, '接收位置已被占用', 'TRANSFER_DESTINATION_OCCUPIED');
       }
-      await this.syncDirectory(this.destinationDirectory);
+      await this.syncDirectory(targetDirectory);
       receipt.phase = 'completed';
       await this.save(receipt);
       return receipt;
@@ -371,14 +549,15 @@ export class FileTransfers {
     return this.exclusive(id, async () => {
       const receipt = await this.reconcile(await this.read(id));
       if (receipt.phase === 'completed') return receipt;
+      const targetDirectory = dirname(receipt.destinationPath);
       await this.directory(this.records);
-      await this.directory(this.destinationDirectory);
+      await this.ensureDestinationDirectory(targetDirectory);
       // Stage on the destination volume so publishing by exclusive hard link is atomic.
-      const stagingDirectory = join(this.destinationDirectory, '.incoming');
+      const stagingDirectory = join(targetDirectory, '.incoming');
       await this.directory(stagingDirectory);
       const staging = join(stagingDirectory, id + '.partial');
       await rm(staging, { force: true });
-      return await this.streamStageAndPublish(receipt, stagingDirectory, staging, source);
+      return await this.streamStageAndPublish(receipt, targetDirectory, stagingDirectory, staging, source);
     });
   }
 }

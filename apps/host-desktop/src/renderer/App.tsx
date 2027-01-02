@@ -98,6 +98,7 @@ export function App() {
   const [inbound, setInbound] = useState<InboundBindingsSnapshotDto>(INITIAL_INBOUND);
   const [grants, setGrants] = useState<AccessGrantsSnapshotDto>(INITIAL_GRANTS);
   const [scheduledTaskCount, setScheduledTaskCount] = useState<number>(0);
+  const scheduledTaskCountSeqRef = useRef<number>(0);
   const [eventRuleCount, setEventRuleCount] = useState<number>(0);
   const [toolboxState, setToolboxState] = useState<ToolboxStateDto | null>(null);
   const [activeTool, setActiveTool] = useState<DesktopToolIdDto | null>(null);
@@ -160,10 +161,17 @@ export function App() {
     [],
   );
 
+  const handleScheduledTaskCountChange = useCallback((count: number) => {
+    scheduledTaskCountSeqRef.current += 1;
+    setScheduledTaskCount(count);
+  }, []);
+
   const refreshScheduledTaskCount = useCallback(async () => {
+    const seq = ++scheduledTaskCountSeqRef.current;
     try {
       const sched = await window.hostDesktop.listScheduledTasks();
-      setScheduledTaskCount(sched.tasks.length);
+      if (seq !== scheduledTaskCountSeqRef.current) return;
+      setScheduledTaskCount(sched.tasks.filter((entry) => entry.task.enabled).length);
     } catch {
       /* Non-blocking background badge refresh; never gate startup readiness on remote peers. */
     }
@@ -1186,9 +1194,9 @@ export function App() {
         };
       case 'schedules':
         return {
-          title: '定时任务',
+          title: '自动化',
           subtitle:
-            '统一管理本机与已配对电脑上的 Antigravity、Codex、EasyWork 后台定时任务，关窗不断、无需手动点击启动。',
+            '统一管理本机与已配对电脑上的 Antigravity、Codex、EasyWork 后台自动化任务，关窗不断、无需手动点击启动。',
           actions: null,
         };
       case 'events':
@@ -1289,7 +1297,10 @@ export function App() {
           className={`main-surface${contentScrolled ? ' is-scrolled' : ''}${tab === 'schedules' ? ' main-surface-fullbleed' : ''}`}
         >
           {tab === 'schedules' ? (
-            <ScheduledTasksPage onToast={showToast} onTaskCountChange={setScheduledTaskCount} />
+            <ScheduledTasksPage
+              onToast={showToast}
+              onTaskCountChange={handleScheduledTaskCountChange}
+            />
           ) : (
             <div
               ref={contentScrollRef}

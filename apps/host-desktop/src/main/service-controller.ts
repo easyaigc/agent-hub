@@ -177,6 +177,7 @@ import {
 } from './release-trust-config.js';
 import type { DesktopManagerStore } from './store.js';
 import { runManagedProgram } from './managed-runtime.js';
+import { resolveAdjacentRemoteCalendarDates } from '../shared/scheduled-task-timeline.js';
 import { HostDesktopUpdater } from './updater.js';
 
 /** Bounded total wall-clock timeout per peer for multi-host scheduled-task reads so offline peers fail fast. */
@@ -4758,6 +4759,55 @@ export class HostDesktopServiceController {
                     readTimeoutMs,
                   );
                   this.recordRemoteScheduleProbeSuccess(peer);
+                  const extraDates = resolveAdjacentRemoteCalendarDates(
+                    query.range,
+                    query.date,
+                    res.from,
+                    res.to,
+                  );
+                  let mergedRawBlocks = res.blocks;
+                  let mergedFrom = res.from;
+                  let mergedTo = res.to;
+                  if (extraDates.length > 0) {
+                    const extraResults = await Promise.allSettled(
+                      extraDates.map((extraDate) =>
+                        withTotalReadDeadline(
+                          fetchCalendarFn(
+                            reg,
+                            peer.id,
+                            { ...calParams, date: extraDate },
+                            { timeoutMs: readTimeoutMs },
+                          ),
+                          readTimeoutMs,
+                        ),
+                      ),
+                    );
+                    const byBlockId = new Map<string, (typeof res.blocks)[number]>();
+                    for (const block of res.blocks) {
+                      byBlockId.set(block.blockId, block);
+                    }
+                    for (const extra of extraResults) {
+                      if (extra.status !== 'fulfilled') continue;
+                      for (const block of extra.value.blocks) {
+                        byBlockId.set(block.blockId, block);
+                      }
+                      if (
+                        extra.value.from &&
+                        (!mergedFrom || Date.parse(extra.value.from) < Date.parse(mergedFrom))
+                      ) {
+                        mergedFrom = extra.value.from;
+                      }
+                      if (
+                        extra.value.to &&
+                        (!mergedTo || Date.parse(extra.value.to) > Date.parse(mergedTo))
+                      ) {
+                        mergedTo = extra.value.to;
+                      }
+                    }
+                    mergedRawBlocks = [...byBlockId.values()].sort(
+                      (a, b) => Date.parse(a.startAt) - Date.parse(b.startAt),
+                    );
+                  }
                   return {
                     host: {
                       hostKey: peer.id,
@@ -4767,15 +4817,15 @@ export class HostDesktopServiceController {
                       supported: true,
                       reachable: true,
                     },
-                    blocks: res.blocks.map((block) => ({
+                    blocks: mergedRawBlocks.map((block) => ({
                       hostKey: peer.id,
                       hostId: peer.target.hostId,
                       hostName: peer.alias || peer.name,
                       isLocal: false,
                       block,
                     })),
-                    from: res.from,
-                    to: res.to,
+                    from: mergedFrom,
+                    to: mergedTo,
                   };
                 } catch (reason) {
                   return {

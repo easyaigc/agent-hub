@@ -1,4 +1,10 @@
-import type { CreateScheduledTaskInput, ScheduledTaskScheduleSpec } from '@codex-manage/protocol';
+import {
+  expandUpcomingTaskOccurrences,
+  parseCronExpression,
+  type CreateScheduledTaskInput,
+  type ScheduledTaskRecord,
+  type ScheduledTaskScheduleSpec,
+} from '@codex-manage/protocol';
 
 export const MINUTES_PER_DAY = 24 * 60;
 export const CLICK_SLOT_STEP_MINUTES = 30;
@@ -359,10 +365,13 @@ export function buildShiftedSchedulePatch(
 
   const parsedCronMinutes = parseCronStartMinutes(schedule.cron);
   const delta = Math.round(nextStartMinutes) - Math.round(originalStartMinutes);
-  const targetMinutes =
-    parsedCronMinutes !== null
-      ? clamp(parsedCronMinutes + delta, 0, MINUTES_PER_DAY - 1)
-      : clampedNext;
+  let targetMinutes = clampedNext;
+  let dayDelta = 0;
+  if (parsedCronMinutes !== null) {
+    const rawTargetMinutes = parsedCronMinutes + delta;
+    dayDelta = Math.floor(rawTargetMinutes / MINUTES_PER_DAY);
+    targetMinutes = ((rawTargetMinutes % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+  }
   const hhmm = formatMinutesHHMM(targetMinutes);
 
   if (schedule.kind === 'daily') {
@@ -373,6 +382,7 @@ export function buildShiftedSchedulePatch(
     };
   }
   if (schedule.kind === 'weekdays') {
+    if (dayDelta !== 0) return null;
     return {
       kind: 'weekdays',
       timeHHMM: hhmm,
@@ -380,14 +390,17 @@ export function buildShiftedSchedulePatch(
     };
   }
   if (schedule.kind === 'weekly') {
+    const shiftedWeekday =
+      schedule.weekday !== undefined ? (((schedule.weekday + dayDelta) % 7) + 7) % 7 : undefined;
     return {
       kind: 'weekly',
       timeHHMM: hhmm,
-      ...(schedule.weekday !== undefined ? { weekday: schedule.weekday } : {}),
+      ...(shiftedWeekday !== undefined ? { weekday: shiftedWeekday } : {}),
       ...(schedule.timezone ? { timezone: schedule.timezone } : {}),
     };
   }
   if (schedule.kind === 'monthly') {
+    if (dayDelta !== 0) return null;
     return {
       kind: 'monthly',
       timeHHMM: hhmm,
@@ -396,6 +409,7 @@ export function buildShiftedSchedulePatch(
     };
   }
   if (schedule.kind === 'cron') {
+    if (dayDelta !== 0) return null;
     return {
       kind: 'cron',
       cron: updateCronStartTime(schedule.cron, targetMinutes),
@@ -403,4 +417,284 @@ export function buildShiftedSchedulePatch(
     };
   }
   return null;
+}
+
+function startOfLocalDayMs(date: Date): number {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0).getTime();
+}
+
+export function isPastLocalDay(selectedDate: Date, now: Date = new Date()): boolean {
+  return startOfLocalDayMs(selectedDate) < startOfLocalDayMs(now);
+}
+
+export function formatSelectedDayAutomationHeading(
+  selectedDate: Date,
+  now: Date = new Date(),
+): string {
+  const sameYear = selectedDate.getFullYear() === now.getFullYear();
+  const sameDay =
+    sameYear &&
+    selectedDate.getMonth() === now.getMonth() &&
+    selectedDate.getDate() === now.getDate();
+  if (sameDay) return '今日自动化';
+  const monthDay = `${selectedDate.getMonth() + 1}月${selectedDate.getDate()}日`;
+  return sameYear ? `${monthDay} 自动化` : `${selectedDate.getFullYear()}年${monthDay} 自动化`;
+}
+
+export function resolveAdjacentRemoteCalendarDates(
+  range: 'day' | 'week' | 'month',
+  dateStr: string | undefined,
+  remoteFromIso: string | undefined,
+  remoteToIso: string | undefined,
+): string[] {
+  if (range !== 'day' || !dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return [];
+  const parts = dateStr.split('-').map(Number);
+  const year = parts[0]!;
+  const month = parts[1]!;
+  const day = parts[2]!;
+  const localDayStart = new Date(year, month - 1, day, 0, 0, 0, 0);
+  if (Number.isNaN(localDayStart.getTime())) return [];
+  const localDayStartMs = localDayStart.getTime();
+  const localDayEndMs = new Date(year, month - 1, day, 23, 59, 59, 999).getTime();
+
+  const fmt = (deltaDays: number): string => {
+    const dt = new Date(year, month - 1, day + deltaDays);
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  };
+
+  const extraDates: string[] = [];
+  const remoteFromMs = remoteFromIso ? Date.parse(remoteFromIso) : Number.NaN;
+  if (Number.isFinite(remoteFromMs) && remoteFromMs > localDayStartMs) {
+    const daysBack = Math.min(2, Math.ceil((remoteFromMs - localDayStartMs) / 86_400_000));
+    for (let i = 1; i <= daysBack; i++) {
+      extraDates.push(fmt(-i));
+    }
+  }
+  const remoteToMs = remoteToIso ? Date.parse(remoteToIso) : Number.NaN;
+  if (Number.isFinite(remoteToMs) && remoteToMs < localDayEndMs) {
+    const daysForward = Math.min(2, Math.ceil((localDayEndMs - remoteToMs) / 86_400_000));
+    for (let i = 1; i <= daysForward; i++) {
+      extraDates.push(fmt(i));
+    }
+  }
+  return extraDates;
+}
+
+const TZ_WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+const tzDateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getTimeZonePartsFormatter(timeZone: string): Intl.DateTimeFormat | null {
+  const cached = tzDateTimeFormatterCache.get(timeZone);
+  if (cached) return cached;
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      month: 'numeric',
+      day: 'numeric',
+      weekday: 'short',
+      hour: 'numeric',
+      minute: 'numeric',
+      hourCycle: 'h23',
+    });
+    if (tzDateTimeFormatterCache.size > 32) {
+      tzDateTimeFormatterCache.clear();
+    }
+    tzDateTimeFormatterCache.set(timeZone, formatter);
+    return formatter;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Evaluates whether a 5-field cron expression triggers at least once within `[rangeStartMs, rangeEndMs]`
+ * when interpreted in the executing host's IANA `timeZone`.
+ */
+export function hasCronOccurrenceInTimeZoneRange(
+  cron: string,
+  timeZone: string | undefined,
+  rangeStartMs: number,
+  rangeEndMs: number,
+): boolean {
+  if (!timeZone || rangeEndMs < rangeStartMs) return false;
+  const formatter = getTimeZonePartsFormatter(timeZone);
+  if (!formatter) return false;
+  let parsed: ReturnType<typeof parseCronExpression>;
+  try {
+    parsed = parseCronExpression(cron);
+  } catch {
+    return false;
+  }
+  const sortedMinutes = [...parsed.minutes].sort((a, b) => a - b);
+  if (sortedMinutes.length === 0) return false;
+
+  let cursorMs = Math.ceil(rangeStartMs / 60_000) * 60_000;
+  for (let steps = 0; steps < 1500 && cursorMs <= rangeEndMs; steps++) {
+    const parts = formatter.formatToParts(new Date(cursorMs));
+    let month = 0;
+    let day = 0;
+    let weekday = -1;
+    let hour = 0;
+    let minute = 0;
+    for (const part of parts) {
+      if (part.type === 'month') month = Number(part.value);
+      else if (part.type === 'day') day = Number(part.value);
+      else if (part.type === 'weekday') weekday = TZ_WEEKDAY_MAP[part.value] ?? -1;
+      else if (part.type === 'hour') hour = Number(part.value) % 24;
+      else if (part.type === 'minute') minute = Number(part.value);
+    }
+    const domMatch = parsed.daysOfMonth.has(day);
+    const dowMatch = parsed.daysOfWeek.has(weekday);
+    const dayOk =
+      !parsed.domWildcard && !parsed.dowWildcard ? domMatch || dowMatch : domMatch && dowMatch;
+    if (!parsed.months.has(month) || !dayOk || !parsed.hours.has(hour)) {
+      cursorMs += Math.max(1, 60 - minute) * 60_000;
+      continue;
+    }
+    if (parsed.minutes.has(minute)) return true;
+    const nextMin = sortedMinutes.find((m) => m > minute);
+    if (nextMin !== undefined) {
+      cursorMs += (nextMin - minute) * 60_000;
+    } else {
+      cursorMs += Math.max(1, 60 - minute) * 60_000;
+    }
+  }
+  return false;
+}
+
+/**
+ * Filters tasks down to the active automations associated with `selectedDate`:
+ * - On past days: only tasks that actually recorded a run on that local day.
+ * - On today or future days: tasks that recorded a run on that local day, plus enabled tasks
+ *   whose actual upcoming schedule triggers on that local day (honoring `nextRunAt`, interval
+ *   first-run anchor `createdAt + interval`, and remote host timezone evaluation / calendar blocks).
+ */
+export function filterTasksForSelectedDay<
+  T extends { hostKey: string; isLocal?: boolean; task: ScheduledTaskRecord },
+>(
+  tasks: readonly T[],
+  calendarBlocks: readonly {
+    hostKey: string;
+    block: { scheduleId: string; kind: 'run' | 'upcoming'; startAt: string; endAt: string };
+  }[],
+  selectedDate: Date,
+  now: Date = new Date(),
+): T[] {
+  const dayStart = new Date(
+    selectedDate.getFullYear(),
+    selectedDate.getMonth(),
+    selectedDate.getDate(),
+    0,
+    0,
+    0,
+    0,
+  );
+  const dayEnd = new Date(
+    selectedDate.getFullYear(),
+    selectedDate.getMonth(),
+    selectedDate.getDate(),
+    23,
+    59,
+    59,
+    999,
+  );
+  const dayStartMs = dayStart.getTime();
+  const dayEndMs = dayEnd.getTime();
+  const nowMs = now.getTime();
+  const pastDay = isPastLocalDay(selectedDate, now);
+
+  const runTaskKeys = new Set<string>();
+  const upcomingTaskKeys = new Set<string>();
+
+  for (const entry of calendarBlocks) {
+    const startMs = Date.parse(entry.block.startAt);
+    if (!Number.isFinite(startMs)) continue;
+    if (startMs < dayStartMs || startMs > dayEndMs) continue;
+    const key = `${entry.hostKey}:${entry.block.scheduleId}`;
+    if (entry.block.kind === 'run') {
+      runTaskKeys.add(key);
+    } else {
+      upcomingTaskKeys.add(key);
+    }
+  }
+
+  return tasks.filter((entry) => {
+    const key = `${entry.hostKey}:${entry.task.id}`;
+    if (runTaskKeys.has(key)) return true;
+
+    const lastRunIso = entry.task.lastRun?.startedAt ?? entry.task.lastRun?.scheduledAt;
+    if (lastRunIso) {
+      const lastRunMs = Date.parse(lastRunIso);
+      if (Number.isFinite(lastRunMs) && lastRunMs >= dayStartMs && lastRunMs <= dayEndMs) {
+        return true;
+      }
+    }
+
+    if (pastDay) return false;
+    if (!entry.task.enabled) return false;
+
+    const nextRunMs = entry.task.nextRunAt ? Date.parse(entry.task.nextRunAt) : Number.NaN;
+    if (Number.isFinite(nextRunMs)) {
+      if (nextRunMs > dayEndMs) return false;
+      if (nextRunMs >= dayStartMs && nextRunMs <= dayEndMs) return true;
+    }
+
+    const { schedule } = entry.task;
+    if (schedule.kind === 'once') {
+      const onceMs = schedule.onceAt ? Date.parse(schedule.onceAt) : Number.NaN;
+      return Number.isFinite(onceMs) && onceMs >= Math.max(dayStartMs, nowMs) && onceMs <= dayEndMs;
+    }
+
+    if (schedule.kind === 'interval') {
+      const stepMs = (schedule.intervalMinutes ?? 60) * 60_000;
+      if (!Number.isFinite(stepMs) || stepMs <= 0) return false;
+      const createdMs = Date.parse(entry.task.createdAt);
+      const earliestTriggerMs = Math.max(
+        nowMs,
+        Number.isFinite(createdMs) ? createdMs + stepMs : nowMs,
+      );
+      const searchFromMs = Math.max(dayStartMs, earliestTriggerMs);
+      if (searchFromMs > dayEndMs) return false;
+      const anchorMs = Number.isFinite(createdMs) ? createdMs : nowMs;
+      const steps = Math.max(1, Math.ceil((searchFromMs - anchorMs) / stepMs));
+      const triggerMs = anchorMs + steps * stepMs;
+      return triggerMs <= dayEndMs;
+    }
+
+    if (upcomingTaskKeys.has(key)) return true;
+
+    const createdMs = Date.parse(entry.task.createdAt);
+    const searchStartMs = Math.max(
+      dayStartMs,
+      nowMs,
+      Number.isFinite(createdMs) ? createdMs : dayStartMs,
+    );
+    if (searchStartMs > dayEndMs) return false;
+
+    if (entry.isLocal === false) {
+      return hasCronOccurrenceInTimeZoneRange(
+        schedule.cron,
+        schedule.timezone,
+        searchStartMs,
+        dayEndMs,
+      );
+    }
+
+    try {
+      return (
+        expandUpcomingTaskOccurrences(entry.task, new Date(searchStartMs), dayEnd, 1).length > 0
+      );
+    } catch {
+      return false;
+    }
+  });
 }

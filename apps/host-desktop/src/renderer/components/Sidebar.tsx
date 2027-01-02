@@ -54,7 +54,12 @@ const settingsGroups = [
         label: '默认模型',
         keywords: '推理强度 目录 Codex Antigravity EasyWork',
       },
-      { id: 'rules', icon: 'rules', label: '生效规则', keywords: '优先级 已有会话 保护 定时任务' },
+      {
+        id: 'rules',
+        icon: 'rules',
+        label: '生效规则',
+        keywords: '优先级 已有会话 保护 定时任务 自动化',
+      },
     ],
   },
 ] as const;
@@ -188,12 +193,17 @@ export function Sidebar({
   updates,
 }: Props) {
   const previousTab = useRef<NavTab>('overview');
-  const menu: { id: NavTab; label: string; count?: number }[] = [
+  const menu: { id: NavTab; label: string; count?: number; countTitle?: string }[] = [
     { id: 'overview', label: '总览', count: counts.overview },
     { id: 'service', label: '本机服务' },
     { id: 'discovery', label: direct ? '局域网发现' : '设备发现', count: counts.discovery },
     { id: 'authorization', label: '授权管理', count: counts.authorization },
-    { id: 'schedules', label: '定时任务', count: counts.schedules },
+    {
+      id: 'schedules',
+      label: '自动化',
+      count: counts.schedules,
+      countTitle: `已启用 ${counts.schedules} 项自动化`,
+    },
     { id: 'events', label: '事件订阅', count: counts.events },
     { id: 'toolbox', label: '工具箱', count: counts.toolbox },
     { id: 'settings', label: '设置' },
@@ -226,7 +236,7 @@ export function Sidebar({
             </div>
           </div>
           <nav className="sidebar-nav sidebar-menus" aria-label="主导航">
-            {menu.map(({ id, label, count }) => (
+            {menu.map(({ id, label, count, countTitle }) => (
               <button
                 type="button"
                 key={id}
@@ -237,7 +247,11 @@ export function Sidebar({
               >
                 <SidebarIcon name={id} />
                 {label}
-                {count !== undefined && count > 0 && <span className="nav-badge">{count}</span>}
+                {count !== undefined && count > 0 && (
+                  <span className="nav-badge" title={countTitle} aria-label={countTitle}>
+                    {count}
+                  </span>
+                )}
               </button>
             ))}
           </nav>

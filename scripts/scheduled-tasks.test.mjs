@@ -20,12 +20,17 @@ import {
   buildShiftedSchedulePatch,
   canShiftScheduleStartTime,
   computeTimelineDragRange,
+  filterTasksForSelectedDay,
   formatMinutesHHMM,
+  formatSelectedDayAutomationHeading,
+  hasCronOccurrenceInTimeZoneRange,
   isCalendarBlockSelected,
+  isPastLocalDay,
   parseCronStartMinutes,
   rebindShiftedCalendarSelection,
   reconcileSlotPeerBlocks,
   relaxTimeoutForEstimatedDuration,
+  resolveAdjacentRemoteCalendarDates,
   resolveClickedSlotMinutes,
   updateCronStartTime,
   updateDatetimeLocalTime,
@@ -1083,13 +1088,15 @@ test('service-controller bounds hanging remote peers, skips known-offline peers 
       };
     },
     fetchPeerScheduledTaskCalendar: async (_reg, selector) => {
+      const sameTzFrom = new Date(2027, 0, 2, 0, 0, 0, 0).toISOString();
+      const sameTzTo = new Date(2027, 0, 2, 23, 59, 59, 999).toISOString();
       if (selector === peerOnlineId) {
         return {
           hostId: 'host-online',
           hostName: 'Online Mac',
           range: 'day',
-          from: '2027-01-02T00:00:00.000Z',
-          to: '2027-01-02T23:59:59.999Z',
+          from: sameTzFrom,
+          to: sameTzTo,
           checkedAt: new Date().toISOString(),
           blocks: [],
         };
@@ -1102,8 +1109,8 @@ test('service-controller bounds hanging remote peers, skips known-offline peers 
         hostId: 'host-offline',
         hostName: 'Offline Mac',
         range: 'day',
-        from: '2027-01-02T00:00:00.000Z',
-        to: '2027-01-02T23:59:59.999Z',
+        from: sameTzFrom,
+        to: sameTzTo,
         checkedAt: new Date().toISOString(),
         blocks: [],
       };
@@ -1591,5 +1598,564 @@ test('desktop local scheduled tasks & event subscriptions wait across post-updat
     await adminServer?.close();
     rmSync(dir, { recursive: true, force: true });
     rmSync(sockDir, { recursive: true, force: true });
+  }
+});
+
+test('desktop selected-day automation panel helper links tasks and headings to the chosen date', () => {
+  const now = new Date(2027, 0, 2, 19, 30, 0, 0); // Sat Jan 2, 2027 19:30 local
+  const today = new Date(2027, 0, 2, 0, 0, 0, 0);
+  const yesterday = new Date(2027, 0, 1, 0, 0, 0, 0);
+  const prevYear = new Date(2026, 11, 31, 0, 0, 0, 0);
+  const sunday = new Date(2027, 0, 3, 0, 0, 0, 0);
+  const monday = new Date(2027, 0, 4, 0, 0, 0, 0);
+  const jan9 = new Date(2027, 0, 9, 0, 0, 0, 0);
+
+  assert.equal(isPastLocalDay(today, now), false);
+  assert.equal(isPastLocalDay(jan9, now), false);
+  assert.equal(isPastLocalDay(yesterday, now), true);
+
+  assert.equal(formatSelectedDayAutomationHeading(today, now), '今日自动化');
+  assert.equal(formatSelectedDayAutomationHeading(jan9, now), '1月9日 自动化');
+  assert.equal(formatSelectedDayAutomationHeading(prevYear, now), '2026年12月31日 自动化');
+
+  const makeEntry = (id, schedule, overrides = {}) => ({
+    hostKey: overrides.hostKey ?? 'local',
+    isLocal: overrides.isLocal ?? true,
+    task: {
+      id,
+      name: overrides.name ?? id,
+      agent: 'antigravity',
+      prompt: 'check',
+      schedule: normalizeScheduleSpec(schedule),
+      enabled: overrides.enabled ?? true,
+      completionMode: 'hybrid',
+      sessionMode: 'new-archive',
+      idleWarnMinutes: 15,
+      timeoutMinutes: 60,
+      onMissed: 'skip',
+      createdAt: overrides.createdAt ?? new Date(2027, 0, 1, 8, 0, 0, 0).toISOString(),
+      updatedAt: new Date(2027, 0, 1, 8, 0, 0, 0).toISOString(),
+      nextRunAt: overrides.nextRunAt ?? null,
+      lastRun: overrides.lastRun ?? null,
+    },
+  });
+
+  const interval30 = makeEntry('interval-30m', { kind: 'interval', intervalMinutes: 30 });
+  const daily09RanToday = makeEntry(
+    'daily-09-ran-today',
+    { kind: 'daily', timeHHMM: '09:00' },
+    {
+      nextRunAt: new Date(2027, 0, 3, 9, 0, 0, 0).toISOString(),
+      lastRun: {
+        runId: 'run-daily-09',
+        scheduleId: 'daily-09-ran-today',
+        operationId: 'op-1',
+        hostId: 'host-local',
+        agent: 'antigravity',
+        triggerSource: 'schedule',
+        completionMode: 'hybrid',
+        status: 'succeeded',
+        scheduledAt: new Date(2027, 0, 2, 9, 0, 0, 0).toISOString(),
+        startedAt: new Date(2027, 0, 2, 9, 0, 0, 0).toISOString(),
+        finishedAt: new Date(2027, 0, 2, 9, 5, 0, 0).toISOString(),
+        updatedAt: new Date(2027, 0, 2, 9, 5, 0, 0).toISOString(),
+      },
+    },
+  );
+  // Created after 09:00 today with no run today -> must NOT appear on today, MUST appear on future days.
+  const daily09CreatedLate = makeEntry(
+    'daily-09-created-late',
+    { kind: 'daily', timeHHMM: '09:00' },
+    {
+      createdAt: new Date(2027, 0, 2, 19, 30, 0, 0).toISOString(),
+      nextRunAt: new Date(2027, 0, 3, 9, 0, 0, 0).toISOString(),
+    },
+  );
+  // Newly created 12h interval at 15:00 today -> first trigger is tomorrow 03:00 (not creation time!).
+  const interval12hNew = makeEntry(
+    'interval-12h-new',
+    { kind: 'interval', intervalMinutes: 720 },
+    {
+      createdAt: new Date(2027, 0, 2, 15, 0, 0, 0).toISOString(),
+      nextRunAt: null,
+    },
+  );
+  // Newly created 30m interval at 23:50 today -> first trigger is tomorrow 00:20, not today.
+  const lateNightNow = new Date(2027, 0, 2, 23, 50, 0, 0);
+  const interval30LateNight = makeEntry(
+    'interval-30m-late',
+    { kind: 'interval', intervalMinutes: 30 },
+    {
+      createdAt: lateNightNow.toISOString(),
+      nextRunAt: new Date(2027, 0, 3, 0, 20, 0, 0).toISOString(),
+    },
+  );
+  // Past one-shot today that never ran -> must NOT appear on today.
+  const expiredOnceToday = makeEntry('expired-once-today', {
+    kind: 'once',
+    onceAt: new Date(2027, 0, 2, 9, 0, 0, 0).toISOString(),
+  });
+  const daily21Later = makeEntry(
+    'daily-21-later',
+    { kind: 'daily', timeHHMM: '21:00' },
+    { nextRunAt: new Date(2027, 0, 2, 21, 0, 0, 0).toISOString() },
+  );
+  const weekdays09 = makeEntry('weekdays-09', { kind: 'weekdays', timeHHMM: '09:00' });
+  const onceJan9 = makeEntry('once-jan9', {
+    kind: 'once',
+    onceAt: new Date(2027, 0, 9, 10, 0, 0, 0).toISOString(),
+  });
+  const pausedDaily = makeEntry(
+    'paused-daily',
+    { kind: 'daily', timeHHMM: '11:00' },
+    { enabled: false },
+  );
+  const completedOnceToday = makeEntry(
+    'completed-once-today',
+    { kind: 'once', onceAt: new Date(2027, 0, 2, 14, 0, 0, 0).toISOString() },
+    { enabled: false },
+  );
+  const invalidCron = {
+    hostKey: 'local',
+    isLocal: true,
+    task: {
+      ...daily21Later.task,
+      id: 'invalid-cron',
+      nextRunAt: null,
+      schedule: { kind: 'cron', cron: 'bad cron', timezone: 'Asia/Shanghai', humanSummary: 'bad' },
+    },
+  };
+
+  const allEntries = [
+    interval30,
+    daily09RanToday,
+    daily09CreatedLate,
+    interval12hNew,
+    expiredOnceToday,
+    daily21Later,
+    weekdays09,
+    onceJan9,
+    pausedDaily,
+    completedOnceToday,
+    invalidCron,
+  ];
+
+  const todayBlocks = [
+    {
+      hostKey: 'local',
+      block: {
+        scheduleId: 'completed-once-today',
+        kind: 'run',
+        startAt: new Date(2027, 0, 2, 14, 0, 0, 0).toISOString(),
+        endAt: new Date(2027, 0, 2, 14, 10, 0, 0).toISOString(),
+      },
+    },
+  ];
+  // Sat Jan 2 19:30: includes 30m interval, daily that ran at 09:00, daily scheduled at 21:00, and
+  // completed once that ran today; excludes late-created daily 09:00, newly created 12h interval
+  // (first run tomorrow 03:00), expired un-run once, weekday-only, Jan 9 once, paused, and bad cron.
+  assert.deepEqual(
+    filterTasksForSelectedDay(allEntries, todayBlocks, today, now).map((e) => e.task.id),
+    ['interval-30m', 'daily-09-ran-today', 'daily-21-later', 'completed-once-today'],
+  );
+
+  // Late-night 23:50 creation of 30m interval: not on Jan 2, yes on Jan 3.
+  assert.deepEqual(
+    filterTasksForSelectedDay([interval30LateNight], [], today, lateNightNow).map((e) => e.task.id),
+    [],
+  );
+  assert.deepEqual(
+    filterTasksForSelectedDay([interval30LateNight], [], sunday, lateNightNow).map(
+      (e) => e.task.id,
+    ),
+    ['interval-30m-late'],
+  );
+
+  // Cross-midnight upcoming block starting Sat 23:50 and ending Sun 00:15 must NOT bleed into Sun.
+  const satLateOnce = makeEntry('sat-late-once', {
+    kind: 'once',
+    onceAt: new Date(2027, 0, 2, 23, 50, 0, 0).toISOString(),
+  });
+  const satLateBlock = [
+    {
+      hostKey: 'local',
+      block: {
+        scheduleId: 'sat-late-once',
+        kind: 'upcoming',
+        startAt: new Date(2027, 0, 2, 23, 50, 0, 0).toISOString(),
+        endAt: new Date(2027, 0, 3, 0, 15, 0, 0).toISOString(),
+      },
+    },
+  ];
+  assert.deepEqual(
+    filterTasksForSelectedDay([satLateOnce], satLateBlock, today, now).map((e) => e.task.id),
+    ['sat-late-once'],
+  );
+  assert.deepEqual(
+    filterTasksForSelectedDay([satLateOnce], satLateBlock, sunday, now).map((e) => e.task.id),
+    [],
+  );
+
+  // Mon Jan 4: includes weekday-only task and daily tasks, excludes Jan 9 once and completed-today once.
+  assert.deepEqual(
+    filterTasksForSelectedDay(allEntries, [], monday, now).map((e) => e.task.id),
+    [
+      'interval-30m',
+      'daily-09-ran-today',
+      'daily-09-created-late',
+      'interval-12h-new',
+      'daily-21-later',
+      'weekdays-09',
+    ],
+  );
+
+  // Sat Jan 9: includes Jan 9 one-shot task, excludes weekday-only and paused tasks.
+  assert.deepEqual(
+    filterTasksForSelectedDay(allEntries, [], jan9, now).map((e) => e.task.id),
+    [
+      'interval-30m',
+      'daily-09-ran-today',
+      'daily-09-created-late',
+      'interval-12h-new',
+      'daily-21-later',
+      'once-jan9',
+    ],
+  );
+
+  // Cross-timezone remote host: remote weekly cron trusts remote Host calendar projection/nextRunAt
+  // instead of re-evaluating remote cron in the client's local timezone, while remote intervals still work.
+  const monEarlyLocal = new Date(2027, 0, 4, 4, 0, 0, 0).toISOString();
+  const remoteWeekly = makeEntry(
+    'remote-weekly-sun-utc',
+    { kind: 'weekly', weekday: 0, timeHHMM: '20:00', timezone: 'UTC' },
+    { hostKey: 'peer-utc', isLocal: false, nextRunAt: monEarlyLocal },
+  );
+  const remoteInterval = makeEntry(
+    'remote-interval-30m',
+    { kind: 'interval', intervalMinutes: 30 },
+    { hostKey: 'peer-utc', isLocal: false },
+  );
+  const remoteUpcomingBlock = [
+    {
+      hostKey: 'peer-utc',
+      block: {
+        scheduleId: 'remote-weekly-sun-utc',
+        kind: 'upcoming',
+        startAt: monEarlyLocal,
+        endAt: new Date(Date.parse(monEarlyLocal) + 25 * 60_000).toISOString(),
+      },
+    },
+  ];
+  assert.deepEqual(
+    filterTasksForSelectedDay([remoteWeekly, remoteInterval], remoteUpcomingBlock, sunday, now).map(
+      (e) => e.task.id,
+    ),
+    ['remote-interval-30m'],
+  );
+  assert.deepEqual(
+    filterTasksForSelectedDay([remoteWeekly, remoteInterval], remoteUpcomingBlock, monday, now).map(
+      (e) => e.task.id,
+    ),
+    ['remote-weekly-sun-utc', 'remote-interval-30m'],
+  );
+
+  // Cross-timezone remote host: remote weekly cron wraps weekday cleanly on cross-midnight drag,
+  // while weekdays/monthly/custom cron return null instead of silently clamping to 23:59.
+  assert.deepEqual(
+    buildShiftedSchedulePatch(
+      {
+        kind: 'weekly',
+        cron: '30 23 * * 0',
+        timezone: 'UTC',
+        timeHHMM: '23:30',
+        weekday: 0,
+        humanSummary: '每周日 23:30',
+      },
+      new Date(2027, 0, 4),
+      7 * 60 + 30,
+      9 * 60 + 30,
+    ),
+    {
+      kind: 'weekly',
+      timeHHMM: '01:30',
+      weekday: 1,
+      timezone: 'UTC',
+    },
+  );
+  assert.equal(
+    buildShiftedSchedulePatch(
+      {
+        kind: 'weekdays',
+        cron: '30 23 * * 1-5',
+        timezone: 'UTC',
+        timeHHMM: '23:30',
+        humanSummary: '工作日 23:30',
+      },
+      new Date(2027, 0, 4),
+      7 * 60 + 30,
+      9 * 60 + 30,
+    ),
+    null,
+  );
+
+  // Remote high-frequency cron (e.g. */10 * * * 0 in UTC) that exceeds Host's 90-block projection cap
+  // still matches the client's local day window via IANA timezone evaluation.
+  const shanghaiJan4Start = Date.parse('2027-01-03T16:00:00.000Z');
+  const shanghaiJan4End = Date.parse('2027-01-04T15:59:59.999Z');
+  assert.equal(
+    hasCronOccurrenceInTimeZoneRange('*/10 * * * 0', 'UTC', shanghaiJan4Start, shanghaiJan4End),
+    true,
+  );
+  assert.equal(
+    hasCronOccurrenceInTimeZoneRange(
+      '0 20 * * 0',
+      'UTC',
+      Date.parse('2027-01-02T16:00:00.000Z'),
+      Date.parse('2027-01-03T15:59:59.999Z'),
+    ),
+    false,
+  );
+
+  // Stale upcoming block or createdAt-projected interval block MUST NOT override authoritative nextRunAt > dayEndMs.
+  const editedDailyNowTomorrow = makeEntry(
+    'edited-daily-tomorrow',
+    { kind: 'daily', timeHHMM: '09:00' },
+    {
+      nextRunAt: new Date(2027, 0, 3, 9, 0, 0, 0).toISOString(),
+    },
+  );
+  const staleUpcomingBlock = [
+    {
+      hostKey: 'local',
+      block: {
+        scheduleId: 'edited-daily-tomorrow',
+        kind: 'upcoming',
+        startAt: new Date(2027, 0, 2, 15, 0, 0, 0).toISOString(),
+        endAt: new Date(2027, 0, 2, 15, 25, 0, 0).toISOString(),
+      },
+    },
+  ];
+  assert.deepEqual(
+    filterTasksForSelectedDay([editedDailyNowTomorrow], staleUpcomingBlock, today, now).map(
+      (e) => e.task.id,
+    ),
+    [],
+  );
+  const interval120LateNight = makeEntry(
+    'interval-120m-late',
+    { kind: 'interval', intervalMinutes: 120 },
+    {
+      createdAt: lateNightNow.toISOString(),
+      nextRunAt: new Date(2027, 0, 3, 1, 50, 0, 0).toISOString(),
+    },
+  );
+  const bogusCreatedAtUpcoming = [
+    {
+      hostKey: 'local',
+      block: {
+        scheduleId: 'interval-120m-late',
+        kind: 'upcoming',
+        startAt: lateNightNow.toISOString(),
+        endAt: new Date(lateNightNow.getTime() + 25 * 60_000).toISOString(),
+      },
+    },
+  ];
+  assert.deepEqual(
+    filterTasksForSelectedDay(
+      [interval120LateNight],
+      bogusCreatedAtUpcoming,
+      today,
+      lateNightNow,
+    ).map((e) => e.task.id),
+    [],
+  );
+
+  // Adjacent remote date calculation triggers extra fetches ONLY when remote window does not cover local day.
+  const localJan4Start = new Date(2027, 0, 4, 0, 0, 0, 0).toISOString();
+  const localJan4End = new Date(2027, 0, 4, 23, 59, 59, 999).toISOString();
+  assert.deepEqual(
+    resolveAdjacentRemoteCalendarDates('day', '2027-01-04', localJan4Start, localJan4End),
+    [],
+  );
+  const behindFrom = new Date(
+    new Date(2027, 0, 4, 0, 0, 0, 0).getTime() + 8 * 3600_000,
+  ).toISOString();
+  const behindTo = new Date(
+    new Date(2027, 0, 4, 23, 59, 59, 999).getTime() + 8 * 3600_000,
+  ).toISOString();
+  assert.deepEqual(resolveAdjacentRemoteCalendarDates('day', '2027-01-04', behindFrom, behindTo), [
+    '2027-01-03',
+  ]);
+  const aheadFrom = new Date(
+    new Date(2027, 0, 4, 0, 0, 0, 0).getTime() - 8 * 3600_000,
+  ).toISOString();
+  const aheadTo = new Date(
+    new Date(2027, 0, 4, 23, 59, 59, 999).getTime() - 8 * 3600_000,
+  ).toISOString();
+  assert.deepEqual(resolveAdjacentRemoteCalendarDates('day', '2027-01-04', aheadFrom, aheadTo), [
+    '2027-01-05',
+  ]);
+
+  // Past day (Jan 1): only includes tasks that actually had a run block on Jan 1.
+  const yesterdayBlocks = [
+    {
+      hostKey: 'local',
+      block: {
+        scheduleId: 'paused-daily',
+        kind: 'run',
+        startAt: new Date(2027, 0, 1, 11, 0, 0, 0).toISOString(),
+        endAt: new Date(2027, 0, 1, 11, 5, 0, 0).toISOString(),
+      },
+    },
+  ];
+  assert.deepEqual(
+    filterTasksForSelectedDay(allEntries, yesterdayBlocks, yesterday, now).map((e) => e.task.id),
+    ['paused-daily'],
+  );
+  assert.deepEqual(
+    filterTasksForSelectedDay(allEntries, [], yesterday, now).map((e) => e.task.id),
+    [],
+  );
+});
+
+test('service-controller merges adjacent remote calendar day when remote timezone window does not cover local day', async () => {
+  const dir = createTempDir('scheduled-tasks-cross-tz-');
+  const unifiedDir = join(dir, 'unified');
+  const store = new DesktopManagerStore(join(dir, 'store'));
+  const registry = new UnifiedPeerRegistry(unifiedDir);
+  const peerUtcId = JSON.stringify(['codex', 'host-utc', 'host-utc', 'desktop-runtime']);
+  registry.upsertPeer({
+    id: peerUtcId,
+    agentId: 'codex',
+    name: 'UTC Server',
+    target: {
+      agentId: 'codex',
+      hostId: 'host-utc',
+      workspaceId: 'host-utc',
+      runtimeId: 'desktop-runtime',
+    },
+    routes: [{ kind: 'lan', endpoint: 'https://192.0.2.99:8796', active: true }],
+    capabilities: [],
+    authorizationStatus: 'authorized',
+    trustedFingerprint: 'cd'.repeat(32),
+    fingerprint: 'cd'.repeat(32),
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  const requestedDates = [];
+  const localJan4StartMs = new Date(2027, 0, 4, 0, 0, 0, 0).getTime();
+  const localJan4EndMs = new Date(2027, 0, 4, 23, 59, 59, 999).getTime();
+  // Simulate a remote peer 8 hours behind local time: its "2027-01-04" starts at local 08:00,
+  // so local 04:00 lives on the remote peer's "2027-01-03" day response.
+  const crossTzEventStart = new Date(localJan4StartMs + 4 * 3600_000).toISOString();
+  const crossTzEventEnd = new Date(localJan4StartMs + 4 * 3600_000 + 25 * 60_000).toISOString();
+  const sameDayEventStart = new Date(localJan4StartMs + 12 * 3600_000).toISOString();
+  const sameDayEventEnd = new Date(localJan4StartMs + 12 * 3600_000 + 25 * 60_000).toISOString();
+
+  const controller = new HostDesktopServiceController(store, {
+    hostStateDir: join(dir, 'host-state'),
+    serviceLabel: 'com.codexmanage.test.cross-tz',
+    loginAgentsDir: join(dir, 'launch-agents'),
+    unifiedConfigDir: unifiedDir,
+    probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+    fetchPeerScheduledTaskCalendar: async (_reg, _selector, params) => {
+      requestedDates.push(params.date);
+      if (params.date === '2027-01-04') {
+        return {
+          hostId: 'host-utc',
+          hostName: 'UTC Server',
+          range: 'day',
+          from: new Date(localJan4StartMs + 8 * 3600_000).toISOString(),
+          to: new Date(localJan4EndMs + 8 * 3600_000).toISOString(),
+          checkedAt: new Date().toISOString(),
+          blocks: [
+            {
+              blockId: 'up:sched-midday:1',
+              kind: 'upcoming',
+              scheduleId: 'sched-midday',
+              hostId: 'host-utc',
+              hostName: 'UTC Server',
+              agent: 'codex',
+              taskName: 'Midday Remote',
+              scheduleSummary: '每天 04:00',
+              startAt: sameDayEventStart,
+              endAt: sameDayEventEnd,
+              durationMs: 25 * 60_000,
+              durationSource: 'default_slot',
+              status: 'scheduled',
+              completionMode: 'hybrid',
+              enabled: true,
+              summary: null,
+              errorMessage: null,
+            },
+          ],
+        };
+      }
+      return {
+        hostId: 'host-utc',
+        hostName: 'UTC Server',
+        range: 'day',
+        from: new Date(localJan4StartMs - 16 * 3600_000).toISOString(),
+        to: new Date(localJan4EndMs - 16 * 3600_000).toISOString(),
+        checkedAt: new Date().toISOString(),
+        blocks: [
+          {
+            blockId: 'up:sched-early:1',
+            kind: 'upcoming',
+            scheduleId: 'sched-early',
+            hostId: 'host-utc',
+            hostName: 'UTC Server',
+            agent: 'codex',
+            taskName: 'Weekly Sunday UTC',
+            scheduleSummary: '每周日 20:00',
+            startAt: crossTzEventStart,
+            endAt: crossTzEventEnd,
+            durationMs: 25 * 60_000,
+            durationSource: 'default_slot',
+            status: 'scheduled',
+            completionMode: 'hybrid',
+            enabled: true,
+            summary: null,
+            errorMessage: null,
+          },
+          // Duplicate blockId to confirm deduplication
+          {
+            blockId: 'up:sched-midday:1',
+            kind: 'upcoming',
+            scheduleId: 'sched-midday',
+            hostId: 'host-utc',
+            hostName: 'UTC Server',
+            agent: 'codex',
+            taskName: 'Midday Remote',
+            scheduleSummary: '每天 04:00',
+            startAt: sameDayEventStart,
+            endAt: sameDayEventEnd,
+            durationMs: 25 * 60_000,
+            durationSource: 'default_slot',
+            status: 'scheduled',
+            completionMode: 'hybrid',
+            enabled: true,
+            summary: null,
+            errorMessage: null,
+          },
+        ],
+      };
+    },
+  });
+
+  try {
+    const snap = await controller.getScheduledTaskCalendar({
+      hostKey: peerUtcId,
+      range: 'day',
+      date: '2027-01-04',
+    });
+    assert.deepEqual(requestedDates, ['2027-01-04', '2027-01-03']);
+    assert.deepEqual(
+      snap.blocks.map((entry) => entry.block.blockId),
+      ['up:sched-early:1', 'up:sched-midday:1'],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

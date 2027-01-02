@@ -3024,7 +3024,15 @@ body,
   transform: rotate(90deg);
 }
 
+.sched-highfreq-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sched-highfreq-count {
+  flex-shrink: 0;
   font-size: 10.5px;
   font-weight: 500;
   color: #6e6e73;
@@ -3032,6 +3040,7 @@ body,
   border-radius: 999px;
   padding: 0 6px;
   line-height: 16px;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
@@ -3040,14 +3049,24 @@ body,
   flex-direction: column;
   gap: 2px;
   padding: 0 10px 8px;
-  max-height: 152px;
+  max-height: 112px;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+.sched-highfreq-empty {
+  flex-shrink: 0;
+  padding: 4px 8px 2px;
+  font-size: 11px;
+  color: var(--text-muted, #8e8e93);
 }
 
 .sched-highfreq-group {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex-shrink: 0;
 }
 
 .sched-highfreq-group + .sched-highfreq-group {
@@ -3065,6 +3084,7 @@ body,
   font-size: 10px;
   font-weight: 500;
   color: var(--text-muted, #6e6e73);
+  flex-shrink: 0;
 }
 
 .sched-highfreq-group-header.is-remote {
@@ -3097,6 +3117,7 @@ body,
   font-size: 11.5px;
   text-align: left;
   cursor: pointer;
+  flex-shrink: 0;
   transition: background-color 0.12s ease;
 }
 
@@ -3131,6 +3152,10 @@ body,
 
 .sched-highfreq-freq {
   flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10.5px;
   color: var(--text-muted, #6e6e73);
   font-variant-numeric: tabular-nums;

@@ -27,6 +27,8 @@ import {
   generateTotpCode,
   isItemVisibleToCli,
   isValidVaultItemAgentAccess,
+  isValidVaultItemCategory,
+  matchCatalogItemForUrlQuery,
   matchVaultItemsForApp,
   matchVaultItemsForOrigin,
   normalizeSafeUrl,
@@ -35,6 +37,7 @@ import {
   type VaultCliAccessPolicy,
   type VaultCliActionKind,
   type VaultCliAuditEntry,
+  type VaultCliCatalogItem,
   type VaultItemAgentAccess,
   type VaultItemPatchInput,
   type VaultItemRecord,
@@ -46,7 +49,7 @@ import {
   freezeRunTarget,
   type SecretVariantInput,
 } from './vault-run-executor.js';
-import type { VaultService } from './vault-service.js';
+import { buildCliCatalogItem, type VaultService } from './vault-service.js';
 
 export const VAULT_CLI_PROTOCOL_VERSION = 1;
 export const VAULT_CLI_MAX_CONTROL_BYTES = 64 * 1024;
@@ -201,14 +204,23 @@ function decryptFrame(
   }
 }
 
-function sanitizeUrlOriginsForCli(urls: readonly { url: string; matchMode: string }[]) {
-  return urls.map((u) => {
-    const parsed = normalizeSafeUrl(u.url);
-    return {
-      origin: parsed ? parsed.origin : u.url.split(/[?#]/)[0] || '',
-      matchMode: u.matchMode,
-    };
-  });
+function toCliSafeCatalogResponse(
+  catalogItem: VaultCliCatalogItem,
+  includeReferences: boolean,
+): Record<string, unknown> {
+  return {
+    ...catalogItem,
+    ...(includeReferences
+      ? {
+          references: {
+            usernameRef: `ahvault://${catalogItem.id}/username`,
+            passwordRef: `ahvault://${catalogItem.id}/password`,
+            ...(catalogItem.hasTotp ? { totpRef: `ahvault://${catalogItem.id}/totp` } : {}),
+            ...(catalogItem.hasNotes ? { notesRef: `ahvault://${catalogItem.id}/notes` } : {}),
+          },
+        }
+      : {}),
+  };
 }
 
 function toCliSafeItemSummary(
@@ -216,41 +228,153 @@ function toCliSafeItemSummary(
   cliSettings: ReturnType<VaultService['getCliSettings']>,
   includeReferences: boolean,
 ): Record<string, unknown> {
-  const agentAccess: VaultItemAgentAccess = isValidVaultItemAgentAccess(item.agentAccess)
-    ? item.agentAccess
-    : 'inherit';
-  return {
-    id: item.id,
-    category: item.category,
-    title: item.title,
-    favorite: item.favorite,
-    username: item.username,
-    hasPassword: item.password.length > 0,
-    hasTotp: Boolean(item.totpSecret && item.totpSecret.trim().length > 0),
-    hasNotes: item.notes.trim().length > 0,
-    urlOrigins: sanitizeUrlOriginsForCli(item.urls),
-    apps: item.apps.map((a) => ({
-      platform: a.platform,
-      appIdentifier: a.appIdentifier,
-      displayName: a.displayName,
-      ...(a.windowTitleContains ? { windowTitleContains: a.windowTitleContains } : {}),
-    })),
-    tags: item.tags,
-    agentAccess,
-    effectiveBlindAccess: resolveEffectiveBlindAccess(agentAccess, cliSettings),
-    effectiveProcessAccess: resolveEffectiveProcessAccess(agentAccess, cliSettings),
-    updatedAt: item.updatedAt,
-    ...(item.lastUsedAt ? { lastUsedAt: item.lastUsedAt } : {}),
-    ...(includeReferences
-      ? {
-          references: {
-            usernameRef: `ahvault://${item.id}/username`,
-            passwordRef: `ahvault://${item.id}/password`,
-            ...(item.totpSecret ? { totpRef: `ahvault://${item.id}/totp` } : {}),
-            ...(item.notes.trim().length > 0 ? { notesRef: `ahvault://${item.id}/notes` } : {}),
-          },
+  return toCliSafeCatalogResponse(buildCliCatalogItem(item, cliSettings), includeReferences);
+}
+
+function normalizeStringFilterList(plural: unknown, singular: unknown): string[] {
+  const rawList: string[] = [];
+  if (Array.isArray(plural)) {
+    for (const v of plural) {
+      if (typeof v === 'string' && v.trim()) rawList.push(v.trim());
+    }
+  }
+  if (rawList.length === 0 && typeof singular === 'string' && singular.trim()) {
+    rawList.push(singular.trim());
+  }
+  return rawList;
+}
+
+function matchesQueryTokens(item: VaultCliCatalogItem, rawQuery: string): boolean {
+  const tokens = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  return tokens.every(
+    (tok) =>
+      item.title.toLowerCase().includes(tok) ||
+      item.username.toLowerCase().includes(tok) ||
+      item.id.toLowerCase().includes(tok) ||
+      item.category.toLowerCase().includes(tok) ||
+      item.tags.some((t) => t.toLowerCase().includes(tok)) ||
+      item.urlOrigins.some((u) => u.origin.toLowerCase().includes(tok)) ||
+      item.apps.some(
+        (a) =>
+          a.appIdentifier.toLowerCase().includes(tok) ||
+          a.displayName.toLowerCase().includes(tok) ||
+          (a.windowTitleContains ? a.windowTitleContains.toLowerCase().includes(tok) : false),
+      ),
+  );
+}
+
+function filterAndPaginateCliCatalog(params: {
+  entries: Array<{ catalog: VaultCliCatalogItem; rawItem?: VaultItemRecord }>;
+  req: Record<string, unknown>;
+  hiddenDeniedCount: number;
+  locked: boolean;
+  catalogUpdatedAt?: string | undefined;
+}): Record<string, unknown> {
+  const { req, hiddenDeniedCount, locked, catalogUpdatedAt } = params;
+  let filtered = params.entries;
+
+  if (req.category !== undefined && String(req.category).trim().length > 0) {
+    const cat = String(req.category).trim();
+    if (!isValidVaultItemCategory(cat)) {
+      throw Object.assign(new Error('无效的 --category 值（支持：web | app | secret）'), {
+        code: 'INVALID_ARGUMENT',
+      });
+    }
+    filtered = filtered.filter((e) => e.catalog.category === cat);
+  }
+
+  const tags = normalizeStringFilterList(req.tags, req.tag).map((t) => t.toLowerCase());
+  if (tags.length > 0) {
+    filtered = filtered.filter((e) =>
+      tags.every((needle) => e.catalog.tags.some((t) => t.toLowerCase() === needle)),
+    );
+  }
+
+  if (typeof req.username === 'string' && req.username.trim()) {
+    const needle = req.username.trim().toLowerCase();
+    filtered = filtered.filter((e) => e.catalog.username.toLowerCase().includes(needle));
+  }
+
+  if (req.favorite === true) {
+    filtered = filtered.filter((e) => e.catalog.favorite);
+  }
+
+  if (req.hasTotp === true) {
+    filtered = filtered.filter((e) => e.catalog.hasTotp);
+  }
+
+  const urlQueries = normalizeStringFilterList(req.urls, req.url);
+  if (urlQueries.length > 0) {
+    const scored: Array<{
+      entry: { catalog: VaultCliCatalogItem; rawItem?: VaultItemRecord };
+      rank: 2 | 1;
+    }> = [];
+    for (const entry of filtered) {
+      let bestRank: 2 | 1 | 0 = 0;
+      for (const qUrl of urlQueries) {
+        let matchKind: 'exact' | 'recommended' | null = null;
+        if (entry.rawItem && normalizeSafeUrl(qUrl)) {
+          const matched = matchVaultItemsForOrigin([entry.rawItem], qUrl);
+          if (matched && matched.exactMatches.length > 0) matchKind = 'exact';
+          else if (matched && matched.recommendedMatches.length > 0) matchKind = 'recommended';
+          else if (!qUrl.includes('://') && !qUrl.includes('/')) {
+            matchKind = matchCatalogItemForUrlQuery(entry.catalog.urlOrigins, qUrl);
+          }
+        } else {
+          matchKind = matchCatalogItemForUrlQuery(entry.catalog.urlOrigins, qUrl);
         }
-      : {}),
+        if (matchKind === 'exact') {
+          bestRank = 2;
+          break;
+        }
+        if (matchKind === 'recommended') {
+          bestRank = Math.max(bestRank, 1) as 2 | 1 | 0;
+        }
+      }
+      if (bestRank === 1 || bestRank === 2) {
+        scored.push({ entry, rank: bestRank });
+      }
+    }
+    scored.sort((a, b) => b.rank - a.rank);
+    filtered = scored.map((s) => s.entry);
+  }
+
+  if (typeof req.app === 'string' && req.app.trim()) {
+    const needle = req.app.trim().toLowerCase();
+    filtered = filtered.filter((e) =>
+      e.catalog.apps.some(
+        (a) =>
+          a.appIdentifier.toLowerCase().includes(needle) ||
+          a.displayName.toLowerCase().includes(needle) ||
+          (a.windowTitleContains ? a.windowTitleContains.toLowerCase().includes(needle) : false),
+      ),
+    );
+  }
+
+  if (typeof req.query === 'string' && req.query.trim()) {
+    const q = req.query.trim();
+    filtered = filtered.filter((e) => matchesQueryTokens(e.catalog, q));
+  }
+
+  const limit = Math.min(Math.max(Number(req.limit) || 50, 1), 100);
+  const offset = Math.max(Number(req.offset) || 0, 0);
+  const page = filtered.slice(offset, offset + limit);
+
+  return {
+    type: 'result',
+    ok: true,
+    operation: 'tools:vault:list',
+    locked,
+    metadataOnly: locked,
+    ...(locked && catalogUpdatedAt ? { catalogUpdatedAt } : {}),
+    total: filtered.length,
+    hiddenDeniedCount,
+    limit,
+    offset,
+    hasMore: offset + page.length < filtered.length,
+    ...(offset + page.length < filtered.length ? { nextOffset: offset + page.length } : {}),
+    items: page.map((e) => toCliSafeCatalogResponse(e.catalog, false)),
   };
 }
 
@@ -768,6 +892,7 @@ export class VaultCliServer {
       const locked = vs.isLocked();
       const gate = vs.getLockedCliGate();
       if (locked) {
+        const catalog = vs.getLockedCliCatalog();
         send({
           type: 'result',
           ok: true,
@@ -778,6 +903,17 @@ export class VaultCliServer {
           locked: true,
           cliEnabled: gate.enabled,
           allowPromptUnlock: gate.allowPromptUnlock,
+          allowLockedMetadataList: gate.allowLockedMetadataList,
+          lockedMetadataAvailable: catalog.available,
+          ...(catalog.available
+            ? {
+                itemCount: catalog.items.length,
+                hiddenDeniedCount: catalog.hiddenDeniedCount,
+                catalogUpdatedAt: catalog.updatedAt,
+              }
+            : initialized && gate.enabled && gate.allowLockedMetadataList
+              ? { lockedMetadataReason: catalog.reason }
+              : {}),
         });
         return;
       }
@@ -794,6 +930,8 @@ export class VaultCliServer {
         locked: false,
         cliEnabled: cli.enabled,
         allowPromptUnlock: cli.allowPromptUnlock,
+        allowLockedMetadataList: cli.allowLockedMetadataList,
+        lockedMetadataAvailable: cli.enabled && cli.allowLockedMetadataList,
         itemCount: visible.length,
         hiddenDeniedCount: allActive.length - visible.length,
         activeApprovalsCount: vs.getActiveCliApprovalsCount(),
@@ -808,83 +946,99 @@ export class VaultCliServer {
       return;
     }
 
-    // All remaining actions require unlocked vault and cli.enabled
     const waitUnlock = Boolean(req.waitUnlock);
     const timeoutMs =
       typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs)
         ? Math.min(Math.max(req.timeoutMs, 2000), 300_000)
         : 30_000;
-    await this.ensureUnlockedIfAllowed(waitUnlock, timeoutMs, abortSignal);
 
-    const cli = vs.getCliSettings();
-    if (!cli.enabled) {
-      throw Object.assign(new Error('密码箱 CLI 访问已在设置中关闭'), { code: 'CLI_DISABLED' });
-    }
+    // 2. LIST & 3. GET — work in locked state via verified non-secret catalog when allowed
+    if (action === 'list' || action === 'get') {
+      if (!vs.isInitialized()) {
+        throw Object.assign(new Error('密码箱尚未初始化，请先在桌面端创建主密码'), {
+          code: 'VAULT_NOT_INITIALIZED',
+        });
+      }
+      const gate = vs.getLockedCliGate();
+      if (!gate.enabled) {
+        throw Object.assign(new Error('密码箱 CLI 访问已在桌面端设置中关闭'), {
+          code: 'CLI_DISABLED',
+        });
+      }
 
-    // 2. LIST (metadata whitelist, strict deny filtering, paginated)
-    if (action === 'list') {
-      const allActive = vs.getUnlockedItemsReadOnly().filter((i) => !i.deletedAt);
-      const visible = allActive.filter((i) => isItemVisibleToCli(i, cli));
-      const hiddenDeniedCount = allActive.length - visible.length;
+      if (vs.isLocked()) {
+        const catalog = vs.getLockedCliCatalog();
+        if (catalog.available) {
+          if (action === 'list') {
+            send(
+              filterAndPaginateCliCatalog({
+                entries: catalog.items.map((c) => ({ catalog: c })),
+                req,
+                hiddenDeniedCount: catalog.hiddenDeniedCount,
+                locked: true,
+                catalogUpdatedAt: catalog.updatedAt,
+              }),
+            );
+            return;
+          }
+          const id = String(req.id ?? '').trim();
+          const item = catalog.items.find((i) => i.id === id);
+          if (!item) {
+            throw Object.assign(new Error('条目不存在或当前策略不允许 CLI 访问'), {
+              code: 'ITEM_NOT_ACCESSIBLE',
+            });
+          }
+          send({
+            type: 'result',
+            ok: true,
+            operation: 'tools:vault:get',
+            locked: true,
+            metadataOnly: true,
+            catalogUpdatedAt: catalog.updatedAt,
+            item: toCliSafeCatalogResponse(item, true),
+          });
+          return;
+        }
 
-      let filtered = visible;
-      if (typeof req.category === 'string' && ['web', 'app', 'secret'].includes(req.category)) {
-        filtered = filtered.filter((i) => i.category === req.category);
+        // Catalog unavailable while locked: allow --wait-unlock to unlock and build it
+        if (waitUnlock) {
+          await this.ensureUnlockedIfAllowed(waitUnlock, timeoutMs, abortSignal);
+        } else {
+          const lockedMsg =
+            catalog.reason === 'disabled_by_policy'
+              ? '密码箱已锁定，且设置已关闭锁定状态下查询目录，请先在桌面端解锁（或附加 --wait-unlock）'
+              : catalog.reason === 'not_synced_yet' || catalog.reason === 'stale_or_mismatched'
+                ? '密码箱已锁定且离线目录索引尚未同步，请先在桌面端解锁一次（或附加 --wait-unlock）后即可在锁定状态下查询平台与账号列表'
+                : '密码箱已锁定，请先在桌面端解锁（或附加 --wait-unlock 唤起解锁）';
+          throw Object.assign(new Error(lockedMsg), {
+            code: 'VAULT_LOCKED',
+          });
+        }
       }
-      if (typeof req.tag === 'string' && req.tag.trim()) {
-        const needle = req.tag.trim().toLowerCase();
-        filtered = filtered.filter((i) => i.tags.some((t) => t.toLowerCase() === needle));
+
+      const cli = vs.getCliSettings();
+      if (!cli.enabled) {
+        throw Object.assign(new Error('密码箱 CLI 访问已在设置中关闭'), { code: 'CLI_DISABLED' });
       }
-      if (typeof req.url === 'string' && req.url.trim()) {
-        const matched = matchVaultItemsForOrigin(filtered, req.url.trim());
-        const ids = new Set([
-          ...(matched?.exactMatches.map((i) => i.id) ?? []),
-          ...(matched?.recommendedMatches.map((i) => i.id) ?? []),
-        ]);
-        filtered = filtered.filter((i) => ids.has(i.id));
-      }
-      if (typeof req.app === 'string' && req.app.trim()) {
-        const needle = req.app.trim().toLowerCase();
-        filtered = filtered.filter((i) =>
-          i.apps.some(
-            (a) =>
-              a.appIdentifier.toLowerCase().includes(needle) ||
-              a.displayName.toLowerCase().includes(needle),
-          ),
+
+      if (action === 'list') {
+        const allActive = vs.getUnlockedItemsReadOnly().filter((i) => !i.deletedAt);
+        const visible = allActive.filter((i) => isItemVisibleToCli(i, cli));
+        const hiddenDeniedCount = allActive.length - visible.length;
+        send(
+          filterAndPaginateCliCatalog({
+            entries: visible.map((rawItem) => ({
+              catalog: buildCliCatalogItem(rawItem, cli),
+              rawItem,
+            })),
+            req,
+            hiddenDeniedCount,
+            locked: false,
+          }),
         );
-      }
-      if (typeof req.query === 'string' && req.query.trim()) {
-        const q = req.query.trim().toLowerCase();
-        filtered = filtered.filter(
-          (i) =>
-            i.title.toLowerCase().includes(q) ||
-            i.username.toLowerCase().includes(q) ||
-            i.id.toLowerCase().includes(q) ||
-            i.tags.some((t) => t.toLowerCase().includes(q)) ||
-            i.urls.some((u) => u.url.toLowerCase().includes(q)),
-        );
+        return;
       }
 
-      const limit = Math.min(Math.max(Number(req.limit) || 50, 1), 100);
-      const offset = Math.max(Number(req.offset) || 0, 0);
-      const page = filtered.slice(offset, offset + limit);
-      send({
-        type: 'result',
-        ok: true,
-        operation: 'tools:vault:list',
-        total: filtered.length,
-        hiddenDeniedCount,
-        limit,
-        offset,
-        hasMore: offset + page.length < filtered.length,
-        ...(offset + page.length < filtered.length ? { nextOffset: offset + page.length } : {}),
-        items: page.map((i) => toCliSafeItemSummary(i, cli, false)),
-      });
-      return;
-    }
-
-    // 3. GET (metadata whitelist + ahvault:// refs; deny/deleted -> ITEM_NOT_ACCESSIBLE)
-    if (action === 'get') {
       const id = String(req.id ?? '').trim();
       const item = vs.getUnlockedItemByIdReadOnly(id);
       if (!item || !isItemVisibleToCli(item, cli)) {
@@ -896,9 +1050,19 @@ export class VaultCliServer {
         type: 'result',
         ok: true,
         operation: 'tools:vault:get',
+        locked: false,
+        metadataOnly: false,
         item: toCliSafeItemSummary(item, cli, true),
       });
       return;
+    }
+
+    // All remaining actions strictly require unlocked vault and cli.enabled
+    await this.ensureUnlockedIfAllowed(waitUnlock, timeoutMs, abortSignal);
+
+    const cli = vs.getCliSettings();
+    if (!cli.enabled) {
+      throw Object.assign(new Error('密码箱 CLI 访问已在设置中关闭'), { code: 'CLI_DISABLED' });
     }
 
     // 4. AUDIT (redacted audit ring buffer; filter out deny items)

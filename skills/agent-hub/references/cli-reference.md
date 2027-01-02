@@ -391,8 +391,9 @@ agent-hub tools list
 agent-hub tools transfer send|status|resume ...
 
 # 密码箱只读状态、检索、详情与审计（永不含明文密码、totpSecret、totpCode 或 notes）
+# 注：默认开启 allowLockedMetadataList 时，status / list / get 即使在密码箱未解锁前也可查询可见条目的平台、网址来源、应用与账号名（返回 locked=true, metadataOnly=true）
 agent-hub tools vault status
-agent-hub tools vault list [--query <q>] [--url <url>] [--app <id>] [--category web|app|secret] [--tag <t>] [--limit 50] [--offset 0] [--wait-unlock]
+agent-hub tools vault list [--query <q>] [--url <url>]... [--app <id|name>] [--username <u>] [--category web|app|secret] [--tag <t>]... [--favorite] [--has-totp] [--limit 50] [--offset 0] [--wait-unlock]
 agent-hub tools vault get --id <itemId> [--wait-unlock]
 agent-hub tools vault audit [--limit 20] [--wait-unlock]
 
@@ -439,7 +440,7 @@ agent-hub tools vault pipe --item <itemId> [--field password|totp|username|notes
 **安全边界与可配置策略**：
 
 - `fill-web` 仅允许本机 loopback CDP（`127.0.0.1`/`localhost`/`[::1]`），自动核验监听进程是否为受信任浏览器，按完整实时 `window.location.href` 校验条目 URL 规则，并通过绑定 `objectId` 的同步 `Runtime.callFunctionOn` 原子复核与写入；CLI 仅收到脱敏回执。
-- 权限策略由用户在桌面端 **设置 → 密码箱 → CLI 与 Agent 访问策略** 自由配置（`blindFillPolicy` / `processInjectionPolicy` / `createPolicy` / `modifyPolicy` 均可选 `ask` / `allow` / `deny`，并支持单条覆盖）；CLI 严禁自提权设置 `allow-blind`/`allow-all`，修改存量条目的 URL/App 目标绑定始终弹出独立确认。
+- 权限策略由用户在桌面端 **设置 → 密码箱 → CLI 与 Agent 访问策略** 自由配置（`blindFillPolicy` / `processInjectionPolicy` / `createPolicy` / `modifyPolicy` 均可选 `ask` / `allow` / `deny`，支持单条覆盖，并可独立开关 `allowLockedMetadataList` 决定锁定时是否允许 `list`/`get` 检索非敏感目录）；CLI 严禁自提权设置 `allow-blind`/`allow-all`，修改存量条目的 URL/App 目标绑定始终弹出独立确认。
 
 ## 7. 常见错误码
 

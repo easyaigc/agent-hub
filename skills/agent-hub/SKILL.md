@@ -84,7 +84,7 @@ Codex、EasyWork 与 Antigravity（v2 对端声明 `antigravity:queue:v1` 时）
 7. **工具箱扩展与零知识密码箱（`agent-hub tools`）**
    - 统一扩展前缀 `agent-hub tools list`（当前包含 `vault` / 别名 `password-vault` 与 `transfer` / 别名 `file-transfer`；原顶层 `agent-hub transfer` 继续兼容保留）。
    - **安全原则**：密码箱主密钥与库内明文密码永不离开桌面端主进程，**不提供向 stdout 输出明文密码或 TOTP 验证码的命令**；禁止通过命令行字面量传递 `--password`/`--totp-secret`。
-   - 只读检索条目元数据与安全占位引用：`agent-hub tools vault status`、`agent-hub tools vault list [--query ...] [--url ...]`、`agent-hub tools vault get --id <itemId>`（仅返回脱敏摘要与 `ahvault://<itemId>/password` 占位符）。
+   - 只读检索条目元数据与安全占位引用（默认支持**锁定状态下直接查询**可见平台与账号目录，返回 `locked`/`metadataOnly` 标记；永不含明文密码、TOTP 或备注）：`agent-hub tools vault status`、`agent-hub tools vault list [--query ...] [--url ...] [--app ...] [--username ...] [--category web|app|secret] [--tag ...] [--favorite] [--has-totp]`、`agent-hub tools vault get --id <itemId>`（仅返回脱敏摘要与 `ahvault://<itemId>/password` 占位符）。
    - 无痕写入/更新密码：`agent-hub tools vault create --title "..." --username "..." --url "https://..." --generate`（主进程直生强密码并加密落盘，0 明文进入上下文；已有密码用 `--password-stdin` / `--password-file` / `--password-env`）。
    - **零上下文登录平台**：
      - **Chrome DevTools / CDP 直填**：`agent-hub tools vault fill-web --item <itemId> [--cdp-url http://127.0.0.1:PORT] [--tab-id <id>] [--fields auto|username,password,totp] [--submit]`（主进程直连本机 loopback CDP、核验完整 `window.location.href` 与节点身份后同步注入，仅返回脱敏回执）；

@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { createRequire } from 'node:module';
@@ -28,12 +28,19 @@ import {
   generateRandomPassword,
   generateTotpCode,
   importVaultData,
+  isItemVisibleToCli,
+  isValidVaultCliAccessPolicy,
   isValidVaultItemAgentAccess,
+  isValidVaultItemCategory,
+  isValidVaultUrlMatchMode,
   matchVaultItemsForApp,
   matchVaultItemsForOrigin,
   normalizeVaultCliSettings,
   normalizeVaultSettings,
   parseVaultEnvelope,
+  resolveEffectiveBlindAccess,
+  resolveEffectiveProcessAccess,
+  sanitizeUrlOriginForCli,
   summarizeVaultItems,
   wipeBuffer,
   type FrontmostAppContext,
@@ -42,7 +49,12 @@ import {
   type PasswordStrengthResult,
   type RandomPasswordOptions,
   type TotpCodeResult,
+  type VaultAppBinding,
   type VaultCliAuditEntry,
+  type VaultCliCatalogItem,
+  type VaultCliCatalogUrlOrigin,
+  type VaultCliLockedCatalogResult,
+  type VaultCliLockedIndexV1,
   type VaultCliSettings,
   type VaultEnvelopeV1,
   type VaultItemAgentAccess,
@@ -95,8 +107,120 @@ export interface VaultServiceOptions {
 
 const VAULT_FILENAME = 'vault-v1.ahvault';
 const CLI_GATE_FILENAME = 'vault-cli-gate.json';
+const CLI_INDEX_FILENAME = 'vault-cli-index.json';
 const MAX_CLI_AUDIT_ENTRIES = 200;
 const MAX_LOCKED_AUDIT_ENTRIES = 50;
+
+export function buildCliCatalogItem(
+  item: VaultItemRecord,
+  cliSettings: VaultCliSettings,
+): VaultCliCatalogItem {
+  const agentAccess: VaultItemAgentAccess = isValidVaultItemAgentAccess(item.agentAccess)
+    ? item.agentAccess
+    : 'inherit';
+  return {
+    id: item.id,
+    category: item.category,
+    title: item.title,
+    favorite: Boolean(item.favorite),
+    username: item.username,
+    hasPassword: item.password.length > 0,
+    hasTotp: Boolean(item.totpSecret && item.totpSecret.trim().length > 0),
+    hasNotes: item.notes.trim().length > 0,
+    urlOrigins: item.urls.map((u) => ({
+      origin: sanitizeUrlOriginForCli(u.url),
+      matchMode: isValidVaultUrlMatchMode(u.matchMode) ? u.matchMode : 'origin',
+    })),
+    apps: item.apps.map((a) => ({
+      platform: a.platform === 'win32' ? 'win32' : 'darwin',
+      appIdentifier: a.appIdentifier,
+      displayName: a.displayName,
+      ...(a.windowTitleContains ? { windowTitleContains: a.windowTitleContains } : {}),
+    })),
+    tags: [...item.tags],
+    agentAccess,
+    effectiveBlindAccess: resolveEffectiveBlindAccess(agentAccess, cliSettings),
+    effectiveProcessAccess: resolveEffectiveProcessAccess(agentAccess, cliSettings),
+    updatedAt: item.updatedAt,
+    ...(item.lastUsedAt ? { lastUsedAt: item.lastUsedAt } : {}),
+  };
+}
+
+function sanitizeParsedCatalogItem(raw: unknown): VaultCliCatalogItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.id !== 'string' ||
+    !obj.id.trim() ||
+    !isValidVaultItemCategory(obj.category) ||
+    typeof obj.title !== 'string' ||
+    typeof obj.username !== 'string' ||
+    typeof obj.updatedAt !== 'string'
+  ) {
+    return null;
+  }
+  const agentAccess: VaultItemAgentAccess = isValidVaultItemAgentAccess(obj.agentAccess)
+    ? obj.agentAccess
+    : 'inherit';
+  // Defense-in-depth: never expose deny items even if an index file was tampered with
+  if (agentAccess === 'deny') return null;
+
+  const urlOrigins: VaultCliCatalogUrlOrigin[] = Array.isArray(obj.urlOrigins)
+    ? obj.urlOrigins
+        .filter((u): u is Record<string, unknown> => Boolean(u && typeof u === 'object'))
+        .map((u) => ({
+          origin: typeof u.origin === 'string' ? sanitizeUrlOriginForCli(u.origin) : '',
+          matchMode: isValidVaultUrlMatchMode(u.matchMode) ? u.matchMode : 'origin',
+        }))
+        .filter((u) => u.origin.length > 0)
+    : [];
+
+  const apps: VaultAppBinding[] = Array.isArray(obj.apps)
+    ? obj.apps
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+        .map((a) => ({
+          platform: a.platform === 'win32' ? ('win32' as const) : ('darwin' as const),
+          appIdentifier: typeof a.appIdentifier === 'string' ? a.appIdentifier.trim() : '',
+          displayName:
+            typeof a.displayName === 'string' && a.displayName.trim()
+              ? a.displayName.trim()
+              : typeof a.appIdentifier === 'string'
+                ? a.appIdentifier.trim()
+                : '',
+          ...(typeof a.windowTitleContains === 'string' && a.windowTitleContains.trim()
+            ? { windowTitleContains: a.windowTitleContains.trim() }
+            : {}),
+        }))
+        .filter((a) => a.appIdentifier.length > 0)
+    : [];
+
+  const tags = Array.isArray(obj.tags)
+    ? obj.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : [];
+
+  return {
+    id: obj.id,
+    category: obj.category,
+    title: obj.title,
+    favorite: Boolean(obj.favorite),
+    username: obj.username,
+    hasPassword: Boolean(obj.hasPassword),
+    hasTotp: Boolean(obj.hasTotp),
+    hasNotes: Boolean(obj.hasNotes),
+    urlOrigins,
+    apps,
+    tags,
+    agentAccess,
+    effectiveBlindAccess: isValidVaultCliAccessPolicy(obj.effectiveBlindAccess)
+      ? obj.effectiveBlindAccess
+      : 'ask',
+    effectiveProcessAccess: isValidVaultCliAccessPolicy(obj.effectiveProcessAccess)
+      ? obj.effectiveProcessAccess
+      : 'ask',
+    updatedAt: obj.updatedAt,
+    ...(typeof obj.lastUsedAt === 'string' && obj.lastUsedAt ? { lastUsedAt: obj.lastUsedAt } : {}),
+  };
+}
 
 /**
  * Main-process zero-knowledge Password Vault service.
@@ -110,6 +234,7 @@ const MAX_LOCKED_AUDIT_ENTRIES = 50;
 export class VaultService {
   readonly vaultFilePath: string;
   readonly cliGateFilePath: string;
+  readonly cliIndexFilePath: string;
   readonly autofillBridge = new VaultAutofillBridge();
   readonly nmServer: VaultNativeMessagingServer;
   readonly cliServer: VaultCliServer;
@@ -148,6 +273,7 @@ export class VaultService {
   constructor(private readonly options: VaultServiceOptions) {
     this.vaultFilePath = join(options.stateDir, VAULT_FILENAME);
     this.cliGateFilePath = join(options.stateDir, CLI_GATE_FILENAME);
+    this.cliIndexFilePath = join(options.stateDir, CLI_INDEX_FILENAME);
     this.nmServer = new VaultNativeMessagingServer(options.configDir, {
       getLockStatus: () => ({
         initialized: this.isInitialized(),
@@ -224,31 +350,57 @@ export class VaultService {
     return normalizeVaultCliSettings(this.unlockedPayload?.settings?.cli);
   }
 
-  getLockedCliGate(): { enabled: boolean; allowPromptUnlock: boolean } {
+  getLockedCliGate(): {
+    enabled: boolean;
+    allowPromptUnlock: boolean;
+    allowLockedMetadataList: boolean;
+  } {
     if (!this.isLocked() && this.unlockedPayload) {
       const cli = this.getCliSettings();
-      return { enabled: cli.enabled, allowPromptUnlock: cli.allowPromptUnlock };
+      return {
+        enabled: cli.enabled,
+        allowPromptUnlock: cli.allowPromptUnlock,
+        allowLockedMetadataList: cli.allowLockedMetadataList,
+      };
     }
     try {
       if (!existsSync(this.cliGateFilePath)) {
-        // Conservative default when gate file is absent: CLI enabled, do not auto-popup unlock until verified
-        return { enabled: true, allowPromptUnlock: false };
+        // Conservative default when gate file is absent: CLI enabled, locked catalog allowed if synced,
+        // do not auto-popup unlock until verified
+        return { enabled: true, allowPromptUnlock: false, allowLockedMetadataList: true };
       }
       const parsed = JSON.parse(readFileSync(this.cliGateFilePath, 'utf8')) as {
         enabled?: unknown;
         allowPromptUnlock?: unknown;
+        allowLockedMetadataList?: unknown;
       };
       return {
         enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
         allowPromptUnlock:
           typeof parsed.allowPromptUnlock === 'boolean' ? parsed.allowPromptUnlock : false,
+        allowLockedMetadataList:
+          typeof parsed.allowLockedMetadataList === 'boolean'
+            ? parsed.allowLockedMetadataList
+            : true,
       };
     } catch {
-      return { enabled: true, allowPromptUnlock: false };
+      return { enabled: true, allowPromptUnlock: false, allowLockedMetadataList: true };
     }
   }
 
-  private syncLockedCliGate(cli: VaultCliSettings): void {
+  private removeLockedCliIndexFile(): void {
+    try {
+      if (existsSync(this.cliIndexFilePath)) {
+        unlinkSync(this.cliIndexFilePath);
+      }
+    } catch {
+      // Non-fatal cleanup
+    }
+  }
+
+  private syncLockedCliArtifacts(): void {
+    if (!this.unlockedPayload) return;
+    const cli = this.getCliSettings();
     try {
       ensurePrivateDirectory(this.options.stateDir);
       writeAtomicPrivateFile(
@@ -258,6 +410,7 @@ export class VaultService {
             version: 1,
             enabled: Boolean(cli.enabled),
             allowPromptUnlock: Boolean(cli.allowPromptUnlock),
+            allowLockedMetadataList: Boolean(cli.allowLockedMetadataList),
           },
           null,
           2,
@@ -265,6 +418,111 @@ export class VaultService {
       );
     } catch {
       // Non-fatal; encrypted vault remains authoritative once unlocked
+    }
+
+    if (!cli.enabled || !cli.allowLockedMetadataList) {
+      this.removeLockedCliIndexFile();
+      return;
+    }
+
+    try {
+      const allActive = this.unlockedPayload.items.filter((i) => !i.deletedAt);
+      const visible = allActive.filter((i) => isItemVisibleToCli(i, cli));
+      const indexDoc: VaultCliLockedIndexV1 = {
+        version: 1,
+        vaultId: this.unlockedPayload.vaultId,
+        revision: this.activeRevision,
+        updatedAt: this.unlockedPayload.updatedAt,
+        hiddenDeniedCount: allActive.length - visible.length,
+        items: visible.map((i) => buildCliCatalogItem(i, cli)),
+      };
+      ensurePrivateDirectory(this.options.stateDir);
+      writeAtomicPrivateFile(this.cliIndexFilePath, JSON.stringify(indexDoc, null, 2) + '\n');
+    } catch {
+      // Non-fatal; stale/missing index is detected by vaultId+revision check on read
+    }
+  }
+
+  /**
+   * Reads the non-secret CLI metadata index when the vault is locked.
+   * Verifies private file permissions (POSIX 0600, non-symlink) and matches the
+   * unencrypted header (vaultId + revision) of vault-v1.ahvault to prevent stale reads.
+   */
+  getLockedCliCatalog(): VaultCliLockedCatalogResult {
+    if (!this.isInitialized()) {
+      return { available: false, reason: 'not_initialized' };
+    }
+    const gate = this.getLockedCliGate();
+    if (!gate.enabled) {
+      return { available: false, reason: 'cli_disabled' };
+    }
+    if (!gate.allowLockedMetadataList) {
+      return { available: false, reason: 'disabled_by_policy' };
+    }
+    if (!existsSync(this.cliIndexFilePath)) {
+      return { available: false, reason: 'not_synced_yet' };
+    }
+    if (process.platform !== 'win32') {
+      try {
+        const st = lstatSync(this.cliIndexFilePath);
+        const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+        if (
+          !st.isFile() ||
+          st.isSymbolicLink() ||
+          (uid >= 0 && st.uid !== uid) ||
+          (st.mode & 0o077) !== 0
+        ) {
+          return { available: false, reason: 'invalid_permissions' };
+        }
+      } catch {
+        return { available: false, reason: 'invalid_permissions' };
+      }
+    }
+
+    let envelope: VaultEnvelopeV1;
+    try {
+      envelope = this.readEnvelopeFromDisk();
+    } catch {
+      return { available: false, reason: 'corrupted' };
+    }
+
+    try {
+      const parsed = JSON.parse(
+        readFileSync(this.cliIndexFilePath, 'utf8'),
+      ) as Partial<VaultCliLockedIndexV1>;
+      if (
+        !parsed ||
+        parsed.version !== 1 ||
+        typeof parsed.vaultId !== 'string' ||
+        !Number.isInteger(parsed.revision) ||
+        !Array.isArray(parsed.items)
+      ) {
+        return { available: false, reason: 'corrupted' };
+      }
+      if (parsed.vaultId !== envelope.vaultId || parsed.revision !== envelope.revision) {
+        return { available: false, reason: 'stale_or_mismatched' };
+      }
+      const items: VaultCliCatalogItem[] = [];
+      for (const rawItem of parsed.items) {
+        const clean = sanitizeParsedCatalogItem(rawItem);
+        if (clean) items.push(clean);
+      }
+      const hiddenDeniedCount =
+        typeof parsed.hiddenDeniedCount === 'number' &&
+        Number.isInteger(parsed.hiddenDeniedCount) &&
+        parsed.hiddenDeniedCount >= 0
+          ? parsed.hiddenDeniedCount
+          : 0;
+      return {
+        available: true,
+        vaultId: parsed.vaultId,
+        revision: parsed.revision,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : envelope.updatedAt,
+        hiddenDeniedCount,
+        items,
+      };
+    } catch {
+      return { available: false, reason: 'corrupted' };
     }
   }
 
@@ -480,6 +738,7 @@ export class VaultService {
     writeAtomicPrivateFile(this.vaultFilePath, JSON.stringify(envelope, null, 2) + '\n');
     this.unlockedPayload.updatedAt = now;
     this.activeRevision = nextRevision;
+    this.syncLockedCliArtifacts();
   }
 
   /**
@@ -506,6 +765,7 @@ export class VaultService {
     writeAtomicPrivateFile(this.vaultFilePath, JSON.stringify(envelope, null, 2) + '\n');
     this.unlockedPayload = draft;
     this.activeRevision = nextRevision;
+    this.syncLockedCliArtifacts();
     this.emitChanged();
     return result;
   }
@@ -588,6 +848,7 @@ export class VaultService {
             ...normalizeVaultCliSettings(settings.cli),
             enabled: gate.enabled,
             allowPromptUnlock: gate.allowPromptUnlock,
+            allowLockedMetadataList: gate.allowLockedMetadataList,
           },
         },
         items: [],
@@ -651,7 +912,6 @@ export class VaultService {
     this.activeKdf = kdf;
     this.activeRevision = 0;
     this.persistUnlockedVault();
-    this.syncLockedCliGate(normalizeVaultCliSettings(payload.settings.cli));
     this.refreshSessionBiometricKey(vaultKey, payload.settings);
     this.resetAutoLockTimer();
     this.options.onContentProtectionChanged?.(payload.settings.contentProtectionEnabled);
@@ -681,7 +941,7 @@ export class VaultService {
     this.activeVaultKey = vaultKey;
     this.activeKdf = envelope.kdf;
     this.activeRevision = envelope.revision;
-    this.syncLockedCliGate(normalizeVaultCliSettings(payload.settings.cli));
+    this.syncLockedCliArtifacts();
     this.refreshSessionBiometricKey(vaultKey, payload.settings);
     this.resetAutoLockTimer();
     this.options.onContentProtectionChanged?.(payload.settings.contentProtectionEnabled);
@@ -727,7 +987,7 @@ export class VaultService {
       this.activeVaultKey = vaultKey;
       this.activeKdf = envelope.kdf;
       this.activeRevision = envelope.revision;
-      this.syncLockedCliGate(normalizeVaultCliSettings(payload.settings.cli));
+      this.syncLockedCliArtifacts();
       this.resetAutoLockTimer();
       this.options.onContentProtectionChanged?.(payload.settings.contentProtectionEnabled);
       this.emitChanged();
@@ -1196,7 +1456,6 @@ export class VaultService {
     });
     this.policyVersion += 1;
     this.cliApprovals.clear();
-    this.syncLockedCliGate(mergedCli);
     if (this.activeVaultKey) {
       this.refreshSessionBiometricKey(this.activeVaultKey, next);
     }
@@ -1256,7 +1515,7 @@ export class VaultService {
     this.activeRevision = envelope.revision;
     this.policyVersion += 1;
     this.cliApprovals.clear();
-    this.syncLockedCliGate(normalizeVaultCliSettings(payload.settings.cli));
+    this.syncLockedCliArtifacts();
     this.refreshSessionBiometricKey(vaultKey, payload.settings);
     this.resetAutoLockTimer();
     this.emitChanged();

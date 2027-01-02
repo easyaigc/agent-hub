@@ -26,10 +26,11 @@ const VAULT_USAGE = [
   'Agent Hub 密码箱 CLI（agent-hub tools vault）',
   '',
   '安全原则：主密钥与库内明文密码永不离开桌面端主进程；禁止在命令行参数中传递明文密码。',
+  '锁定目录：默认开启锁定时元数据查询（allowLockedMetadataList），未解锁也可通过 list/get 查询可见平台与账号摘要（永不含密码、2FA 密钥或备注）。',
   '',
   '子命令：',
   '  agent-hub tools vault status',
-  '  agent-hub tools vault list [--query <q>] [--url <url>] [--app <id>] [--category web|app|secret] [--tag <t>] [--limit 50] [--offset 0] [--wait-unlock]',
+  '  agent-hub tools vault list [--query <q>] [--url <url>]... [--app <id|name>] [--username <u>] [--category web|app|secret] [--tag <t>]... [--favorite] [--has-totp] [--limit 50] [--offset 0] [--wait-unlock]',
   '  agent-hub tools vault get --id <itemId> [--wait-unlock]',
   '  agent-hub tools vault audit [--limit 20] [--wait-unlock]',
   '  agent-hub tools vault create --title <t> --username <u> [--category web|app|secret] [--url <u1>]... [--url-match origin|base-domain|host|starts-with|exact|never] [--app-id <id> --app-name <n> --app-platform darwin|win32] [--tag <t>]... [--agent-access inherit|ask|deny] (--generate [--length 20] [--no-upper] [--no-lower] [--no-digits] [--no-symbols] | --password-stdin | --password-file <path> | --password-env <VAR>) [--totp-stdin | --totp-file <path> | --totp-env <VAR>] [--notes-stdin | --notes-file <path>] [--raw-no-trim] [--operation-id <uuid>] [--wait-unlock]',
@@ -321,6 +322,8 @@ async function runVaultTool(argv: string[], ctx: CliToolContext): Promise<number
       'window-title': { type: 'string' },
       category: { type: 'string' },
       tag: { type: 'string', multiple: true },
+      favorite: { type: 'boolean', default: false },
+      'has-totp': { type: 'boolean', default: false },
       title: { type: 'string' },
       username: { type: 'string' },
       'agent-access': { type: 'string' },
@@ -386,16 +389,23 @@ async function runVaultTool(argv: string[], ctx: CliToolContext): Promise<number
   }
 
   if (sub === 'list') {
-    const firstUrl = values.url?.[0];
-    const firstTag = values.tag?.[0];
+    const urls = values.url && values.url.length > 0 ? values.url : undefined;
+    const firstUrl = urls?.[0];
+    const tags = values.tag && values.tag.length > 0 ? values.tag : undefined;
+    const firstTag = tags?.[0];
     const res = await sendVaultCliRequest(
       {
         action: 'list',
         ...(values.query ? { query: values.query } : {}),
         ...(firstUrl ? { url: firstUrl } : {}),
+        ...(urls ? { urls } : {}),
         ...(values.app ? { app: values.app } : {}),
+        ...(values.username ? { username: values.username } : {}),
         ...(values.category ? { category: values.category } : {}),
         ...(firstTag ? { tag: firstTag } : {}),
+        ...(tags ? { tags } : {}),
+        ...(values.favorite ? { favorite: true } : {}),
+        ...(values['has-totp'] ? { hasTotp: true } : {}),
         ...(values.limit ? { limit: Number(values.limit) } : {}),
         ...(values.offset ? { offset: Number(values.offset) } : {}),
         waitUnlock: values['wait-unlock'],

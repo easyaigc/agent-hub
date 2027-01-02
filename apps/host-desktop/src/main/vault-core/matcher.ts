@@ -1,6 +1,7 @@
 import type {
   FrontmostAppContext,
   OriginMatchResult,
+  VaultCliCatalogUrlOrigin,
   VaultItemRecord,
   VaultUrlRule,
 } from '../../shared/vault-types.js';
@@ -168,6 +169,116 @@ function matchSingleRule(rule: VaultUrlRule, targetUrl: URL): 'exact' | 'recomme
       return null;
     }
   }
+}
+
+/**
+ * Extracts a sanitized scheme+host(+port) origin for CLI metadata summaries & locked index.
+ * Always strips paths, query parameters, fragments, and userinfo.
+ */
+export function sanitizeUrlOriginForCli(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const safe = normalizeSafeUrl(trimmed);
+  if (safe) return safe.origin;
+  let candidate = trimmed;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+  } catch {
+    // Fall through
+  }
+  const noQueryHash = trimmed.split(/[?#]/)[0] || '';
+  return noQueryHash.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^@/]+@/, '$1');
+}
+
+/**
+ * Matches sanitized CLI catalog URL origins against a user/agent `--url` filter query.
+ * Supports:
+ * - Safe HTTPS / localhost HTTP URLs (origin / host / base-domain eTLD+1 matching)
+ * - LAN HTTP URLs (e.g. http://192.168.1.50:8080/login)
+ * - Partial domain/host keywords (e.g. "github", "staging.example")
+ */
+export function matchCatalogItemForUrlQuery(
+  urlOrigins: readonly VaultCliCatalogUrlOrigin[],
+  queryUrl: string,
+): 'exact' | 'recommended' | null {
+  const trimmed = queryUrl.trim();
+  if (!trimmed || urlOrigins.length === 0) return null;
+
+  const activeRules = urlOrigins.filter(
+    (r) => r.matchMode !== 'never' && r.origin.trim().length > 0,
+  );
+  if (activeRules.length === 0) return null;
+
+  const safeTarget = normalizeSafeUrl(trimmed);
+  if (safeTarget) {
+    let best: 'exact' | 'recommended' | null = null;
+    for (const rule of activeRules) {
+      const ruleUrl = normalizeSafeUrl(rule.origin);
+      if (!ruleUrl) continue;
+      if (ruleUrl.protocol !== safeTarget.protocol) continue;
+      if (ruleUrl.origin.toLowerCase() === safeTarget.origin.toLowerCase()) {
+        return 'exact';
+      }
+      if (
+        rule.matchMode === 'host' &&
+        ruleUrl.host.toLowerCase() === safeTarget.host.toLowerCase()
+      ) {
+        return 'exact';
+      }
+      if (rule.matchMode === 'origin' || rule.matchMode === 'base-domain') {
+        const targetBase = extractRegistrableDomain(safeTarget.hostname);
+        const ruleBase = extractRegistrableDomain(ruleUrl.hostname);
+        if (targetBase && ruleBase && targetBase === ruleBase) {
+          best = 'recommended';
+        }
+      }
+    }
+    if (best) return best;
+  }
+
+  // Fallback for LAN HTTP URLs (e.g. http://192.168.1.50:8080)
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsedTarget = new URL(trimmed);
+      const targetOrigin = `${parsedTarget.protocol}//${parsedTarget.host}`.toLowerCase();
+      const targetHost = parsedTarget.hostname.toLowerCase();
+      let best: 'exact' | 'recommended' | null = null;
+      for (const rule of activeRules) {
+        try {
+          const parsedRule = new URL(rule.origin);
+          if (parsedRule.protocol !== parsedTarget.protocol) continue;
+          const ruleOrigin = `${parsedRule.protocol}//${parsedRule.host}`.toLowerCase();
+          if (ruleOrigin === targetOrigin) return 'exact';
+          if (parsedRule.hostname.toLowerCase() === targetHost) {
+            best = 'recommended';
+          }
+        } catch {
+          // Ignore malformed rule origin
+        }
+      }
+      if (best) return best;
+    } catch {
+      // Fall through to keyword match
+    }
+  }
+
+  // Partial domain/platform keyword fallback (only when input has no scheme and no slash, e.g. "github")
+  if (!trimmed.includes('://') && !trimmed.includes('/')) {
+    const needle = trimmed.toLowerCase();
+    for (const rule of activeRules) {
+      if (rule.origin.toLowerCase().includes(needle)) {
+        return 'recommended';
+      }
+    }
+  }
+
+  return null;
 }
 
 export function matchVaultItemsForOrigin(

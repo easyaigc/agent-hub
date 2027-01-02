@@ -636,6 +636,7 @@ export function SettingsPage({
                           modifyPolicy: 'ask',
                           sessionApprovalMinutes: 15,
                           allowPromptUnlock: true,
+                          allowLockedMetadataList: true,
                         }),
                         enabled: e.target.checked,
                       },
@@ -854,6 +855,43 @@ export function SettingsPage({
                     .then((next) => {
                       onVaultSnapshotChange?.(next);
                       onToast('已更新锁定唤起设置');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              />
+            </Row>
+            <Row
+              label="锁定时允许 CLI 查询平台与账号目录（list / get）"
+              description="开启后，密码箱未解锁时 Agent 也可通过 list / get 查询可见条目的平台、网址来源、应用与账号名以便判断（永不含密码、2FA 密钥、备注或拒绝访问的条目）；关闭后将立即清除本地目录索引。"
+            >
+              <input
+                type="checkbox"
+                data-testid="vault-cli-locked-metadata-list"
+                checked={Boolean(vaultSnapshot?.settings.cli?.allowLockedMetadataList ?? true)}
+                disabled={
+                  !vaultSnapshot ||
+                  vaultSnapshot.locked ||
+                  vaultBusy ||
+                  !(vaultSnapshot.settings.cli?.enabled ?? true)
+                }
+                onChange={(e) => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({
+                      cli: {
+                        ...vaultSnapshot!.settings.cli!,
+                        allowLockedMetadataList: e.target.checked,
+                      },
+                    })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast(
+                        e.target.checked
+                          ? '已允许锁定时查询平台与账号目录'
+                          : '已关闭锁定目录查询并清除本地索引',
+                        'neutral',
+                      );
                     })
                     .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
                     .finally(() => setVaultBusy(false));

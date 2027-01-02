@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -687,6 +695,393 @@ test('end-to-end VaultService + VaultCliServer: write, policy matrix, anti-escal
     );
     assert.equal(blockedWaitUnlock.exitCode, 1);
     assert.equal(blockedWaitUnlock.json.errorCode, 'CLI_DISABLED');
+    assert.equal(
+      existsSync(vault.cliIndexFilePath),
+      false,
+      'disabling CLI must delete locked metadata index from disk',
+    );
+  } finally {
+    await vault.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('locked metadata catalog: pre-unlock status/list/get, cold restart, zero-secret index, rich filters & policy revocation', async () => {
+  const { root, stateDir, configDir } = makeTempEnv();
+  let vault = new VaultService({
+    stateDir,
+    configDir,
+    allowTestEnvOverrides: true,
+    cliApprovalPrompter: async () => 'deny',
+  });
+
+  await vault.start();
+  try {
+    await vault.initialize('LockedCatalog#2027!');
+
+    const { itemId: ghId } = vault.upsertItem({
+      category: 'web',
+      title: 'GitHub Enterprise',
+      favorite: true,
+      username: 'alice@corp.example',
+      password: 'GH-SuperSecret-Password!99',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+      urls: [
+        { url: 'https://github.com/login?token=should-never-leak', matchMode: 'origin' },
+        { url: 'https://gist.github.com/secret/path', matchMode: 'base-domain' },
+      ],
+      apps: [],
+      notes: 'GITHUB-RECOVERY-CODE-777777',
+      tags: ['dev', 'prod'],
+      agentAccess: 'inherit',
+    });
+
+    const { itemId: subGhId } = vault.upsertItem({
+      category: 'web',
+      title: 'GitHub Actions Portal',
+      favorite: false,
+      username: 'ci-bot@corp.example',
+      password: 'CI-Secret-Password!88',
+      urls: [{ url: 'https://actions.github.com/runs', matchMode: 'origin' }],
+      apps: [],
+      notes: 'CI-SECRET-NOTE',
+      tags: ['dev', 'ci'],
+      agentAccess: 'allow-blind',
+    });
+
+    const { itemId: lanId } = vault.upsertItem({
+      category: 'web',
+      title: 'NAS Intranet Admin',
+      favorite: false,
+      username: 'nas-admin',
+      password: 'NAS-Secret-Password!77',
+      urls: [{ url: 'http://192.168.1.50:8080/login?debug=1', matchMode: 'origin' }],
+      apps: [],
+      notes: 'NAS-NOTE-SECRET',
+      tags: ['home', 'infra'],
+      agentAccess: 'inherit',
+    });
+
+    const { itemId: appId } = vault.upsertItem({
+      category: 'app',
+      title: 'Navicat Production DB',
+      favorite: true,
+      username: 'dba_readonly',
+      password: 'DB-Secret-Password!66',
+      urls: [],
+      apps: [
+        {
+          platform: 'darwin',
+          appIdentifier: 'com.premiumsoft.NavicatPremium',
+          displayName: 'Navicat Premium',
+          windowTitleContains: 'Prod-Cluster',
+        },
+      ],
+      notes: 'DB-CONNECTION-SECRET',
+      tags: ['db', 'prod'],
+      agentAccess: 'ask',
+    });
+
+    const { itemId: deniedId } = vault.upsertItem({
+      category: 'secret',
+      title: 'Private Bank Vault',
+      favorite: false,
+      username: 'ceo@bank.example',
+      password: 'BANK-TopSecret!55',
+      urls: [{ url: 'https://bank.example.com', matchMode: 'origin' }],
+      apps: [],
+      notes: 'BANK-RECOVERY-SECRET',
+      tags: ['finance'],
+      agentAccess: 'deny',
+    });
+
+    const { itemId: deletedId } = vault.upsertItem({
+      category: 'web',
+      title: 'Old Deleted Account',
+      favorite: false,
+      username: 'old@example.com',
+      password: 'OLD-Secret!44',
+      urls: [{ url: 'https://old.example.com', matchMode: 'origin' }],
+      apps: [],
+      tags: ['legacy'],
+      agentAccess: 'inherit',
+    });
+    vault.deleteItem(deletedId);
+
+    // 1. Inspect raw vault-cli-index.json on disk: ZERO secrets, ZERO query params, ZERO deny/deleted items
+    assert.equal(existsSync(vault.cliIndexFilePath), true);
+    const rawIndexText = readFileSync(vault.cliIndexFilePath, 'utf8');
+    for (const secretNeedle of [
+      'GH-SuperSecret-Password!99',
+      'JBSWY3DPEHPK3PXP',
+      'GITHUB-RECOVERY-CODE-777777',
+      'should-never-leak',
+      '/secret/path',
+      'CI-Secret-Password!88',
+      'NAS-Secret-Password!77',
+      'debug=1',
+      'DB-Secret-Password!66',
+      'BANK-TopSecret!55',
+      'Private Bank Vault',
+      deniedId,
+      'Old Deleted Account',
+      deletedId,
+    ]) {
+      assert.equal(
+        rawIndexText.includes(secretNeedle),
+        false,
+        `locked index must NEVER contain sensitive/hidden token: ${secretNeedle}`,
+      );
+    }
+
+    // 2. Lock vault & verify cold restart (new VaultService instance, NEVER unlocked in this process!)
+    await vault.stop();
+    vault = new VaultService({
+      stateDir,
+      configDir,
+      allowTestEnvOverrides: true,
+      cliApprovalPrompter: async () => 'deny',
+    });
+    await vault.start();
+
+    assert.equal(vault.isInitialized(), true);
+    assert.equal(vault.isLocked(), true);
+
+    // Status while locked reports lockedMetadataAvailable + counts
+    const stLocked = await runCliCapture(['tools', 'vault', 'status'], configDir);
+    assert.equal(stLocked.exitCode, 0);
+    assert.equal(stLocked.json.locked, true);
+    assert.equal(stLocked.json.allowLockedMetadataList, true);
+    assert.equal(stLocked.json.lockedMetadataAvailable, true);
+    assert.equal(stLocked.json.itemCount, 4);
+    assert.equal(stLocked.json.hiddenDeniedCount, 1);
+
+    // Locked list returns all 4 visible platforms/accounts without needing unlock
+    const listAllLocked = await runCliCapture(['tools', 'vault', 'list'], configDir);
+    assert.equal(listAllLocked.exitCode, 0);
+    assert.equal(listAllLocked.json.locked, true);
+    assert.equal(listAllLocked.json.metadataOnly, true);
+    assert.equal(listAllLocked.json.total, 4);
+    assert.equal(listAllLocked.json.hiddenDeniedCount, 1);
+    assert.equal(
+      listAllLocked.json.items.some((i) => i.id === deniedId || i.id === deletedId),
+      false,
+    );
+
+    // Locked get works for visible item (includes ahvault:// refs, zero secrets) & blocks denied/deleted
+    const getLocked = await runCliCapture(['tools', 'vault', 'get', '--id', ghId], configDir);
+    assert.equal(getLocked.exitCode, 0);
+    assert.equal(getLocked.json.locked, true);
+    assert.equal(getLocked.json.metadataOnly, true);
+    assert.equal(getLocked.json.item.username, 'alice@corp.example');
+    assert.equal(getLocked.json.item.hasTotp, true);
+    assert.equal(getLocked.json.item.references.passwordRef, `ahvault://${ghId}/password`);
+    assert.equal(getLocked.json.item.references.totpRef, `ahvault://${ghId}/totp`);
+    assert.equal(getLocked.stdout.includes('GH-SuperSecret-Password!99'), false);
+    assert.equal(getLocked.stdout.includes('GITHUB-RECOVERY-CODE-777777'), false);
+
+    const getDeniedLocked = await runCliCapture(
+      ['tools', 'vault', 'get', '--id', deniedId],
+      configDir,
+    );
+    assert.equal(getDeniedLocked.exitCode, 1);
+    assert.equal(getDeniedLocked.json.errorCode, 'ITEM_NOT_ACCESSIBLE');
+
+    // Secret-using / mutating operations MUST still fail with VAULT_LOCKED while locked!
+    const lockedAudit = await runCliCapture(['tools', 'vault', 'audit'], configDir);
+    assert.equal(lockedAudit.exitCode, 1);
+    assert.equal(lockedAudit.json.errorCode, 'VAULT_LOCKED');
+
+    const lockedDelete = await runCliCapture(['tools', 'vault', 'delete', '--id', ghId], configDir);
+    assert.equal(lockedDelete.exitCode, 1);
+    assert.equal(lockedDelete.json.errorCode, 'VAULT_LOCKED');
+
+    // 3. Rich filtering while locked:
+    // 3a. Multi-token --query across title + username + app displayName/windowTitle
+    const qMulti = await runCliCapture(
+      ['tools', 'vault', 'list', '--query', 'github alice'],
+      configDir,
+    );
+    assert.equal(qMulti.exitCode, 0);
+    assert.deepEqual(
+      qMulti.json.items.map((i) => i.id),
+      [ghId],
+    );
+
+    const qAppText = await runCliCapture(
+      ['tools', 'vault', 'list', '--query', 'Navicat Prod-Cluster'],
+      configDir,
+    );
+    assert.equal(qAppText.exitCode, 0);
+    assert.deepEqual(
+      qAppText.json.items.map((i) => i.id),
+      [appId],
+    );
+
+    // 3b. --username filter
+    const fUser = await runCliCapture(
+      ['tools', 'vault', 'list', '--username', 'dba_read'],
+      configDir,
+    );
+    assert.equal(fUser.exitCode, 0);
+    assert.deepEqual(
+      fUser.json.items.map((i) => i.id),
+      [appId],
+    );
+
+    // 3c. --url exact vs recommended ordering + LAN HTTP + partial host keyword
+    const fUrlOrder = await runCliCapture(
+      ['tools', 'vault', 'list', '--url', 'https://actions.github.com/settings'],
+      configDir,
+    );
+    assert.equal(fUrlOrder.exitCode, 0);
+    assert.deepEqual(
+      fUrlOrder.json.items.map((i) => i.id),
+      [subGhId, ghId],
+      'exact origin match must rank before recommended base-domain match',
+    );
+
+    const fUrlLan = await runCliCapture(
+      ['tools', 'vault', 'list', '--url', 'http://192.168.1.50:8080/dashboard'],
+      configDir,
+    );
+    assert.equal(fUrlLan.exitCode, 0);
+    assert.deepEqual(
+      fUrlLan.json.items.map((i) => i.id),
+      [lanId],
+    );
+
+    const fUrlKeyword = await runCliCapture(
+      ['tools', 'vault', 'list', '--url', '192.168.1.50'],
+      configDir,
+    );
+    assert.equal(fUrlKeyword.exitCode, 0);
+    assert.deepEqual(
+      fUrlKeyword.json.items.map((i) => i.id),
+      [lanId],
+    );
+
+    // 3d. --app filter (matches displayName / windowTitleContains / appIdentifier)
+    const fApp = await runCliCapture(
+      ['tools', 'vault', 'list', '--app', 'Prod-Cluster'],
+      configDir,
+    );
+    assert.equal(fApp.exitCode, 0);
+    assert.deepEqual(
+      fApp.json.items.map((i) => i.id),
+      [appId],
+    );
+
+    // 3e. Multiple --tag (AND semantics), --category, --favorite, --has-totp, invalid category
+    const fMultiTag = await runCliCapture(
+      ['tools', 'vault', 'list', '--tag', 'dev', '--tag', 'prod'],
+      configDir,
+    );
+    assert.equal(fMultiTag.exitCode, 0);
+    assert.deepEqual(
+      fMultiTag.json.items.map((i) => i.id),
+      [ghId],
+    );
+
+    const fFav = await runCliCapture(['tools', 'vault', 'list', '--favorite'], configDir);
+    assert.equal(fFav.exitCode, 0);
+    assert.equal(fFav.json.total, 2);
+
+    const fTotp = await runCliCapture(['tools', 'vault', 'list', '--has-totp'], configDir);
+    assert.equal(fTotp.exitCode, 0);
+    assert.deepEqual(
+      fTotp.json.items.map((i) => i.id),
+      [ghId],
+    );
+
+    const fCatApp = await runCliCapture(['tools', 'vault', 'list', '--category', 'app'], configDir);
+    assert.equal(fCatApp.exitCode, 0);
+    assert.deepEqual(
+      fCatApp.json.items.map((i) => i.id),
+      [appId],
+    );
+
+    const fBadCat = await runCliCapture(
+      ['tools', 'vault', 'list', '--category', 'bogus'],
+      configDir,
+    );
+    assert.equal(fBadCat.exitCode, 1);
+    assert.equal(fBadCat.json.errorCode, 'INVALID_ARGUMENT');
+
+    // 3f. Pagination while locked
+    const page1 = await runCliCapture(
+      ['tools', 'vault', 'list', '--limit', '2', '--offset', '0'],
+      configDir,
+    );
+    assert.equal(page1.exitCode, 0);
+    assert.equal(page1.json.items.length, 2);
+    assert.equal(page1.json.hasMore, true);
+    assert.equal(page1.json.nextOffset, 2);
+
+    // 4. Stale revision detection refuses mismatched index
+    const tamperedIndex = JSON.parse(readFileSync(vault.cliIndexFilePath, 'utf8'));
+    tamperedIndex.revision = tamperedIndex.revision + 99;
+    writeFileSync(vault.cliIndexFilePath, JSON.stringify(tamperedIndex, null, 2) + '\n', {
+      mode: 0o600,
+    });
+    const staleList = await runCliCapture(['tools', 'vault', 'list'], configDir);
+    assert.equal(staleList.exitCode, 1);
+    assert.equal(staleList.json.errorCode, 'VAULT_LOCKED');
+
+    // 5. Upgrade scenario: missing index before first unlock -> clear status & rebuilt on unlock
+    unlinkSync(vault.cliIndexFilePath);
+    const missingStatus = await runCliCapture(['tools', 'vault', 'status'], configDir);
+    assert.equal(missingStatus.exitCode, 0);
+    assert.equal(missingStatus.json.lockedMetadataAvailable, false);
+    assert.equal(missingStatus.json.lockedMetadataReason, 'not_synced_yet');
+
+    const missingList = await runCliCapture(['tools', 'vault', 'list'], configDir);
+    assert.equal(missingList.exitCode, 1);
+    assert.equal(missingList.json.errorCode, 'VAULT_LOCKED');
+
+    await vault.unlock('LockedCatalog#2027!');
+    assert.equal(existsSync(vault.cliIndexFilePath), true);
+
+    // 6. Global deny policies hide 'inherit' items from locked index too!
+    vault.updateSettings({
+      cli: {
+        ...vault.getCliSettings(),
+        blindFillPolicy: 'deny',
+        processInjectionPolicy: 'deny',
+      },
+    });
+    vault.lock(false);
+    const denyInheritedList = await runCliCapture(['tools', 'vault', 'list'], configDir);
+    assert.equal(denyInheritedList.exitCode, 0);
+    // Only subGhId (allow-blind) and appId (ask) remain visible; ghId & lanId (inherit) + deniedId (deny) are hidden
+    assert.equal(denyInheritedList.json.total, 2);
+    assert.equal(denyInheritedList.json.hiddenDeniedCount, 3);
+    assert.deepEqual(
+      new Set(denyInheritedList.json.items.map((i) => i.id)),
+      new Set([subGhId, appId]),
+    );
+
+    // 7. Disabling allowLockedMetadataList immediately removes index file & blocks locked list
+    await vault.unlock('LockedCatalog#2027!');
+    vault.updateSettings({
+      cli: {
+        ...vault.getCliSettings(),
+        blindFillPolicy: 'ask',
+        processInjectionPolicy: 'ask',
+        allowLockedMetadataList: false,
+      },
+    });
+    assert.equal(existsSync(vault.cliIndexFilePath), false);
+    vault.lock(false);
+
+    const policyOffStatus = await runCliCapture(['tools', 'vault', 'status'], configDir);
+    assert.equal(policyOffStatus.exitCode, 0);
+    assert.equal(policyOffStatus.json.allowLockedMetadataList, false);
+    assert.equal(policyOffStatus.json.lockedMetadataAvailable, false);
+
+    const policyOffList = await runCliCapture(['tools', 'vault', 'list'], configDir);
+    assert.equal(policyOffList.exitCode, 1);
+    assert.equal(policyOffList.json.errorCode, 'VAULT_LOCKED');
   } finally {
     await vault.stop();
     rmSync(root, { recursive: true, force: true });

@@ -61,7 +61,69 @@ export interface VaultCliSettings {
   sessionApprovalMinutes: 0 | 5 | 15 | 60;
   /** Whether CLI --wait-unlock may prompt the desktop unlock window when locked */
   allowPromptUnlock: boolean;
+  /** Whether CLI list/get may query non-secret platform & account metadata while vault is locked */
+  allowLockedMetadataList: boolean;
 }
+
+export interface VaultCliCatalogUrlOrigin {
+  origin: string;
+  matchMode: VaultUrlMatchMode;
+}
+
+/**
+ * Strict non-secret catalog summary exposed to CLI list/get (both unlocked and locked).
+ * NEVER includes password, totpSecret, notes, passwordHistory, or autoTypeSequence.
+ */
+export interface VaultCliCatalogItem {
+  id: string;
+  category: VaultItemCategory;
+  title: string;
+  favorite: boolean;
+  username: string;
+  hasPassword: boolean;
+  hasTotp: boolean;
+  hasNotes: boolean;
+  urlOrigins: VaultCliCatalogUrlOrigin[];
+  apps: VaultAppBinding[];
+  tags: string[];
+  agentAccess: VaultItemAgentAccess;
+  effectiveBlindAccess: VaultCliAccessPolicy;
+  effectiveProcessAccess: VaultCliAccessPolicy;
+  updatedAt: string;
+  lastUsedAt?: string | undefined;
+}
+
+export interface VaultCliLockedIndexV1 {
+  version: 1;
+  vaultId: string;
+  revision: number;
+  updatedAt: string;
+  hiddenDeniedCount: number;
+  items: VaultCliCatalogItem[];
+}
+
+export type VaultCliLockedCatalogUnavailableReason =
+  | 'not_initialized'
+  | 'cli_disabled'
+  | 'disabled_by_policy'
+  | 'not_synced_yet'
+  | 'stale_or_mismatched'
+  | 'invalid_permissions'
+  | 'corrupted';
+
+export type VaultCliLockedCatalogResult =
+  | {
+      available: true;
+      vaultId: string;
+      revision: number;
+      updatedAt: string;
+      hiddenDeniedCount: number;
+      items: VaultCliCatalogItem[];
+    }
+  | {
+      available: false;
+      reason: VaultCliLockedCatalogUnavailableReason;
+    };
 
 export interface VaultCliAuditEntry {
   id: string;
@@ -268,7 +330,23 @@ export const DEFAULT_VAULT_CLI_SETTINGS: VaultCliSettings = {
   modifyPolicy: 'ask',
   sessionApprovalMinutes: 15,
   allowPromptUnlock: true,
+  allowLockedMetadataList: true,
 };
+
+export function isValidVaultItemCategory(value: unknown): value is VaultItemCategory {
+  return value === 'web' || value === 'app' || value === 'secret';
+}
+
+export function isValidVaultUrlMatchMode(value: unknown): value is VaultUrlMatchMode {
+  return (
+    value === 'origin' ||
+    value === 'base-domain' ||
+    value === 'host' ||
+    value === 'starts-with' ||
+    value === 'exact' ||
+    value === 'never'
+  );
+}
 
 export function isValidVaultCliAccessPolicy(value: unknown): value is VaultCliAccessPolicy {
   return value === 'deny' || value === 'ask' || value === 'allow';
@@ -312,6 +390,10 @@ export function normalizeVaultCliSettings(
       typeof src.allowPromptUnlock === 'boolean'
         ? src.allowPromptUnlock
         : DEFAULT_VAULT_CLI_SETTINGS.allowPromptUnlock,
+    allowLockedMetadataList:
+      typeof src.allowLockedMetadataList === 'boolean'
+        ? src.allowLockedMetadataList
+        : DEFAULT_VAULT_CLI_SETTINGS.allowLockedMetadataList,
   };
 }
 

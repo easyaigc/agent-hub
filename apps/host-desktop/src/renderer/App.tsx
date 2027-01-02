@@ -47,6 +47,7 @@ import {
 } from './components/peer-status.js';
 import { PairingModal } from './components/PairingModal.js';
 import { ScheduledTasksPage } from './components/ScheduledTasksPage.js';
+import { EventSubscriptionsPage } from './components/EventSubscriptionsPage.js';
 import { SettingsPage } from './components/SettingsPage.js';
 import { Sidebar, type NavTab, type SettingsSection } from './components/Sidebar.js';
 import { ToolboxPage } from './components/ToolboxPage.js';
@@ -97,6 +98,7 @@ export function App() {
   const [inbound, setInbound] = useState<InboundBindingsSnapshotDto>(INITIAL_INBOUND);
   const [grants, setGrants] = useState<AccessGrantsSnapshotDto>(INITIAL_GRANTS);
   const [scheduledTaskCount, setScheduledTaskCount] = useState<number>(0);
+  const [eventRuleCount, setEventRuleCount] = useState<number>(0);
   const [toolboxState, setToolboxState] = useState<ToolboxStateDto | null>(null);
   const [activeTool, setActiveTool] = useState<DesktopToolIdDto | null>(null);
   const [fileTransferSnapshot, setFileTransferSnapshot] = useState<FileTransferSnapshotDto | null>(
@@ -1189,6 +1191,13 @@ export function App() {
             '统一管理本机与已配对电脑上的 Antigravity、Codex、EasyWork 后台定时任务，关窗不断、无需手动点击启动。',
           actions: null,
         };
+      case 'events':
+        return {
+          title: '事件订阅',
+          subtitle:
+            '配置本机与跨机实时事件订阅规则：当任意设备对话爆发审批、提问或计划确认时，第一时间自动同步并 Steer 唤醒指定总控对话。',
+          actions: null,
+        };
       case 'toolbox':
         return {
           title:
@@ -1247,6 +1256,7 @@ export function App() {
           discovery: discoveryGroups.length,
           authorization: inbound.bindings.filter((binding) => !binding.revoked).length,
           schedules: scheduledTaskCount,
+          events: eventRuleCount,
           toolbox: activeTransferCount,
         }}
         updates={{
@@ -1329,6 +1339,10 @@ export function App() {
                   onToggleToolPin={handleToggleToolPin}
                   onOpenToolbox={() => handleNavigateTab('toolbox')}
                 />
+              )}
+
+              {tab === 'events' && (
+                <EventSubscriptionsPage onToast={showToast} onRuleCountChange={setEventRuleCount} />
               )}
 
               {tab === 'toolbox' && (

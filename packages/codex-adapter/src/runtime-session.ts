@@ -454,6 +454,48 @@ interface State {
   >;
 }
 
+export interface CodexAttentionRequestItem {
+  /** Actionable wireId matching POST /v1/approvals (e.g. `${threadId}:${id}` or `${threadId}:async:${id}`). */
+  requestId: string;
+  turnId: string;
+  kind: 'approval' | 'question';
+  asyncQuestion?: boolean;
+  title?: string;
+  detail?: string;
+  summary?: string;
+  decisions?: string[];
+  decisionLabels?: Record<string, string>;
+  questions?: Array<{
+    id: string;
+    question: string;
+    options: Array<{ label: string; description?: string }>;
+    multiple?: boolean;
+    custom?: boolean;
+    isSecret?: boolean;
+  }>;
+}
+
+export interface CodexAttentionObservation {
+  threadId: string;
+  projectId: string | null;
+  projectName?: string;
+  title: string;
+  live: boolean;
+  archived?: boolean;
+  state: string;
+  runId?: string;
+  outcome?: string;
+  taskSummary?: string;
+  triggeredByEventEngine?: boolean;
+  requests: CodexAttentionRequestItem[];
+  plan?: { id: string; summary?: string };
+  uncertainOperations: Array<{
+    operationId: string;
+    turnId?: string;
+    summary?: string;
+  }>;
+}
+
 export class RuntimeSession {
   private readonly runtime: CodexRuntime | DesktopRuntime;
   // Owner-derived only: persisted history cannot restore suggestion eligibility.
@@ -1147,6 +1189,241 @@ export class RuntimeSession {
       (receipt) => receipt.threadId === threadId && receipt.state === 'uncertain',
     );
     return this.buildNotificationObservation(thread, uncertainReceipts);
+  }
+  attentionObservation(threadId: string): CodexAttentionObservation | null {
+    if (!threadId) return null;
+    const thread = this.state.threads.find((t) => t.id === threadId);
+    if (!thread) return null;
+    const uncertainReceipts = this.state.receipts.filter(
+      (receipt) => receipt.threadId === threadId && receipt.state === 'uncertain',
+    );
+    return this.buildAttentionObservation(thread, uncertainReceipts);
+  }
+  attentionObservations(): CodexAttentionObservation[] {
+    const uncertainByThread = new Map<string, Receipt[]>();
+    for (const receipt of this.state.receipts) {
+      if (receipt.state !== 'uncertain' || !receipt.threadId) continue;
+      let listForThread = uncertainByThread.get(receipt.threadId);
+      if (!listForThread) {
+        listForThread = [];
+        uncertainByThread.set(receipt.threadId, listForThread);
+      }
+      listForThread.push(receipt);
+    }
+    return this.state.threads
+      .filter((t) => Boolean(t.id))
+      .map((thread) =>
+        this.buildAttentionObservation(thread, uncertainByThread.get(thread.id) ?? []),
+      );
+  }
+  private buildAttentionObservation(
+    thread: Thread,
+    uncertainReceipts: readonly Receipt[],
+  ): CodexAttentionObservation {
+    const threadId = thread.id;
+    const project = thread.projectId
+      ? this.state.projects.find((p) => p.id === thread.projectId)
+      : undefined;
+    const out: CodexAttentionObservation = {
+      threadId,
+      projectId: thread.projectId ?? null,
+      ...(project?.name ? { projectName: project.name } : {}),
+      title: thread.title,
+      live: this.ready,
+      state: thread.state,
+      requests: [],
+      uncertainOperations: uncertainReceipts.map((receipt) => ({
+        operationId: receipt.clientMessageId,
+        ...(receipt.turnId ? { turnId: receipt.turnId } : {}),
+        ...(notificationTextSummary(receipt.reply.text)
+          ? { summary: notificationTextSummary(receipt.reply.text)! }
+          : {}),
+      })),
+    };
+    const parseRawQuestions = (raw: unknown): CodexAttentionRequestItem['questions'] => {
+      if (!Array.isArray(raw)) return undefined;
+      const items: NonNullable<CodexAttentionRequestItem['questions']> = [];
+      for (const entry of raw) {
+        const q = object(entry);
+        const id = string(q.id) || string(q.header);
+        const questionText = string(q.question);
+        if (!id || !questionText) continue;
+        const opts = list(q.options)
+          .map((o) => object(o))
+          .filter((o) => typeof o.label === 'string' && o.label.length > 0)
+          .map((o) => ({
+            label: String(o.label),
+            ...(typeof o.description === 'string' && o.description
+              ? { description: o.description }
+              : {}),
+          }));
+        items.push({
+          id,
+          question: questionText,
+          options: opts,
+          ...(typeof q.multiple === 'boolean' ? { multiple: q.multiple } : {}),
+          ...(typeof q.custom === 'boolean' ? { custom: q.custom } : {}),
+          ...(typeof q.isSecret === 'boolean' ? { isSecret: q.isSecret } : {}),
+        });
+      }
+      return items.length > 0 ? items : undefined;
+    };
+    if (this.runtime instanceof DesktopRuntime) {
+      out.live = this.ready && this.runtime.ipc.hasOwner(threadId);
+      if (!out.live) return out;
+      const state = this.runtime.ipc.state(threadId) ?? {};
+      const turns = desktopTurns(state).filter(
+        (turn) => turn.turnId !== thread.desktopInitializationTurnId,
+      );
+      const latest = turns.at(-1);
+      if (latest) {
+        const turnId = string(latest.turnId);
+        if (turnId) out.runId = turnId;
+        const status = string(latest.status);
+        if (status) out.outcome = status;
+        const taskSummary =
+          out.runId && out.outcome !== 'unknown'
+            ? notificationUserSummary(latest.items)
+            : undefined;
+        if (taskSummary) out.taskSummary = taskSummary;
+        const latestItems = list(latest.items);
+        for (const item of latestItems) {
+          const rec = object(item);
+          if (rec.type === 'userMessage' || rec.role === 'user') {
+            const rawText = JSON.stringify(rec);
+            if (rawText.includes('origin=agent-hub-event-engine')) {
+              out.triggeredByEventEngine = true;
+              break;
+            }
+          }
+        }
+      }
+      for (const value of list(state.requests)) {
+        const request = object(value);
+        const params = object(request.params);
+        const method = string(request.method);
+        if (
+          request.completed === true ||
+          params.threadId !== threadId ||
+          (params.turnId ? params.turnId !== out.runId : out.outcome !== 'inProgress') ||
+          (typeof request.id !== 'string' && typeof request.id !== 'number')
+        )
+          continue;
+        const projection = approvalRequest(method, params);
+        const kind =
+          method === 'item/tool/requestUserInput'
+            ? 'question'
+            : projection ||
+                [
+                  'item/commandExecution/requestApproval',
+                  'item/fileChange/requestApproval',
+                ].includes(method)
+              ? 'approval'
+              : undefined;
+        if (!kind) continue;
+        const wireId = `${threadId}:${String(request.id)}`;
+        const turnId = string(params.turnId) || out.runId || '';
+        const summary = notificationRequestSummary(params);
+        const decisions =
+          projection?.decisions && projection.decisions.length > 0
+            ? [...projection.decisions]
+            : list(params.availableDecisions).filter((v): v is string => typeof v === 'string');
+        const effectiveDecisions =
+          kind === 'approval' && decisions.length === 0
+            ? ['accept', 'decline', 'cancel']
+            : decisions;
+        const title =
+          projection?.title ||
+          string(params.command) ||
+          (kind === 'question' ? '问题' : 'Codex 需要你的审批');
+        const detail = projection?.detail || string(params.reason) || '';
+        const questions = kind === 'question' ? parseRawQuestions(params.questions) : undefined;
+        out.requests.push({
+          requestId: wireId,
+          turnId,
+          kind,
+          ...(title ? { title } : {}),
+          ...(detail ? { detail } : {}),
+          ...(summary ? { summary } : {}),
+          ...(effectiveDecisions.length > 0 ? { decisions: effectiveDecisions } : {}),
+          ...(projection?.decisionLabels
+            ? { decisionLabels: { ...projection.decisionLabels } }
+            : {}),
+          ...(questions ? { questions } : {}),
+        });
+      }
+      if (latest) {
+        const answered = desktopQuestionAnswers(turns.flatMap((turn) => list(turn.items)));
+        for (const question of desktopQuestions(latest.items)) {
+          const wireId = `${threadId}:async:${question.id}`;
+          if (answered.has(question.id) || this.asyncQuestionResolved(wireId)) continue;
+          const summary = notificationTextSummary(question.title);
+          out.requests.push({
+            requestId: wireId,
+            turnId: string(latest.turnId) || '',
+            kind: 'question',
+            asyncQuestion: true,
+            title: '异步问题',
+            ...(summary ? { summary } : {}),
+            questions: [
+              {
+                id: question.id,
+                question: question.title,
+                options: question.options.map((label) => ({ label })),
+                custom: true,
+              },
+            ],
+          });
+        }
+      }
+      const plan = desktopProposedPlan(state);
+      if (plan) {
+        const summary = notificationTextSummary(plan.text);
+        out.plan = { id: plan.id, ...(summary ? { summary } : {}) };
+      }
+    } else {
+      if (!out.live) return out;
+      const turn = thread.notificationLastTurn;
+      if (turn) {
+        out.runId = turn.id;
+        out.outcome = turn.outcome;
+        const task = this.notificationTasks.get(threadId);
+        if (task?.runId === turn.id && task.taskSummary && turn.outcome !== 'unknown')
+          out.taskSummary = task.taskSummary;
+      }
+      const turnIdForTag = turn?.id ?? thread.turnId;
+      const matchedReceipt = this.state.receipts.find(
+        (r) =>
+          r.threadId === threadId &&
+          ((turnIdForTag && r.turnId === turnIdForTag) ||
+            (!turnIdForTag && r.state === 'submitted')),
+      );
+      if (matchedReceipt?.reply?.text?.includes('origin=agent-hub-event-engine')) {
+        out.triggeredByEventEngine = true;
+      }
+      for (const value of this.approvals.values()) {
+        if (value.threadId !== threadId) continue;
+        const questions =
+          value.kind === 'question' ? parseRawQuestions(value.questions) : undefined;
+        out.requests.push({
+          requestId: String(value.wireId),
+          turnId: value.turnId,
+          kind: value.kind === 'question' ? 'question' : 'approval',
+          ...(value.interactionMode === 'async' ? { asyncQuestion: true } : {}),
+          ...(value.title ? { title: value.title } : {}),
+          ...(value.detail ? { detail: value.detail } : {}),
+          ...(value.taskSummary ? { summary: value.taskSummary } : {}),
+          ...(value.decisions?.length ? { decisions: [...value.decisions] } : {}),
+          ...(value.decisionLabels ? { decisionLabels: { ...value.decisionLabels } } : {}),
+          ...(questions ? { questions } : {}),
+        });
+      }
+      if (thread.proposedPlan) {
+        const summary = notificationTextSummary(thread.proposedPlan.text);
+        out.plan = { id: thread.proposedPlan.id, ...(summary ? { summary } : {}) };
+      }
+    }
+    return out;
   }
   private buildNotificationObservation(
     thread: Thread,

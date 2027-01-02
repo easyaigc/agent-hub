@@ -1,5 +1,15 @@
 import type {
+  CreateEventSubscriptionInput,
   CreateScheduledTaskInput,
+  AttentionSnapshotResult,
+  EventDeliveriesListResult,
+  EventRoutingConversationOption,
+  EventRoutingTargetsResult,
+  EventSubscriptionRule,
+  EventSubscriptionsListResult,
+  HubEventAgent,
+  TestEventSubscriptionResult,
+  UpdateEventSubscriptionInput,
   HostAccessGrantAgent,
   HostAccessGrantCreatedResult,
   HostAccessGrantDirection,
@@ -125,6 +135,16 @@ export const IPC_CHANNELS = {
   runScheduledTask: 'hostDesktop:runScheduledTask',
   listScheduledTaskRuns: 'hostDesktop:listScheduledTaskRuns',
   reportScheduledTaskRun: 'hostDesktop:reportScheduledTaskRun',
+  listEventSubscriptions: 'hostDesktop:listEventSubscriptions',
+  createEventSubscription: 'hostDesktop:createEventSubscription',
+  updateEventSubscription: 'hostDesktop:updateEventSubscription',
+  deleteEventSubscription: 'hostDesktop:deleteEventSubscription',
+  setEventSubscriptionEnabled: 'hostDesktop:setEventSubscriptionEnabled',
+  listEventDeliveries: 'hostDesktop:listEventDeliveries',
+  testEventSubscription: 'hostDesktop:testEventSubscription',
+  getAttentionSnapshot: 'hostDesktop:getAttentionSnapshot',
+  listEventRoutingTargets: 'hostDesktop:listEventRoutingTargets',
+  listEventTargetConversations: 'hostDesktop:listEventTargetConversations',
   getUserSettings: 'hostDesktop:getUserSettings',
   updateUserSettings: 'hostDesktop:updateUserSettings',
   listAgentModelCatalogs: 'hostDesktop:listAgentModelCatalogs',
@@ -818,6 +838,74 @@ export interface DesktopScheduledTaskCalendarQueryDto {
   force?: boolean;
 }
 
+export interface DesktopEventSubscriptionHostSummaryDto {
+  hostKey: string;
+  hostId: string;
+  hostName: string;
+  isLocal: boolean;
+  supported: boolean;
+  reachable: boolean;
+  activeAttentionCount: number;
+  error?: string;
+}
+
+export interface DesktopEventSubscriptionsSnapshotDto {
+  checkedAt: string;
+  hostKey: string;
+  hosts: readonly DesktopEventSubscriptionHostSummaryDto[];
+  result: EventSubscriptionsListResult | null;
+  error?: string;
+}
+
+export interface DesktopEventSubscriptionCreateRequestDto {
+  hostKey: string;
+  input: CreateEventSubscriptionInput;
+}
+
+export interface DesktopEventSubscriptionUpdateRequestDto {
+  hostKey: string;
+  ruleId: string;
+  patch: UpdateEventSubscriptionInput;
+}
+
+export interface DesktopEventSubscriptionTargetRequestDto {
+  hostKey: string;
+  ruleId: string;
+}
+
+export interface DesktopEventSubscriptionToggleRequestDto {
+  hostKey: string;
+  ruleId: string;
+  enabled: boolean;
+}
+
+export interface DesktopEventDeliveriesQueryDto {
+  hostKey: string;
+  ruleId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface DesktopEventSubscriptionTestRequestDto {
+  hostKey: string;
+  ruleId: string;
+  dryRun?: boolean;
+  clientOperationId?: string;
+}
+
+export interface DesktopAttentionSnapshotQueryDto {
+  hostKey?: string;
+  includeRemote?: boolean;
+}
+
+export interface DesktopEventTargetConversationsQueryDto {
+  /** Rule-hosting host key ('local' or peer id) */
+  ownerHostKey: string;
+  /** Target handler hostId ('self' or exact target hostId) */
+  targetHostId: string;
+  agent: HubEventAgent;
+}
+
 export type DefaultModelAgentId = 'antigravity' | 'codex' | 'easywork';
 
 export interface AgentDefaultModelConfigDto {
@@ -1298,6 +1386,32 @@ export interface HostDesktopApi {
   reportScheduledTaskRun: (
     req: DesktopScheduledTaskReportRequestDto,
   ) => Promise<ScheduledTaskRunRecord>;
+  listEventSubscriptions: (options?: {
+    hostKey?: string;
+  }) => Promise<DesktopEventSubscriptionsSnapshotDto>;
+  createEventSubscription: (
+    req: DesktopEventSubscriptionCreateRequestDto,
+  ) => Promise<EventSubscriptionRule>;
+  updateEventSubscription: (
+    req: DesktopEventSubscriptionUpdateRequestDto,
+  ) => Promise<EventSubscriptionRule>;
+  deleteEventSubscription: (
+    req: DesktopEventSubscriptionTargetRequestDto,
+  ) => Promise<{ deleted: boolean; ruleId: string }>;
+  setEventSubscriptionEnabled: (
+    req: DesktopEventSubscriptionToggleRequestDto,
+  ) => Promise<EventSubscriptionRule>;
+  listEventDeliveries: (req: DesktopEventDeliveriesQueryDto) => Promise<EventDeliveriesListResult>;
+  testEventSubscription: (
+    req: DesktopEventSubscriptionTestRequestDto,
+  ) => Promise<TestEventSubscriptionResult>;
+  getAttentionSnapshot: (
+    req?: DesktopAttentionSnapshotQueryDto,
+  ) => Promise<AttentionSnapshotResult>;
+  listEventRoutingTargets: (options?: { hostKey?: string }) => Promise<EventRoutingTargetsResult>;
+  listEventTargetConversations: (
+    req: DesktopEventTargetConversationsQueryDto,
+  ) => Promise<readonly EventRoutingConversationOption[]>;
   getUserSettings: () => Promise<UserSettingsSnapshotDto>;
   updateUserSettings: (input: UpdateUserSettingsInputDto) => Promise<UserSettingsSnapshotDto>;
   listAgentModelCatalogs: (options?: {

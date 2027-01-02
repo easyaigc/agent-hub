@@ -21,6 +21,21 @@ import {
   type ScheduledTaskTriggerSource,
   type UpdateScheduledTaskInput,
 } from './scheduled-tasks.js';
+import {
+  isValidEventSubscriptionRuleId,
+  parseCreateEventSubscriptionInput,
+  parseUpdateEventSubscriptionInput,
+  type AttentionSnapshotResult,
+  type CreateEventSubscriptionInput,
+  type EventDeliveriesListResult,
+  type EventRoutingTargetsResult,
+  type EventSubscriptionRule,
+  type EventSubscriptionsListResult,
+  type NormalizedEventSubscriptionCreate,
+  type NormalizedEventSubscriptionUpdate,
+  type TestEventSubscriptionResult,
+  type UpdateEventSubscriptionInput,
+} from './event-subscriptions.js';
 
 /** Versioned local Host management IPC contract, distinct from mobile business routes. */
 export const HOST_LOCAL_ADMIN_PROTOCOL_VERSION = 1 as const;
@@ -404,6 +419,80 @@ export type HostLocalAdminRequest =
       operation: 'listReceivedFileTransfers';
       target: HostLocalAdminMachineTarget;
       limit?: number;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'listEventSubscriptions';
+      target: HostLocalAdminMachineTarget;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'getEventSubscription';
+      target: HostLocalAdminMachineTarget;
+      ruleId: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'createEventSubscription';
+      target: HostLocalAdminMachineTarget;
+      input: CreateEventSubscriptionInput | NormalizedEventSubscriptionCreate;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'updateEventSubscription';
+      target: HostLocalAdminMachineTarget;
+      ruleId: string;
+      patch: UpdateEventSubscriptionInput | NormalizedEventSubscriptionUpdate;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'deleteEventSubscription';
+      target: HostLocalAdminMachineTarget;
+      ruleId: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'setEventSubscriptionEnabled';
+      target: HostLocalAdminMachineTarget;
+      ruleId: string;
+      enabled: boolean;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'listEventDeliveries';
+      target: HostLocalAdminMachineTarget;
+      ruleId?: string;
+      limit?: number;
+      offset?: number;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'testEventSubscription';
+      target: HostLocalAdminMachineTarget;
+      ruleId: string;
+      dryRun?: boolean;
+      clientOperationId?: string;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'getAttentionSnapshot';
+      target: HostLocalAdminMachineTarget;
+      includeRemote?: boolean;
+    }
+  | {
+      version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
+      requestId: string;
+      operation: 'listEventRoutingTargets';
+      target: HostLocalAdminMachineTarget;
     };
 
 export type HostLocalAdminResponse =
@@ -445,7 +534,14 @@ export type HostLocalAdminResponse =
         | { scheduleId: string; runs: readonly ScheduledTaskRunRecord[] }
         | HostLocalAdminModelsResult
         | HostLocalAdminFileTransferConfigResult
-        | HostLocalAdminReceivedFileTransfersResult;
+        | HostLocalAdminReceivedFileTransfersResult
+        | EventSubscriptionsListResult
+        | EventSubscriptionRule
+        | { deleted: boolean; ruleId: string }
+        | EventDeliveriesListResult
+        | TestEventSubscriptionResult
+        | AttentionSnapshotResult
+        | EventRoutingTargetsResult;
     }
   | {
       version: typeof HOST_LOCAL_ADMIN_PROTOCOL_VERSION;
@@ -1133,6 +1229,181 @@ export function parseHostLocalAdminRequest(value: unknown): HostLocalAdminReques
       operation: 'listReceivedFileTransfers',
       target: parseHostLocalAdminMachineTarget(raw.target),
       ...(limit !== undefined ? { limit } : {}),
+    };
+  }
+  if (operation === 'listEventSubscriptions' || operation === 'listEventRoutingTargets') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation,
+      target: parseHostLocalAdminMachineTarget(raw.target),
+    };
+  }
+  if (operation === 'getEventSubscription' || operation === 'deleteEventSubscription') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target', 'ruleId']);
+    if (typeof raw.ruleId !== 'string' || !isValidEventSubscriptionRuleId(raw.ruleId.trim())) {
+      throw new Error('Invalid ruleId');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation,
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      ruleId: raw.ruleId.trim(),
+    };
+  }
+  if (operation === 'createEventSubscription') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target', 'input']);
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'createEventSubscription',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      input: parseCreateEventSubscriptionInput(raw.input),
+    };
+  }
+  if (operation === 'updateEventSubscription') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target', 'ruleId', 'patch']);
+    if (typeof raw.ruleId !== 'string' || !isValidEventSubscriptionRuleId(raw.ruleId.trim())) {
+      throw new Error('Invalid ruleId');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'updateEventSubscription',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      ruleId: raw.ruleId.trim(),
+      patch: parseUpdateEventSubscriptionInput(raw.patch),
+    };
+  }
+  if (operation === 'setEventSubscriptionEnabled') {
+    strictObject(raw, ['version', 'requestId', 'operation', 'target', 'ruleId', 'enabled']);
+    if (typeof raw.ruleId !== 'string' || !isValidEventSubscriptionRuleId(raw.ruleId.trim())) {
+      throw new Error('Invalid ruleId');
+    }
+    if (typeof raw.enabled !== 'boolean') {
+      throw new Error('Invalid enabled');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'setEventSubscriptionEnabled',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      ruleId: raw.ruleId.trim(),
+      enabled: raw.enabled,
+    };
+  }
+  if (operation === 'listEventDeliveries') {
+    const allowed = new Set([
+      'version',
+      'requestId',
+      'operation',
+      'target',
+      'ruleId',
+      'limit',
+      'offset',
+    ]);
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      Array.isArray(raw) ||
+      Object.keys(raw).some((key) => !allowed.has(key)) ||
+      !('target' in raw)
+    ) {
+      throw new Error('Invalid listEventDeliveries object');
+    }
+    let ruleId: string | undefined;
+    if (raw.ruleId !== undefined) {
+      if (typeof raw.ruleId !== 'string' || !isValidEventSubscriptionRuleId(raw.ruleId.trim())) {
+        throw new Error('Invalid ruleId');
+      }
+      ruleId = raw.ruleId.trim();
+    }
+    const limit = raw.limit === undefined ? undefined : Number(raw.limit);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
+      throw new Error('Invalid limit');
+    }
+    const offset = raw.offset === undefined ? undefined : Number(raw.offset);
+    if (offset !== undefined && (!Number.isInteger(offset) || offset < 0 || offset > 10_000)) {
+      throw new Error('Invalid offset');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'listEventDeliveries',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      ...(ruleId ? { ruleId } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+    };
+  }
+  if (operation === 'testEventSubscription') {
+    const allowed = new Set([
+      'version',
+      'requestId',
+      'operation',
+      'target',
+      'ruleId',
+      'dryRun',
+      'clientOperationId',
+    ]);
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      Array.isArray(raw) ||
+      Object.keys(raw).some((key) => !allowed.has(key)) ||
+      !('target' in raw) ||
+      !('ruleId' in raw)
+    ) {
+      throw new Error('Invalid testEventSubscription object');
+    }
+    if (typeof raw.ruleId !== 'string' || !isValidEventSubscriptionRuleId(raw.ruleId.trim())) {
+      throw new Error('Invalid ruleId');
+    }
+    if (raw.dryRun !== undefined && typeof raw.dryRun !== 'boolean') {
+      throw new Error('Invalid dryRun');
+    }
+    if (
+      raw.clientOperationId !== undefined &&
+      (typeof raw.clientOperationId !== 'string' ||
+        !raw.clientOperationId.trim() ||
+        raw.clientOperationId.trim().length > 128)
+    ) {
+      throw new Error('Invalid clientOperationId');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'testEventSubscription',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      ruleId: raw.ruleId.trim(),
+      ...(raw.dryRun !== undefined ? { dryRun: raw.dryRun } : {}),
+      ...(typeof raw.clientOperationId === 'string' && raw.clientOperationId.trim()
+        ? { clientOperationId: raw.clientOperationId.trim() }
+        : {}),
+    };
+  }
+  if (operation === 'getAttentionSnapshot') {
+    const allowed = new Set(['version', 'requestId', 'operation', 'target', 'includeRemote']);
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      Array.isArray(raw) ||
+      Object.keys(raw).some((key) => !allowed.has(key)) ||
+      !('target' in raw)
+    ) {
+      throw new Error('Invalid getAttentionSnapshot object');
+    }
+    if (raw.includeRemote !== undefined && typeof raw.includeRemote !== 'boolean') {
+      throw new Error('Invalid includeRemote');
+    }
+    return {
+      version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+      requestId,
+      operation: 'getAttentionSnapshot',
+      target: parseHostLocalAdminMachineTarget(raw.target),
+      ...(raw.includeRemote !== undefined ? { includeRemote: raw.includeRemote } : {}),
     };
   }
   throw new Error('Unsupported local admin operation');

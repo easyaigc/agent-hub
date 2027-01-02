@@ -733,7 +733,7 @@ export function isRelayDataFrame(frameType: RelayInnerFrameType): boolean {
   );
 }
 
-/** Shared exact Method + Canonical Path route allowlist (94 authenticated + 2 unauthenticated). */
+/** Shared exact Method + Canonical Path route allowlist (100 authenticated + 2 unauthenticated, plus controlled event-subscription item paths). */
 export const RELAY_UNAUTHENTICATED_ROUTES = new Set<string>([
   'GET /relay-host',
   'POST /connection/claim',
@@ -854,7 +854,19 @@ export const RELAY_AUTHENTICATED_ROUTES = new Set<string>([
   'GET /v1/connection-routes',
   'GET /v1/discovery/peers',
   'GET /v1/discovery/networks',
+  // Attention stream & event subscriptions (6 exact + controlled :ruleId subpaths)
+  'GET /v1/attention',
+  'GET /v1/attention/events',
+  'GET /v1/event-subscriptions',
+  'POST /v1/event-subscriptions',
+  'GET /v1/event-subscriptions/deliveries',
+  'GET /v1/event-subscriptions/targets',
 ]);
+
+const RELAY_EVENT_SUBSCRIPTION_GET_RE =
+  /^\/v1\/event-subscriptions\/[a-zA-Z0-9_-]{4,64}(?:\/deliveries)?$/;
+const RELAY_EVENT_SUBSCRIPTION_POST_RE =
+  /^\/v1\/event-subscriptions\/[a-zA-Z0-9_-]{4,64}\/(?:update|delete|enable|disable|test)$/;
 
 export interface RelayRouteBodyPolicy {
   /** null means streaming limit governed by manifest & Host catalog.maxFileBytes */
@@ -1030,7 +1042,11 @@ export function classifyRelayRoute(
     };
   }
 
-  if (RELAY_AUTHENTICATED_ROUTES.has(key)) {
+  if (
+    RELAY_AUTHENTICATED_ROUTES.has(key) ||
+    (m === 'GET' && RELAY_EVENT_SUBSCRIPTION_GET_RE.test(canonicalPath)) ||
+    (m === 'POST' && RELAY_EVENT_SUBSCRIPTION_POST_RE.test(canonicalPath))
+  ) {
     return { allowed: true, bodyPolicy: relayRouteRequestBodyPolicy(m, canonicalPath) };
   }
 

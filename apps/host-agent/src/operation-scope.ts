@@ -1,5 +1,9 @@
 import { RuntimeError } from '@codex-manage/codex-adapter';
-import { RECIPROCAL_PAIRING_CAPABILITY } from '@codex-manage/protocol';
+import {
+  ATTENTION_STREAM_CAPABILITY,
+  EVENT_SUBSCRIPTIONS_CAPABILITY,
+  RECIPROCAL_PAIRING_CAPABILITY,
+} from '@codex-manage/protocol';
 
 export type AllowedAgent = 'codex' | 'antigravity';
 
@@ -10,6 +14,7 @@ export type RouteScope =
   | 'health-bootstrap'
   | 'host-discovery'
   | 'host-pairing'
+  | 'multi-agent-shared'
   | 'target-shared';
 
 const ANTIGRAVITY_PATHS = new Set([
@@ -71,6 +76,8 @@ const HOST_SHARED_CAPABILITIES = new Set([
   'commands:target-bound:v1',
   'voice:target-bound:v1',
   'scheduled-tasks:v1',
+  ATTENTION_STREAM_CAPABILITY,
+  EVENT_SUBSCRIPTIONS_CAPABILITY,
   RECIPROCAL_PAIRING_CAPABILITY,
 ]);
 
@@ -86,6 +93,14 @@ export function classifyRuntimeRoute(method: string, pathname: string): RouteSco
   }
   if (method === 'GET' && HOST_DISCOVERY_GET_PATHS.has(pathname)) return 'host-discovery';
   if (method === 'POST' && HOST_PAIRING_POST_PATHS.has(pathname)) return 'host-pairing';
+  if (
+    pathname === '/v1/attention' ||
+    pathname === '/v1/attention/events' ||
+    pathname === '/v1/event-subscriptions' ||
+    pathname.startsWith('/v1/event-subscriptions/')
+  ) {
+    return 'multi-agent-shared';
+  }
   if (
     TARGET_SHARED_EXACT_PATHS.has(pathname) ||
     pathname.startsWith('/v1/notifications/recovery-v2/') ||
@@ -143,6 +158,13 @@ export function assertDeviceRouteScope(
         scope === 'host-pairing' ? '当前授权未开放双向配对权限' : '当前授权未开放网络发现权限',
         'AGENT_SCOPE_FORBIDDEN',
       );
+    }
+    return scope;
+  }
+
+  if (scope === 'multi-agent-shared') {
+    if (!allowCodex && !allowAntigravity) {
+      throw new RuntimeError(403, '当前授权未开放任何客户端访问权限', 'AGENT_SCOPE_FORBIDDEN');
     }
     return scope;
   }

@@ -50,6 +50,26 @@ export function currentItems(binding: Binding, threadId: string) {
     return [];
   return snap.items.filter((item) => item.threadId === threadId);
 }
+export function inspectThreadApprovals(
+  binding: Binding,
+  threadId: string,
+): { authoritative: true; items: Waiting[] } | { authoritative: false; reason: string } {
+  if (!uuid(threadId)) return { authoritative: true, items: [] };
+  const owner = approvalOwner(binding);
+  if (!owner) return { authoritative: false, reason: 'approval_owner_unavailable' };
+  const path = snapshotFile(binding, threadId);
+  if (!existsSync(path)) {
+    // InteractionWorker only writes snapshot file when items exist or just cleared; absence with live owner means empty.
+    return { authoritative: true, items: [] };
+  }
+  const snap = readObject<ApprovalSnapshot>(path);
+  if (!snap) return { authoritative: false, reason: 'snapshot_unreadable' };
+  const now = Date.now();
+  if (snap.owner !== owner || now - snap.at > 15_000 || snap.at > now + 2_000) {
+    return { authoritative: false, reason: 'snapshot_stale' };
+  }
+  return { authoritative: true, items: snap.items.filter((item) => item.threadId === threadId) };
+}
 export function projected(binding: Binding, target: RuntimeTarget, id: string, runState: string) {
   if (runState !== 'RUN_STATE_RUNNING') return [];
   return currentItems(binding, id).map((item) => {

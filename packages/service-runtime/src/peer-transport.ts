@@ -27,6 +27,13 @@ import {
   stripRelayMachineTarget,
   UPLOAD_CHUNK_BYTES,
   type CreateScheduledTaskInput,
+  type AttentionEventsPollResult,
+  type AttentionSnapshotResult,
+  type CreateEventSubscriptionInput,
+  type EventDeliveriesListResult,
+  type EventRoutingTargetsResult,
+  type EventSubscriptionRule,
+  type EventSubscriptionsListResult,
   type NetworkMode,
   type RelayTransportKind,
   type ReportScheduledTaskRunInput,
@@ -36,6 +43,8 @@ import {
   type ScheduledTasksCalendarResult,
   type ScheduledTasksListResult,
   type ScheduledTaskTriggerSource,
+  type TestEventSubscriptionResult,
+  type UpdateEventSubscriptionInput,
   type UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from './host-lifecycle.js';
@@ -47,7 +56,11 @@ import {
 } from './conversation-attention.js';
 import { SharedNetworkConfigStore } from './network-config.js';
 import { resolveEffectiveModelAndEffort, type AgentDefaultModelConfig } from './user-settings.js';
-import { filterL3aDirectCandidates, RelayRoomClient } from './relay-client.js';
+import {
+  filterL3aDirectCandidates,
+  RelayRoomClient,
+  type RelayE2eeTunnelClient,
+} from './relay-client.js';
 import {
   assertSafePrivateRead,
   type UnifiedAntigravitySummary,
@@ -442,14 +455,26 @@ function executeHttpOverAgent(options: {
   transportUsed: RelayTransportKind;
   getTlsMeta: () => { peerFingerprint: string; peerCertPem: string };
   onFatalSocketError?: () => void;
+  signal?: AbortSignal;
 }): Promise<PinnedRequestResult> {
+  if (options.signal?.aborted) {
+    return Promise.reject(
+      Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false }),
+    );
+  }
   return new Promise<PinnedRequestResult>((resolveReq, rejectReq) => {
     let settled = false;
     let dispatched = false;
     let fileStream: ReturnType<typeof createReadStream> | undefined;
+    const reqHolder: { current?: ReturnType<typeof httpRequest> } = {};
+    const onAbort = () => {
+      reqHolder.current?.destroy();
+      finish(Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched }));
+    };
     const finish = (err?: Error, value?: PinnedRequestResult) => {
       if (settled) return;
       settled = true;
+      options.signal?.removeEventListener('abort', onAbort);
       if (fileStream && !fileStream.destroyed) {
         fileStream.destroy();
       }
@@ -460,6 +485,7 @@ function executeHttpOverAgent(options: {
         resolveReq(value!);
       }
     };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
 
     const hasFileBody = options.bodyFilePath !== undefined;
     const contentLength = hasFileBody
@@ -523,6 +549,7 @@ function executeHttpOverAgent(options: {
         res.on('error', (err) => finish(err));
       },
     );
+    reqHolder.current = req;
 
     req.on('timeout', () => {
       req.destroy();
@@ -576,7 +603,7 @@ function executeHttpOverAgent(options: {
  * Every underlying socket (initial or re-established after idle close) verifies the TLS leaf pin
  * BEFORE a single HTTP byte (including Authorization) is transmitted.
  */
-class PinnedTlsHttpSession {
+export class PinnedTlsHttpSession {
   readonly endpointUrl: string;
   readonly transportUsed: RelayTransportKind;
   private readonly expectedFp: string;
@@ -664,6 +691,7 @@ class PinnedTlsHttpSession {
     contentType?: string;
     headers?: Record<string, string>;
     timeoutMs?: number;
+    signal?: AbortSignal;
   }): Promise<PinnedRequestResult> {
     if (this.closed) {
       throw Object.assign(new Error('TLS_SESSION_CLOSED'), { code: 'TLS_SESSION_CLOSED' });
@@ -685,6 +713,7 @@ class PinnedTlsHttpSession {
       timeoutMs: options.timeoutMs ?? 20_000,
       keepAlive: true,
       transportUsed: this.transportUsed,
+      ...(options.signal ? { signal: options.signal } : {}),
       getTlsMeta: () => ({
         peerFingerprint: this.peerFingerprint,
         peerCertPem: this.peerCertPem,
@@ -716,7 +745,11 @@ export async function pinnedPeerHttpsRequest(options: {
   contentType?: string;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<PinnedRequestResult> {
+  if (options.signal?.aborted) {
+    throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+  }
   const expectedFp = options.expectedFingerprint.trim().toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(expectedFp)) {
     throw Object.assign(new Error('MISSING_OR_INVALID_TLS_FINGERPRINT'), {
@@ -772,6 +805,7 @@ export async function pinnedPeerHttpsRequest(options: {
     timeoutMs,
     keepAlive: false,
     transportUsed: classifyDirectTransportKind(options.endpointUrl),
+    ...(options.signal ? { signal: options.signal } : {}),
     getTlsMeta: () => ({
       peerFingerprint: verified.peerFingerprint,
       peerCertPem: verified.peerCertPem,
@@ -975,8 +1009,12 @@ async function executeViaRelayTunnel(
     contentType?: string;
     headers?: Record<string, string>;
     timeoutMs?: number;
+    signal?: AbortSignal;
   },
 ): Promise<PinnedRequestResult> {
+  if (options.signal?.aborted) {
+    throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+  }
   const netStore = new SharedNetworkConfigStore({ configDir });
   const netConfig = netStore.read();
   if (!netConfig.relayUrl || !netConfig.roomSecret) {
@@ -1022,6 +1060,7 @@ async function executeViaRelayTunnel(
         headers,
         ...(options.body !== undefined ? { body: options.body } : {}),
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       });
       return {
         statusCode: res.statusCode,
@@ -1058,8 +1097,12 @@ export async function executeAuthenticatedPeerRequest(
     timeoutMs?: number;
     allowRouteFailover?: boolean;
     networkMode?: NetworkMode;
+    signal?: AbortSignal;
   },
 ): Promise<{ result: PinnedRequestResult; authKind: 'device-token-v1' | 'legacy-client-key' }> {
+  if (options.signal?.aborted) {
+    throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+  }
   const cred = registry.resolveCredential(peer);
   if (!cred) {
     throw Object.assign(new Error(`PEER_NOT_AUTHORIZED: ${peer.name} (${peer.target.hostId})`), {
@@ -1164,6 +1207,7 @@ export async function executeAuthenticatedPeerRequest(
         ...(options.contentType ? { contentType: options.contentType } : {}),
         ...(options.headers ? { headers: options.headers } : {}),
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       });
       if (result.statusCode === 401 || result.statusCode === 403) {
         throw createPeerHttpError(
@@ -1177,6 +1221,9 @@ export async function executeAuthenticatedPeerRequest(
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       const wasDispatched = Boolean((error as { dispatched?: unknown })?.dispatched);
+      if (options.signal?.aborted || code === 'ABORTED') {
+        throw error;
+      }
       if (code && NON_FAILOVER_ERROR_CODES.has(code)) {
         throw error;
       }
@@ -1860,17 +1907,36 @@ export async function listPeerAntigravityConversations(
 
 // Only these Host guards precede intake. An incomplete intake or ID collision
 // can belong to an already dispatched command, even if GET has no receipt yet.
-function isBusyRejection(body: string): boolean {
+type AntigravityBusyReason =
+  'turn_ended' | 'turn_changed' | 'earlier_operation_pending' | 'sidecar_not_ready' | 'busy';
+
+function parseBusyRejection(
+  body: string,
+): { reason: AntigravityBusyReason; message: string } | null {
   try {
-    const { error } = JSON.parse(body);
-    return (
+    const parsed = JSON.parse(body) as { error?: unknown };
+    const error = typeof parsed.error === 'string' ? parsed.error : '';
+    if (error === '当前任务已结束，无需立即追加，请直接发送') {
+      return { reason: 'turn_ended', message: error };
+    }
+    if (error === '当前运行任务已变化，请刷新后再试') {
+      return { reason: 'turn_changed', message: error };
+    }
+    if (
       error === 'An earlier operation on this Antigravity conversation is pending' ||
-      error === 'An earlier Antigravity operation is still pending' ||
+      error === 'An earlier Antigravity operation is still pending'
+    ) {
+      return { reason: 'earlier_operation_pending', message: error };
+    }
+    if (
       error === 'Antigravity desktop is not ready for a new message' ||
       error === 'Antigravity sidecar is not ready'
-    );
+    ) {
+      return { reason: 'sidecar_not_ready', message: error };
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -2312,15 +2378,21 @@ export async function sendPeerAntigravityMessage(
   });
 
   if (result.statusCode !== 200) {
-    if (result.statusCode === 409 && isBusyRejection(result.bodyText)) {
+    const busyInfo = result.statusCode === 409 ? parseBusyRejection(result.bodyText) : null;
+    if (busyInfo) {
       writeAtomicPrivateFile(
         ledgerPath,
         // Keep submitted=true as the replay fence for older CLI versions.
         JSON.stringify({ ...nextLedger, lastState: 'rejected-busy' }, null, 2) + '\n',
       );
-      throw Object.assign(new Error(`ANTIGRAVITY_REJECTED_BUSY operationId=${operationId}`), {
-        code: 'ANTIGRAVITY_REJECTED_BUSY',
-      });
+      throw Object.assign(
+        new Error(`ANTIGRAVITY_REJECTED_BUSY operationId=${operationId}: ${busyInfo.message}`),
+        {
+          code: 'ANTIGRAVITY_REJECTED_BUSY',
+          busyReason: busyInfo.reason,
+          serverMessage: busyInfo.message,
+        },
+      );
     }
     throw createPeerHttpError(
       result.statusCode,
@@ -2657,6 +2729,8 @@ export async function fetchPeerCodexHistory(
     endpointUsed: string;
     ready: boolean;
     canControl?: boolean;
+    archived?: boolean;
+    capabilities?: readonly string[];
     state: string;
     turnId: string | null;
     messages: Array<{ role: string; text: string }>;
@@ -2683,7 +2757,8 @@ export async function fetchPeerCodexHistory(
     ready?: unknown;
     hostId?: unknown;
     threadId?: unknown;
-    thread?: { pendingAsyncQuestionCount?: unknown };
+    capabilities?: unknown;
+    thread?: { pendingAsyncQuestionCount?: unknown; archived?: unknown };
     runtime?: { state?: unknown; turnId?: unknown; canControl?: unknown; approvals?: unknown };
     messages?: Array<{ role?: unknown; text?: unknown }>;
   };
@@ -2717,6 +2792,10 @@ export async function fetchPeerCodexHistory(
     ready: data.ready === true,
     ...(typeof data.runtime?.canControl === 'boolean'
       ? { canControl: data.runtime.canControl }
+      : {}),
+    ...(typeof data.thread?.archived === 'boolean' ? { archived: data.thread.archived } : {}),
+    ...(Array.isArray(data.capabilities)
+      ? { capabilities: data.capabilities.filter((c): c is string => typeof c === 'string') }
       : {}),
     state: typeof data.runtime?.state === 'string' ? data.runtime.state : 'unknown',
     turnId: typeof data.runtime?.turnId === 'string' ? data.runtime.turnId : null,
@@ -5834,5 +5913,537 @@ export async function reportPeerScheduledTaskRun(
     path: `/v1/scheduled-tasks/runs/${encodeURIComponent(report.runId)}/report`,
     method: 'POST',
     body: report,
+  });
+}
+
+/**
+ * Reusable authenticated transport session for long-polling (e.g. RemoteAttentionSubscriber).
+ * Reuses a pinned TLS keep-alive session for direct connections or a single long-lived
+ * authenticated RelayE2eeTunnelClient for relay connections, preventing per-poll tunnel churn.
+ */
+export class PersistentPeerStreamSession {
+  private directSession: PinnedTlsHttpSession | null = null;
+  private directEndpointKey = '';
+  private lastWorkingDirectEndpoint = '';
+  private relayRoomClient: RelayRoomClient | null = null;
+  private relayTunnel: RelayE2eeTunnelClient | null = null;
+  private relayKey = '';
+  private relayStickyUntilMs = 0;
+  private generation = 0;
+  private readonly inFlightCancelers = new Set<() => void>();
+  private closed = false;
+
+  constructor(private readonly registry: UnifiedPeerRegistry) {}
+
+  close(): void {
+    this.closed = true;
+    this.generation += 1;
+    for (const cancel of [...this.inFlightCancelers]) {
+      try {
+        cancel();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.inFlightCancelers.clear();
+    this.resetDirect();
+    this.resetRelay();
+  }
+
+  private resetDirect(): void {
+    try {
+      this.directSession?.close();
+    } catch {
+      /* ignore */
+    }
+    this.directSession = null;
+    this.directEndpointKey = '';
+  }
+
+  private resetRelay(): void {
+    try {
+      this.relayTunnel?.close('SESSION_RESET', true);
+    } catch {
+      /* ignore */
+    }
+    try {
+      this.relayRoomClient?.close();
+    } catch {
+      /* ignore */
+    }
+    this.relayTunnel = null;
+    this.relayRoomClient = null;
+    this.relayKey = '';
+  }
+
+  async requestGet(
+    peer: UnifiedPeerEntry,
+    path: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<PinnedRequestResult> {
+    if (this.closed || options.signal?.aborted) {
+      throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+    }
+    const cred = this.registry.resolveCredential(peer);
+    if (!cred) {
+      throw Object.assign(new Error(`PEER_NOT_AUTHORIZED: ${peer.name}`), {
+        code: 'PEER_NOT_AUTHORIZED',
+      });
+    }
+    const expectedFingerprint = peer.trustedFingerprint ?? peer.fingerprint;
+    if (!expectedFingerprint) {
+      throw Object.assign(new Error(`PEER_MISSING_TLS_PIN: ${peer.name}`), {
+        code: 'INVALID_TLS_PIN',
+      });
+    }
+
+    let effectiveMode: NetworkMode;
+    if (process.env.AGENT_HUB_NETWORK_MODE?.trim()) {
+      effectiveMode = parseNetworkMode(process.env.AGENT_HUB_NETWORK_MODE.trim());
+    } else {
+      try {
+        effectiveMode = new SharedNetworkConfigStore({ configDir: this.registry.configDir }).read()
+          .networkMode;
+      } catch {
+        effectiveMode = 'direct';
+      }
+    }
+
+    const doRelay = async (): Promise<PinnedRequestResult> => {
+      const netConfig = new SharedNetworkConfigStore({ configDir: this.registry.configDir }).read();
+      if (!netConfig.relayUrl || !netConfig.roomSecret) {
+        throw Object.assign(new Error('RELAY_NOT_CONFIGURED'), { code: 'RELAY_NOT_CONFIGURED' });
+      }
+      if (
+        peer.relayRoute?.roomId &&
+        netConfig.roomId &&
+        peer.relayRoute.roomId !== netConfig.roomId
+      ) {
+        throw Object.assign(new Error('RELAY_ROOM_MISMATCH'), { code: 'RELAY_ROOM_MISMATCH' });
+      }
+      const key = `${netConfig.relayUrl}|${peer.target.hostId}|${expectedFingerprint}|${cred.token}`;
+      const gen = this.generation;
+      if (!this.relayTunnel || this.relayKey !== key) {
+        this.resetRelay();
+        if (this.closed || options.signal?.aborted || gen !== this.generation) {
+          throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+        }
+        const client = new RelayRoomClient({
+          relayUrl: netConfig.relayUrl,
+          roomSecret: netConfig.roomSecret,
+          accessToken: netConfig.accessToken,
+        });
+        let tunnel: RelayE2eeTunnelClient | null = null;
+        let handedOff = false;
+        const abortConnect = () => {
+          try {
+            tunnel?.close('CLIENT_ABORT', true);
+          } catch {
+            /* ignore */
+          }
+          try {
+            client.close();
+          } catch {
+            /* ignore */
+          }
+        };
+        this.inFlightCancelers.add(abortConnect);
+        options.signal?.addEventListener('abort', abortConnect, { once: true });
+        try {
+          tunnel = await client.openTunnel({
+            targetHostId: peer.target.hostId,
+            expectedTarget: stripRelayMachineTarget(peer.target),
+            expectedFingerprint,
+            timeoutMs: 12_000,
+          });
+          if (this.closed || options.signal?.aborted || gen !== this.generation) {
+            throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+          }
+          await tunnel.authenticateDevice(cred.token, peer.target, 10_000);
+          if (this.closed || options.signal?.aborted || gen !== this.generation) {
+            throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+          }
+          this.relayRoomClient = client;
+          this.relayTunnel = tunnel;
+          this.relayKey = key;
+          handedOff = true;
+        } finally {
+          this.inFlightCancelers.delete(abortConnect);
+          options.signal?.removeEventListener('abort', abortConnect);
+          if (!handedOff) {
+            abortConnect();
+          }
+        }
+      }
+      if (this.closed || options.signal?.aborted || gen !== this.generation || !this.relayTunnel) {
+        throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+      }
+      try {
+        const res = await this.relayTunnel.request({
+          method: 'GET',
+          path,
+          headers: {
+            accept: 'application/json',
+            authorization: `Bearer ${cred.token}`,
+          },
+          timeoutMs: options.timeoutMs ?? 35_000,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        return {
+          statusCode: res.statusCode,
+          bodyText: res.bodyText,
+          endpointUsed: `relay://${netConfig.relayUrl.replace(/^https?:\/\//, '')}/${peer.target.hostId}`,
+          peerFingerprint: this.relayTunnel.hostFingerprint,
+          peerCertPem: this.relayTunnel.hostCertPem,
+          transportUsed: 'relay',
+        };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (this.closed || code !== 'ABORTED') {
+          this.resetRelay();
+          this.relayStickyUntilMs = 0;
+        }
+        throw err;
+      }
+    };
+
+    if (effectiveMode === 'relay') {
+      this.resetDirect();
+      const result = await doRelay();
+      if (result.statusCode === 401 || result.statusCode === 403) {
+        throw createPeerHttpError(
+          result.statusCode,
+          result.bodyText,
+          result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+        );
+      }
+      return result;
+    }
+
+    // In hybrid mode, reuse an already-established healthy Relay tunnel during sticky window
+    // instead of burning 10s×N unreachable direct timeouts before every single long-poll.
+    if (effectiveMode === 'hybrid' && this.relayTunnel && Date.now() < this.relayStickyUntilMs) {
+      try {
+        const result = await doRelay();
+        if (result.statusCode === 401 || result.statusCode === 403) {
+          throw createPeerHttpError(
+            result.statusCode,
+            result.bodyText,
+            result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+          );
+        }
+        return result;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (
+          code === 'ABORTED' ||
+          options.signal?.aborted ||
+          code === 'CREDENTIALS_REJECTED' ||
+          code === 'PEER_FORBIDDEN'
+        ) {
+          throw err;
+        }
+        this.relayStickyUntilMs = 0;
+      }
+    }
+
+    const rawEndpoints = orderedPeerEndpoints(peer);
+    const endpoints =
+      this.lastWorkingDirectEndpoint && rawEndpoints.includes(this.lastWorkingDirectEndpoint)
+        ? [
+            this.lastWorkingDirectEndpoint,
+            ...rawEndpoints.filter((e) => e !== this.lastWorkingDirectEndpoint),
+          ]
+        : rawEndpoints;
+    if (endpoints.length === 0) {
+      if (effectiveMode === 'hybrid') {
+        const result = await doRelay();
+        if (result.statusCode === 401 || result.statusCode === 403) {
+          throw createPeerHttpError(
+            result.statusCode,
+            result.bodyText,
+            result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+          );
+        }
+        this.relayStickyUntilMs = Date.now() + 2 * 60_000;
+        return result;
+      }
+      throw Object.assign(new Error(`PEER_NO_ROUTES: ${peer.name}`), { code: 'PEER_NO_ROUTES' });
+    }
+
+    let lastErr: unknown;
+    for (const endpointUrl of endpoints) {
+      if (this.closed || options.signal?.aborted) {
+        throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+      }
+      const key = `${endpointUrl}|${expectedFingerprint}|${cred.token}`;
+      if (!this.directSession || this.directEndpointKey !== key) {
+        this.resetDirect();
+        this.directSession = new PinnedTlsHttpSession({
+          endpointUrl,
+          expectedFingerprint,
+          ...(peer.certificatePath ? { certificatePath: peer.certificatePath } : {}),
+          authorization: `Bearer ${cred.token}`,
+          connectTimeoutMs: 10_000,
+        });
+        this.directEndpointKey = key;
+      }
+      try {
+        const result = await this.directSession.request({
+          path,
+          method: 'GET',
+          timeoutMs: options.timeoutMs ?? 35_000,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        if (result.statusCode === 401 || result.statusCode === 403) {
+          throw createPeerHttpError(
+            result.statusCode,
+            result.bodyText,
+            result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+            result.headers,
+          );
+        }
+        this.lastWorkingDirectEndpoint = endpointUrl;
+        this.relayStickyUntilMs = 0;
+        return result;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ABORTED' || options.signal?.aborted) throw err;
+        this.resetDirect();
+        if (this.lastWorkingDirectEndpoint === endpointUrl) {
+          this.lastWorkingDirectEndpoint = '';
+        }
+        if (code && NON_FAILOVER_ERROR_CODES.has(code)) throw err;
+        lastErr = err;
+      }
+    }
+
+    if (effectiveMode === 'hybrid') {
+      const result = await doRelay();
+      if (result.statusCode === 401 || result.statusCode === 403) {
+        throw createPeerHttpError(
+          result.statusCode,
+          result.bodyText,
+          result.statusCode === 401 ? 'CREDENTIALS_REJECTED' : 'PEER_FORBIDDEN',
+        );
+      }
+      this.relayStickyUntilMs = Date.now() + 2 * 60_000;
+      return result;
+    }
+
+    throw (
+      lastErr ??
+      Object.assign(new Error(`PEER_UNREACHABLE: ${peer.name}`), { code: 'PEER_UNREACHABLE' })
+    );
+  }
+}
+
+async function requestPeerEventSubscriptionsJson<T>(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: {
+    path: string;
+    method: 'GET' | 'POST';
+    body?: unknown;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    allowRouteFailover?: boolean;
+  },
+): Promise<T> {
+  const peer = registry.resolvePeer(selector, { agentId: 'codex' });
+  const sep = options.path.includes('?') ? '&' : '?';
+  const fullPath = `${options.path}${sep}hostId=${encodeURIComponent(peer.target.hostId)}`;
+  const { result } = await executeAuthenticatedPeerRequest(registry, peer, {
+    path: fullPath,
+    method: options.method,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    timeoutMs: options.timeoutMs ?? 15_000,
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.allowRouteFailover !== undefined
+      ? { allowRouteFailover: options.allowRouteFailover }
+      : {}),
+  });
+  let parsed: unknown;
+  try {
+    parsed = result.bodyText ? JSON.parse(result.bodyText) : null;
+  } catch {
+    parsed = null;
+  }
+  if (result.statusCode < 200 || result.statusCode >= 300) {
+    const errObj = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+    const message =
+      typeof errObj.error === 'string'
+        ? errObj.error
+        : typeof errObj.message === 'string'
+          ? errObj.message
+          : `HTTP ${result.statusCode}`;
+    const code = typeof errObj.code === 'string' ? errObj.code : `HTTP_${result.statusCode}`;
+    throw Object.assign(new Error(message), { code, statusCode: result.statusCode });
+  }
+  return parsed as T;
+}
+
+export async function fetchPeerAttentionSnapshot(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { includeRemote?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<AttentionSnapshotResult> {
+  const qs = new URLSearchParams();
+  if (options.includeRemote) qs.set('includeRemote', '1');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return await requestPeerEventSubscriptionsJson<AttentionSnapshotResult>(registry, selector, {
+    path: `/v1/attention${suffix}`,
+    method: 'GET',
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+}
+
+export async function pollPeerAttentionEvents(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  params: { after?: number; epoch?: string; waitMs?: number; includeSnapshot?: boolean } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<AttentionEventsPollResult> {
+  const qs = new URLSearchParams();
+  if (params.after !== undefined) qs.set('after', String(params.after));
+  if (params.epoch !== undefined) qs.set('epoch', params.epoch);
+  if (params.waitMs !== undefined) qs.set('waitMs', String(params.waitMs));
+  if (params.includeSnapshot) qs.set('includeSnapshot', '1');
+  const waitMs = params.waitMs ?? 25_000;
+  return await requestPeerEventSubscriptionsJson<AttentionEventsPollResult>(registry, selector, {
+    path: `/v1/attention/events?${qs.toString()}`,
+    method: 'GET',
+    timeoutMs: options.timeoutMs ?? waitMs + 10_000,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+}
+
+export async function fetchPeerEventSubscriptions(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { timeoutMs?: number } = {},
+): Promise<EventSubscriptionsListResult> {
+  return await requestPeerEventSubscriptionsJson<EventSubscriptionsListResult>(registry, selector, {
+    path: '/v1/event-subscriptions',
+    method: 'GET',
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+  });
+}
+
+export async function getPeerEventSubscription(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  ruleId: string,
+): Promise<EventSubscriptionRule> {
+  return await requestPeerEventSubscriptionsJson<EventSubscriptionRule>(registry, selector, {
+    path: `/v1/event-subscriptions/${encodeURIComponent(ruleId)}`,
+    method: 'GET',
+  });
+}
+
+export async function createPeerEventSubscription(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  input: CreateEventSubscriptionInput,
+): Promise<EventSubscriptionRule> {
+  return await requestPeerEventSubscriptionsJson<EventSubscriptionRule>(registry, selector, {
+    path: '/v1/event-subscriptions',
+    method: 'POST',
+    body: input,
+    allowRouteFailover: false,
+  });
+}
+
+export async function updatePeerEventSubscription(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  ruleId: string,
+  patch: UpdateEventSubscriptionInput,
+): Promise<EventSubscriptionRule> {
+  return await requestPeerEventSubscriptionsJson<EventSubscriptionRule>(registry, selector, {
+    path: `/v1/event-subscriptions/${encodeURIComponent(ruleId)}/update`,
+    method: 'POST',
+    body: patch,
+    allowRouteFailover: false,
+  });
+}
+
+export async function deletePeerEventSubscription(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  ruleId: string,
+): Promise<{ deleted: boolean; ruleId: string }> {
+  return await requestPeerEventSubscriptionsJson<{ deleted: boolean; ruleId: string }>(
+    registry,
+    selector,
+    {
+      path: `/v1/event-subscriptions/${encodeURIComponent(ruleId)}/delete`,
+      method: 'POST',
+      body: {},
+      allowRouteFailover: false,
+    },
+  );
+}
+
+export async function setPeerEventSubscriptionEnabled(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  ruleId: string,
+  enabled: boolean,
+): Promise<EventSubscriptionRule> {
+  return await requestPeerEventSubscriptionsJson<EventSubscriptionRule>(registry, selector, {
+    path: `/v1/event-subscriptions/${encodeURIComponent(ruleId)}/${enabled ? 'enable' : 'disable'}`,
+    method: 'POST',
+    body: {},
+    allowRouteFailover: false,
+  });
+}
+
+export async function fetchPeerEventDeliveries(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { ruleId?: string; limit?: number; offset?: number } = {},
+): Promise<EventDeliveriesListResult> {
+  const qs = new URLSearchParams();
+  if (options.limit !== undefined) qs.set('limit', String(options.limit));
+  if (options.offset !== undefined) qs.set('offset', String(options.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const path = options.ruleId
+    ? `/v1/event-subscriptions/${encodeURIComponent(options.ruleId)}/deliveries${suffix}`
+    : `/v1/event-subscriptions/deliveries${suffix}`;
+  return await requestPeerEventSubscriptionsJson<EventDeliveriesListResult>(registry, selector, {
+    path,
+    method: 'GET',
+  });
+}
+
+export async function testPeerEventSubscription(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  ruleId: string,
+  options: { dryRun?: boolean; clientOperationId?: string } = {},
+): Promise<TestEventSubscriptionResult> {
+  return await requestPeerEventSubscriptionsJson<TestEventSubscriptionResult>(registry, selector, {
+    path: `/v1/event-subscriptions/${encodeURIComponent(ruleId)}/test`,
+    method: 'POST',
+    body: {
+      dryRun: options.dryRun ?? true,
+      ...(options.clientOperationId ? { clientOperationId: options.clientOperationId } : {}),
+    },
+    timeoutMs: 30_000,
+    allowRouteFailover: false,
+  });
+}
+
+export async function fetchPeerEventRoutingTargets(
+  registry: UnifiedPeerRegistry,
+  selector: string,
+  options: { timeoutMs?: number } = {},
+): Promise<EventRoutingTargetsResult> {
+  return await requestPeerEventSubscriptionsJson<EventRoutingTargetsResult>(registry, selector, {
+    path: '/v1/event-subscriptions/targets',
+    method: 'GET',
+    timeoutMs: options.timeoutMs ?? 15_000,
   });
 }

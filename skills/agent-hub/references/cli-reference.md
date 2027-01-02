@@ -437,6 +437,7 @@ agent-hub tools vault pipe --item <itemId> [--field password|totp|username|notes
 ```
 
 **安全边界与可配置策略**：
+
 - `fill-web` 仅允许本机 loopback CDP（`127.0.0.1`/`localhost`/`[::1]`），自动核验监听进程是否为受信任浏览器，按完整实时 `window.location.href` 校验条目 URL 规则，并通过绑定 `objectId` 的同步 `Runtime.callFunctionOn` 原子复核与写入；CLI 仅收到脱敏回执。
 - 权限策略由用户在桌面端 **设置 → 密码箱 → CLI 与 Agent 访问策略** 自由配置（`blindFillPolicy` / `processInjectionPolicy` / `createPolicy` / `modifyPolicy` 均可选 `ask` / `allow` / `deny`，并支持单条覆盖）；CLI 严禁自提权设置 `allow-blind`/`allow-all`，修改存量条目的 URL/App 目标绑定始终弹出独立确认。
 
@@ -480,3 +481,39 @@ agent-hub tools vault pipe --item <itemId> [--field password|totp|username|notes
 | `ORIGINAL_LOCAL_INTENT_REQUIRED`                                                                   | 本地缺少该传输 `operationId` 的 `intent.json`，无法查询或续传                                                                                                                 |
 | `UNSAFE_PRIVATE_PATH` / `UNSAFE_PRIVATE_PERMISSIONS`                                               | 私有配置目录或文件权限不安全（含符号链接或过宽权限）；修复目录 0700 / 文件 0600 或 DACL                                                                                       |
 | `CONTEXT_OUTPUT_TOO_LARGE`                                                                         | 单次 CLI 输出超过 16 KiB 上限；请缩小 `--limit` 分页读取                                                                                                                      |
+
+## 8. 实时待办状态板与事件订阅路由（本机 & 跨机）
+
+通过 `agent-hub attention` 直读 Host 实时维护的待办状态板（审批 / 提问 / 待确认计划），通过 `agent-hub events` 配置本机或跨机事件订阅规则（默认订阅 `approval,question,plan`，默认投递模式 `steer`：目标运行中优先带 `expectedTurnId` 立即介入当前轮，空闲时自动 `next-turn` 立刻唤醒）。
+
+```bash
+# 查看本机（或指定已配对设备）实时待办状态板
+agent-hub attention [--peer <peer>] [--include-remote]
+
+# 列出本机或对端托管的事件订阅规则与源连接状态
+agent-hub events list [--peer <peer>]
+
+# 查询托管机视角的可选来源设备与未归档目标会话列表
+agent-hub events targets [--peer <peer>]
+
+# 创建事件订阅规则（省略 --events 默认 approval,question,plan；省略 --delivery-mode 默认 steer）
+agent-hub events create [--peer <peer>] \
+  --name "全机审批与提问实时同步" \
+  [--events approval,question,plan] \
+  [--source-hosts self|all|<hostId,...>] \
+  [--source-agents codex,antigravity] \
+  --target-host self|<hostId> \
+  --target-agent antigravity|codex|easywork \
+  --target-thread <threadId|conversationId> \
+  [--delivery-mode steer|queue|next-turn] \
+  [--on-steer-unavailable queue|next-turn|fail] \
+  [--debounce-ms 1500] [--exclude-titles "项目管理总控"]
+
+# 启停、更新、删除、查投递日志与试运行（默认 dry-run 预览，加 --send 才发真实测试消息）
+agent-hub events enable --id <ruleId> [--peer <peer>]
+agent-hub events disable --id <ruleId> [--peer <peer>]
+agent-hub events update --id <ruleId> [--peer <peer>] [--events ...] [--delivery-mode ...]
+agent-hub events deliveries [--id <ruleId>] [--peer <peer>] [--limit 20] [--offset 0]
+agent-hub events test --id <ruleId> [--peer <peer>] [--send] [--operation-id <uuid>]
+agent-hub events delete --id <ruleId> [--peer <peer>]
+```

@@ -5,6 +5,7 @@ import {
   acceptChatAction as acceptAntigravityChatAction,
   BridgeError,
   commands as listAntigravityCommands,
+  readConversationsSnapshot as readAntigravityConversationsSnapshot,
   receipt as readAntigravityReceipt,
 } from './antigravity/bridge.js';
 import {
@@ -59,14 +60,21 @@ import { PrivateConnections } from './private-connections.js';
 import { AccessGrantStore } from './access-grants.js';
 import { ReciprocalPairingController } from './reciprocal-pairing.js';
 import {
+  ATTENTION_STREAM_CAPABILITY,
+  EVENT_SUBSCRIPTIONS_CAPABILITY,
   parseCodexPrivateConnectionClaim,
   RECIPROCAL_PAIRING_CAPABILITY,
   SCHEDULED_TASKS_CAPABILITY,
+  type EventRoutingConversationOption,
+  type EventRoutingHostOption,
+  type EventRoutingTargetsResult,
+  type HubEventAgent,
   type NetworkMode,
 } from '@codex-manage/protocol';
 import {
   createEasyWorkThread,
   fetchEasyWorkHistory,
+  fetchEasyWorkWorkspace,
   resolveDefaultFileTransferDirectory,
   sendEasyWorkMessage,
   setEasyWorkThreadArchived,
@@ -75,6 +83,13 @@ import {
   UserSettingsStore,
 } from '@codex-manage/service-runtime';
 import { ScheduledTaskEngine, type ScheduledTaskDispatcher } from './scheduled-tasks.js';
+import { AttentionEventHub, type ReconcileAttentionItemInput } from './attention-hub.js';
+import { RemoteAttentionSubscriber } from './remote-attention-subscriber.js';
+import { EventActionDispatcher } from './event-action-dispatcher.js';
+import {
+  EventSubscriptionEngine,
+  type EventSubscriptionCallerContext,
+} from './event-subscriptions.js';
 import {
   privateConnectionHostKeyAuthorized,
   privateConnectionManagementRoute,
@@ -461,6 +476,152 @@ export async function startRuntimeServer() {
   let antigravityUploads: ResumableUploads | undefined;
   let antigravityVoice: VoiceTranscriptions | undefined;
   let antigravityNotifications: NotificationPublisher | undefined;
+  const hostDisplayName = process.env.HOST_AGENT_NAME?.trim() || session.hostId;
+  const eventSubDir = join(directory, 'event-subscriptions');
+  const codexLastOutcomeByThread = new Map<string, { runId: string; outcome: string }>();
+  let codexAttentionBaselinesSeeded = false;
+  const refreshAttentionSourcesRef: { current?: () => Promise<void> } = {};
+  const attentionHub = new AttentionEventHub({
+    directory: eventSubDir,
+    hostId: session.hostId,
+    hostName: hostDisplayName,
+    refreshSourcesOnce: async () => {
+      await refreshAttentionSourcesRef.current?.();
+    },
+  });
+  attentionHub.setAgentState('codex', session.ready ? 'live' : 'initializing');
+
+  const syncCodexThreadAttention = (
+    threadIdOrObs: string | ReturnType<RuntimeSession['attentionObservation']>,
+  ) => {
+    const obs =
+      typeof threadIdOrObs === 'string'
+        ? threadIdOrObs
+          ? session.attentionObservation(threadIdOrObs)
+          : null
+        : threadIdOrObs;
+    if (!obs || !obs.threadId) return;
+    attentionHub.setAgentState('codex', session.ready ? 'live' : 'unavailable');
+    if (!obs.live) {
+      return;
+    }
+    const items: ReconcileAttentionItemInput[] = [];
+    for (const req of obs.requests) {
+      items.push({
+        type: req.kind,
+        source: {
+          agent: 'codex',
+          projectId: obs.projectId,
+          ...(obs.projectName ? { projectName: obs.projectName } : {}),
+          threadId: obs.threadId,
+          threadTitle: obs.title,
+          turnId: req.turnId,
+          requestId: req.requestId,
+          ...(obs.triggeredByEventEngine ? { triggeredByEventEngine: true } : {}),
+        },
+        payload: {
+          ...(req.title ? { title: req.title } : {}),
+          ...(req.detail ? { detail: req.detail } : {}),
+          ...(req.summary ? { summary: req.summary } : {}),
+          ...(req.decisions ? { decisions: req.decisions } : {}),
+          ...(req.decisionLabels ? { decisionLabels: req.decisionLabels } : {}),
+          ...(req.asyncQuestion ? { asyncQuestion: true } : {}),
+          ...(req.questions ? { questions: req.questions } : {}),
+        },
+      });
+    }
+    if (obs.plan) {
+      items.push({
+        type: 'plan',
+        source: {
+          agent: 'codex',
+          projectId: obs.projectId,
+          ...(obs.projectName ? { projectName: obs.projectName } : {}),
+          threadId: obs.threadId,
+          threadTitle: obs.title,
+          ...(obs.runId ? { turnId: obs.runId } : {}),
+          planId: obs.plan.id,
+          ...(obs.triggeredByEventEngine ? { triggeredByEventEngine: true } : {}),
+        },
+        payload: {
+          title: '待确认计划',
+          ...(obs.plan.summary ? { summary: obs.plan.summary } : {}),
+        },
+      });
+    }
+    for (const unc of obs.uncertainOperations) {
+      items.push({
+        type: 'uncertain',
+        source: {
+          agent: 'codex',
+          projectId: obs.projectId,
+          ...(obs.projectName ? { projectName: obs.projectName } : {}),
+          threadId: obs.threadId,
+          threadTitle: obs.title,
+          ...(unc.turnId ? { turnId: unc.turnId } : {}),
+          operationId: unc.operationId,
+          ...(obs.triggeredByEventEngine ? { triggeredByEventEngine: true } : {}),
+        },
+        payload: {
+          title: '操作结果未知',
+          ...(unc.summary ? { summary: unc.summary } : {}),
+        },
+      });
+    }
+    if (obs.outcome === 'paused' && obs.runId) {
+      items.push({
+        type: 'paused',
+        source: {
+          agent: 'codex',
+          projectId: obs.projectId,
+          ...(obs.projectName ? { projectName: obs.projectName } : {}),
+          threadId: obs.threadId,
+          threadTitle: obs.title,
+          turnId: obs.runId,
+          ...(obs.triggeredByEventEngine ? { triggeredByEventEngine: true } : {}),
+        },
+        payload: {
+          title: '任务已暂停',
+          ...(obs.taskSummary ? { summary: obs.taskSummary } : {}),
+        },
+      });
+    }
+    attentionHub.reconcileThread('codex', obs.threadId, items, true);
+
+    if (obs.runId && obs.outcome) {
+      const prev = codexLastOutcomeByThread.get(obs.threadId);
+      codexLastOutcomeByThread.set(obs.threadId, { runId: obs.runId, outcome: obs.outcome });
+      const changed = prev && (prev.runId !== obs.runId || prev.outcome !== obs.outcome);
+      if (codexAttentionBaselinesSeeded && changed) {
+        const mappedType =
+          obs.outcome === 'failed'
+            ? 'failed'
+            : obs.outcome === 'completed' && !obs.plan
+              ? 'completed'
+              : obs.outcome === 'interrupted' || obs.outcome === 'cancelled'
+                ? 'interrupted'
+                : undefined;
+        if (mappedType) {
+          attentionHub.emitOneShot({
+            category: 'lifecycle',
+            type: mappedType,
+            source: {
+              agent: 'codex',
+              projectId: obs.projectId,
+              ...(obs.projectName ? { projectName: obs.projectName } : {}),
+              threadId: obs.threadId,
+              threadTitle: obs.title,
+              turnId: obs.runId,
+              ...(obs.triggeredByEventEngine ? { triggeredByEventEngine: true } : {}),
+            },
+            payload: {
+              ...(obs.taskSummary ? { summary: obs.taskSummary } : {}),
+            },
+          });
+        }
+      }
+    }
+  };
   if (process.env.HOST_ANTIGRAVITY_BINDING_FILE) {
     try {
       const agyBindingPath = resolve(process.env.HOST_ANTIGRAVITY_BINDING_FILE);
@@ -491,6 +652,11 @@ export async function startRuntimeServer() {
         agyBindingPath,
         session.notificationTarget(),
         antigravityNotifications,
+        {
+          attentionHub,
+          needsAttentionObservation: () =>
+            Boolean(eventSubscriptionsHolder.current?.needsLocalObservation('antigravity')),
+        },
       );
       antigravityFileTransfers = new FileTransfers(
         session.hostId,
@@ -575,41 +741,81 @@ export async function startRuntimeServer() {
     notifications.observations,
     notifications.stoppedRuns,
   );
+  const eventSubscriptionsHolder: { current?: EventSubscriptionEngine } = {};
+  const needsCodexObservation = () =>
+    notifications.hasSubscribers ||
+    attentionHub.hasWaiters() ||
+    Boolean(eventSubscriptionsHolder.current?.needsLocalObservation('codex'));
   const observe = (value: ReturnType<RuntimeSession['notificationObservation']>) => {
+    if (value.threadId) {
+      syncCodexThreadAttention(value.threadId);
+    }
     if (!notifications.hasSubscribers) return;
     const result = observer.observe(value);
     notifications.observe(result.events, value.threadId, result.activeIds, value.live, value);
   };
   const unsubscribeNotifications = session.onNotificationObservation(observe);
-  let monitoring = false;
-  const monitor = async () => {
-    session.setNotificationDiscovery(notifications.hasSubscribers);
-    if (monitoring || !notifications.hasSubscribers) return;
-    notifications.observeConnection(session.ready);
-    if (!session.ready) {
-      for (const value of session.notificationObservations()) observe(value);
+  let monitorPromise: Promise<void> | null = null;
+  const monitor = async (forceForAttention = false) => {
+    const active = forceForAttention || needsCodexObservation();
+    session.setNotificationDiscovery(active);
+    if (!active) return;
+    if (monitorPromise) {
+      await monitorPromise;
       return;
     }
-    monitoring = true;
-    try {
-      let page = workspaceView ? await workspaceView.workspace() : await session.workspace();
-      const seen = new Set<string>();
-      while (page.nextProjectCursor || page.nextThreadCursor) {
-        const key = JSON.stringify([page.nextProjectCursor, page.nextThreadCursor]);
-        if (seen.has(key)) break;
-        seen.add(key);
-        page = await session.workspace(
-          page.nextProjectCursor ?? undefined,
-          page.nextThreadCursor ?? undefined,
-        );
-      }
-      await session.refreshNotificationCreations();
-      for (const value of session.notificationObservations()) observe(value);
-    } catch {
-      /* Runtime loss is not a terminal task outcome. The next monitor refresh repairs discovery. */
-    } finally {
-      monitoring = false;
+    if (notifications.hasSubscribers) {
+      notifications.observeConnection(session.ready);
     }
+    if (!session.ready) {
+      attentionHub.setAgentState('codex', 'unavailable');
+      if (notifications.hasSubscribers) {
+        for (const value of session.notificationObservations()) observe(value);
+      }
+      return;
+    }
+    const run = (async () => {
+      try {
+        let page = workspaceView ? await workspaceView.workspace() : await session.workspace();
+        const seen = new Set<string>();
+        while (page.nextProjectCursor || page.nextThreadCursor) {
+          const key = JSON.stringify([page.nextProjectCursor, page.nextThreadCursor]);
+          if (seen.has(key)) break;
+          seen.add(key);
+          page = await session.workspace(
+            page.nextProjectCursor ?? undefined,
+            page.nextThreadCursor ?? undefined,
+          );
+        }
+        await session.refreshNotificationCreations();
+        for (const obs of session.attentionObservations()) {
+          syncCodexThreadAttention(obs);
+        }
+        codexAttentionBaselinesSeeded = true;
+        if (notifications.hasSubscribers) {
+          for (const value of session.notificationObservations()) {
+            const result = observer.observe(value);
+            notifications.observe(
+              result.events,
+              value.threadId,
+              result.activeIds,
+              value.live,
+              value,
+            );
+          }
+        }
+      } catch {
+        /* Runtime loss is not a terminal task outcome. The next monitor refresh repairs discovery. */
+      } finally {
+        monitorPromise = null;
+      }
+    })();
+    monitorPromise = run;
+    await run;
+  };
+  refreshAttentionSourcesRef.current = async () => {
+    antigravity?.syncAttentionNow();
+    await monitor(true);
   };
   const notificationTimer = setInterval(() => {
     void monitor();
@@ -633,6 +839,7 @@ export async function startRuntimeServer() {
     };
   };
   const unsubscribePrivateRevocations = privateConnections.onRevoked((publicKeySha256) => {
+    eventSubscriptionsHolder.current?.onDeviceRevoked(publicKeySha256);
     const entries = activeDeviceChannels.get(publicKeySha256);
     if (!entries) return;
     activeDeviceChannels.delete(publicKeySha256);
@@ -754,6 +961,8 @@ export async function startRuntimeServer() {
       'commands:target-bound:v1',
       RECIPROCAL_PAIRING_CAPABILITY,
       SCHEDULED_TASKS_CAPABILITY,
+      ATTENTION_STREAM_CAPABILITY,
+      EVENT_SUBSCRIPTIONS_CAPABILITY,
       ...(projectGitAvailable ? [PROJECT_GIT_CAPABILITY, PROJECT_GIT_FILES_CAPABILITY] : []),
     ]),
   ];
@@ -1058,10 +1267,242 @@ export async function startRuntimeServer() {
   const scheduledTasks = new ScheduledTaskEngine({
     directory: join(directory, 'scheduled-tasks'),
     hostId: session.hostId,
-    hostName: process.env.HOST_AGENT_NAME?.trim() || session.hostId,
+    hostName: hostDisplayName,
     dispatcher: scheduledTaskDispatcher,
     autoStart: process.env.HOST_AGENT_SCHEDULER !== '0',
   });
+  const remoteAttentionSubscriber = new RemoteAttentionSubscriber({
+    selfHostId: session.hostId,
+    onEvent: (event) => {
+      eventSubscriptionsHolder.current?.handleIncomingEvent(event);
+    },
+    onSnapshotReconciled: (params) => {
+      eventSubscriptionsHolder.current?.handleRemoteSnapshotReconciled(params);
+    },
+  });
+  const eventActionDispatcher = new EventActionDispatcher({
+    selfHostId: session.hostId,
+    codexSession: session,
+    getAntigravity: () =>
+      antigravity ? { binding: antigravity.binding, target: antigravity.target } : undefined,
+  });
+  const eventSubscriptions = new EventSubscriptionEngine({
+    directory: eventSubDir,
+    hostId: session.hostId,
+    hostName: hostDisplayName,
+    attentionHub,
+    remoteSubscriber: remoteAttentionSubscriber,
+    dispatcher: eventActionDispatcher,
+    verifyOwnerBinding: (binding, rule) => {
+      try {
+        const bindings = privateConnections.list(session.readingTarget());
+        const found = bindings.find((b) => b.publicKeySha256 === binding.publicKeySha256);
+        if (!found || found.revoked || found.expired) return false;
+        // Trust live `found.expired` (which respects extended grant expiry); only fall back to
+        // creation-time snapshot if `found.expiresAt` is absent.
+        if (found.expiresAt === undefined && binding.expiresAt) {
+          const expMs = Date.parse(binding.expiresAt);
+          if (Number.isFinite(expMs) && Date.now() >= expMs) return false;
+        }
+        const liveAllowed = new Set<string>(found.allowedAgents ?? ['codex', 'antigravity']);
+        if (rule.handler.agent === 'easywork' || !liveAllowed.has(rule.handler.agent)) {
+          return false;
+        }
+        if (rule.match.agents.length === 0) {
+          if (!liveAllowed.has('codex') || !liveAllowed.has('antigravity')) return false;
+        } else {
+          for (const a of rule.match.agents) {
+            if (a === 'easywork' || !liveAllowed.has(a)) return false;
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  });
+  eventSubscriptionsHolder.current = eventSubscriptions;
+  if (needsCodexObservation()) {
+    session.setNotificationDiscovery(true);
+    void monitor(true);
+  }
+  const getCombinedAttentionSnapshot = async (
+    includeRemote = false,
+    allowedAgents?: readonly HubEventAgent[] | null,
+  ) => {
+    await attentionHub.ensureFreshSnapshot();
+    const localSnap = attentionHub.snapshot(allowedAgents);
+    if (!includeRemote || allowedAgents) {
+      return localSnap;
+    }
+    const remoteItems = remoteAttentionSubscriber.listRemoteActiveItems();
+    const merged = [...localSnap.items, ...remoteItems].sort(
+      (a, b) => Date.parse(b.openedAt) - Date.parse(a.openedAt),
+    );
+    return { ...localSnap, items: merged };
+  };
+  const listEventRoutingTargets = async (
+    caller: EventSubscriptionCallerContext = { isLocalOwner: true },
+  ): Promise<EventRoutingTargetsResult> => {
+    const allowedSet = caller.isLocalOwner ? null : new Set(caller.allowedAgents ?? []);
+    const localAgents: HubEventAgent[] = [];
+    if (!allowedSet || allowedSet.has('codex')) localAgents.push('codex');
+    if (antigravity && (!allowedSet || allowedSet.has('antigravity')))
+      localAgents.push('antigravity');
+    const localConversations: EventRoutingConversationOption[] = [];
+
+    if (!allowedSet || allowedSet.has('codex')) {
+      try {
+        const ws = workspaceView ? await workspaceView.workspace() : await session.workspace();
+        const projName = new Map(ws.projects.map((p) => [p.id, p.name]));
+        for (const t of ws.threads) {
+          if (t.archived) continue;
+          localConversations.push({
+            agent: 'codex',
+            id: t.id,
+            title: t.title || t.id,
+            projectId: t.projectId ?? null,
+            ...(t.projectId && projName.get(t.projectId)
+              ? { projectName: projName.get(t.projectId)! }
+              : {}),
+            state: t.state || 'unknown',
+            ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
+          });
+        }
+      } catch {
+        /* Codex catalog temporarily unavailable */
+      }
+    }
+
+    if (antigravity && (!allowedSet || allowedSet.has('antigravity'))) {
+      try {
+        const snap = readAntigravityConversationsSnapshot(antigravity.binding);
+        const projName = new Map((snap.projects ?? []).map((p) => [p.id, p.name]));
+        for (const c of snap.conversations) {
+          if (c.archived === true) continue;
+          localConversations.push({
+            agent: 'antigravity',
+            id: c.id,
+            title: c.title?.trim() || c.summary?.trim() || c.id,
+            projectId: c.projectId ?? null,
+            ...(c.projectId && projName.get(c.projectId)
+              ? { projectName: projName.get(c.projectId)! }
+              : {}),
+            state: c.runState || 'UNKNOWN',
+            ...(c.pinned === true ? { pinned: true } : {}),
+            ...(c.updateTime || c.lastActivityAt || c.createTime
+              ? { updatedAt: c.updateTime ?? c.lastActivityAt ?? c.createTime }
+              : {}),
+          });
+        }
+      } catch {
+        /* Antigravity catalog temporarily unavailable */
+      }
+    }
+
+    const hosts: EventRoutingHostOption[] = [
+      {
+        hostId: session.hostId,
+        name: hostDisplayName,
+        isLocal: true,
+        agents: localAgents,
+        supportsAttentionStream: true,
+        authorizationStatus: 'authorized',
+      },
+    ];
+
+    if (caller.isLocalOwner) {
+      try {
+        const registry = new UnifiedPeerRegistry();
+        const peers = registry.listPeers();
+        const localEw = peers.find(
+          (p) =>
+            p.agentId === 'easywork' &&
+            p.authorizationStatus === 'authorized' &&
+            p.routes.some((r) => {
+              try {
+                const h = new URL(r.endpoint).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+                return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+              } catch {
+                return false;
+              }
+            }),
+        );
+        if (localEw) {
+          localAgents.push('easywork');
+          try {
+            const ewWs = await fetchEasyWorkWorkspace(registry, localEw.id, {
+              archived: 'active',
+              threadsOnly: true,
+              limit: 80,
+            });
+            for (const t of ewWs.threads) {
+              localConversations.push({
+                agent: 'easywork',
+                id: t.id,
+                title: t.title || t.id,
+                projectId: t.projectId ?? null,
+                ...(t.projectName ? { projectName: t.projectName } : {}),
+                state: t.state || 'unknown',
+                ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
+              });
+            }
+          } catch {
+            /* Local EasyWork temporarily unavailable */
+          }
+        }
+        const seenHostIds = new Set<string>([session.hostId]);
+        for (const peer of peers) {
+          if (peer.authorizationStatus !== 'authorized') continue;
+          if (peer.agentId === 'codex' && !seenHostIds.has(peer.target.hostId)) {
+            seenHostIds.add(peer.target.hostId);
+            const peerAgents: HubEventAgent[] = ['codex'];
+            if (peer.supportsAntigravity || peer.capabilities.includes('antigravity:desktop:v2')) {
+              peerAgents.push('antigravity');
+            }
+            hosts.push({
+              hostId: peer.target.hostId,
+              name: peer.alias || peer.name || peer.target.hostId,
+              isLocal: false,
+              agents: peerAgents,
+              supportsAttentionStream: peer.capabilities.includes(ATTENTION_STREAM_CAPABILITY),
+              authorizationStatus: peer.authorizationStatus,
+            });
+          } else if (
+            peer.agentId === 'easywork' &&
+            peer.id !== localEw?.id &&
+            !seenHostIds.has(peer.target.hostId)
+          ) {
+            seenHostIds.add(peer.target.hostId);
+            hosts.push({
+              hostId: peer.target.hostId,
+              name: peer.alias || peer.name || peer.target.hostId,
+              isLocal: false,
+              agents: ['easywork'],
+              supportsAttentionStream: false,
+              authorizationStatus: peer.authorizationStatus,
+            });
+          }
+        }
+      } catch {
+        /* Peer registry unreadable */
+      }
+    }
+
+    localConversations.sort((a, b) => {
+      const ta = a.updatedAt ? Date.parse(a.updatedAt) : 0;
+      const tb = b.updatedAt ? Date.parse(b.updatedAt) : 0;
+      return tb - ta;
+    });
+
+    return {
+      hostId: session.hostId,
+      hostName: hostDisplayName,
+      checkedAt: new Date().toISOString(),
+      hosts,
+      localConversations: localConversations.slice(0, 120),
+    };
+  };
   let fencedSuggestionPending = false;
   let suggestionDiagnosticRequest = 0;
   const handler = async (
@@ -1540,6 +1981,10 @@ export async function startRuntimeServer() {
         url.pathname === '/v1/file-transfers/content' ||
         url.pathname === '/v1/scheduled-tasks' ||
         url.pathname.startsWith('/v1/scheduled-tasks/') ||
+        url.pathname === '/v1/attention' ||
+        url.pathname === '/v1/attention/events' ||
+        url.pathname === '/v1/event-subscriptions' ||
+        url.pathname.startsWith('/v1/event-subscriptions/') ||
         url.pathname.startsWith('/v1/notifications/') ||
         url.pathname === '/v1/connection-routes' ||
         url.pathname === '/v1/discovery/peers' ||
@@ -2052,6 +2497,233 @@ export async function startRuntimeServer() {
           throw new RuntimeError(405, '不支持的请求方法');
         }
         throw new RuntimeError(404, '未找到定时任务接口');
+      }
+      if (url.pathname === '/v1/attention' || url.pathname === '/v1/attention/events') {
+        const queryHostIds = url.searchParams.getAll('hostId');
+        if (queryHostIds.length !== 1 || queryHostIds[0] !== session.hostId) {
+          throw new RuntimeError(403, '电脑身份不一致或缺少 hostId');
+        }
+        if (request.method !== 'GET') {
+          throw new RuntimeError(405, '不支持的请求方法');
+        }
+        const allowedAgents = authenticatedDevice
+          ? (authenticatedDevice.allowedAgents as readonly HubEventAgent[])
+          : null;
+        if (url.pathname === '/v1/attention') {
+          const includeRemote =
+            !authenticatedDevice && url.searchParams.get('includeRemote') === '1';
+          json(response, 200, await getCombinedAttentionSnapshot(includeRemote, allowedAgents));
+          return;
+        }
+        // Long-poll event stream: resume GET stream immediately so receivingDeadline does not stall
+        request.resume();
+        const afterParam = url.searchParams.get('after') ?? '0';
+        const after = Number(afterParam);
+        if (!Number.isSafeInteger(after) || after < 0) {
+          throw new RuntimeError(400, '无效事件游标 after');
+        }
+        const epochParam = url.searchParams.get('epoch') ?? '';
+        const waitMsRaw = Number(url.searchParams.get('waitMs') ?? '25000');
+        const waitMs = Number.isFinite(waitMsRaw) ? waitMsRaw : 25_000;
+        const includeSnapshot = url.searchParams.get('includeSnapshot') === '1';
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        request.once('aborted', onAbort);
+        response.once('close', onAbort);
+        try {
+          if (needsCodexObservation()) {
+            session.setNotificationDiscovery(true);
+          }
+          const batch = await attentionHub.pollEvents({
+            after,
+            epoch: epochParam,
+            waitMs,
+            includeSnapshot,
+            allowedAgents,
+            signal: controller.signal,
+          });
+          if (response.destroyed || response.writableEnded) return;
+          json(response, 200, batch);
+        } finally {
+          request.off('aborted', onAbort);
+          response.off('close', onAbort);
+        }
+        return;
+      }
+      if (
+        url.pathname === '/v1/event-subscriptions' ||
+        url.pathname.startsWith('/v1/event-subscriptions/')
+      ) {
+        const queryHostIds = url.searchParams.getAll('hostId');
+        if (queryHostIds.length !== 1 || queryHostIds[0] !== session.hostId) {
+          throw new RuntimeError(403, '电脑身份不一致或缺少 hostId');
+        }
+        const callerCtx: EventSubscriptionCallerContext = authenticatedDevice
+          ? {
+              isLocalOwner: false,
+              publicKeySha256: authenticatedDevice.publicKeySha256,
+              ...(authenticatedDevice.grantId ? { grantId: authenticatedDevice.grantId } : {}),
+              expiresAt: authenticatedDevice.expiresAt ?? null,
+              allowedAgents: authenticatedDevice.allowedAgents,
+            }
+          : { isLocalOwner: true };
+
+        const readSubJsonBody = async (): Promise<Record<string, unknown>> => {
+          const rawBuf = await body(request, 64_000);
+          if (rawBuf.length === 0) return {};
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawBuf.toString('utf8'));
+          } catch {
+            throw new RuntimeError(400, '无效 JSON 请求体');
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new RuntimeError(400, '无效 JSON 请求体');
+          }
+          return parsed as Record<string, unknown>;
+        };
+
+        const subPath = url.pathname.slice('/v1/event-subscriptions'.length);
+        if (subPath === '' || subPath === '/') {
+          if (request.method === 'GET') {
+            json(response, 200, eventSubscriptions.listRules(callerCtx));
+            return;
+          }
+          if (request.method === 'POST') {
+            const payload = await readSubJsonBody();
+            json(
+              response,
+              200,
+              eventSubscriptions.createRule(
+                payload as unknown as Parameters<EventSubscriptionEngine['createRule']>[0],
+                callerCtx,
+              ),
+            );
+            return;
+          }
+          throw new RuntimeError(405, '不支持的请求方法');
+        }
+        if (subPath === '/deliveries') {
+          if (request.method !== 'GET') throw new RuntimeError(405, '不支持的请求方法');
+          const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 20;
+          const offset = url.searchParams.has('offset')
+            ? Number(url.searchParams.get('offset'))
+            : 0;
+          json(
+            response,
+            200,
+            eventSubscriptions.listDeliveries(
+              {
+                limit: Number.isFinite(limit) ? limit : 20,
+                offset: Number.isFinite(offset) ? offset : 0,
+              },
+              callerCtx,
+            ),
+          );
+          return;
+        }
+        if (subPath === '/targets') {
+          if (request.method !== 'GET') throw new RuntimeError(405, '不支持的请求方法');
+          json(response, 200, await listEventRoutingTargets(callerCtx));
+          return;
+        }
+        const itemMatch = /^\/([^/]+)(?:\/(update|delete|enable|disable|deliveries|test))?$/.exec(
+          subPath,
+        );
+        if (itemMatch) {
+          const ruleId = decodeURIComponent(itemMatch[1]!);
+          const action = itemMatch[2];
+          if (!action) {
+            if (request.method === 'GET') {
+              json(response, 200, eventSubscriptions.getRule(ruleId, callerCtx));
+              return;
+            }
+            if (request.method === 'PATCH' || request.method === 'PUT') {
+              const payload = await readSubJsonBody();
+              json(
+                response,
+                200,
+                eventSubscriptions.updateRule(
+                  ruleId,
+                  payload as unknown as Parameters<EventSubscriptionEngine['updateRule']>[1],
+                  callerCtx,
+                ),
+              );
+              return;
+            }
+            if (request.method === 'DELETE') {
+              json(response, 200, eventSubscriptions.deleteRule(ruleId, callerCtx));
+              return;
+            }
+            throw new RuntimeError(405, '不支持的请求方法');
+          }
+          if (action === 'update' && request.method === 'POST') {
+            const payload = await readSubJsonBody();
+            json(
+              response,
+              200,
+              eventSubscriptions.updateRule(
+                ruleId,
+                payload as unknown as Parameters<EventSubscriptionEngine['updateRule']>[1],
+                callerCtx,
+              ),
+            );
+            return;
+          }
+          if (action === 'delete' && request.method === 'POST') {
+            json(response, 200, eventSubscriptions.deleteRule(ruleId, callerCtx));
+            return;
+          }
+          if (action === 'enable' && request.method === 'POST') {
+            json(response, 200, eventSubscriptions.setRuleEnabled(ruleId, true, callerCtx));
+            return;
+          }
+          if (action === 'disable' && request.method === 'POST') {
+            json(response, 200, eventSubscriptions.setRuleEnabled(ruleId, false, callerCtx));
+            return;
+          }
+          if (action === 'deliveries' && request.method === 'GET') {
+            const limit = url.searchParams.has('limit')
+              ? Number(url.searchParams.get('limit'))
+              : 20;
+            const offset = url.searchParams.has('offset')
+              ? Number(url.searchParams.get('offset'))
+              : 0;
+            json(
+              response,
+              200,
+              eventSubscriptions.listDeliveries(
+                {
+                  ruleId,
+                  limit: Number.isFinite(limit) ? limit : 20,
+                  offset: Number.isFinite(offset) ? offset : 0,
+                },
+                callerCtx,
+              ),
+            );
+            return;
+          }
+          if (action === 'test' && request.method === 'POST') {
+            const payload = await readSubJsonBody();
+            const dryRun = typeof payload.dryRun === 'boolean' ? payload.dryRun : true;
+            const clientOperationId =
+              typeof payload.clientOperationId === 'string' && payload.clientOperationId.trim()
+                ? payload.clientOperationId.trim()
+                : undefined;
+            json(
+              response,
+              200,
+              await eventSubscriptions.testRule(
+                ruleId,
+                { dryRun, ...(clientOperationId ? { clientOperationId } : {}) },
+                callerCtx,
+              ),
+            );
+            return;
+          }
+          throw new RuntimeError(405, '不支持的请求方法');
+        }
+        throw new RuntimeError(404, '未找到事件订阅接口');
       }
       const upload =
         request.method === 'POST' &&
@@ -3240,6 +3912,11 @@ export async function startRuntimeServer() {
         },
         relay: relayAdminController,
         scheduledTasks,
+        eventSubscriptions: {
+          engine: eventSubscriptions,
+          getAttentionSnapshot: (includeRemote) => getCombinedAttentionSnapshot(includeRemote),
+          listRoutingTargets: () => listEventRoutingTargets({ isLocalOwner: true }),
+        },
         models: {
           listModels: async () => {
             const checkedAt = new Date().toISOString();
@@ -3409,6 +4086,9 @@ export async function startRuntimeServer() {
   } catch (error) {
     relayConnector?.close();
     localAdmin?.close();
+    eventSubscriptions.close();
+    remoteAttentionSubscriber.close();
+    attentionHub.close();
     scheduledTasks.close();
     unsubscribePrivateRevocations();
     clearInterval(notificationTimer);
@@ -3502,6 +4182,9 @@ export async function startRuntimeServer() {
       closeCpuProfile,
       () => relayConnector?.close(),
       () => localAdmin?.close(),
+      () => eventSubscriptions.close(),
+      () => remoteAttentionSubscriber.close(),
+      () => attentionHub.close(),
       () => scheduledTasks.close(),
       () => privateConnections.close(),
       unsubscribePrivateRevocations,

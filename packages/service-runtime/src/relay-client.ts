@@ -69,6 +69,7 @@ export interface RelayHttpRequestOptions {
   timeoutMs?: number;
   allowConditionalCache?: boolean;
   cacheScopeKey?: string;
+  signal?: AbortSignal;
 }
 
 export interface RelayHttpResponse {
@@ -418,11 +419,22 @@ export class RelayE2eeTunnelClient {
       }
     }
 
+    if (options.signal?.aborted) {
+      throw Object.assign(new Error('ABORTED'), { code: 'ABORTED', dispatched: false });
+    }
     const streamId = this.nextStreamId;
     this.nextStreamId += 2;
     const timeoutMs = options.timeoutMs ?? 20_000;
 
     return await new Promise<RelayHttpResponse>((resolve, reject) => {
+      const onAbort = () => {
+        this.abortStream(streamId, 'CLIENT_ABORT');
+      };
+      const cleanupAbort = () => {
+        options.signal?.removeEventListener('abort', onAbort);
+      };
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
       const timer = setTimeout(() => {
         this.abortStream(streamId, 'TIMEOUT');
       }, timeoutMs);
@@ -441,6 +453,7 @@ export class RelayE2eeTunnelClient {
         settled: false,
         timer,
         resolve: (res) => {
+          cleanupAbort();
           if (cacheKey) {
             if (res.statusCode === 304 && cachedEntry) {
               resolve({
@@ -465,7 +478,10 @@ export class RelayE2eeTunnelClient {
           }
           resolve(res);
         },
-        reject,
+        reject: (err) => {
+          cleanupAbort();
+          reject(err);
+        },
       };
       this.streams.set(streamId, stream);
 

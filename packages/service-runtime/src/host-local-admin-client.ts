@@ -7,6 +7,12 @@ import {
   HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES,
   HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
   type CreateScheduledTaskInput,
+  type AttentionSnapshotResult,
+  type CreateEventSubscriptionInput,
+  type EventDeliveriesListResult,
+  type EventRoutingTargetsResult,
+  type EventSubscriptionRule,
+  type EventSubscriptionsListResult,
   type HostAccessGrantAgent,
   type HostAccessGrantCreatedResult,
   type HostAccessGrantDirection,
@@ -31,6 +37,8 @@ import {
   type ScheduledTasksCalendarResult,
   type ScheduledTasksListResult,
   type ScheduledTaskTriggerSource,
+  type TestEventSubscriptionResult,
+  type UpdateEventSubscriptionInput,
   type UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
 import type { UpdateNetworkConfigInput } from './network-config.js';
@@ -804,5 +812,210 @@ export class HostLocalAdminClient {
     if (!res.ok)
       throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
     return res.result as HostLocalAdminReceivedFileTransfersResult;
+  }
+
+  async listEventSubscriptions(
+    target: HostLocalAdminMachineTarget,
+  ): Promise<EventSubscriptionsListResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listEventSubscriptions',
+        target,
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as EventSubscriptionsListResult;
+  }
+
+  async getEventSubscription(
+    target: HostLocalAdminMachineTarget,
+    ruleId: string,
+  ): Promise<EventSubscriptionRule> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getEventSubscription',
+        target,
+        ruleId,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as EventSubscriptionRule;
+  }
+
+  async createEventSubscription(
+    target: HostLocalAdminMachineTarget,
+    input: CreateEventSubscriptionInput,
+  ): Promise<EventSubscriptionRule> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'createEventSubscription',
+        target,
+        input,
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as EventSubscriptionRule;
+  }
+
+  async updateEventSubscription(
+    target: HostLocalAdminMachineTarget,
+    ruleId: string,
+    patch: UpdateEventSubscriptionInput,
+  ): Promise<EventSubscriptionRule> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'updateEventSubscription',
+        target,
+        ruleId,
+        patch,
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as EventSubscriptionRule;
+  }
+
+  async deleteEventSubscription(
+    target: HostLocalAdminMachineTarget,
+    ruleId: string,
+  ): Promise<{ deleted: boolean; ruleId: string }> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'deleteEventSubscription',
+        target,
+        ruleId,
+      },
+      this.timeoutMs,
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as { deleted: boolean; ruleId: string };
+  }
+
+  async setEventSubscriptionEnabled(
+    target: HostLocalAdminMachineTarget,
+    ruleId: string,
+    enabled: boolean,
+  ): Promise<EventSubscriptionRule> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'setEventSubscriptionEnabled',
+        target,
+        ruleId,
+        enabled,
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as EventSubscriptionRule;
+  }
+
+  async listEventDeliveries(
+    target: HostLocalAdminMachineTarget,
+    options: { ruleId?: string; limit?: number; offset?: number } = {},
+  ): Promise<EventDeliveriesListResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listEventDeliveries',
+        target,
+        ...(options.ruleId ? { ruleId: options.ruleId } : {}),
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options.offset !== undefined ? { offset: options.offset } : {}),
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as EventDeliveriesListResult;
+  }
+
+  async testEventSubscription(
+    target: HostLocalAdminMachineTarget,
+    ruleId: string,
+    options: { dryRun?: boolean; clientOperationId?: string } = {},
+  ): Promise<TestEventSubscriptionResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'testEventSubscription',
+        target,
+        ruleId,
+        dryRun: options.dryRun ?? true,
+        ...(options.clientOperationId ? { clientOperationId: options.clientOperationId } : {}),
+      },
+      Math.max(this.timeoutMs, 30_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as TestEventSubscriptionResult;
+  }
+
+  async getAttentionSnapshot(
+    target: HostLocalAdminMachineTarget,
+    options: { includeRemote?: boolean } = {},
+  ): Promise<AttentionSnapshotResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'getAttentionSnapshot',
+        target,
+        ...(options.includeRemote !== undefined ? { includeRemote: options.includeRemote } : {}),
+      },
+      Math.max(this.timeoutMs, 10_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as AttentionSnapshotResult;
+  }
+
+  async listEventRoutingTargets(
+    target: HostLocalAdminMachineTarget,
+  ): Promise<EventRoutingTargetsResult> {
+    const res = await sendHostLocalAdminRequest(
+      this.endpoint,
+      {
+        version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+        requestId: randomUUID(),
+        operation: 'listEventRoutingTargets',
+        target,
+      },
+      Math.max(this.timeoutMs, 12_000),
+    );
+    if (!res.ok)
+      throw Object.assign(new Error(res.message), { status: res.status, code: res.code });
+    return res.result as EventRoutingTargetsResult;
   }
 }

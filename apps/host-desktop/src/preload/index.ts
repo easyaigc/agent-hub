@@ -131,6 +131,20 @@ const api: HostDesktopApi = {
   runScheduledTask: (req) => ipcRenderer.invoke(IPC_CHANNELS.runScheduledTask, req),
   listScheduledTaskRuns: (req) => ipcRenderer.invoke(IPC_CHANNELS.listScheduledTaskRuns, req),
   reportScheduledTaskRun: (req) => ipcRenderer.invoke(IPC_CHANNELS.reportScheduledTaskRun, req),
+  listEventSubscriptions: (options) =>
+    ipcRenderer.invoke(IPC_CHANNELS.listEventSubscriptions, options),
+  createEventSubscription: (req) => ipcRenderer.invoke(IPC_CHANNELS.createEventSubscription, req),
+  updateEventSubscription: (req) => ipcRenderer.invoke(IPC_CHANNELS.updateEventSubscription, req),
+  deleteEventSubscription: (req) => ipcRenderer.invoke(IPC_CHANNELS.deleteEventSubscription, req),
+  setEventSubscriptionEnabled: (req) =>
+    ipcRenderer.invoke(IPC_CHANNELS.setEventSubscriptionEnabled, req),
+  listEventDeliveries: (req) => ipcRenderer.invoke(IPC_CHANNELS.listEventDeliveries, req),
+  testEventSubscription: (req) => ipcRenderer.invoke(IPC_CHANNELS.testEventSubscription, req),
+  getAttentionSnapshot: (req) => ipcRenderer.invoke(IPC_CHANNELS.getAttentionSnapshot, req),
+  listEventRoutingTargets: (options) =>
+    ipcRenderer.invoke(IPC_CHANNELS.listEventRoutingTargets, options),
+  listEventTargetConversations: (req) =>
+    ipcRenderer.invoke(IPC_CHANNELS.listEventTargetConversations, req),
   getUserSettings: () => ipcRenderer.invoke(IPC_CHANNELS.getUserSettings),
   updateUserSettings: (input) => ipcRenderer.invoke(IPC_CHANNELS.updateUserSettings, input),
   listAgentModelCatalogs: (options) =>

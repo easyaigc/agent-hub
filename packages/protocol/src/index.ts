@@ -98,3 +98,4 @@ export * from './attachment-reads.js';
 export * from './host-local-admin.js';
 export * from './relay-transport.js';
 export * from './scheduled-tasks.js';
+export * from './event-subscriptions.js';

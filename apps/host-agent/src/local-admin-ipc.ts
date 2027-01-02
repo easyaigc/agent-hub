@@ -3,6 +3,8 @@ import { chmodSync, existsSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import {
+  ATTENTION_STREAM_CAPABILITY,
+  EVENT_SUBSCRIPTIONS_CAPABILITY,
   HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY,
   HOST_LOCAL_ADMIN_MAX_MESSAGE_BYTES,
   HOST_LOCAL_ADMIN_MAX_RESPONSE_BYTES,
@@ -12,6 +14,8 @@ import {
   parseHostLocalAdminRequest,
   RECIPROCAL_PAIRING_CAPABILITY,
   SCHEDULED_TASKS_CAPABILITY,
+  type AttentionSnapshotResult,
+  type EventRoutingTargetsResult,
   type HostAccessGrantAgent,
   type HostAccessGrantType,
   type HostLocalAdminFileTransferConfigResult,
@@ -36,6 +40,7 @@ import { codexPrivateMachineTarget } from './private-connection-contract.js';
 import type { AccessGrantStore } from './access-grants.js';
 import type { PrivateConnections } from './private-connections.js';
 import type { ScheduledTaskEngine } from './scheduled-tasks.js';
+import type { EventSubscriptionEngine } from './event-subscriptions.js';
 
 export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   'local-admin:v1',
@@ -45,6 +50,8 @@ export const HOST_LOCAL_ADMIN_CAPABILITIES = [
   RECIPROCAL_PAIRING_CAPABILITY,
   'relay-config:v1',
   SCHEDULED_TASKS_CAPABILITY,
+  ATTENTION_STREAM_CAPABILITY,
+  EVENT_SUBSCRIPTIONS_CAPABILITY,
   HOST_LOCAL_ADMIN_MODELS_CAPABILITY,
   HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY,
 ] as const;
@@ -146,6 +153,11 @@ export async function startHostLocalAdminServer(options: {
   reciprocal?: HostLocalAdminReciprocalIssuer;
   relay?: HostLocalAdminRelayController;
   scheduledTasks?: ScheduledTaskEngine;
+  eventSubscriptions?: {
+    engine: EventSubscriptionEngine;
+    getAttentionSnapshot: (includeRemote?: boolean) => Promise<AttentionSnapshotResult>;
+    listRoutingTargets: () => Promise<EventRoutingTargetsResult>;
+  };
   models?: HostLocalAdminModelsProvider;
   fileTransfers?: HostLocalAdminFileTransfersController;
   target: () => RuntimeTarget;
@@ -196,6 +208,11 @@ export async function startHostLocalAdminServer(options: {
           if (c === RECIPROCAL_PAIRING_CAPABILITY && !options.reciprocal) return false;
           if (c === 'relay-config:v1' && !options.relay) return false;
           if (c === SCHEDULED_TASKS_CAPABILITY && !options.scheduledTasks) return false;
+          if (
+            (c === ATTENTION_STREAM_CAPABILITY || c === EVENT_SUBSCRIPTIONS_CAPABILITY) &&
+            !options.eventSubscriptions
+          )
+            return false;
           if (c === HOST_LOCAL_ADMIN_MODELS_CAPABILITY && !options.models) return false;
           if (c === HOST_LOCAL_ADMIN_FILE_TRANSFERS_CAPABILITY && !options.fileTransfers)
             return false;
@@ -468,6 +485,120 @@ export async function startHostLocalAdminServer(options: {
           result: await options.fileTransfers.listReceived(req.limit),
         };
       }
+      if (
+        req.operation === 'listEventSubscriptions' ||
+        req.operation === 'getEventSubscription' ||
+        req.operation === 'createEventSubscription' ||
+        req.operation === 'updateEventSubscription' ||
+        req.operation === 'deleteEventSubscription' ||
+        req.operation === 'setEventSubscriptionEnabled' ||
+        req.operation === 'listEventDeliveries' ||
+        req.operation === 'testEventSubscription' ||
+        req.operation === 'getAttentionSnapshot' ||
+        req.operation === 'listEventRoutingTargets'
+      ) {
+        if (!options.eventSubscriptions) {
+          throw new RuntimeError(
+            501,
+            '此 Host 未启用事件订阅与路由引擎',
+            'EVENT_SUBSCRIPTIONS_UNSUPPORTED',
+          );
+        }
+        const { engine, getAttentionSnapshot, listRoutingTargets } = options.eventSubscriptions;
+        const localCaller = { isLocalOwner: true as const };
+        if (req.operation === 'listEventSubscriptions') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: engine.listRules(localCaller),
+          };
+        }
+        if (req.operation === 'getEventSubscription') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: engine.getRule(req.ruleId, localCaller),
+          };
+        }
+        if (req.operation === 'createEventSubscription') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: engine.createRule(req.input, localCaller),
+          };
+        }
+        if (req.operation === 'updateEventSubscription') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: engine.updateRule(req.ruleId, req.patch, localCaller),
+          };
+        }
+        if (req.operation === 'deleteEventSubscription') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: engine.deleteRule(req.ruleId, localCaller),
+          };
+        }
+        if (req.operation === 'setEventSubscriptionEnabled') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: engine.setRuleEnabled(req.ruleId, req.enabled, localCaller),
+          };
+        }
+        if (req.operation === 'listEventDeliveries') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: engine.listDeliveries(
+              {
+                ...(req.ruleId ? { ruleId: req.ruleId } : {}),
+                ...(req.limit !== undefined ? { limit: req.limit } : {}),
+                ...(req.offset !== undefined ? { offset: req.offset } : {}),
+              },
+              localCaller,
+            ),
+          };
+        }
+        if (req.operation === 'testEventSubscription') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: await engine.testRule(
+              req.ruleId,
+              {
+                ...(req.dryRun !== undefined ? { dryRun: req.dryRun } : {}),
+                ...(req.clientOperationId ? { clientOperationId: req.clientOperationId } : {}),
+              },
+              localCaller,
+            ),
+          };
+        }
+        if (req.operation === 'getAttentionSnapshot') {
+          return {
+            version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+            requestId,
+            ok: true,
+            result: await getAttentionSnapshot(req.includeRemote),
+          };
+        }
+        return {
+          version: HOST_LOCAL_ADMIN_PROTOCOL_VERSION,
+          requestId,
+          ok: true,
+          result: await listRoutingTargets(),
+        };
+      }
       if (!options.grants) {
         throw new RuntimeError(501, '当前 Host 未启用授权码管理能力', 'ACCESS_GRANTS_UNSUPPORTED');
       }
@@ -623,7 +754,7 @@ export async function startHostLocalAdminServer(options: {
 
   const server: Server = createServer((socket) => {
     sockets.add(socket);
-    socket.setTimeout(10_000);
+    socket.setTimeout(35_000);
     let buffer = Buffer.alloc(0);
     let requestLocked = false;
     let handled = false;

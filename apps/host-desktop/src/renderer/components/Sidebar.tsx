@@ -6,7 +6,14 @@ import { SidebarIcon } from './SidebarIcon.js';
 import { SidebarUpdateControl, type SidebarUpdateProps } from './SidebarUpdateControl.js';
 
 export type NavTab =
-  'overview' | 'service' | 'discovery' | 'authorization' | 'schedules' | 'toolbox' | 'settings';
+  | 'overview'
+  | 'service'
+  | 'discovery'
+  | 'authorization'
+  | 'schedules'
+  | 'events'
+  | 'toolbox'
+  | 'settings';
 
 const settingsGroups = [
   {
@@ -60,7 +67,10 @@ interface Props {
   onSection: (next: SettingsSection) => void;
   installation: LocalInstallationDto | null;
   direct: boolean;
-  counts: Record<'overview' | 'discovery' | 'authorization' | 'schedules' | 'toolbox', number>;
+  counts: Record<
+    'overview' | 'discovery' | 'authorization' | 'schedules' | 'events' | 'toolbox',
+    number
+  >;
   updates: SidebarUpdateProps;
 }
 
@@ -184,6 +194,7 @@ export function Sidebar({
     { id: 'discovery', label: direct ? '局域网发现' : '设备发现', count: counts.discovery },
     { id: 'authorization', label: '授权管理', count: counts.authorization },
     { id: 'schedules', label: '定时任务', count: counts.schedules },
+    { id: 'events', label: '事件订阅', count: counts.events },
     { id: 'toolbox', label: '工具箱', count: counts.toolbox },
     { id: 'settings', label: '设置' },
   ];

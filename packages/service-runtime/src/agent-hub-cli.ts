@@ -1,15 +1,21 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import {
   parseIntervalStringToMinutes,
   parseNetworkMode,
+  type CreateEventSubscriptionInput,
   type CreateScheduledTaskInput,
+  type EventDeliveryMode,
+  type HubEventAgent,
   type ReportScheduledTaskRunInput,
   type ScheduledTaskAgent,
   type ScheduledTaskBusyPolicy,
   type ScheduledTaskCompletionMode,
   type ScheduledTaskMissedPolicy,
   type ScheduledTaskSessionMode,
+  type SteerUnavailablePolicy,
+  type UpdateEventSubscriptionInput,
   type UpdateScheduledTaskInput,
 } from '@codex-manage/protocol';
 import { inspectHostInstallationAsync, resolveDefaultHostStateDir } from './host-lifecycle.js';
@@ -49,7 +55,9 @@ import { extractToolsInvocation, runToolsCli } from './tools-registry.js';
 import {
   cancelPeerAntigravityQueuedMessage,
   createPeerCodexThread,
+  createPeerEventSubscription,
   createPeerScheduledTask,
+  deletePeerEventSubscription,
   deletePeerScheduledTask,
   executePeerAntigravityQueuedMessage,
   executePeerCodexQueuedMessage,
@@ -57,15 +65,20 @@ import {
   fetchPeerAntigravityModels,
   fetchPeerAntigravityQueue,
   fetchPeerAntigravityStatus,
+  fetchPeerAttentionSnapshot,
   fetchPeerCodexCreationStatus,
   fetchPeerCodexHistory,
   fetchPeerCodexModels,
   fetchPeerCodexQueue,
   fetchPeerCodexReceipt,
   fetchPeerCodexWorkspace,
+  fetchPeerEventDeliveries,
+  fetchPeerEventRoutingTargets,
+  fetchPeerEventSubscriptions,
   fetchPeerScheduledTaskCalendar,
   fetchPeerScheduledTaskRuns,
   fetchPeerScheduledTasks,
+  getPeerEventSubscription,
   getPeerScheduledTask,
   listPeerAntigravityConversations,
   probeUnifiedPeer,
@@ -75,9 +88,12 @@ import {
   sendPeerCodexMessage,
   setPeerAntigravityConversationArchived,
   setPeerCodexThreadArchived,
+  setPeerEventSubscriptionEnabled,
   setPeerScheduledTaskEnabled,
   stopPeerAntigravityTurn,
+  testPeerEventSubscription,
   transferPeerFile,
+  updatePeerEventSubscription,
   updatePeerScheduledTask,
   type PeerStructuredError,
 } from './peer-transport.js';
@@ -372,6 +388,17 @@ const USAGE = [
   '  agent-hub schedule runs --id <scheduleId> [--peer <peer>] [--limit <n>]',
   '  agent-hub schedule report --run-id <runId> --status running|waiting|succeeded|failed|cancelled [--summary <str>] [--error-code <code>] [--error-message <msg>] [--peer <peer>]',
   '  agent-hub schedule delete --id <scheduleId> [--peer <peer>]',
+  '  agent-hub attention [--peer <peer>] [--include-remote]',
+  '  agent-hub events list [--peer <peer>]',
+  '  agent-hub events get --id <ruleId> [--peer <peer>]',
+  '  agent-hub events targets [--peer <peer>]',
+  '  agent-hub events create [--peer <peer>] --name <str> --target-agent codex|antigravity|easywork --target-thread <id> [--target-host self|<hostId>] [--events approval,question,plan,...] [--phases opened,occurred,...] [--source-hosts self|all|<hostId,...>] [--source-agents codex,antigravity,easywork] [--delivery-mode steer|queue|next-turn] [--on-steer-unavailable queue|next-turn|fail] [--debounce-ms <n>] [--cooldown-ms <n>] [--exclude-threads <id,...>] [--exclude-titles <pat,...>] [--template <str>] [--no-snapshot] [--disabled] [--operation-id <uuid>]',
+  '  agent-hub events update --id <ruleId> [--peer <peer>] [--name <str>] [--events ...] [--source-hosts ...] [--source-agents ...] [--target-host ...] [--target-agent ...] [--target-thread ...] [--delivery-mode steer|queue|next-turn] [--on-steer-unavailable queue|next-turn|fail] [--debounce-ms <n>] [--disabled]',
+  '  agent-hub events enable --id <ruleId> [--peer <peer>]',
+  '  agent-hub events disable --id <ruleId> [--peer <peer>]',
+  '  agent-hub events delete --id <ruleId> [--peer <peer>]',
+  '  agent-hub events deliveries [--id <ruleId>] [--peer <peer>] [--limit <n>] [--offset <n>]',
+  '  agent-hub events test --id <ruleId> [--peer <peer>] [--send] [--operation-id <uuid>]',
 ].join('\n');
 
 export async function runAgentHubCli(
@@ -510,6 +537,24 @@ export async function runAgentHubCli(
         'auto-archive-session': { type: 'boolean', default: false },
         'include-paused': { type: 'boolean', default: true },
         disabled: { type: 'boolean', default: false },
+        'include-remote': { type: 'boolean', default: false },
+        events: { type: 'string' },
+        phases: { type: 'string' },
+        'source-hosts': { type: 'string' },
+        'source-agents': { type: 'string' },
+        'target-host': { type: 'string' },
+        'target-agent': { type: 'string' },
+        'target-thread': { type: 'string' },
+        'delivery-mode': { type: 'string' },
+        'on-steer-unavailable': { type: 'string' },
+        'debounce-ms': { type: 'string' },
+        'cooldown-ms': { type: 'string' },
+        'exclude-threads': { type: 'string' },
+        'exclude-titles': { type: 'string' },
+        template: { type: 'string' },
+        description: { type: 'string' },
+        'no-snapshot': { type: 'boolean', default: false },
+        send: { type: 'boolean', default: false },
         help: { type: 'boolean', default: false },
       },
     });
@@ -1992,6 +2037,420 @@ export async function runAgentHubCli(
       throw Object.assign(
         new Error(
           'Expected schedule subcommand: list | calendar | get | create | update | enable | disable | run | runs | report | delete',
+        ),
+        { code: 'UNKNOWN_SUBCOMMAND' },
+      );
+    }
+
+    if (cmd === 'attention' || cmd === 'events') {
+      const resolveLocalAdmin = async () => {
+        const envEndpoint = process.env.HOST_AGENT_LOCAL_ADMIN_ENDPOINT?.trim();
+        let endpoint = envEndpoint;
+        if (!endpoint) {
+          const snap = await inspectHostInstallationAsync({
+            stateDir: resolveDefaultHostStateDir(),
+          });
+          endpoint = snap.localAdminEndpoint ?? undefined;
+        }
+        if (!endpoint) {
+          throw Object.assign(
+            new Error(
+              '本机 Host 未运行或未开放本机管理通道；请先启动本机 Host 或传入 --peer <节点> 跨机管理',
+            ),
+            { code: 'LOCAL_HOST_UNAVAILABLE' },
+          );
+        }
+        const client = new HostLocalAdminClient(endpoint, 15_000);
+        const health = await client.health();
+        return { client, target: health.target };
+      };
+
+      const splitCsv = (raw: string | undefined): string[] | undefined => {
+        if (raw === undefined) return undefined;
+        return raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      };
+
+      if (cmd === 'attention') {
+        const includeRemote = values['include-remote'] === true;
+        const res = peerSelector
+          ? await fetchPeerAttentionSnapshot(activeRegistry, peerSelector, { includeRemote })
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.getAttentionSnapshot(target, { includeRemote });
+            })();
+        const offset = Math.max(0, Number(values.offset ?? 0) || 0);
+        const requestedLimit = values.limit ? Math.max(1, Number(values.limit) || 50) : 50;
+        const sliced = res.items.slice(offset, offset + requestedLimit);
+        const boundedItems = [...sliced];
+        const buildPayload = (items: typeof boundedItems, detailsTruncated = false) => ({
+          operation: 'attention:snapshot',
+          ...res,
+          totalItems: res.items.length,
+          offset,
+          hasMore: offset + items.length < res.items.length,
+          ...(detailsTruncated ? { detailsTruncated: true } : {}),
+          items,
+        });
+        while (
+          boundedItems.length > 1 &&
+          Buffer.byteLength(JSON.stringify(buildPayload(boundedItems)), 'utf8') >
+            MAX_CLI_OUTPUT_BYTES - 512
+        ) {
+          boundedItems.pop();
+        }
+        let finalPayload = buildPayload(boundedItems);
+        if (
+          Buffer.byteLength(JSON.stringify(finalPayload), 'utf8') > MAX_CLI_OUTPUT_BYTES - 512 &&
+          boundedItems.length === 1
+        ) {
+          const only = boundedItems[0]!;
+          const compactItem = {
+            ...only,
+            payload: {
+              ...(only.payload.title ? { title: only.payload.title.slice(0, 120) } : {}),
+              ...(only.payload.summary ? { summary: only.payload.summary.slice(0, 240) } : {}),
+              ...(only.payload.containsSecret ? { containsSecret: true } : {}),
+              ...(only.payload.questions
+                ? {
+                    questions: only.payload.questions.map((q) => ({
+                      id: q.id,
+                      question: q.question.slice(0, 120),
+                      options: [],
+                    })),
+                  }
+                : {}),
+            },
+          };
+          finalPayload = buildPayload([compactItem], true);
+        }
+        printBoundedJson(finalPayload, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'list') {
+        const res = peerSelector
+          ? await fetchPeerEventSubscriptions(activeRegistry, peerSelector)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.listEventSubscriptions(target);
+            })();
+        const offset = Math.max(0, Number(values.offset ?? 0) || 0);
+        const requestedLimit = values.limit ? Math.max(1, Number(values.limit) || 64) : 64;
+        const boundedRules = res.rules.slice(offset, offset + requestedLimit);
+        const buildPayload = (rules: typeof boundedRules) => ({
+          operation: 'events:list',
+          ...res,
+          totalRules: res.rules.length,
+          offset,
+          hasMore: offset + rules.length < res.rules.length,
+          nextOffset: offset + rules.length < res.rules.length ? offset + rules.length : null,
+          rules,
+        });
+        while (
+          boundedRules.length > 1 &&
+          Buffer.byteLength(JSON.stringify(buildPayload(boundedRules)), 'utf8') >
+            MAX_CLI_OUTPUT_BYTES - 512
+        ) {
+          boundedRules.pop();
+        }
+        printBoundedJson(buildPayload(boundedRules), activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'targets') {
+        const res = peerSelector
+          ? await fetchPeerEventRoutingTargets(activeRegistry, peerSelector)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.listEventRoutingTargets(target);
+            })();
+        const offset = Math.max(0, Number(values.offset ?? 0) || 0);
+        const requestedLimit = values.limit ? Math.max(1, Number(values.limit) || 50) : 50;
+        const boundedConvs = res.localConversations.slice(offset, offset + requestedLimit);
+        const buildPayload = (localConversations: typeof boundedConvs) => ({
+          operation: 'events:targets',
+          ...res,
+          totalLocalConversations: res.localConversations.length,
+          offset,
+          hasMore: offset + localConversations.length < res.localConversations.length,
+          localConversations,
+        });
+        while (
+          boundedConvs.length > 1 &&
+          Buffer.byteLength(JSON.stringify(buildPayload(boundedConvs)), 'utf8') >
+            MAX_CLI_OUTPUT_BYTES - 512
+        ) {
+          boundedConvs.pop();
+        }
+        printBoundedJson(buildPayload(boundedConvs), activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'get') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id <ruleId> is required'), { code: 'ID_REQUIRED' });
+        }
+        const rule = peerSelector
+          ? await getPeerEventSubscription(activeRegistry, peerSelector, values.id)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.getEventSubscription(target, values.id!);
+            })();
+        printBoundedJson({ operation: 'events:get', rule }, activeSecrets, stdout);
+        return 0;
+      }
+
+      const parseSourceHostsFlag = (
+        raw: string | undefined,
+      ): 'self' | 'all_paired' | string[] | undefined => {
+        if (raw === undefined) return undefined;
+        const trimmed = raw.trim();
+        if (trimmed === 'self') return 'self';
+        if (trimmed === 'all' || trimmed === 'all_paired' || trimmed === '*') return 'all_paired';
+        return splitCsv(trimmed);
+      };
+
+      if (sub === 'create') {
+        if (!values.name?.trim()) {
+          throw Object.assign(new Error('--name is required'), { code: 'NAME_REQUIRED' });
+        }
+        const targetAgent = values['target-agent'] as HubEventAgent | undefined;
+        if (!targetAgent) {
+          throw Object.assign(
+            new Error('--target-agent (codex|antigravity|easywork) is required'),
+            {
+              code: 'TARGET_AGENT_REQUIRED',
+            },
+          );
+        }
+        const targetThread =
+          values['target-thread'] ?? values['thread-id'] ?? values['conversation-id'];
+        if (!targetThread?.trim()) {
+          throw Object.assign(new Error('--target-thread <id> is required'), {
+            code: 'TARGET_THREAD_REQUIRED',
+          });
+        }
+        const eventsList = splitCsv(values.events);
+        const phasesList = splitCsv(values.phases);
+        const sourceHosts = parseSourceHostsFlag(values['source-hosts']);
+        const sourceAgents = splitCsv(values['source-agents']);
+        const excludeThreads = splitCsv(values['exclude-threads']);
+        const excludeTitles = splitCsv(values['exclude-titles']);
+        const input: CreateEventSubscriptionInput = {
+          ...(values['operation-id'] ? { clientOperationId: values['operation-id'] } : {}),
+          name: values.name.trim(),
+          ...(values.description ? { description: values.description } : {}),
+          enabled: !values.disabled,
+          match: {
+            ...(eventsList ? { eventTypes: eventsList } : {}),
+            ...(phasesList ? { phases: phasesList } : {}),
+            ...(sourceHosts !== undefined ? { hosts: sourceHosts } : {}),
+            ...(sourceAgents ? { agents: sourceAgents } : {}),
+            ...(excludeThreads ? { excludeThreadIds: excludeThreads } : {}),
+            ...(excludeTitles ? { excludeTitlePatterns: excludeTitles } : {}),
+          },
+          handler: {
+            kind: 'conversation',
+            hostId: values['target-host']?.trim() || 'self',
+            agent: targetAgent,
+            threadId: targetThread.trim(),
+            deliveryMode: (values['delivery-mode'] as EventDeliveryMode | undefined) ?? 'steer',
+            onSteerUnavailable:
+              (values['on-steer-unavailable'] as SteerUnavailablePolicy | undefined) ?? 'queue',
+            ...(values.template ? { promptTemplate: values.template } : {}),
+            includeActiveSnapshot: !values['no-snapshot'],
+          },
+          ...(values['debounce-ms'] !== undefined || values['cooldown-ms'] !== undefined
+            ? {
+                delivery: {
+                  ...(values['debounce-ms'] !== undefined
+                    ? { debounceMs: Number(values['debounce-ms']) }
+                    : {}),
+                  ...(values['cooldown-ms'] !== undefined
+                    ? { cooldownMs: Number(values['cooldown-ms']) }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+        const created = peerSelector
+          ? await createPeerEventSubscription(activeRegistry, peerSelector, input)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.createEventSubscription(target, input);
+            })();
+        printBoundedJson({ operation: 'events:create', rule: created }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'update') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id <ruleId> is required'), { code: 'ID_REQUIRED' });
+        }
+        const eventsList = splitCsv(values.events);
+        const phasesList = splitCsv(values.phases);
+        const sourceHosts = parseSourceHostsFlag(values['source-hosts']);
+        const sourceAgents = splitCsv(values['source-agents']);
+        const excludeThreads = splitCsv(values['exclude-threads']);
+        const excludeTitles = splitCsv(values['exclude-titles']);
+        const patch: UpdateEventSubscriptionInput = {
+          ...(values.name ? { name: values.name } : {}),
+          ...(values.description !== undefined ? { description: values.description } : {}),
+          ...(values.disabled ? { enabled: false } : {}),
+          ...(eventsList ||
+          phasesList ||
+          sourceHosts !== undefined ||
+          sourceAgents ||
+          excludeThreads ||
+          excludeTitles
+            ? {
+                match: {
+                  ...(eventsList ? { eventTypes: eventsList } : {}),
+                  ...(phasesList ? { phases: phasesList } : {}),
+                  ...(sourceHosts !== undefined ? { hosts: sourceHosts } : {}),
+                  ...(sourceAgents ? { agents: sourceAgents } : {}),
+                  ...(excludeThreads ? { excludeThreadIds: excludeThreads } : {}),
+                  ...(excludeTitles ? { excludeTitlePatterns: excludeTitles } : {}),
+                },
+              }
+            : {}),
+          ...(values['target-host'] ||
+          values['target-agent'] ||
+          values['target-thread'] ||
+          values['delivery-mode'] ||
+          values['on-steer-unavailable'] ||
+          values.template !== undefined ||
+          values['no-snapshot']
+            ? {
+                handler: {
+                  ...(values['target-host'] ? { hostId: values['target-host'].trim() } : {}),
+                  ...(values['target-agent']
+                    ? { agent: values['target-agent'] as HubEventAgent }
+                    : {}),
+                  ...(values['target-thread'] ? { threadId: values['target-thread'].trim() } : {}),
+                  ...(values['delivery-mode']
+                    ? { deliveryMode: values['delivery-mode'] as EventDeliveryMode }
+                    : {}),
+                  ...(values['on-steer-unavailable']
+                    ? {
+                        onSteerUnavailable: values[
+                          'on-steer-unavailable'
+                        ] as SteerUnavailablePolicy,
+                      }
+                    : {}),
+                  ...(values.template !== undefined ? { promptTemplate: values.template } : {}),
+                  ...(values['no-snapshot'] ? { includeActiveSnapshot: false } : {}),
+                },
+              }
+            : {}),
+          ...(values['debounce-ms'] !== undefined || values['cooldown-ms'] !== undefined
+            ? {
+                delivery: {
+                  ...(values['debounce-ms'] !== undefined
+                    ? { debounceMs: Number(values['debounce-ms']) }
+                    : {}),
+                  ...(values['cooldown-ms'] !== undefined
+                    ? { cooldownMs: Number(values['cooldown-ms']) }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+        const updated = peerSelector
+          ? await updatePeerEventSubscription(activeRegistry, peerSelector, values.id, patch)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.updateEventSubscription(target, values.id!, patch);
+            })();
+        printBoundedJson({ operation: 'events:update', rule: updated }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'enable' || sub === 'disable') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id <ruleId> is required'), { code: 'ID_REQUIRED' });
+        }
+        const enabled = sub === 'enable';
+        const updated = peerSelector
+          ? await setPeerEventSubscriptionEnabled(activeRegistry, peerSelector, values.id, enabled)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.setEventSubscriptionEnabled(target, values.id!, enabled);
+            })();
+        printBoundedJson({ operation: `events:${sub}`, rule: updated }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'delete') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id <ruleId> is required'), { code: 'ID_REQUIRED' });
+        }
+        const res = peerSelector
+          ? await deletePeerEventSubscription(activeRegistry, peerSelector, values.id)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.deleteEventSubscription(target, values.id!);
+            })();
+        printBoundedJson({ operation: 'events:delete', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'deliveries') {
+        const limit = values.limit ? Number(values.limit) : 20;
+        const offset = values.offset ? Number(values.offset) : 0;
+        const opts = {
+          ...(values.id ? { ruleId: values.id } : {}),
+          ...(Number.isFinite(limit) ? { limit } : {}),
+          ...(Number.isFinite(offset) ? { offset } : {}),
+        };
+        const res = peerSelector
+          ? await fetchPeerEventDeliveries(activeRegistry, peerSelector, opts)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.listEventDeliveries(target, opts);
+            })();
+        printBoundedJson({ operation: 'events:deliveries', ...res }, activeSecrets, stdout);
+        return 0;
+      }
+
+      if (sub === 'test') {
+        if (!values.id) {
+          throw Object.assign(new Error('--id <ruleId> is required'), { code: 'ID_REQUIRED' });
+        }
+        const dryRun = values.send !== true;
+        const effectiveOpId = values['operation-id'] ?? (dryRun ? undefined : randomUUID());
+        const opts = {
+          dryRun,
+          ...(effectiveOpId ? { clientOperationId: effectiveOpId } : {}),
+        };
+        const res = peerSelector
+          ? await testPeerEventSubscription(activeRegistry, peerSelector, values.id, opts)
+          : await (async () => {
+              const { client, target } = await resolveLocalAdmin();
+              return await client.testEventSubscription(target, values.id!, opts);
+            })();
+        printBoundedJson(
+          {
+            operation: 'events:test',
+            ...(effectiveOpId ? { operationId: effectiveOpId } : {}),
+            ...res,
+          },
+          activeSecrets,
+          stdout,
+        );
+        if (!dryRun && res.delivery) {
+          if (res.delivery.status === 'outcome_unknown') return 2;
+          if (res.delivery.status !== 'delivered') return 1;
+        }
+        return 0;
+      }
+
+      throw Object.assign(
+        new Error(
+          'Expected events subcommand: list | get | targets | create | update | enable | disable | delete | deliveries | test',
         ),
         { code: 'UNKNOWN_SUBCOMMAND' },
       );

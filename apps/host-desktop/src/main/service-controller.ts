@@ -18,7 +18,13 @@ import {
   machineRuntimeTargetKey,
   parseRelayInviteUri,
   SCHEDULED_TASKS_CAPABILITY,
+  type AttentionSnapshotResult,
+  type EventDeliveriesListResult,
+  type EventRoutingConversationOption,
+  type EventRoutingTargetsResult,
+  type EventSubscriptionRule,
   type HostAccessGrantSummary,
+  type TestEventSubscriptionResult,
   type HostLocalAdminBindingSummary,
   type HostLocalAdminMachineTarget,
   type HostLocalAdminRevokeReceipt,
@@ -31,16 +37,24 @@ import {
 import {
   applyMacOsHostLifecycle,
   compareSemver,
+  createPeerEventSubscription,
   createPeerScheduledTask,
   DEFAULT_MACOS_HOST_LABEL,
+  deletePeerEventSubscription,
   deletePeerScheduledTask,
   deriveRelayRoomKeys,
   detectExistingWindowsHostStateDir,
   discoverRelayRoomPeers,
   fetchEasyWorkModels,
+  fetchEasyWorkWorkspace,
   fetchPeerAntigravityModels,
   fetchPeerAntigravityStatus,
+  fetchPeerAttentionSnapshot,
   fetchPeerCodexModels,
+  fetchPeerCodexWorkspace,
+  fetchPeerEventDeliveries,
+  fetchPeerEventRoutingTargets,
+  fetchPeerEventSubscriptions,
   fetchPeerScheduledTaskCalendar,
   fetchPeerScheduledTaskRuns,
   fetchPeerScheduledTasks,
@@ -59,11 +73,14 @@ import {
   resolveHostAutostartPlan,
   runPeerScheduledTask,
   sendPeerAntigravityMessage,
+  setPeerEventSubscriptionEnabled,
   setPeerScheduledTaskEnabled,
   SharedNetworkConfigStore,
   summarizeNetworkConfig,
+  testPeerEventSubscription,
   UnifiedPeerRegistry,
   uninstallMacOsHostLifecycle,
+  updatePeerEventSubscription,
   updatePeerScheduledTask,
   USER_SETTINGS_FILENAME,
   UserSettingsStore,
@@ -87,6 +104,16 @@ import type {
   CompanionInstallResultDto,
   CompanionStatusDto,
   CreateAccessGrantInputDto,
+  DesktopAttentionSnapshotQueryDto,
+  DesktopEventDeliveriesQueryDto,
+  DesktopEventSubscriptionCreateRequestDto,
+  DesktopEventSubscriptionHostSummaryDto,
+  DesktopEventSubscriptionsSnapshotDto,
+  DesktopEventSubscriptionTargetRequestDto,
+  DesktopEventSubscriptionTestRequestDto,
+  DesktopEventSubscriptionToggleRequestDto,
+  DesktopEventSubscriptionUpdateRequestDto,
+  DesktopEventTargetConversationsQueryDto,
   DefaultModelAgentId,
   DesktopScheduledTaskCalendarBlockDto,
   DesktopScheduledTaskCalendarQueryDto,
@@ -5503,5 +5530,317 @@ export class HostDesktopServiceController {
     }
 
     throw new Error('仅允许打开本机文件互传接收目录或已接收的文件');
+  }
+
+  async listEventSubscriptions(options?: {
+    hostKey?: string;
+  }): Promise<DesktopEventSubscriptionsSnapshotDto> {
+    const { localInfo, remotePeers } = await this.resolveScheduledTaskHosts();
+    const selectedHostKey = options?.hostKey || 'local';
+    const hosts: DesktopEventSubscriptionHostSummaryDto[] = [
+      {
+        hostKey: 'local',
+        hostId: localInfo.hostId,
+        hostName: localInfo.hostName,
+        isLocal: true,
+        supported: true,
+        reachable: localInfo.running && Boolean(localInfo.endpoint),
+        activeAttentionCount: 0,
+      },
+      ...remotePeers.map((peer) => ({
+        hostKey: peer.id,
+        hostId: peer.target.hostId,
+        hostName: peer.alias || peer.name,
+        isLocal: false,
+        supported: true,
+        reachable: peer.authorizationStatus === 'authorized',
+        activeAttentionCount: 0,
+      })),
+    ];
+
+    const isLocalTarget = selectedHostKey === 'local' || selectedHostKey === localInfo.hostId;
+
+    try {
+      if (isLocalTarget) {
+        const { client, target } = await this.resolveLocalAdminTarget();
+        const result = await client.listEventSubscriptions(target);
+        hosts[0] = {
+          ...hosts[0]!,
+          hostId: target.hostId,
+          supported: true,
+          reachable: true,
+          activeAttentionCount: result.activeAttentionCount,
+        };
+        return {
+          checkedAt: new Date().toISOString(),
+          hostKey: 'local',
+          hosts,
+          result,
+        };
+      }
+      const reg = this.resolveUnifiedRegistry();
+      const peer = reg.resolvePeer(selectedHostKey, { agentId: 'codex' });
+      const result = await fetchPeerEventSubscriptions(reg, peer.id, { timeoutMs: 10_000 });
+      const idx = hosts.findIndex((h) => h.hostKey === peer.id);
+      if (idx >= 0) {
+        hosts[idx] = {
+          ...hosts[idx]!,
+          supported: true,
+          reachable: true,
+          activeAttentionCount: result.activeAttentionCount,
+        };
+      }
+      return {
+        checkedAt: new Date().toISOString(),
+        hostKey: peer.id,
+        hosts,
+        result,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const code = (err as { code?: string; statusCode?: number })?.code;
+      const status =
+        (err as { statusCode?: number; status?: number })?.statusCode ??
+        (err as { status?: number })?.status;
+      const unsupported =
+        status === 404 ||
+        status === 501 ||
+        code === 'EVENT_SUBSCRIPTIONS_UNSUPPORTED' ||
+        code === 'LEGACY_HOST_ADMIN_UNAVAILABLE' ||
+        code === 'ROUTE_NOT_ALLOWED';
+      const idx = hosts.findIndex((h) => h.hostKey === (isLocalTarget ? 'local' : selectedHostKey));
+      if (idx >= 0) {
+        hosts[idx] = {
+          ...hosts[idx]!,
+          supported: !unsupported,
+          reachable: unsupported ? true : false,
+          error: unsupported ? '该主机版本较旧，尚未支持事件订阅与路由' : msg,
+        };
+      }
+      return {
+        checkedAt: new Date().toISOString(),
+        hostKey: isLocalTarget ? 'local' : selectedHostKey,
+        hosts,
+        result: null,
+        error: unsupported ? '该主机版本较旧，尚未支持事件订阅与路由' : msg,
+      };
+    }
+  }
+
+  async createEventSubscription(
+    req: DesktopEventSubscriptionCreateRequestDto,
+  ): Promise<EventSubscriptionRule> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const rule = await client.createEventSubscription(target, req.input);
+      this.options.onStateChanged?.();
+      return rule;
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const rule = await createPeerEventSubscription(reg, peer.id, req.input);
+    this.options.onStateChanged?.();
+    return rule;
+  }
+
+  async updateEventSubscription(
+    req: DesktopEventSubscriptionUpdateRequestDto,
+  ): Promise<EventSubscriptionRule> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const rule = await client.updateEventSubscription(target, req.ruleId, req.patch);
+      this.options.onStateChanged?.();
+      return rule;
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const rule = await updatePeerEventSubscription(reg, peer.id, req.ruleId, req.patch);
+    this.options.onStateChanged?.();
+    return rule;
+  }
+
+  async deleteEventSubscription(
+    req: DesktopEventSubscriptionTargetRequestDto,
+  ): Promise<{ deleted: boolean; ruleId: string }> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const res = await client.deleteEventSubscription(target, req.ruleId);
+      this.options.onStateChanged?.();
+      return res;
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const res = await deletePeerEventSubscription(reg, peer.id, req.ruleId);
+    this.options.onStateChanged?.();
+    return res;
+  }
+
+  async setEventSubscriptionEnabled(
+    req: DesktopEventSubscriptionToggleRequestDto,
+  ): Promise<EventSubscriptionRule> {
+    const snap = await this.inspectRawAsync();
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      const rule = await client.setEventSubscriptionEnabled(target, req.ruleId, req.enabled);
+      this.options.onStateChanged?.();
+      return rule;
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    const rule = await setPeerEventSubscriptionEnabled(reg, peer.id, req.ruleId, req.enabled);
+    this.options.onStateChanged?.();
+    return rule;
+  }
+
+  async listEventDeliveries(
+    req: DesktopEventDeliveriesQueryDto,
+  ): Promise<EventDeliveriesListResult> {
+    const snap = await this.inspectRawAsync();
+    const opts = {
+      ...(req.ruleId ? { ruleId: req.ruleId } : {}),
+      ...(req.limit !== undefined ? { limit: req.limit } : {}),
+      ...(req.offset !== undefined ? { offset: req.offset } : {}),
+    };
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      return await client.listEventDeliveries(target, opts);
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    return await fetchPeerEventDeliveries(reg, peer.id, opts);
+  }
+
+  async testEventSubscription(
+    req: DesktopEventSubscriptionTestRequestDto,
+  ): Promise<TestEventSubscriptionResult> {
+    const snap = await this.inspectRawAsync();
+    const opts = {
+      dryRun: req.dryRun ?? true,
+      ...(req.clientOperationId ? { clientOperationId: req.clientOperationId } : {}),
+    };
+    if (!req.hostKey || req.hostKey === 'local' || req.hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      return await client.testEventSubscription(target, req.ruleId, opts);
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(req.hostKey, { agentId: 'codex' });
+    return await testPeerEventSubscription(reg, peer.id, req.ruleId, opts);
+  }
+
+  async getAttentionSnapshot(
+    req?: DesktopAttentionSnapshotQueryDto,
+  ): Promise<AttentionSnapshotResult> {
+    const snap = await this.inspectRawAsync();
+    const hostKey = req?.hostKey || 'local';
+    if (hostKey === 'local' || hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      return await client.getAttentionSnapshot(target, {
+        includeRemote: req?.includeRemote ?? true,
+      });
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(hostKey, { agentId: 'codex' });
+    return await fetchPeerAttentionSnapshot(reg, peer.id, {
+      includeRemote: req?.includeRemote ?? false,
+    });
+  }
+
+  async listEventRoutingTargets(options?: {
+    hostKey?: string;
+  }): Promise<EventRoutingTargetsResult> {
+    const snap = await this.inspectRawAsync();
+    const hostKey = options?.hostKey || 'local';
+    if (hostKey === 'local' || hostKey === snap.hostId) {
+      const { client, target } = await this.resolveLocalAdminTarget();
+      return await client.listEventRoutingTargets(target);
+    }
+    const reg = this.resolveUnifiedRegistry();
+    const peer = reg.resolvePeer(hostKey, { agentId: 'codex' });
+    return await fetchPeerEventRoutingTargets(reg, peer.id);
+  }
+
+  async listEventTargetConversations(
+    req: DesktopEventTargetConversationsQueryDto,
+  ): Promise<readonly EventRoutingConversationOption[]> {
+    const targets = await this.listEventRoutingTargets({ hostKey: req.ownerHostKey });
+    if (req.targetHostId === 'self' || req.targetHostId === targets.hostId) {
+      return targets.localConversations.filter((c) => c.agent === req.agent);
+    }
+    // Cross-host target selected: query conversations from that target host if reachable from manager
+    const reg = this.resolveUnifiedRegistry();
+    try {
+      if (req.agent === 'easywork') {
+        const ewPeer = reg
+          .listPeers()
+          .find(
+            (p) =>
+              p.agentId === 'easywork' &&
+              p.authorizationStatus === 'authorized' &&
+              p.target.hostId === req.targetHostId,
+          );
+        if (!ewPeer) return [];
+        const ws = await fetchEasyWorkWorkspace(reg, ewPeer.id, {
+          archived: 'active',
+          threadsOnly: true,
+          limit: 80,
+        });
+        return ws.threads.map((t) => ({
+          agent: 'easywork' as const,
+          id: t.id,
+          title: t.title || t.id,
+          projectId: t.projectId ?? null,
+          ...(t.projectName ? { projectName: t.projectName } : {}),
+          state: t.state || 'unknown',
+          ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
+        }));
+      }
+      const peer = reg
+        .listPeers()
+        .find(
+          (p) =>
+            p.agentId === 'codex' &&
+            p.authorizationStatus === 'authorized' &&
+            p.target.hostId === req.targetHostId,
+        );
+      if (!peer) return [];
+      if (req.agent === 'codex') {
+        const ws = await fetchPeerCodexWorkspace(reg, peer.id, {
+          archived: 'active',
+          threadsOnly: true,
+          limit: 80,
+        });
+        return ws.threads.map((t) => ({
+          agent: 'codex' as const,
+          id: t.id,
+          title: t.title || t.id,
+          projectId: t.projectId ?? null,
+          ...(t.projectName ? { projectName: t.projectName } : {}),
+          state: t.state || 'unknown',
+          ...(t.pinned === true ? { pinned: true } : {}),
+          ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
+        }));
+      }
+      const list = await listPeerAntigravityConversations(reg, peer.id, {
+        archived: 'active',
+        limit: 80,
+      });
+      return list.conversations.map((c) => ({
+        agent: 'antigravity' as const,
+        id: c.id,
+        title: c.title || c.id,
+        projectId: c.projectId ?? null,
+        ...(c.projectName ? { projectName: c.projectName } : {}),
+        state: c.runState || 'UNKNOWN',
+        ...(c.pinned === true ? { pinned: true } : {}),
+        ...(c.updateTime || c.lastActivityAt || c.createTime
+          ? { updatedAt: c.updateTime ?? c.lastActivityAt ?? c.createTime }
+          : {}),
+      }));
+    } catch {
+      return [];
+    }
   }
 }

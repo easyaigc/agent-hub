@@ -1017,16 +1017,26 @@ export class EasyWorkNativeChannel {
     const requestId = options.requestId ?? randomUUID();
     const timeoutMs = options.timeoutMs ?? 20_000;
     return await new Promise<T>((resolveReq, rejectReq) => {
+      let frameDispatched = false;
+      const rejectWithStage = (err: Error) => {
+        if (frameDispatched && (err as { dispatched?: boolean }).dispatched === undefined) {
+          Object.assign(err, { dispatched: true });
+        }
+        rejectReq(err);
+      };
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
-        rejectReq(
-          Object.assign(new Error(`EASYWORK_REQUEST_TIMEOUT: ${method}`), { code: 'TIMEOUT' }),
+        rejectWithStage(
+          Object.assign(new Error(`EASYWORK_REQUEST_TIMEOUT: ${method}`), {
+            code: 'TIMEOUT',
+            dispatched: frameDispatched,
+          }),
         );
       }, timeoutMs);
       timer.unref();
       this.pending.set(requestId, {
         resolve: (val) => resolveReq(val as T),
-        reject: rejectReq,
+        reject: rejectWithStage,
         timer,
       });
       try {
@@ -1041,6 +1051,7 @@ export class EasyWorkNativeChannel {
             params,
           },
         });
+        frameDispatched = true;
       } catch (err) {
         this.pending.delete(requestId);
         clearTimeout(timer);
@@ -1301,6 +1312,7 @@ async function withEasyWorkPeerChannel<T>(
     channel: EasyWorkNativeChannel;
     endpointUsed: string;
   }) => Promise<T>,
+  options: { nonFailoverAfterConnect?: boolean } = {},
 ): Promise<T> {
   const peer = registry.resolvePeer(peerSelector, { agentId: 'easywork' });
   if (peer.agentId !== 'easywork') {
@@ -1327,6 +1339,7 @@ async function withEasyWorkPeerChannel<T>(
   let lastErr: Error | null = null;
   for (const route of routes) {
     let channel: EasyWorkNativeChannel | null = null;
+    let connected = false;
     try {
       channel = await EasyWorkNativeChannel.connect({
         endpointUrl: route.endpoint,
@@ -1335,8 +1348,12 @@ async function withEasyWorkPeerChannel<T>(
         privateKeyBase64Url: cred.privateKeyBase64Url,
         binding: cred.binding,
       });
+      connected = true;
       return await fn({ peer, channel, endpointUsed: route.endpoint });
     } catch (err) {
+      if (connected && options.nonFailoverAfterConnect) {
+        throw err;
+      }
       lastErr = err instanceof Error ? err : new Error(String(err));
       const code = (err as NodeJS.ErrnoException)?.code;
       if (
@@ -2324,6 +2341,7 @@ export async function createEasyWorkThread(
         ...(turnResult ? { turn: turnResult } : {}),
       };
     },
+    { nonFailoverAfterConnect: true },
   );
 }
 
@@ -2463,6 +2481,7 @@ export async function sendEasyWorkMessage(
         result,
       };
     },
+    { nonFailoverAfterConnect: true },
   );
 }
 

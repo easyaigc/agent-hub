@@ -2,10 +2,13 @@ import {
   approvalCapability,
   approvalOwner,
   decisionStatus,
+  inspectThreadApprovals,
   projected,
   submitDecision,
   currentItems,
 } from './approvals.js';
+import { approval as projectWaitingApproval } from './interaction.js';
+import type { AttentionEventHub, ReconcileAttentionItemInput } from '../attention-hub.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
@@ -86,6 +89,10 @@ export function antigravityDesktop(
   filename: string,
   parent: RuntimeTarget,
   notifications: NotificationPublisher,
+  options: {
+    attentionHub?: AttentionEventHub;
+    needsAttentionObservation?: () => boolean;
+  } = {},
 ) {
   const binding = localBinding(filename);
   const hash = (...values: string[]) =>
@@ -100,11 +107,23 @@ export function antigravityDesktop(
   };
 
   const notifiedOperations = new Set<string>();
+  const attentionConsumedOperations = new Set<string>();
+  let wasObservingAttention = false;
+
+  const seedCompletedAttentionBaseline = () => {
+    for (const command of commands(binding, { excludeIds: attentionConsumedOperations })) {
+      const current = receipt(binding, command);
+      if (current.completion) {
+        attentionConsumedOperations.add(command.operationId);
+      }
+    }
+  };
 
   // Seed pre-existing completed operations so subscribing never replays historical completions.
   for (const command of commands(binding)) {
     const current = receipt(binding, command);
     if (!current.completion) continue;
+    attentionConsumedOperations.add(command.operationId);
     const file = join(operationPath(binding, command.operationId), 'notification.json');
     if (!readObject(file)) {
       putObject(file, { baselineSkipped: true });
@@ -112,7 +131,170 @@ export function antigravityDesktop(
     notifiedOperations.add(command.operationId);
   }
 
+  function syncAttentionNow() {
+    const hub = options.attentionHub;
+    if (!hub) return;
+    const owner = approvalOwner(binding);
+    const readyNow = sidecarReady(binding);
+    hub.setAgentState('antigravity', readyNow ? 'live' : 'unavailable');
+    if (!readyNow) return;
+
+    const convSnap = readConversationsSnapshot(binding);
+    const projectById = new Map((convSnap.projects ?? []).map((p) => [p.id, p.name]));
+    const convById = new Map(convSnap.conversations.map((c) => [c.id, c]));
+
+    const activeItems: ReconcileAttentionItemInput[] = [];
+    const staleThreadIds = new Set<string>();
+
+    // Determine whether each active conversation's CURRENT turn was triggered by the event engine:
+    // 1. Check ONLY currently active (uncompleted) bridge commands (zero stale carry-over to future manual turns!).
+    // 2. For conversations with active waiting items where no active bridge command matched (e.g. steered turn),
+    //    verify the latest user message in transcript history so subsequent desktop-UI manual turns reset cleanly.
+    const eventEngineActiveConvs = new Set<string>();
+    for (const cmd of commands(binding, { excludeIds: attentionConsumedOperations })) {
+      const rec = receipt(binding, cmd);
+      if (rec.completion) continue;
+      const cid = (
+        rec.conversationId ??
+        cmd.conversationId ??
+        binding.conversationId ??
+        ''
+      ).toLowerCase();
+      if (!cid) continue;
+      if (typeof cmd.text === 'string' && cmd.text.includes('origin=agent-hub-event-engine')) {
+        eventEngineActiveConvs.add(cid);
+      }
+    }
+
+    // Only reconcile as authoritative when BOTH approval owner AND conversations catalog are present.
+    // A missing/unsynced catalog (updatedAt === 0) must freeze existing active items instead of
+    // emitting false `resolved` events.
+    if (owner && convSnap.updatedAt > 0) {
+      for (const conv of convSnap.conversations) {
+        if (conv.archived === true) continue;
+        if (conv.runState !== 'RUN_STATE_RUNNING') continue;
+        const inspected = inspectThreadApprovals(binding, conv.id);
+        if (!inspected.authoritative) {
+          staleThreadIds.add(conv.id);
+          continue;
+        }
+        if (inspected.items.length === 0) continue;
+        const projectId = conv.projectId ?? null;
+        const projectName = projectId ? projectById.get(projectId) : undefined;
+        const threadTitle = conv.title?.trim() || conv.summary?.trim() || conv.id;
+        let triggeredByEventEngine = eventEngineActiveConvs.has(conv.id.toLowerCase());
+        if (!triggeredByEventEngine) {
+          try {
+            const hist = readConversationHistory(binding, conv.id, undefined, 6);
+            const lastUser = [...hist.messages].reverse().find((m) => m.role === 'user');
+            if (lastUser?.text?.includes('origin=agent-hub-event-engine')) {
+              triggeredByEventEngine = true;
+            }
+          } catch {
+            /* best-effort transcript check */
+          }
+        }
+        for (const waiting of inspected.items) {
+          const proj = projectWaitingApproval(waiting, target);
+          const itemType = proj.kind === 'question' ? 'question' : 'approval';
+          activeItems.push({
+            type: itemType,
+            source: {
+              agent: 'antigravity',
+              projectId,
+              ...(projectName ? { projectName } : {}),
+              threadId: conv.id,
+              threadTitle,
+              turnId: proj.runId,
+              requestId: proj.id,
+              ...(triggeredByEventEngine ? { triggeredByEventEngine: true } : {}),
+            },
+            payload: {
+              title: proj.title,
+              ...(proj.detail ? { detail: proj.detail } : {}),
+              summary:
+                itemType === 'question'
+                  ? proj.questions?.[0]?.question || proj.title
+                  : proj.detail?.split('\n')[0] || proj.title,
+              ...(proj.decisions?.length ? { decisions: [...proj.decisions] } : {}),
+              ...(proj.questions?.length ? { questions: proj.questions } : {}),
+            },
+          });
+        }
+      }
+      hub.reconcileAgentSnapshot('antigravity', activeItems, {
+        authoritative: true,
+        staleThreadIds,
+      });
+    }
+
+    // Independent lifecycle completion tracking (never touches mobile push notification.json)
+    for (const command of commands(binding, { excludeIds: attentionConsumedOperations })) {
+      const current = receipt(binding, command);
+      if (!current.completion) continue;
+      const completed = current.completion;
+      if (
+        completed.outcome === 'failed' &&
+        !completed.error &&
+        Date.now() - Date.parse(completed.finishedAt) < 3500
+      ) {
+        continue;
+      }
+      attentionConsumedOperations.add(command.operationId);
+      const convId = current.conversationId ?? binding.conversationId ?? '';
+      if (!convId) continue;
+      const conv = convById.get(convId);
+      const projectId = conv?.projectId ?? null;
+      const projectName = projectId ? projectById.get(projectId) : undefined;
+      const threadTitle = conv?.title?.trim() || conv?.summary?.trim() || convId;
+      const triggeredByEventEngine =
+        typeof command.text === 'string' && command.text.includes('origin=agent-hub-event-engine');
+      const eventType =
+        completed.outcome === 'failed'
+          ? 'failed'
+          : completed.outcome === 'cancelled'
+            ? 'interrupted'
+            : 'completed';
+      const summary =
+        completed.outcome === 'failed'
+          ? (friendlyFailure(completed.error) ?? 'Antigravity 任务失败，请在电脑端查看详情。')
+          : completed.reply;
+      hub.emitOneShot({
+        category: 'lifecycle',
+        type: eventType,
+        source: {
+          agent: 'antigravity',
+          projectId,
+          ...(projectName ? { projectName } : {}),
+          threadId: convId,
+          threadTitle,
+          operationId: command.operationId,
+          ...(triggeredByEventEngine ? { triggeredByEventEngine: true } : {}),
+        },
+        payload: {
+          summary: summary.trim().replace(/\s+/g, ' ').slice(0, 240) || threadTitle,
+        },
+        occurredAt: completed.finishedAt,
+      });
+    }
+  }
+
   function publish() {
+    const observingNow = Boolean(
+      options.attentionHub &&
+      (options.attentionHub.hasWaiters() ||
+        (options.needsAttentionObservation ? options.needsAttentionObservation() : true)),
+    );
+    if (observingNow) {
+      if (!wasObservingAttention) {
+        // Astra P2-12: Seed completions that occurred during idle/no-rule period before emitting new ones
+        seedCompletedAttentionBaseline();
+        wasObservingAttention = true;
+      }
+      syncAttentionNow();
+    } else {
+      wasObservingAttention = false;
+    }
     if (!notifications.hasSubscribers) return;
     const convSnap = readConversationsSnapshot(binding);
     const convById = new Map(convSnap.conversations.map((c) => [c.id, c]));
@@ -252,6 +434,7 @@ export function antigravityDesktop(
     attachments,
     mediaReads,
     ready: () => sidecarReady(binding),
+    syncAttentionNow,
     readModels: () => {
       const ready = sidecarReady(binding);
       const effortModels =

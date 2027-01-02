@@ -42,6 +42,14 @@ import {
   type PeerAntigravitySendInput,
   type RelayConnectionTestInputDto,
   type UpdateNetworkModeInputDto,
+  type DesktopAttentionSnapshotQueryDto,
+  type DesktopEventDeliveriesQueryDto,
+  type DesktopEventSubscriptionCreateRequestDto,
+  type DesktopEventSubscriptionTargetRequestDto,
+  type DesktopEventSubscriptionTestRequestDto,
+  type DesktopEventSubscriptionToggleRequestDto,
+  type DesktopEventSubscriptionUpdateRequestDto,
+  type DesktopEventTargetConversationsQueryDto,
   type UpdateUserSettingsInputDto,
   type VaultCopyFieldKind,
   type VaultUpsertItemInputDto,
@@ -644,6 +652,38 @@ function registerSecureIpc(
   );
   handle(IPC_CHANNELS.reportScheduledTaskRun, (req: DesktopScheduledTaskReportRequestDto) =>
     controller.reportScheduledTaskRun(req),
+  );
+  handle(IPC_CHANNELS.listEventSubscriptions, (options?: { hostKey?: string }) =>
+    controller.listEventSubscriptions(options),
+  );
+  handle(IPC_CHANNELS.createEventSubscription, (req: DesktopEventSubscriptionCreateRequestDto) =>
+    controller.createEventSubscription(req),
+  );
+  handle(IPC_CHANNELS.updateEventSubscription, (req: DesktopEventSubscriptionUpdateRequestDto) =>
+    controller.updateEventSubscription(req),
+  );
+  handle(IPC_CHANNELS.deleteEventSubscription, (req: DesktopEventSubscriptionTargetRequestDto) =>
+    controller.deleteEventSubscription(req),
+  );
+  handle(
+    IPC_CHANNELS.setEventSubscriptionEnabled,
+    (req: DesktopEventSubscriptionToggleRequestDto) => controller.setEventSubscriptionEnabled(req),
+  );
+  handle(IPC_CHANNELS.listEventDeliveries, (req: DesktopEventDeliveriesQueryDto) =>
+    controller.listEventDeliveries(req),
+  );
+  handle(IPC_CHANNELS.testEventSubscription, (req: DesktopEventSubscriptionTestRequestDto) =>
+    controller.testEventSubscription(req),
+  );
+  handle(IPC_CHANNELS.getAttentionSnapshot, (req?: DesktopAttentionSnapshotQueryDto) =>
+    controller.getAttentionSnapshot(req),
+  );
+  handle(IPC_CHANNELS.listEventRoutingTargets, (options?: { hostKey?: string }) =>
+    controller.listEventRoutingTargets(options),
+  );
+  handle(
+    IPC_CHANNELS.listEventTargetConversations,
+    (req: DesktopEventTargetConversationsQueryDto) => controller.listEventTargetConversations(req),
   );
   handle(IPC_CHANNELS.getUserSettings, () => controller.getUserSettings());
   handle(IPC_CHANNELS.updateUserSettings, (input: UpdateUserSettingsInputDto) =>

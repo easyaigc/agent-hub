@@ -259,8 +259,8 @@ test('Phase 1.1: protocol invariants, golden crypto vectors, strict seq continui
   assert.throws(() => hChan.decryptOuterPacket(p1), /RELAY_SEQ_DISCONTINUITY/);
   assert.equal(hChan.decryptOuterPacket(p2).seq, 2n);
 
-  // Exact 94 authenticated method+path pairs & bidirectional checks
-  assert.equal(RELAY_AUTHENTICATED_ROUTES.size, 94);
+  // Exact 100 authenticated method+path pairs & bidirectional checks
+  assert.equal(RELAY_AUTHENTICATED_ROUTES.size, 100);
   assert.equal(RELAY_UNAUTHENTICATED_ROUTES.size, 2);
   assert.equal(
     RELAY_AUTHENTICATED_ROUTES.has('POST /v1/private-connections/reciprocal/prepare'),

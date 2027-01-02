@@ -289,3 +289,149 @@ test('publishVerifiedFile opens staging handle writable on win32 so NTFS fsync n
     Object.defineProperty(process, 'platform', originalPlatform);
   }
 });
+
+test('publishUploadedFile opens destination writable on win32 so NTFS fsync never throws EPERM while preserving integrity checks and POSIX O_RDONLY|O_NOFOLLOW', async (t) => {
+  const realFsPromises = await import('node:fs/promises');
+  const realDesktopPlatform = await import('../packages/codex-adapter/dist/desktop-platform.js');
+  const runningOnWindows = process.platform === 'win32';
+  const openedFileFlags = [];
+  let fileSyncCalls = 0;
+  let dirSyncCalls = 0;
+  let bumpMtimeAfterRead = false;
+  const protectedDirs = [];
+  const protectedFiles = [];
+
+  const fsMock = t.mock.module('node:fs/promises', {
+    namedExports: {
+      ...realFsPromises,
+      async open(path, flags, mode) {
+        const handle = await realOpen(path, flags, mode);
+        if (typeof flags === 'number') {
+          openedFileFlags.push({ path, flags });
+          const isNumericReadOnly =
+            (flags & constants.O_RDWR) === 0 && (flags & constants.O_WRONLY) === 0;
+          const origSync = handle.sync.bind(handle);
+          handle.sync = async () => {
+            fileSyncCalls += 1;
+            if (process.platform === 'win32' && isNumericReadOnly) {
+              throw Object.assign(new Error('EPERM: operation not permitted, fsync'), {
+                code: 'EPERM',
+              });
+            }
+            if (runningOnWindows && process.platform !== 'win32' && isNumericReadOnly) {
+              return;
+            }
+            return origSync();
+          };
+          let statCalls = 0;
+          const origStat = handle.stat.bind(handle);
+          handle.stat = async (options) => {
+            statCalls += 1;
+            const info = await origStat(options);
+            if (bumpMtimeAfterRead && statCalls === 2 && options?.bigint) {
+              return { ...info, isFile: () => info.isFile(), mtimeNs: info.mtimeNs + 1n };
+            }
+            return info;
+          };
+        } else if (flags === 'r') {
+          const origSync = handle.sync.bind(handle);
+          handle.sync = async () => {
+            dirSyncCalls += 1;
+            if (runningOnWindows) return;
+            return origSync();
+          };
+        }
+        return handle;
+      },
+    },
+  });
+  t.after(() => fsMock.restore());
+
+  const platformMock = t.mock.module('../packages/codex-adapter/dist/desktop-platform.js', {
+    namedExports: {
+      ...realDesktopPlatform,
+      protectWindowsStateDirectory: (path) => {
+        protectedDirs.push(path);
+      },
+      protectWindowsStateFile: (path) => {
+        protectedFiles.push(path);
+      },
+    },
+  });
+  t.after(() => platformMock.restore());
+
+  const { publishUploadedFile } = await import(
+    `../packages/codex-adapter/dist/upload-publication.js?win32-upload-pub-test=${Date.now()}`
+  );
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'upload-pub-win32-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const bytes = Buffer.from('win32 ntfs upload-publication flush-file-buffers regression payload');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const sourcePath = join(root, 'source.bin');
+  await writeFile(sourcePath, bytes, { mode: 0o600 });
+  const srcStat = await lstat(sourcePath, { bigint: true });
+
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'win32' });
+  try {
+    // 1. win32 happy path: opens with O_RDWR | (O_NOFOLLOW ?? 0), fsync succeeds (no EPERM), preserves hard-link inode and ACL calls
+    const destDir = join(root, 'published');
+    const destPath = join(destDir, 'payload.bin');
+    await publishUploadedFile(sourcePath, destPath, bytes.length, sha256);
+    assert.equal(openedFileFlags.length, 1);
+    assert.equal(openedFileFlags[0].path, destPath);
+    assert.notEqual(openedFileFlags[0].flags & constants.O_RDWR, 0);
+    if (typeof constants.O_NOFOLLOW === 'number' && constants.O_NOFOLLOW !== 0) {
+      assert.notEqual(openedFileFlags[0].flags & constants.O_NOFOLLOW, 0);
+    }
+    assert.equal(fileSyncCalls, 1);
+    assert.equal(dirSyncCalls, 0);
+    assert.deepEqual(protectedDirs, [destDir]);
+    assert.deepEqual(protectedFiles, [destPath]);
+    const destStat = await lstat(destPath, { bigint: true });
+    assert.equal(destStat.ino, srcStat.ino);
+    assert.equal(destStat.dev, srcStat.dev);
+    assert.deepEqual(await readFile(destPath), bytes);
+
+    // 2. win32 idempotent EEXIST replay with identical content still succeeds
+    await publishUploadedFile(sourcePath, destPath, bytes.length, sha256);
+    assert.equal(fileSyncCalls, 2);
+
+    // 3. win32 integrity checks remain enforced: SHA-256 mismatch and mtimeNs drift reject before fsync
+    await assert.rejects(
+      publishUploadedFile(sourcePath, destPath, bytes.length, '0'.repeat(64)),
+      /upload-publication-conflict/,
+    );
+    assert.equal(fileSyncCalls, 2);
+
+    bumpMtimeAfterRead = true;
+    await assert.rejects(
+      publishUploadedFile(sourcePath, destPath, bytes.length, sha256),
+      /upload-publication-conflict/,
+    );
+    bumpMtimeAfterRead = false;
+    assert.equal(fileSyncCalls, 2);
+
+    // 4. POSIX continues opening destination with O_RDONLY | O_NOFOLLOW and syncing directory
+    if (!runningOnWindows) {
+      Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'darwin' });
+      openedFileFlags.length = 0;
+      fileSyncCalls = 0;
+      dirSyncCalls = 0;
+      const posixDest = join(destDir, 'posix-payload.bin');
+      await publishUploadedFile(sourcePath, posixDest, bytes.length, sha256);
+      assert.equal(openedFileFlags.length, 1);
+      assert.equal(openedFileFlags[0].path, posixDest);
+      assert.equal(openedFileFlags[0].flags & constants.O_RDWR, 0);
+      assert.equal(openedFileFlags[0].flags & constants.O_WRONLY, 0);
+      if (typeof constants.O_NOFOLLOW === 'number' && constants.O_NOFOLLOW !== 0) {
+        assert.notEqual(openedFileFlags[0].flags & constants.O_NOFOLLOW, 0);
+      }
+      assert.equal(fileSyncCalls, 1);
+      assert.equal(dirSyncCalls, 1);
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', originalPlatform);
+  }
+});

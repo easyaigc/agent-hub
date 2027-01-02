@@ -23,7 +23,11 @@ export async function publishUploadedFile(
   const published = await lstat(destination, { bigint: true });
   if (!published.isFile() || published.isSymbolicLink())
     throw new Error('upload-publication-conflict');
-  const file = await open(destination, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // On Windows NTFS, FlushFileBuffers (fsync) requires a writable handle; O_RDONLY throws EPERM.
+  const openFlags =
+    (process.platform === 'win32' ? constants.O_RDWR : constants.O_RDONLY) |
+    (constants.O_NOFOLLOW ?? 0);
+  const file = await open(destination, openFlags);
   try {
     const before = await file.stat({ bigint: true });
     if (

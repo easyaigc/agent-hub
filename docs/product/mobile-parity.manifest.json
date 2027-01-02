@@ -28184,6 +28184,15 @@
       "files": {
         "apps/host-agent/src/file-transfers.ts": "e7137ae887244617a2cd1df5ee984a58adce8744adc94d47345897d07aff0abf"
       }
+    },
+    {
+      "id": "upload-publication-win-sync-20270102",
+      "baseCommit": "e95cd2f6028cdabe30015cd9c15e50b56f5e1c46",
+      "features": ["F30", "F31", "F59"],
+      "summary": "修复 Windows NTFS 下 publishUploadedFile 以 O_RDONLY 句柄调用 fsync 触发 EPERM，win32 改用 O_RDWR 组合 O_NOFOLLOW 并保留全部 stat/SHA-256/mtimeNs/ctimeNs/inode 校验与 POSIX 只读 O_NOFOLLOW；未修改移动端界面或验收状态。",
+      "files": {
+        "packages/codex-adapter/src/upload-publication.ts": "cd24599d65d5b9b1256e566386249063e8db23d7d9cddd5ccb2a7dd19677818e"
+      }
     }
   ]
 }

@@ -646,7 +646,8 @@ export function PasswordVaultTool({
                     itemForm.firstAppPlatform ??
                     (window.hostDesktop.platform === 'win32' ? 'win32' : 'darwin'),
                   appIdentifier: cleanApp,
-                  displayName: itemForm.appDisplayName.trim() || itemForm.firstAppDisplayName || cleanApp,
+                  displayName:
+                    itemForm.appDisplayName.trim() || itemForm.firstAppDisplayName || cleanApp,
                   windowTitleContains: itemForm.windowTitleContains.trim() || undefined,
                 },
               ]

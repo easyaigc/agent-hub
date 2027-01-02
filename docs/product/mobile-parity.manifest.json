@@ -28121,6 +28121,28 @@
       "files": {
         "packages/protocol/src/scheduled-tasks.ts": "69f37af476275c049fb1bac7b35894620b6ff154b043f9bb7026f436448a5861"
       }
+    },
+    {
+      "id": "desktop-event-subscriptions-405-20270102",
+      "baseCommit": "500a4dcb25d310d443373688213ceadd69f871fa",
+      "features": ["F08", "F40", "F41"],
+      "summary": "PR #405 新增桌面事件订阅与跨机规则路由，覆盖审批、提问及计划等事件。本次未修改 iOS 或 Android 界面与验收状态。",
+      "files": {
+        "apps/host-agent/src/antigravity/approvals.ts": "293b16a37192f100690120de6d8d942a1adb2f5246eef6b5565af4ddb32e7c90",
+        "apps/host-agent/src/antigravity/routes.ts": "20b4cd8bd04e77aa88af1b06cc589bda0ceb50adfe9a27d6e93110cd4f6943d1",
+        "apps/host-agent/src/attention-hub.ts": "0c63fd4487da773673aaa54dea6f459c3c77af1d34cb46e961ecb21ece9f4115",
+        "apps/host-agent/src/event-action-dispatcher.ts": "8be01cd9a9a4c295255a7624728eff31b8ccf360249fb8c8f82737613e0a9c42",
+        "apps/host-agent/src/event-subscriptions.ts": "7e9d224c21f29fefcec385869ff8e0aa4d6d58bf60a91aa46cfd6c078618ae5b",
+        "apps/host-agent/src/local-admin-ipc.ts": "5960284d9a98944726ae3766f5ff8744e674b9cf4298a853d443e6180be1d18e",
+        "apps/host-agent/src/operation-scope.ts": "3ba7042d5004f56d4c656bef96ee0101b760fef0f36ca0aae0047969923d82d2",
+        "apps/host-agent/src/remote-attention-subscriber.ts": "a0b622591684723bf3d6e8ff03ea4e062f51d8031b55ea2c00e0ac2b87f4c88f",
+        "apps/host-agent/src/runtime-server.ts": "c58372836ae67b4532db2c494ac3daf6c17ec0283359bb6d6258582e5557137e",
+        "packages/codex-adapter/src/runtime-session.ts": "b28923641628922bc7845b9c26c6649ce43de78a87e85c39f5ad1b98fffaad54",
+        "packages/protocol/src/event-subscriptions.ts": "3f97643ec07188ccd4bd93fb9555d6ea6cb5c616f5e68741132ef83f67335b4c",
+        "packages/protocol/src/host-local-admin.ts": "617ed208f196ad7d8a7d592d977b0e61ac8abfb486c602aa6bbf6906104b3d19",
+        "packages/protocol/src/index.ts": "cafc7968e37c73e57cb99b99a8f0fec56f88e956d47592ce1acef3b7e4793b7d",
+        "packages/protocol/src/relay-transport.ts": "e8d7a7dcf7e3ea5ba44924c001ddb3c25e20dc4ad241047b7cdad943ed9ed1c5"
+      }
     }
   ]
 }

@@ -138,8 +138,6 @@ const api: HostDesktopApi = {
   getToolboxState: () => ipcRenderer.invoke(IPC_CHANNELS.getToolboxState),
   recordToolUsage: (toolId) => ipcRenderer.invoke(IPC_CHANNELS.recordToolUsage, toolId),
   toggleToolPin: (toolId) => ipcRenderer.invoke(IPC_CHANNELS.toggleToolPin, toolId),
-  setToolboxPinnedToOverview: (pinned) =>
-    ipcRenderer.invoke(IPC_CHANNELS.setToolboxPinnedToOverview, pinned),
   getFileTransferSnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.getFileTransferSnapshot),
   pickLocalFilesForTransfer: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalFilesForTransfer),
   enqueueFileTransfers: (input) => ipcRenderer.invoke(IPC_CHANNELS.enqueueFileTransfers, input),

@@ -646,12 +646,6 @@ function registerSecureIpc(
     }
     return controller.toggleToolPin(toolId);
   });
-  handle(IPC_CHANNELS.setToolboxPinnedToOverview, (pinned: boolean) => {
-    if (typeof pinned !== 'boolean') {
-      throw new Error('Invalid pinToolboxToOverview value');
-    }
-    return controller.setToolboxPinnedToOverview(pinned);
-  });
   handle(IPC_CHANNELS.getFileTransferSnapshot, () => controller.getFileTransferSnapshot());
   handle(IPC_CHANNELS.pickLocalFilesForTransfer, async () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
@@ -1059,7 +1053,7 @@ async function runVisualAcceptanceCapture(win: BrowserWindow, outDir: string): P
 
     win.setContentSize(1080, 700);
     await wait(500);
-    await waitFor(`document.querySelector('[data-testid="overview-tool-card-password-vault"]')`);
+    await waitFor(`document.querySelector('[data-nav="toolbox"]')`);
     await capture('vault-01-overview.png');
 
     await win.webContents.executeJavaScript(

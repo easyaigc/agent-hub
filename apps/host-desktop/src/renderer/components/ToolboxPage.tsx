@@ -20,7 +20,6 @@ interface ToolboxPageProps {
   vaultOpenGeneratorSignal: number;
   onSelectTool: (toolId: DesktopToolIdDto) => void;
   onToggleToolPin: (toolId: DesktopToolIdDto) => void;
-  onTogglePinToolboxToOverview: (pinned: boolean) => void;
   onBackToToolbox: () => void;
   onFileTransferSnapshotChange: (next: FileTransferSnapshotDto) => void;
   onVaultSnapshotChange: (next: VaultSnapshotDto) => void;
@@ -41,7 +40,6 @@ export function ToolboxPage({
   vaultOpenGeneratorSignal,
   onSelectTool,
   onToggleToolPin,
-  onTogglePinToolboxToOverview,
   onBackToToolbox,
   onFileTransferSnapshotChange,
   onVaultSnapshotChange,
@@ -52,7 +50,6 @@ export function ToolboxPage({
   onToast,
 }: ToolboxPageProps) {
   const pinnedTools = toolboxState?.pinnedTools ?? [];
-  const pinToolboxToOverview = Boolean(toolboxState?.pinToolboxToOverview);
 
   if (activeTool === 'file-transfer') {
     return (
@@ -93,18 +90,9 @@ export function ToolboxPage({
           <div>
             <h2 className="card-title">小工具</h2>
             <div className="card-subtitle">
-              常用桌面与跨电脑效率工具集合，点击卡片打开工具，点击图钉可将单个工具或整个工具箱固定到首页。
+              常用桌面与跨电脑效率工具集合，点击卡片打开工具，点击图钉可将单个工具固定到首页。
             </div>
           </div>
-          <button
-            type="button"
-            className={`btn btn-sm${pinToolboxToOverview ? ' btn-primary' : ''}`}
-            data-testid="toolbox-pin-overview-btn"
-            aria-pressed={pinToolboxToOverview}
-            onClick={() => onTogglePinToolboxToOverview(!pinToolboxToOverview)}
-          >
-            {pinToolboxToOverview ? '已固定工具箱到首页' : '固定工具箱到首页'}
-          </button>
         </div>
         <div className="tool-card-grid" data-testid="toolbox-grid">
           {DESKTOP_TOOL_REGISTRY.map((tool) => {

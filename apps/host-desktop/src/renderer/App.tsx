@@ -1098,23 +1098,6 @@ export function App() {
     [showToast],
   );
 
-  const handleTogglePinToolboxToOverview = useCallback(
-    (pinned: boolean) => {
-      const seq = ++toolboxRead.current;
-      void window.hostDesktop
-        .setToolboxPinnedToOverview(pinned)
-        .then((next) => {
-          if (seq === toolboxRead.current) setToolboxState(next);
-          showToast(
-            next.pinToolboxToOverview ? '已将工具箱固定到首页顶部' : '已取消固定工具箱到首页顶部',
-            'neutral',
-          );
-        })
-        .catch(() => {});
-    },
-    [showToast],
-  );
-
   const handleNavigateTab = useCallback((nextTab: NavTab) => {
     if (nextTab === 'toolbox') {
       setActiveTool(null);
@@ -1306,7 +1289,9 @@ export function App() {
                 setContentScrolled((prev) => (prev === scrolled ? prev : scrolled));
               }}
             >
-              {tab === 'settings' ? null : windowsChrome && pageHeader.actions ? (
+              {tab === 'settings' ||
+              (tab === 'toolbox' && activeTool !== null) ? null : windowsChrome &&
+                pageHeader.actions ? (
                 <div className="page-intro-bar" data-testid="windows-page-intro-bar">
                   <p className="page-intro">{pageHeader.subtitle}</p>
                   <div className="header-actions">{pageHeader.actions}</div>
@@ -1342,7 +1327,6 @@ export function App() {
                   vaultSnapshot={vaultSnapshot}
                   onOpenTool={handleOpenTool}
                   onToggleToolPin={handleToggleToolPin}
-                  onTogglePinToolboxToOverview={handleTogglePinToolboxToOverview}
                   onOpenToolbox={() => handleNavigateTab('toolbox')}
                 />
               )}
@@ -1358,7 +1342,6 @@ export function App() {
                   vaultOpenGeneratorSignal={vaultOpenGeneratorSignal}
                   onSelectTool={handleOpenTool}
                   onToggleToolPin={handleToggleToolPin}
-                  onTogglePinToolboxToOverview={handleTogglePinToolboxToOverview}
                   onBackToToolbox={() => setActiveTool(null)}
                   onFileTransferSnapshotChange={setFileTransferSnapshot}
                   onVaultSnapshotChange={setVaultSnapshot}

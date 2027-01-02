@@ -36,7 +36,7 @@ node /path/to/transfer-host.mjs resume --host-id HOST_ID --operation-id SAME_UUI
 
 ## 桌面端入口（工具箱与文件互传）
 
-Agent Hub Host Manager 桌面端提供可扩展的「工具箱」与总览页「最近使用的工具」快捷入口（位于「局域网中的其他电脑」下方），以及系统托盘菜单「快速工具 → 文件互传」，首个内置工具为「文件互传」：
+Agent Hub Host Manager 桌面端提供可扩展的「工具箱」与总览页「快捷工具」入口（位于「局域网中的其他电脑」上方；仅在存在已固定或最近使用过的工具时展示，已固定工具置顶、其余最近使用工具按使用频率从高到低排序，最多展示两行并附直达工具箱的快捷入口），以及系统托盘菜单「快速工具 → 文件互传」，首个内置工具为「文件互传」：
 
 - **发送**：选择已配对的目标电脑后，支持多文件拖拽（也可直接拖至目标电脑胶囊切换并发送）、原生文件选择器，以及复制粘贴（macOS `⌘V` / Windows `Ctrl+V`，主进程原生解析访达/资源管理器多文件与剪贴板截图图片）。底层直接复用 `service-runtime` 的 `files:resumable-upload-v1`（分块续传、每块 SHA-256、实时字节进度与取消）及旧 Host 的 `files:upload` 兼容协议，每台目标最多 2 并发排队。
 - **本机已接收与保存位置设置**：通过 Host Local Admin IPC（`file-transfers-config:v1`）读取本机已接收文件列表，并可在「设置 → 文件互传」中修改本机默认接收目录（持久化至 `~/.config/agent-hub/user-settings-v1.json` 并即时热同步至运行中的本机 Host，无需重启；若启动时显式设置 `HOST_AGENT_TRANSFER_DIR` 环境变量，则保持环境变量优先并只读提示）。切换目录不影响既有历史回执与在途传输。

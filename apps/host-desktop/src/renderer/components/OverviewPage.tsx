@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { cliStatus, cliVersion, hostVersion } from './component-versions.js';
 import { PeerTable, formatAntigravityMeta } from './PeerTable.js';
 import type {
@@ -12,7 +13,10 @@ import type {
   ToolboxStateDto,
   VaultSnapshotDto,
 } from '../../shared/ipc-contract.js';
-import { resolveOverviewTools } from '../../shared/toolbox-registry.js';
+import {
+  DESKTOP_TOOL_REGISTRY,
+  resolveOverviewShortcutTools,
+} from '../../shared/toolbox-registry.js';
 import {
   AntigravityIcon,
   CodexIcon,
@@ -20,6 +24,7 @@ import {
   EasyWorkIcon,
   type DeviceStatusTone,
 } from './BrandIcons.js';
+import { SidebarIcon } from './SidebarIcon.js';
 import { ToolCard } from './ToolCard.js';
 import {
   peerAvatarStatusTone,
@@ -70,7 +75,6 @@ interface Props {
   vaultSnapshot?: VaultSnapshotDto | null;
   onOpenTool: (toolId: DesktopToolIdDto) => void;
   onToggleToolPin: (toolId: DesktopToolIdDto) => void;
-  onTogglePinToolboxToOverview: (pinned: boolean) => void;
   onOpenToolbox: () => void;
 }
 
@@ -120,16 +124,34 @@ export function OverviewPage({
   vaultSnapshot,
   onOpenTool,
   onToggleToolPin,
-  onTogglePinToolboxToOverview,
   onOpenToolbox,
 }: Props) {
-  const pinToolboxToOverview = Boolean(toolboxState?.pinToolboxToOverview);
-  const pinnedTools = toolboxState?.pinnedTools ?? [];
-  const overviewTools = resolveOverviewTools(pinnedTools, toolboxState?.recentTools ?? [], {
-    limit: 6,
-    includeAll: pinToolboxToOverview,
-  });
-  const hasPinnedTools = pinnedTools.length > 0;
+  const toolGridRef = useRef<HTMLDivElement | null>(null);
+  const [toolGridCols, setToolGridCols] = useState(3);
+  const allOverviewTools = resolveOverviewShortcutTools(
+    toolboxState?.pinnedTools ?? [],
+    toolboxState?.recentTools ?? [],
+  );
+  const hasOverviewTools = allOverviewTools.length > 0;
+  const maxVisibleTools = Math.max(1, toolGridCols * 2 - 1);
+  const visibleOverviewTools = allOverviewTools.slice(0, maxVisibleTools);
+
+  useEffect(() => {
+    const el = toolGridRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateCols = (width: number) => {
+      if (width <= 0) return;
+      const cols = Math.max(1, Math.floor((width + 10) / 230));
+      setToolGridCols((prev) => (prev === cols ? prev : cols));
+    };
+    updateCols(el.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry) updateCols(entry.contentRect.width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasOverviewTools]);
   const pill = installation
     ? serviceStatePill(installation.state)
     : { label: '读取中', cls: 'pill-neutral' };
@@ -177,12 +199,12 @@ export function OverviewPage({
     <div>
       {/* Local Host Summary Card */}
       <div className="card local-hero-card">
-        <div className="card-header" style={{ marginBottom: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+        <div className="card-header local-hero-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0 }}>
             <ComputerDeviceAvatar
               platform={installation?.platform}
               statusTone={localStatusTone}
-              size="lg"
+              size="md"
             />
             <div style={{ minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -207,25 +229,17 @@ export function OverviewPage({
                   {busyAction === 'install' && !installation?.installed ? '初始化中' : pill.label}
                 </span>
               </div>
-              <div className="card-subtitle" style={{ marginTop: 4 }}>
-                {!localReady
-                  ? '正在读取本机 Host 与客户端状态...'
-                  : installation.installed
-                    ? `端口 ${installation.httpPort}${installation.discoveryPort ? ` · LAN HTTPS ${installation.discoveryPort}` : ''} · ${
-                        installation.autostartMode === 'system-managed-autostart'
-                          ? '登录自启已启用'
-                          : installation.autostartMode === 'session-only'
-                            ? '仅当前会话运行'
-                            : installation.autostartMode === 'stopped-autostart-suspended'
-                              ? '已停止（自启暂挂）'
-                              : '登录自启已关闭'
-                      }`
+              {(!localReady || !installation.installed) && (
+                <div className="card-subtitle" style={{ marginTop: 3 }}>
+                  {!localReady
+                    ? '正在读取本机 Host 与客户端状态...'
                     : installation.state === 'configuring' || busyAction === 'install'
                       ? '正在自动初始化本机 Host 服务...'
                       : installRecovery
                         ? '本机 Host 安装未完成，可重试安装。'
                         : '本机 Host 尚未安装，点击右侧即可自动初始化并启动。'}
-              </div>
+                </div>
+              )}
               <div className="overview-versions" data-testid="component-versions">
                 <span>
                   Host <b>{hostVersion(installation)}</b>
@@ -355,12 +369,13 @@ export function OverviewPage({
                       type="button"
                       className={`btn btn-sm ${codexReady ? '' : 'btn-primary'}`}
                       data-testid="overview-agent-setup-codex"
+                      title="一键配置 Codex"
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenAgentSetup('codex');
                       }}
                     >
-                      一键配置
+                      配置
                     </button>
                     <button
                       type="button"
@@ -439,12 +454,13 @@ export function OverviewPage({
                       type="button"
                       className={`btn btn-sm ${agyReady ? '' : 'btn-primary'}`}
                       data-testid="overview-agent-setup-antigravity"
+                      title="一键配置 Antigravity"
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenAgentSetup('antigravity');
                       }}
                     >
-                      一键配置
+                      配置
                     </button>
                     <button
                       type="button"
@@ -525,12 +541,13 @@ export function OverviewPage({
                       type="button"
                       className={`btn btn-sm ${ewReady ? '' : 'btn-primary'}`}
                       data-testid="overview-agent-setup-easywork"
+                      title="一键配置 EasyWork"
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenAgentSetup('easywork');
                       }}
                     >
-                      一键配置
+                      配置
                     </button>
                     <button
                       type="button"
@@ -551,38 +568,22 @@ export function OverviewPage({
         </div>
       </div>
 
-      {/* Pinned Toolbox Card (above LAN computers when user pins Toolbox to Overview top) */}
-      {pinToolboxToOverview && (
-        <div className="card" data-testid="overview-recent-tools-card" data-toolbox-pinned="true">
-          <div className="card-header" style={{ marginBottom: 12 }}>
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <h2 className="card-title">工具箱</h2>
-                <span className="pill pill-neutral">已固定到首页</span>
-              </div>
-              <div className="card-subtitle">已固定展示在首页顶部，点开即可使用</div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                data-testid="overview-toggle-toolbox-pin-btn"
-                onClick={() => onTogglePinToolboxToOverview(false)}
-              >
-                取消固定
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                data-testid="overview-all-tools-btn"
-                onClick={onOpenToolbox}
-              >
-                全部工具
-              </button>
-            </div>
+      {/* Pinned & Frequently Used Tools Card (above LAN computers, max 2 rows, hidden when empty) */}
+      {hasOverviewTools && (
+        <div className="card" data-testid="overview-recent-tools-card">
+          <div className="card-header" style={{ marginBottom: 10 }}>
+            <h2 className="card-title">快捷工具</h2>
+            <button
+              type="button"
+              className="btn btn-sm"
+              data-testid="overview-all-tools-btn"
+              onClick={onOpenToolbox}
+            >
+              前往工具箱
+            </button>
           </div>
-          <div className="tool-card-grid">
-            {overviewTools.map(({ tool, pinned }) => {
+          <div ref={toolGridRef} className="tool-card-grid">
+            {visibleOverviewTools.map(({ tool, pinned }) => {
               const vaultBadge =
                 tool.id === 'password-vault' && vaultSnapshot
                   ? vaultSnapshot.initialized
@@ -591,12 +592,14 @@ export function OverviewPage({
                       : { text: '已解锁', tone: 'success' as const }
                     : { text: '未设置', tone: 'neutral' as const }
                   : null;
+              const statusBadge =
+                vaultBadge ?? (!pinned ? { text: '最近使用', tone: 'neutral' as const } : null);
               return (
                 <ToolCard
                   key={tool.id}
                   tool={tool}
                   activeCount={tool.id === 'file-transfer' ? activeTransferCount : 0}
-                  statusBadge={vaultBadge}
+                  statusBadge={statusBadge}
                   pinned={pinned}
                   onTogglePin={() => onToggleToolPin(tool.id)}
                   onClick={() => onOpenTool(tool.id)}
@@ -604,6 +607,27 @@ export function OverviewPage({
                 />
               );
             })}
+            <div className="tool-card-wrap">
+              <button
+                type="button"
+                className="tool-card is-toolbox-shortcut"
+                data-testid="overview-toolbox-shortcut-card"
+                onClick={onOpenToolbox}
+              >
+                <span className="tool-card-icon is-neutral" aria-hidden="true">
+                  <SidebarIcon name="toolbox" />
+                </span>
+                <span className="tool-card-body">
+                  <span className="tool-card-title-row">
+                    <span className="tool-card-title">工具箱</span>
+                    <span className="tool-card-badge is-neutral">
+                      全部 {DESKTOP_TOOL_REGISTRY.length} 项
+                    </span>
+                  </span>
+                  <span className="tool-card-desc">查看全部小工具，或管理固定到首页的工具</span>
+                </span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -664,64 +688,6 @@ export function OverviewPage({
           />
         )}
       </div>
-
-      {/* Recently Used / Pinned Tools Card (default position below LAN computers) */}
-      {!pinToolboxToOverview && (
-        <div className="card" data-testid="overview-recent-tools-card" data-toolbox-pinned="false">
-          <div className="card-header" style={{ marginBottom: 12 }}>
-            <div>
-              <h2 className="card-title">{hasPinnedTools ? '常用工具' : '最近使用的工具'}</h2>
-              <div className="card-subtitle">
-                {hasPinnedTools
-                  ? '已固定工具始终置顶，其余按最近使用排序'
-                  : '快捷进入常用工具，也可将工具箱固定到首页顶部'}
-              </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                data-testid="overview-toggle-toolbox-pin-btn"
-                onClick={() => onTogglePinToolboxToOverview(true)}
-              >
-                固定到顶部
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                data-testid="overview-all-tools-btn"
-                onClick={onOpenToolbox}
-              >
-                全部工具
-              </button>
-            </div>
-          </div>
-          <div className="tool-card-grid">
-            {overviewTools.map(({ tool, pinned }) => {
-              const vaultBadge =
-                tool.id === 'password-vault' && vaultSnapshot
-                  ? vaultSnapshot.initialized
-                    ? vaultSnapshot.locked
-                      ? { text: '已锁定', tone: 'neutral' as const }
-                      : { text: '已解锁', tone: 'success' as const }
-                    : { text: '未设置', tone: 'neutral' as const }
-                  : null;
-              return (
-                <ToolCard
-                  key={tool.id}
-                  tool={tool}
-                  activeCount={tool.id === 'file-transfer' ? activeTransferCount : 0}
-                  statusBadge={vaultBadge}
-                  pinned={pinned}
-                  onTogglePin={() => onToggleToolPin(tool.id)}
-                  onClick={() => onOpenTool(tool.id)}
-                  testId={`overview-tool-card-${tool.id}`}
-                />
-              );
-            })}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

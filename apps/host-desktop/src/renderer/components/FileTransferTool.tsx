@@ -98,26 +98,26 @@ export function FileTransferTool({
   const pasteShortcutLabel = isMac ? '⌘V' : 'Ctrl+V';
   const revealButtonLabel = isMac ? '在访达中显示' : '在文件夹中显示';
 
-  const transferablePeers = useMemo(() => {
-    const byHostId = new Map<string, PeerComputerDto>();
+  const { transferablePeers, authorizedHostCount } = useMemo(() => {
+    const authorizedHostIds = new Set<string>();
+    const onlineByHostId = new Map<string, PeerComputerDto>();
     for (const p of peers) {
       if (p.isLocalMachine) continue;
       if (p.agentId !== 'codex') continue;
       if (p.authorizationStatus !== 'authorized') continue;
-      const existing = byHostId.get(p.target.hostId);
-      if (
-        !existing ||
-        (p.connectionStatus === 'connected' && existing.connectionStatus !== 'connected')
-      ) {
-        byHostId.set(p.target.hostId, p);
+      authorizedHostIds.add(p.target.hostId);
+      if (p.connectionStatus !== 'connected') continue;
+      if (!onlineByHostId.has(p.target.hostId)) {
+        onlineByHostId.set(p.target.hostId, p);
       }
     }
-    return [...byHostId.values()].sort((a, b) => {
-      const aOnline = a.connectionStatus === 'connected' ? 1 : 0;
-      const bOnline = b.connectionStatus === 'connected' ? 1 : 0;
-      if (aOnline !== bOnline) return bOnline - aOnline;
-      return (a.alias || a.name).localeCompare(b.alias || b.name);
-    });
+    const onlinePeers = [...onlineByHostId.values()].sort((a, b) =>
+      (a.alias || a.name).localeCompare(b.alias || b.name),
+    );
+    return {
+      transferablePeers: onlinePeers,
+      authorizedHostCount: authorizedHostIds.size,
+    };
   }, [peers]);
 
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
@@ -133,7 +133,7 @@ export function FileTransferTool({
   } | null>(null);
   const pasteLockRef = useRef(false);
 
-  // Pick smart default target: last used online -> first online -> last used -> first available
+  // Pick smart default target: last used online -> first online
   useEffect(() => {
     if (transferablePeers.length === 0) {
       if (selectedPeerId !== null) setSelectedPeerId(null);
@@ -143,12 +143,8 @@ export function FileTransferTool({
       return;
     }
     const lastId = snapshot?.lastPeerId;
-    const lastOnline = lastId
-      ? transferablePeers.find((p) => p.id === lastId && p.connectionStatus === 'connected')
-      : undefined;
-    const firstOnline = transferablePeers.find((p) => p.connectionStatus === 'connected');
-    const lastAny = lastId ? transferablePeers.find((p) => p.id === lastId) : undefined;
-    const chosen = lastOnline ?? firstOnline ?? lastAny ?? transferablePeers[0]!;
+    const lastOnline = lastId ? transferablePeers.find((p) => p.id === lastId) : undefined;
+    const chosen = lastOnline ?? transferablePeers[0]!;
     setSelectedPeerId(chosen.id);
   }, [transferablePeers, selectedPeerId, snapshot?.lastPeerId]);
 
@@ -179,10 +175,17 @@ export function FileTransferTool({
   const handleSendPaths = useCallback(
     async (peer: PeerComputerDto | null, filePaths: readonly string[], sourceLabel: string) => {
       if (!peer) {
-        setNotice({
-          title: '尚未配对目标电脑',
-          message: '请先在「局域网发现」中配对其他电脑，再拖入或粘贴文件发送。',
-        });
+        setNotice(
+          authorizedHostCount > 0
+            ? {
+                title: '当前暂无在线目标电脑',
+                message: '已配对的电脑当前均离线，请确认目标电脑已开启监听后再发送。',
+              }
+            : {
+                title: '尚未配对目标电脑',
+                message: '请先在「局域网发现」中配对其他电脑，再拖入或粘贴文件发送。',
+              },
+        );
         return;
       }
       if (filePaths.length === 0) return;
@@ -214,7 +217,7 @@ export function FileTransferTool({
         });
       }
     },
-    [onSnapshotChange, onToast],
+    [authorizedHostCount, onSnapshotChange, onToast],
   );
 
   const handlePasteFromClipboard = useCallback(
@@ -222,10 +225,17 @@ export function FileTransferTool({
       if (pasteLockRef.current) return;
       const target = peerOverride ?? selectedPeer;
       if (!target) {
-        setNotice({
-          title: '尚未配对目标电脑',
-          message: '请先在「局域网发现」中配对其他电脑，再粘贴文件发送。',
-        });
+        setNotice(
+          authorizedHostCount > 0
+            ? {
+                title: '当前暂无在线目标电脑',
+                message: '已配对的电脑当前均离线，请确认目标电脑已开启监听后再粘贴发送。',
+              }
+            : {
+                title: '尚未配对目标电脑',
+                message: '请先在「局域网发现」中配对其他电脑，再粘贴文件发送。',
+              },
+        );
         return;
       }
       pasteLockRef.current = true;
@@ -263,7 +273,7 @@ export function FileTransferTool({
         pasteLockRef.current = false;
       }
     },
-    [selectedPeer, onSnapshotChange, onToast],
+    [authorizedHostCount, selectedPeer, onSnapshotChange, onToast],
   );
 
   // Global Cmd+V / Ctrl+V paste shortcut while File Transfer tool is open
@@ -324,10 +334,17 @@ export function FileTransferTool({
 
   const handlePickFiles = async () => {
     if (!selectedPeer) {
-      setNotice({
-        title: '尚未配对目标电脑',
-        message: '请先在「局域网发现」中配对其他电脑后再选择文件发送。',
-      });
+      setNotice(
+        authorizedHostCount > 0
+          ? {
+              title: '当前暂无在线目标电脑',
+              message: '已配对的电脑当前均离线，请确认目标电脑已开启监听后再选择文件发送。',
+            }
+          : {
+              title: '尚未配对目标电脑',
+              message: '请先在「局域网发现」中配对其他电脑后再选择文件发送。',
+            },
+      );
       return;
     }
     try {
@@ -392,8 +409,8 @@ export function FileTransferTool({
 
   return (
     <div className="file-transfer-page" data-page="file-transfer">
-      <div className="ft-breadcrumb-bar">
-        <div className="ft-breadcrumb">
+      <div className="ft-breadcrumb-bar ft-single-line-bar">
+        <div className="ft-breadcrumb ft-single-line-left">
           <button
             type="button"
             className="btn btn-sm"
@@ -402,10 +419,14 @@ export function FileTransferTool({
           >
             ← 工具箱
           </button>
-          <span className="ft-breadcrumb-sep">/</span>
-          <span className="ft-breadcrumb-current">文件互传</span>
+          <span
+            className="ft-header-desc"
+            title="选择已配对电脑，拖入或复制粘贴文件与截图直接发送，并查看本机收到的文件。"
+          >
+            选择已配对电脑，拖入或复制粘贴文件与截图直接发送，并查看本机收到的文件。
+          </span>
         </div>
-        <div className="ft-top-actions">
+        <div className="ft-top-actions ft-single-line-actions">
           {onTogglePin && (
             <button
               type="button"
@@ -417,24 +438,6 @@ export function FileTransferTool({
               {pinned ? '已固定到首页' : '固定到首页'}
             </button>
           )}
-          {saveDir && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              data-action="open-transfer-dir"
-              onClick={() => void handleOpenPath(saveDir, false)}
-            >
-              打开收件夹
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm"
-            data-action="open-transfer-settings"
-            onClick={onOpenSettings}
-          >
-            设置保存位置
-          </button>
           <button
             type="button"
             className="btn btn-sm"
@@ -449,19 +452,21 @@ export function FileTransferTool({
       {/* Send Card */}
       <div className="card ft-send-card">
         <div className="ft-peer-row">
-          <span className="ft-peer-label">发送到</span>
           {transferablePeers.length === 0 ? (
             <div className="ft-peer-empty">
-              <span>暂无已配对的可接收电脑</span>
+              <span>
+                {authorizedHostCount > 0
+                  ? '当前暂无在线电脑，请确认已配对电脑在线并开启监听'
+                  : '暂无已配对的可接收电脑'}
+              </span>
               <button type="button" className="btn btn-sm btn-primary" onClick={onOpenDiscovery}>
-                去发现并配对
+                {authorizedHostCount > 0 ? '查看设备状态' : '去发现并配对'}
               </button>
             </div>
           ) : (
             <div className="ft-peer-pills" role="radiogroup" aria-label="选择接收文件的目标电脑">
               {transferablePeers.map((peer) => {
                 const isSelected = selectedPeer?.id === peer.id;
-                const online = peer.connectionStatus === 'connected';
                 const label = peer.alias || peer.name;
                 return (
                   <button
@@ -471,8 +476,8 @@ export function FileTransferTool({
                     aria-checked={isSelected}
                     data-peer-target={peer.id}
                     className={`ft-peer-pill${isSelected ? ' is-selected' : ''}${
-                      !online ? ' is-offline' : ''
-                    }${dragOverPeerId === peer.id ? ' is-drag-over' : ''}`}
+                      dragOverPeerId === peer.id ? ' is-drag-over' : ''
+                    }`}
                     onClick={() => setSelectedPeerId(peer.id)}
                     onDragOver={(e) => {
                       e.preventDefault();
@@ -483,7 +488,7 @@ export function FileTransferTool({
                     }
                     onDrop={(e) => handleDropOnPeer(e, peer)}
                   >
-                    <span className={`dot ${online ? 'dot-success' : 'dot-neutral'}`} />
+                    <span className="dot dot-success" />
                     <span>{label}</span>
                     <span className="ft-peer-pill-meta">{peerTransportTag(peer)}</span>
                   </button>
@@ -526,7 +531,9 @@ export function FileTransferTool({
           <div className="ft-dropzone-title">
             {selectedPeer
               ? `拖入文件，或按 ${pasteShortcutLabel} 粘贴发送至「${selectedPeer.alias || selectedPeer.name}」`
-              : '请先配对一台电脑后开始互传文件'}
+              : authorizedHostCount > 0
+                ? '当前没有在线的已配对电脑，请确认对方已开启监听'
+                : '请先配对一台电脑后开始互传文件'}
           </div>
           <div className="ft-dropzone-sub">
             支持多文件拖拽 · 支持复制文件或截图直接粘贴 · 分块校验与断点续传，不限单文件大小
@@ -579,12 +586,28 @@ export function FileTransferTool({
               本机已接收 ({received.length})
             </button>
           </div>
-          {saveDir && (
-            <div className="ft-dir-inline" title={saveDir}>
-              <span>本机保存至：</span>
-              <code>{saveDir}</code>
-            </div>
-          )}
+          <div className="ft-dir-inline" title={saveDir || undefined}>
+            <span className="ft-dir-label">本机保存至：</span>
+            <code>{saveDir || '默认下载目录'}</code>
+            {saveDir && (
+              <button
+                type="button"
+                className="btn btn-sm ft-dir-action-btn"
+                data-action="open-transfer-dir"
+                onClick={() => void handleOpenPath(saveDir, false)}
+              >
+                打开
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm ft-dir-action-btn"
+              data-action="open-transfer-settings"
+              onClick={onOpenSettings}
+            >
+              设置
+            </button>
+          </div>
         </div>
 
         {subTab === 'sent' ? (

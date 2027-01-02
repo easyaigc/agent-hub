@@ -5236,12 +5236,6 @@ export class HostDesktopServiceController {
     return next;
   }
 
-  async setToolboxPinnedToOverview(pinned: boolean): Promise<ToolboxStateDto> {
-    const next = this.store.setToolboxPinnedToOverview(pinned);
-    this.options.onStateChanged?.();
-    return next;
-  }
-
   async getFileTransferSettings(): Promise<FileTransferSettingsSnapshotDto> {
     const checkedAt = new Date().toISOString();
     const defaultDirectory = resolveDefaultFileTransferDirectory();

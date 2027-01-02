@@ -1304,6 +1304,16 @@ export async function pairEasyWorkLanHost(
   };
 }
 
+function isEasyWorkLoopbackEndpoint(endpoint: string): boolean {
+  try {
+    const parsed = new URL(endpoint);
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 async function withEasyWorkPeerChannel<T>(
   registry: UnifiedPeerRegistry,
   peerSelector: string,
@@ -1312,7 +1322,7 @@ async function withEasyWorkPeerChannel<T>(
     channel: EasyWorkNativeChannel;
     endpointUsed: string;
   }) => Promise<T>,
-  options: { nonFailoverAfterConnect?: boolean } = {},
+  options: { nonFailoverAfterConnect?: boolean; loopbackOnly?: boolean } = {},
 ): Promise<T> {
   const peer = registry.resolvePeer(peerSelector, { agentId: 'easywork' });
   if (peer.agentId !== 'easywork') {
@@ -1331,9 +1341,15 @@ async function withEasyWorkPeerChannel<T>(
     );
   }
   const expectedFp = peer.trustedFingerprint ?? peer.fingerprint;
-  const routes = [...peer.routes].sort((a, b) => Number(b.active) - Number(a.active));
+  const candidateRoutes = options.loopbackOnly
+    ? peer.routes.filter((r) => isEasyWorkLoopbackEndpoint(r.endpoint))
+    : peer.routes;
+  const routes = [...candidateRoutes].sort((a, b) => Number(b.active) - Number(a.active));
   if (routes.length === 0) {
-    throw Object.assign(new Error('PEER_NO_ROUTES'), { code: 'PEER_NO_ROUTES' });
+    throw Object.assign(
+      new Error(options.loopbackOnly ? 'PEER_NO_LOOPBACK_ROUTES' : 'PEER_NO_ROUTES'),
+      { code: options.loopbackOnly ? 'PEER_NO_LOOPBACK_ROUTES' : 'PEER_NO_ROUTES' },
+    );
   }
 
   let lastErr: Error | null = null;
@@ -1841,7 +1857,7 @@ async function readEasyWorkSnapshot(channel: EasyWorkNativeChannel, threadId: st
 export async function fetchEasyWorkHistory(
   registry: UnifiedPeerRegistry,
   peerSelector: string,
-  options: { threadId: string; limit?: number; before?: string },
+  options: { threadId: string; limit?: number; before?: string; loopbackOnly?: boolean },
 ) {
   return await withEasyWorkPeerChannel(
     registry,
@@ -1895,6 +1911,7 @@ export async function fetchEasyWorkHistory(
         ...(typeof res.nextCursor === 'string' ? { nextCursor: res.nextCursor } : {}),
       };
     },
+    ...(options.loopbackOnly ? [{ loopbackOnly: true }] : []),
   );
 }
 
@@ -2274,6 +2291,7 @@ export async function createEasyWorkThread(
     permissionMode?: string;
     model?: string;
     effort?: string;
+    loopbackOnly?: boolean;
   },
 ) {
   const operationId = options.operationId ?? randomUUID();
@@ -2341,7 +2359,7 @@ export async function createEasyWorkThread(
         ...(turnResult ? { turn: turnResult } : {}),
       };
     },
-    { nonFailoverAfterConnect: true },
+    { nonFailoverAfterConnect: true, ...(options.loopbackOnly ? { loopbackOnly: true } : {}) },
   );
 }
 
@@ -2357,6 +2375,7 @@ export async function sendEasyWorkMessage(
     permissionMode?: string;
     model?: string;
     effort?: string;
+    loopbackOnly?: boolean;
   },
 ) {
   const operationId = options.operationId ?? randomUUID();
@@ -2481,7 +2500,7 @@ export async function sendEasyWorkMessage(
         result,
       };
     },
-    { nonFailoverAfterConnect: true },
+    { nonFailoverAfterConnect: true, ...(options.loopbackOnly ? { loopbackOnly: true } : {}) },
   );
 }
 
@@ -2536,7 +2555,7 @@ export async function fetchEasyWorkQueue(
 export async function fetchEasyWorkReceipt(
   registry: UnifiedPeerRegistry,
   peerSelector: string,
-  options: { operationId: string; threadId?: string },
+  options: { operationId: string; threadId?: string; loopbackOnly?: boolean },
 ) {
   return await withEasyWorkPeerChannel(
     registry,
@@ -2564,6 +2583,36 @@ export async function fetchEasyWorkReceipt(
         ...(queue !== undefined ? { queue } : {}),
       };
     },
+    ...(options.loopbackOnly ? [{ loopbackOnly: true }] : []),
+  );
+}
+
+export async function cancelEasyWorkQueue(
+  registry: UnifiedPeerRegistry,
+  peerSelector: string,
+  options: { threadId: string; messageId: string; loopbackOnly?: boolean },
+) {
+  return await withEasyWorkPeerChannel(
+    registry,
+    peerSelector,
+    async ({ peer, channel, endpointUsed }) => {
+      const result = await channel.request('queue/cancel', {
+        threadId: options.threadId,
+        messageId: options.messageId,
+      });
+      const cancelled = isObjectRecord(result) && (result.cancelled === true || result.ok === true);
+      return {
+        operation: 'easywork:queue-cancel',
+        hostId: peer.target.hostId,
+        name: peer.name,
+        endpointUsed,
+        threadId: options.threadId,
+        messageId: options.messageId,
+        cancelled,
+        result,
+      };
+    },
+    { nonFailoverAfterConnect: true, ...(options.loopbackOnly ? { loopbackOnly: true } : {}) },
   );
 }
 
@@ -2574,6 +2623,7 @@ export async function setEasyWorkThreadArchived(
     threadId: string;
     archived: boolean;
     operationId?: string;
+    loopbackOnly?: boolean;
   },
 ) {
   const operationId = (options.operationId ?? randomUUID()).toLowerCase();
@@ -2674,5 +2724,6 @@ export async function setEasyWorkThreadArchived(
         result,
       };
     },
+    ...(options.loopbackOnly ? [{ loopbackOnly: true }] : []),
   );
 }

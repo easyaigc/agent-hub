@@ -70,6 +70,23 @@ import {
 import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
 import { HostDesktopServiceController } from '../apps/host-desktop/dist/main/service-controller.js';
 import { ScheduledTaskEngine } from '../apps/host-agent/dist/scheduled-tasks.js';
+import {
+  cancelScheduledAntigravityQueue,
+  cancelScheduledCodexQueue,
+  cancelScheduledEasyWorkQueue,
+  dispatchScheduledAntigravity,
+  dispatchScheduledCodex,
+  dispatchScheduledEasyWork,
+  findLocalEasyWorkPeer,
+  inspectScheduledAntigravity,
+  inspectScheduledCodex,
+  inspectScheduledEasyWork,
+} from '../apps/host-agent/dist/scheduled-task-dispatch.js';
+import {
+  accept as acceptAntigravityCommand,
+  commands as listAntigravityCommands,
+  receipt as readAntigravityReceipt,
+} from '../apps/host-agent/dist/antigravity/bridge.js';
 import { startHostLocalAdminServer } from '../apps/host-agent/dist/local-admin-ipc.js';
 import { PrivateConnections } from '../apps/host-agent/dist/private-connections.js';
 import {
@@ -2155,6 +2172,1096 @@ test('service-controller merges adjacent remote calendar day when remote timezon
       snap.blocks.map((entry) => entry.block.blockId),
       ['up:sched-early:1', 'up:sched-midday:1'],
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('antigravity scheduled reliability: queue-first reuse, direct queued->completed, interrupted/cancel, effort+heartbeat, intent conflict & UUID normalization', async () => {
+  const dir = createTempDir('scheduled-ag-reliability-');
+  try {
+    const spoolDir = join(dir, 'ag-spool');
+    const dataRoot = join(dir, 'ag-data');
+    mkdirSync(join(spoolDir, 'operations'), { recursive: true });
+    mkdirSync(dataRoot, { recursive: true });
+
+    const binding = {
+      mode: 'machine-v2',
+      directory: spoolDir,
+      dataRoot,
+    };
+    const writeHeartbeat = (effortModels = []) => {
+      writeFileSync(
+        join(spoolDir, 'heartbeat.json'),
+        JSON.stringify({
+          mode: 'machine-v2',
+          startedAt: Date.now() - 1_000,
+          hasConversationService: true,
+          handlers: ['chat-actions'],
+          effortModels,
+        }),
+      );
+    };
+    writeHeartbeat([
+      {
+        id: 'gemini-4-neon',
+        name: 'Gemini Neon',
+        isDefault: false,
+        supportedEfforts: ['high'],
+        defaultEffort: 'high',
+      },
+    ]);
+
+    const targetConv = '59c49987-5bc0-48f8-a4e1-151160a2ae4e';
+    const targetKey = 'antigravity:host-test:ws:rt';
+    const archivedConvs = [];
+
+    // Unrelated cross-session message actively running on the reused conversation.
+    const unrelatedOpId = '33333333-4045-4045-8045-000000000001';
+    acceptAntigravityCommand(binding, {
+      operationId: unrelatedOpId,
+      action: 'send',
+      targetKey,
+      conversationId: targetConv,
+      asUser: true,
+      text: 'unrelated cross-session turn currently running',
+    });
+
+    let nowMs = Date.parse('2027-01-02T11:27:23.000Z');
+    const engine = new ScheduledTaskEngine({
+      directory: join(dir, 'sched'),
+      hostId: 'host-test',
+      hostName: 'Test-Mac',
+      now: () => new Date(nowMs),
+      autoStart: false,
+      dispatchRetryBackoffMs: [5_000, 10_000],
+      dispatchRetryMaxWindowMs: 120_000,
+      dispatchRetryMaxAttempts: 4,
+      dispatcher: {
+        async dispatch({ task, run, renderedPrompt }) {
+          return dispatchScheduledAntigravity({
+            binding,
+            targetKey,
+            task,
+            run,
+            renderedPrompt,
+          });
+        },
+        async inspectRun({ run }) {
+          return inspectScheduledAntigravity({ binding, run });
+        },
+        async cancelQueuedRun({ run }) {
+          cancelScheduledAntigravityQueue({ binding, run });
+        },
+        async archiveSession({ run }) {
+          archivedConvs.push(run.conversationId);
+        },
+      },
+    });
+
+    const reuseTask = engine.createTask({
+      name: '本机总控巡检',
+      agent: 'antigravity',
+      sessionMode: 'reuse',
+      threadId: targetConv,
+      onBusy: 'skip',
+      schedule: { kind: 'interval', intervalMinutes: 45 },
+      prompt: '巡检时间 {time}',
+    });
+
+    // 0. Invalid / traversal clientOperationId rejected; uppercase UUID normalized to lowercase.
+    await assert.rejects(
+      () =>
+        engine.runTaskNow({
+          scheduleId: reuseTask.id,
+          clientOperationId: '../escape-attempt',
+        }),
+      /INVALID_OPERATION_ID|UUID/i,
+    );
+
+    // 1. Busy reused conversation with onBusy='skip' still queues cleanly in machine-v2; uppercase opId normalized.
+    const run1 = await engine.runTaskNow({
+      scheduleId: reuseTask.id,
+      clientOperationId: '44444444-4045-4045-8045-00000000000A',
+    });
+    assert.equal(run1.operationId, '44444444-4045-4045-8045-00000000000a');
+    assert.equal(run1.status, 'queued');
+    assert.equal(run1.conversationId, targetConv);
+    const queuedCmd = listAntigravityCommands(binding).find(
+      (c) => c.operationId === run1.operationId,
+    );
+    assert.ok(queuedCmd);
+    assert.equal(queuedCmd.mode, 'queue');
+
+    // Fast queued -> completed direct sealing (without ever observing 'running') in auto mode!
+    nowMs += 4_000;
+    writeFileSync(
+      join(spoolDir, 'operations', run1.operationId, 'completion.json'),
+      JSON.stringify({
+        outcome: 'completed',
+        reply: '快速巡检完成',
+        finishedAt: new Date(nowMs).toISOString(),
+      }),
+    );
+    await engine.reconcileActiveRuns();
+    assert.equal(engine.getTask(reuseTask.id).lastRun?.status, 'succeeded');
+    assert.equal(engine.getTask(reuseTask.id).lastRun?.summary, '快速巡检完成');
+    assert.equal(archivedConvs.length, 0, 'reuse task must never archive');
+
+    // 2. Reusing another completed operationId with different text/target must fail (full intent check), never adopt or archive.
+    nowMs += 1_000;
+    writeFileSync(
+      join(spoolDir, 'operations', unrelatedOpId, 'completion.json'),
+      JSON.stringify({
+        outcome: 'completed',
+        reply: 'unrelated reply',
+        finishedAt: new Date(nowMs).toISOString(),
+      }),
+    );
+    const newArchiveTask = engine.createTask({
+      name: '新建归档巡检',
+      agent: 'antigravity',
+      sessionMode: 'new-archive',
+      schedule: { kind: 'interval', intervalMinutes: 45 },
+      prompt: '独立巡检',
+    });
+    const conflictRun = await engine.runTaskNow({
+      scheduleId: newArchiveTask.id,
+      clientOperationId: unrelatedOpId,
+    });
+    assert.equal(conflictRun.status, 'failed');
+    assert.match(conflictRun.errorMessage ?? '', /different message/i);
+    assert.equal(archivedConvs.length, 0, 'operationId conflict must never archive unrelated chat');
+
+    // 3. Antigravity completion.outcome='interrupted' must seal as cancelled (never succeeded, never archive).
+    nowMs += 1_000;
+    const interruptedOpId = '44444444-4045-4045-8045-00000000000b';
+    const runInterrupted = await engine.runTaskNow({
+      scheduleId: newArchiveTask.id,
+      clientOperationId: interruptedOpId,
+    });
+    assert.equal(runInterrupted.status, 'running');
+    nowMs += 5_000;
+    writeFileSync(
+      join(spoolDir, 'operations', interruptedOpId, 'completion.json'),
+      JSON.stringify({
+        outcome: 'interrupted',
+        reply: '',
+        finishedAt: new Date(nowMs).toISOString(),
+      }),
+    );
+    await engine.reconcileActiveRuns();
+    assert.equal(engine.getTask(newArchiveTask.id).lastRun?.status, 'cancelled');
+    assert.equal(archivedConvs.length, 0, 'interrupted run must never auto-archive');
+
+    // 4. Manual cancel while queued cancels the upstream Antigravity queue item in spool.
+    nowMs += 1_000;
+    const cancelOpId = '44444444-4045-4045-8045-00000000000c';
+    const runCancel = await engine.runTaskNow({
+      scheduleId: reuseTask.id,
+      clientOperationId: cancelOpId,
+    });
+    assert.equal(runCancel.status, 'queued');
+    await engine.reportRun({
+      runId: runCancel.runId,
+      status: 'cancelled',
+      summary: '手动取消排队任务',
+    });
+    const cancelledCmd = listAntigravityCommands(binding).find((c) => c.operationId === cancelOpId);
+    assert.ok(cancelledCmd);
+    assert.equal(readAntigravityReceipt(binding, cancelledCmd).state, 'cancelled');
+
+    // 5. model + effort with missing heartbeat returns retry_pending; alive heartbeat with unsupported effort fails immediately.
+    nowMs += 1_000;
+    const effortTask = engine.createTask({
+      name: '带推理强度巡检',
+      agent: 'antigravity',
+      sessionMode: 'reuse',
+      threadId: targetConv,
+      model: 'gemini-4-neon',
+      effort: 'high',
+      schedule: { kind: 'interval', intervalMinutes: 45 },
+      prompt: '巡检 {time}',
+    });
+    rmSync(join(spoolDir, 'heartbeat.json'));
+    const effortOpId = '44444444-4045-4045-8045-00000000000d';
+    const runEffort = await engine.runTaskNow({
+      scheduleId: effortTask.id,
+      clientOperationId: effortOpId,
+    });
+    assert.equal(runEffort.status, 'queued');
+    assert.equal(runEffort.dispatchPending, true);
+
+    nowMs += 90_000;
+    writeHeartbeat([
+      {
+        id: 'gemini-4-neon',
+        name: 'Gemini Neon',
+        isDefault: false,
+        supportedEfforts: ['high'],
+        defaultEffort: 'high',
+      },
+    ]);
+    await engine.reconcileActiveRuns();
+    assert.equal(engine.getTask(effortTask.id).lastRun?.dispatchPending, undefined);
+    const landedEffort = listAntigravityCommands(binding).filter(
+      (c) => c.operationId === effortOpId,
+    );
+    assert.equal(landedEffort.length, 1);
+    assert.equal(landedEffort[0].model, 'gemini-4-neon-high');
+    await engine.reportRun({ runId: runEffort.runId, status: 'succeeded', summary: 'ok' });
+
+    // Alive heartbeat WITHOUT requested effort must fail immediately (no retry).
+    nowMs += 1_000;
+    writeHeartbeat([
+      {
+        id: 'gemini-4-neon',
+        name: 'Gemini Neon',
+        isDefault: false,
+        supportedEfforts: ['low'],
+        defaultEffort: 'low',
+      },
+    ]);
+    const badEffortRun = await engine.runTaskNow({
+      scheduleId: effortTask.id,
+      clientOperationId: '44444444-4045-4045-8045-00000000000e',
+    });
+    assert.equal(badEffortRun.status, 'failed');
+    assert.equal(badEffortRun.dispatchPending, undefined);
+    assert.match(badEffortRun.errorMessage ?? '', /ANTIGRAVITY_EFFORT_UNAVAILABLE/);
+
+    // 6. Ambiguous post-intake error (.intake exists) must NEVER retry.
+    nowMs += 1_000;
+    writeHeartbeat();
+    const runIntakeOpId = '44444444-4045-4045-8045-00000000000f';
+    mkdirSync(join(spoolDir, 'operations', `${runIntakeOpId}.intake`), { recursive: true });
+    const runIntake = await engine.runTaskNow({
+      scheduleId: reuseTask.id,
+      clientOperationId: runIntakeOpId,
+    });
+    assert.equal(runIntake.status, 'failed');
+    assert.equal(runIntake.dispatchPending, undefined);
+    assert.match(runIntake.errorMessage ?? '', /intake is incomplete/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('engine retry & race guarantees: immutable frozen snapshot on task edit, strict live deadline, post-await cancel guard, and bounded exhaustion', async () => {
+  const dir = createTempDir('scheduled-retry-safety-');
+  try {
+    let nowMs = Date.parse('2027-01-02T11:27:00.000Z');
+    const dispatchCalls = [];
+    const archivedIds = [];
+    let nextResult = {
+      state: 'retry_pending',
+      errorCode: 'CODEX_TRANSIENT_BUSY',
+      errorMessage: '当前任务进行中，请排队或补充指令',
+    };
+    let inspectCalls = 0;
+    let inspectHook = null;
+
+    const createEngine = () =>
+      new ScheduledTaskEngine({
+        directory: dir,
+        hostId: 'host-safety',
+        hostName: 'Safety-Mac',
+        now: () => new Date(nowMs),
+        autoStart: false,
+        dispatchRetryBackoffMs: [5_000, 10_000],
+        dispatchRetryMaxWindowMs: 60_000,
+        dispatchRetryMaxAttempts: 3,
+        dispatcher: {
+          async dispatch(req) {
+            dispatchCalls.push({
+              runId: req.run.runId,
+              operationId: req.run.operationId,
+              sessionMode: req.task.sessionMode,
+              threadId: req.task.threadId,
+              prompt: req.renderedPrompt,
+            });
+            return nextResult;
+          },
+          async inspectRun(req) {
+            inspectCalls++;
+            if (inspectHook) return await inspectHook(req);
+            return {
+              phase: 'completed',
+              exactOperationMatch: true,
+              finishedAt: '2027-01-02T10:00:00.000Z', // deliberately earlier than startedAt
+              summary: 'done',
+            };
+          },
+          async archiveSession(req) {
+            archivedIds.push(req.run.threadId);
+          },
+        },
+      });
+
+    const engine = createEngine();
+    const task = engine.createTask({
+      name: 'Codex 复用巡检',
+      agent: 'codex',
+      sessionMode: 'reuse',
+      threadId: 'thr-reuse-A',
+      schedule: { kind: 'interval', intervalMinutes: 30 },
+      prompt: '原正文 {time}',
+    });
+
+    // 1. Trigger hits retry_pending -> edit task to new-archive + new prompt -> reload from disk -> retry MUST still use frozen reuse thr-reuse-A + old prompt, and NEVER archive thr-reuse-A!
+    const run1 = await engine.runTaskNow({ scheduleId: task.id });
+    assert.equal(run1.status, 'queued');
+    assert.equal(run1.dispatchPending, true);
+    nowMs += 2_000;
+    await engine.reconcileActiveRuns();
+    assert.equal(inspectCalls, 0, 'must not call inspectRun while dispatchPending=true');
+
+    engine.updateTask(task.id, {
+      sessionMode: 'new-archive',
+      threadId: null,
+      prompt: '编辑后的新正文',
+    });
+
+    const restarted = createEngine();
+    nowMs += 6_000;
+    nextResult = { state: 'running', threadId: 'thr-reuse-A', turnId: 'turn-ok' };
+    await restarted.reconcileActiveRuns();
+    assert.equal(dispatchCalls.length, 2);
+    assert.equal(dispatchCalls[1].operationId, dispatchCalls[0].operationId);
+    assert.equal(dispatchCalls[1].sessionMode, 'reuse');
+    assert.equal(dispatchCalls[1].threadId, 'thr-reuse-A');
+    assert.equal(dispatchCalls[1].prompt, dispatchCalls[0].prompt);
+
+    // Completing run1 must NOT archive thr-reuse-A, and must clamp finishedAt >= startedAt.
+    nowMs += 10_000;
+    await restarted.reconcileActiveRuns();
+    const settledRun1 = restarted.getTask(task.id).lastRun;
+    assert.equal(settledRun1?.status, 'succeeded');
+    assert.equal(archivedIds.length, 0, 'edited task must never archive a run started as reuse');
+    assert.ok(
+      Date.parse(settledRun1.finishedAt) >= Date.parse(settledRun1.startedAt),
+      'finishedAt must never precede startedAt',
+    );
+
+    // 2. Post-await guard: if reportRun(cancelled) arrives during async inspectRun(), stale idle must not overwrite cancelled.
+    nowMs += 1_000;
+    restarted.updateTask(task.id, {
+      sessionMode: 'reuse',
+      threadId: 'thr-reuse-A',
+      completionMode: 'explicit',
+      idleWarnMinutes: 1,
+    });
+    nextResult = { state: 'running', threadId: 'thr-reuse-A', turnId: 'turn-race' };
+    const runRace = await restarted.runTaskNow({ scheduleId: task.id });
+    assert.equal(runRace.status, 'running');
+    inspectHook = async ({ run }) => {
+      await restarted.reportRun({ runId: run.runId, status: 'cancelled', summary: '手动取消' });
+      nowMs += 120_000;
+      return { phase: 'idle', summary: 'stale idle' };
+    };
+    await restarted.reconcileActiveRuns();
+    assert.equal(restarted.getTask(task.id).lastRun?.status, 'cancelled');
+    inspectHook = null;
+
+    // 3. Strict hard deadline (no +30s grace): at exact maxWindowMs (60s), pending retry seals as failed without dispatching.
+    nowMs += 1_000;
+    restarted.updateTask(task.id, { completionMode: 'auto', timeoutMinutes: 5 });
+    nextResult = {
+      state: 'retry_pending',
+      errorCode: 'CODEX_TRANSIENT_BUSY',
+      errorMessage: 'busy',
+    };
+    const runDeadline = await restarted.runTaskNow({ scheduleId: task.id });
+    const callsBeforeDeadline = dispatchCalls.length;
+    nowMs += 60_000; // exactly maxWindowMs (60s)
+    await restarted.reconcileActiveRuns();
+    assert.equal(
+      dispatchCalls.length,
+      callsBeforeDeadline,
+      'must not retry at/past strict maxWindowMs',
+    );
+    assert.equal(restarted.getTask(task.id).lastRun?.runId, runDeadline.runId);
+    assert.equal(restarted.getTask(task.id).lastRun?.status, 'failed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codex scheduled dispatch & inspect: desktop-runtime creation, generationSettings native queue, receipt-bound inspect, and queue cancel', async () => {
+  const baseTask = {
+    id: 'sch-codex-1',
+    hostId: 'host-codex',
+    hostName: 'Test-Mac',
+    name: 'Codex 定时任务',
+    agent: 'codex',
+    projectId: 'proj-1',
+    sessionMode: 'reuse',
+    threadId: 'thr-1',
+    model: 'gpt-6.3-astra',
+    effort: 'xhigh',
+    schedule: {
+      kind: 'interval',
+      cron: '',
+      timezone: 'UTC',
+      intervalMinutes: 30,
+      humanSummary: '每 30 分钟',
+    },
+    prompt: 'check',
+    onBusy: 'skip',
+    onMissed: 'skip',
+    completionMode: 'auto',
+    idleWarnMinutes: 15,
+    timeoutMinutes: 60,
+    enabled: true,
+    createdAt: '2027-01-02T10:00:00.000Z',
+    updatedAt: '2027-01-02T10:00:00.000Z',
+    nextRunAt: null,
+    averageDurationMs: null,
+    lastRun: null,
+  };
+  const baseRun = {
+    runId: 'run-codex-1',
+    scheduleId: 'sch-codex-1',
+    operationId: '55555555-4045-4045-8045-000000000001',
+    hostId: 'host-codex',
+    agent: 'codex',
+    triggerSource: 'schedule',
+    completionMode: 'auto',
+    status: 'running',
+    threadId: 'thr-1',
+    scheduledAt: '2027-01-02T11:27:00.000Z',
+    updatedAt: '2027-01-02T11:27:00.000Z',
+  };
+
+  // 1. Offline runtime always returns retry_pending without blindly adopting unverified receipts.
+  const offlineRes = await dispatchScheduledCodex({
+    task: baseTask,
+    run: baseRun,
+    renderedPrompt: 'check',
+    session: {
+      hostId: 'host-codex',
+      ready: false,
+      mode: 'desktop-runtime',
+      capabilities: [],
+      async createThread() {
+        throw new Error('offline');
+      },
+      async submit() {
+        throw new Error('offline');
+      },
+    },
+  });
+  assert.equal(offlineRes.state, 'retry_pending');
+  assert.equal(offlineRes.errorCode, 'CODEX_RUNTIME_DISCONNECTED');
+
+  // 2. Busy reused thread checks real `runtime.generationSettings` (not stripped `thread.*`).
+  const compatModes = [];
+  const busyQueueRes = await dispatchScheduledCodex({
+    task: baseTask,
+    run: baseRun,
+    renderedPrompt: 'check',
+    session: {
+      hostId: 'host-codex',
+      ready: true,
+      mode: 'desktop-runtime',
+      capabilities: ['queue:native'],
+      async createThread() {
+        throw new Error('must not create');
+      },
+      async submit(caller) {
+        compatModes.push(caller.mode);
+        if (caller.mode === 'next-turn') {
+          throw Object.assign(new Error('当前任务进行中，请排队或补充指令'), { status: 409 });
+        }
+        return { state: 'queued', turnId: null };
+      },
+      async refreshHistory() {
+        return {
+          thread: { id: 'thr-1' }, // real threadSummary strips permissionMode/model/effort
+          runtime: {
+            state: 'running',
+            generationSettings: {
+              permissionMode: 'full-access',
+              model: 'gpt-6.3-astra',
+              effort: 'xhigh',
+            },
+          },
+        };
+      },
+    },
+  });
+  assert.deepEqual(compatModes, ['next-turn', 'queue']);
+  assert.equal(busyQueueRes.state, 'queued');
+
+  // 3. New-session creation in desktop-runtime uses prepareDesktopCreation + submitDesktopCreation (never createThread or duplicate submit).
+  let prepareCalls = 0;
+  let submitDesktopCalls = 0;
+  let directSubmitCalls = 0;
+  const newTask = { ...baseTask, sessionMode: 'new-archive', threadId: null };
+  const newRun = { ...baseRun, threadId: null };
+  const desktopCreated = await dispatchScheduledCodex({
+    task: newTask,
+    run: newRun,
+    renderedPrompt: 'check',
+    session: {
+      hostId: 'host-codex',
+      ready: true,
+      mode: 'desktop-runtime',
+      capabilities: ['threads:create'],
+      async createThread() {
+        throw new Error('createThread must not be called in desktop-runtime');
+      },
+      prepareDesktopCreation(input) {
+        prepareCalls++;
+        assert.equal(input.clientOperationId, newRun.operationId);
+        assert.equal(input.permissionMode, 'full-access');
+        return {
+          clientOperationId: input.clientOperationId,
+          projectId: input.projectId,
+          phase: 'prepared',
+          threadId: null,
+          error: null,
+        };
+      },
+      async submitDesktopCreation(id) {
+        submitDesktopCalls++;
+        assert.equal(id, newRun.operationId);
+        return {
+          clientOperationId: id,
+          projectId: 'proj-1',
+          phase: 'submitted',
+          threadId: null,
+          error: null,
+        };
+      },
+      async submit() {
+        directSubmitCalls++;
+        return { state: 'running' };
+      },
+    },
+  });
+  assert.equal(prepareCalls, 1);
+  assert.equal(submitDesktopCalls, 1);
+  assert.equal(directSubmitCalls, 0, 'desktop creation already submits first message');
+  assert.equal(desktopCreated.state, 'running');
+  assert.equal(desktopCreated.dispatchViaDesktopCreation, true);
+  assert.equal(desktopCreated.dispatchReceiptId, `first-${newRun.operationId}`);
+
+  // 4. Shared/managed runtime createThread reads real top-level `id` from threadSummary().
+  let sharedCreateCalls = 0;
+  const sharedFirst = await dispatchScheduledCodex({
+    task: newTask,
+    run: newRun,
+    renderedPrompt: 'check',
+    session: {
+      hostId: 'host-codex',
+      ready: true,
+      mode: 'shared-runtime',
+      capabilities: [],
+      async createThread() {
+        sharedCreateCalls++;
+        return { id: 'thr-top-level-id', hostId: 'host-codex', projectId: 'proj-1', state: 'idle' };
+      },
+      async submit() {
+        throw Object.assign(new Error('原桌面归属校验超时，消息未提交'), {
+          status: 503,
+          code: 'DESKTOP_SHARED_LISTENER_TIMEOUT',
+        });
+      },
+    },
+  });
+  assert.equal(sharedCreateCalls, 1);
+  assert.equal(sharedFirst.state, 'retry_pending');
+  assert.equal(sharedFirst.threadId, 'thr-top-level-id');
+
+  // 5. inspectScheduledCodex binds strictly to receipt: queued stays queued during unrelated running turn; uncertain/not-accepted never fake completed on idle; cancelled maps to cancelled.
+  const queuedInspect = await inspectScheduledCodex({
+    run: { ...baseRun, status: 'queued' },
+    session: {
+      hostId: 'host-codex',
+      ready: true,
+      capabilities: [],
+      async createThread() {
+        throw new Error('unused');
+      },
+      async submit() {
+        throw new Error('unused');
+      },
+      async refreshHistory() {
+        return {
+          runtime: { state: 'running', turnId: 'unrelated-turn', approvals: [] },
+          messages: [],
+        };
+      },
+      replyDeliveryStatus() {
+        return { status: 'accepted', receipt: { state: 'queued', turnId: null } };
+      },
+    },
+  });
+  assert.equal(queuedInspect?.phase, 'queued');
+  assert.equal(queuedInspect?.turnId, undefined);
+
+  const uncertainInspect = await inspectScheduledCodex({
+    run: { ...baseRun, status: 'running' },
+    session: {
+      hostId: 'host-codex',
+      ready: true,
+      capabilities: [],
+      async createThread() {
+        throw new Error('unused');
+      },
+      async submit() {
+        throw new Error('unused');
+      },
+      async refreshHistory() {
+        return {
+          runtime: { state: 'idle', turnId: null, approvals: [] },
+          messages: [
+            { role: 'assistant', text: 'old reply', updatedAt: '2027-01-02T10:00:00.000Z' },
+          ],
+        };
+      },
+      replyDeliveryStatus() {
+        return { status: 'accepted', receipt: { state: 'uncertain', turnId: null } };
+      },
+    },
+  });
+  assert.equal(
+    uncertainInspect?.phase,
+    'unknown',
+    'uncertain receipt must never seal on idle thread',
+  );
+
+  const notAcceptedInspect = await inspectScheduledCodex({
+    run: { ...baseRun, status: 'running' },
+    session: {
+      hostId: 'host-codex',
+      ready: true,
+      capabilities: [],
+      async createThread() {
+        throw new Error('unused');
+      },
+      async submit() {
+        throw new Error('unused');
+      },
+      async refreshHistory() {
+        return { runtime: { state: 'idle', turnId: null, approvals: [] }, messages: [] };
+      },
+      replyDeliveryStatus() {
+        return { status: 'not-accepted', receipt: null };
+      },
+    },
+  });
+  assert.equal(notAcceptedInspect?.phase, 'failed');
+
+  // 6. cancelScheduledCodexQueue forwards to session.cancelQueue.
+  const cancelledPairs = [];
+  await cancelScheduledCodexQueue({
+    run: { ...baseRun, status: 'queued' },
+    session: {
+      hostId: 'host-codex',
+      ready: true,
+      capabilities: [],
+      async createThread() {
+        throw new Error('unused');
+      },
+      async submit() {
+        throw new Error('unused');
+      },
+      cancelQueue(threadId, id) {
+        cancelledPairs.push([threadId, id]);
+      },
+    },
+  });
+  assert.deepEqual(cancelledPairs, [['thr-1', baseRun.operationId]]);
+});
+
+test('easywork scheduled dispatch & inspect: loopback-only peer selection, deliveryStatus check, and top-level history/receipt inspection', async () => {
+  const remoteOnlyRegistry = {
+    listPeers() {
+      return [
+        {
+          id: 'ew-remote',
+          agentId: 'easywork',
+          authorizationStatus: 'authorized',
+          routes: [{ endpoint: 'https://192.168.8.199:4319' }],
+        },
+      ];
+    },
+  };
+  assert.equal(
+    findLocalEasyWorkPeer(remoteOnlyRegistry),
+    null,
+    'must never fall back to remote peer',
+  );
+
+  const localRegistry = {
+    listPeers() {
+      return [
+        {
+          id: 'ew-local',
+          agentId: 'easywork',
+          authorizationStatus: 'authorized',
+          routes: [{ endpoint: 'https://127.0.0.1:4319' }],
+        },
+      ];
+    },
+  };
+  const task = {
+    id: 'sch-ew-1',
+    hostId: 'host-ew',
+    hostName: 'Test-Mac',
+    name: 'EW 巡检',
+    agent: 'easywork',
+    projectId: null,
+    sessionMode: 'reuse',
+    threadId: 'ew-thr-1',
+    schedule: {
+      kind: 'interval',
+      cron: '',
+      timezone: 'UTC',
+      intervalMinutes: 30,
+      humanSummary: '每 30 分钟',
+    },
+    prompt: 'check',
+    onBusy: 'skip',
+    onMissed: 'skip',
+    completionMode: 'auto',
+    idleWarnMinutes: 15,
+    timeoutMinutes: 60,
+    enabled: true,
+    createdAt: '2027-01-02T10:00:00.000Z',
+    updatedAt: '2027-01-02T10:00:00.000Z',
+    nextRunAt: null,
+    averageDurationMs: null,
+    lastRun: null,
+  };
+  const run = {
+    runId: 'run-ew-1',
+    scheduleId: 'sch-ew-1',
+    operationId: '66666666-4045-4045-8045-000000000001',
+    hostId: 'host-ew',
+    agent: 'easywork',
+    triggerSource: 'schedule',
+    completionMode: 'auto',
+    status: 'running',
+    threadId: 'ew-thr-1',
+    scheduledAt: '2027-01-02T11:27:00.000Z',
+    updatedAt: '2027-01-02T11:27:00.000Z',
+  };
+
+  // Rejected EasyWork send with mode='queue' must return failed (never misclassified as queued), and always passes loopbackOnly=true.
+  const failedRes = await dispatchScheduledEasyWork({
+    task,
+    run,
+    renderedPrompt: 'check',
+    deps: {
+      registry: localRegistry,
+      async sendMessage(_reg, _peerId, opts) {
+        assert.equal(opts.loopbackOnly, true, 'must enforce loopbackOnly at channel layer');
+        return {
+          mode: 'queue',
+          deliveryStatus: 'failed',
+          deliveryConfirmed: false,
+          result: { state: 'rejected', error: 'queue full' },
+        };
+      },
+    },
+  });
+  assert.equal(failedRes.state, 'failed');
+  assert.equal(failedRes.errorMessage, 'queue full');
+
+  // Native EWDAP/1 queued reply (`result.state='queued'`) must classify as queued, not running.
+  const queuedRes = await dispatchScheduledEasyWork({
+    task,
+    run,
+    renderedPrompt: 'check',
+    deps: {
+      registry: localRegistry,
+      async sendMessage(_reg, _peerId, opts) {
+        assert.equal(opts.loopbackOnly, true);
+        return {
+          mode: 'queue',
+          deliveryStatus: 'delivered',
+          deliveryConfirmed: true,
+          result: { state: 'queued', queueSource: 'native', queuePresent: true },
+        };
+      },
+    },
+  });
+  assert.equal(queuedRes.state, 'queued');
+
+  // Real EWDAP/1 queued item (`queue.queuePresent=true`) stays queued even if previous turn just went idle!
+  const stillQueuedInspect = await inspectScheduledEasyWork({
+    run: { ...run, status: 'queued', turnId: null },
+    deps: {
+      registry: localRegistry,
+      async fetchReceipt(_reg, _peerId, opts) {
+        assert.equal(opts.loopbackOnly, true);
+        return {
+          command: { state: 'completed', response: { ok: true, result: { state: 'queued' } } },
+          queue: {
+            clientMessageId: run.operationId,
+            threadId: 'ew-thr-1',
+            state: 'queued',
+            queuePresent: true,
+          },
+        };
+      },
+      async fetchHistory() {
+        throw new Error('must not steal idle history while queuePresent=true');
+      },
+    },
+  });
+  assert.equal(stillQueuedInspect?.phase, 'queued');
+
+  // Uncertain / empty receipt with no confirmed runId must NOT seal on idle thread!
+  const unconfirmedInspect = await inspectScheduledEasyWork({
+    run: { ...run, status: 'running', turnId: null },
+    deps: {
+      registry: localRegistry,
+      async fetchReceipt() {
+        return { command: null };
+      },
+      async fetchHistory(_reg, _peerId, opts) {
+        assert.equal(opts.loopbackOnly, true);
+        return {
+          state: 'idle',
+          requiresAction: false,
+          pendingApprovalCount: 0,
+          pendingQuestionCount: 0,
+          messages: [
+            { id: 'm-prev', role: 'assistant', runId: 'ew-prev-turn', text: 'old turn reply' },
+          ],
+        };
+      },
+    },
+  });
+  assert.equal(unconfirmedInspect?.phase, 'unknown');
+
+  // Outer command.state='completed' with response.result.runId + idle history with matching runId seals completed!
+  const completedInspect = await inspectScheduledEasyWork({
+    run: { ...run, status: 'queued', turnId: null },
+    deps: {
+      registry: localRegistry,
+      async fetchReceipt() {
+        return {
+          command: {
+            state: 'completed',
+            response: { ok: true, result: { state: 'submitted', runId: 'ew-turn-9' } },
+          },
+          queue: null,
+        };
+      },
+      async fetchHistory() {
+        return {
+          state: 'idle',
+          requiresAction: false,
+          pendingApprovalCount: 0,
+          pendingQuestionCount: 0,
+          messages: [{ id: 'm1', role: 'assistant', runId: 'ew-turn-9', text: 'EW 巡检完成' }],
+        };
+      },
+    },
+  });
+  assert.equal(completedInspect?.phase, 'completed');
+  assert.equal(completedInspect?.exactOperationMatch, true);
+  assert.equal(completedInspect?.summary, 'EW 巡检完成');
+
+  // Top-level hist.state='failed' with confirmed runId seals failed instead of hanging unknown.
+  const failedHistInspect = await inspectScheduledEasyWork({
+    run: { ...run, status: 'running', turnId: 'ew-turn-fail' },
+    deps: {
+      registry: localRegistry,
+      async fetchReceipt() {
+        return {
+          command: {
+            state: 'completed',
+            response: { ok: true, result: { state: 'submitted', runId: 'ew-turn-fail' } },
+          },
+        };
+      },
+      async fetchHistory() {
+        return { state: 'failed', messages: [] };
+      },
+    },
+  });
+  assert.equal(failedHistInspect?.phase, 'failed');
+
+  // cancelScheduledEasyWorkQueue confirms queue/cancel with loopbackOnly=true.
+  const ewCancelled = await cancelScheduledEasyWorkQueue({
+    run: { ...run, status: 'queued' },
+    deps: {
+      registry: localRegistry,
+      async cancelQueue(_reg, _peerId, opts) {
+        assert.equal(opts.loopbackOnly, true);
+        assert.equal(opts.threadId, 'ew-thr-1');
+        assert.equal(opts.messageId, run.operationId);
+        return { cancelled: true };
+      },
+    },
+  });
+  assert.equal(ewCancelled, true);
+});
+
+test('R2 regressions: bounded public run payload, cross-task & uppercase opId dedupe, agent-edit routing, running->queued recovery, durable queueCancelPending, and Codex read-only inspectDesktopCreation', async () => {
+  const dir = createTempDir('scheduled-r2-regressions-');
+  try {
+    let nowMs = Date.parse('2027-01-02T12:00:00.000Z');
+    const routedAgents = [];
+    let cancelConfirmed = false;
+    let upstreamPhase = 'queued';
+
+    const makeEngine = () =>
+      new ScheduledTaskEngine({
+        directory: dir,
+        hostId: 'host-r2',
+        hostName: 'R2-Mac',
+        now: () => new Date(nowMs),
+        autoStart: false,
+        dispatcher: {
+          async dispatch({ run }) {
+            routedAgents.push(`dispatch:${run.agent}`);
+            return { state: 'running', threadId: 'thr-r2-1' };
+          },
+          async inspectRun({ run }) {
+            routedAgents.push(`inspect:${run.agent}`);
+            return { phase: upstreamPhase, threadId: 'thr-r2-1' };
+          },
+          async cancelQueuedRun({ run }) {
+            routedAgents.push(`cancel:${run.agent}`);
+            return cancelConfirmed;
+          },
+        },
+      });
+
+    const engine = makeEngine();
+    // 1. Huge expanded prompt (100-char name * 180 placeholders) must NOT bloat public run JSON!
+    const longName = '巡检任务'.repeat(25); // 100 chars
+    const taskA = engine.createTask({
+      name: longName,
+      agent: 'codex',
+      sessionMode: 'reuse',
+      threadId: 'thr-r2-1',
+      schedule: { kind: 'interval', intervalMinutes: 30 },
+      prompt: '{scheduleName} '.repeat(180),
+    });
+    const taskB = engine.createTask({
+      name: '任务 B',
+      agent: 'antigravity',
+      sessionMode: 'new-archive',
+      schedule: { kind: 'interval', intervalMinutes: 30 },
+      prompt: 'task B',
+    });
+
+    const opA = '77777777-4045-4045-8045-00000000000A';
+    const runA = await engine.runTaskNow({ scheduleId: taskA.id, clientOperationId: opA });
+    assert.equal('dispatchSnapshot' in runA, false, 'public run must not expose dispatchSnapshot');
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(runA), 'utf8') < 2048,
+      'public run record must stay well below 16 KiB CLI budget',
+    );
+
+    // 2. Reusing task A's operationId on task B must reject with OPERATION_ID_CONFLICT.
+    await assert.rejects(
+      () => engine.runTaskNow({ scheduleId: taskB.id, clientOperationId: opA.toLowerCase() }),
+      /OPERATION_ID_CONFLICT|其他定时任务/,
+    );
+
+    // 3. Edit taskA agent from codex -> antigravity mid-flight; reload from disk:
+    //    - uppercase/lowercase opA still deduplicates
+    //    - reconcile recovers running -> queued using frozen run.agent ('codex', NOT edited 'antigravity')
+    engine.updateTask(taskA.id, { agent: 'antigravity' });
+    const reloaded = makeEngine();
+    const deduped = await reloaded.runTaskNow({
+      scheduleId: taskA.id,
+      clientOperationId: opA.toLowerCase(),
+    });
+    assert.equal(deduped.runId, runA.runId);
+
+    await reloaded.reconcileActiveRuns();
+    assert.equal(reloaded.getTask(taskA.id).lastRun?.status, 'queued');
+    assert.equal(routedAgents.at(-1), 'inspect:codex', 'must route inspect by frozen run.agent');
+
+    // 4. Cancel while queued when upstream cancel returns false -> sets queueCancelPending=true and blocks new trigger until confirmed!
+    cancelConfirmed = false;
+    await reloaded.reportRun({ runId: runA.runId, status: 'cancelled', summary: '取消排队' });
+    assert.equal(reloaded.getTask(taskA.id).lastRun?.queueCancelPending, true);
+    assert.equal(routedAgents.at(-1), 'cancel:codex', 'must route cancel by frozen run.agent');
+    await assert.rejects(
+      () => reloaded.runTaskNow({ scheduleId: taskA.id }),
+      /SCHEDULED_TASK_ALREADY_RUNNING|并发保护/,
+      'unconfirmed queueCancelPending must block overlapping next run',
+    );
+
+    // Once upstream cancel succeeds on next reconcile, queueCancelPending clears and new trigger is allowed.
+    cancelConfirmed = true;
+    await reloaded.reconcileActiveRuns();
+    assert.equal(reloaded.getTask(taskA.id).lastRun?.queueCancelPending, undefined);
+
+    // 5. Codex read-only inspectDesktopCreation recovery (even without dispatchViaDesktopCreation flag persisted) + RenderItem runId/createdAt.
+    let inspectCreationCalls = 0;
+    const recoveredCodex = await inspectScheduledCodex({
+      task: { ...taskA, agent: 'codex', sessionMode: 'new-archive', threadId: null },
+      run: {
+        runId: 'run-dc-crash',
+        scheduleId: taskA.id,
+        operationId: '88888888-4045-4045-8045-000000000001',
+        hostId: 'host-r2',
+        agent: 'codex',
+        triggerSource: 'schedule',
+        completionMode: 'auto',
+        status: 'running',
+        threadId: null,
+        scheduledAt: '2027-01-02T12:00:00.000Z',
+        startedAt: '2027-01-02T12:00:00.000Z',
+        updatedAt: '2027-01-02T12:00:00.000Z',
+      },
+      session: {
+        hostId: 'host-r2',
+        ready: true,
+        mode: 'desktop-runtime',
+        capabilities: [],
+        async createThread() {
+          throw new Error('unused');
+        },
+        async submit() {
+          throw new Error('unused');
+        },
+        async inspectDesktopCreation(id) {
+          inspectCreationCalls++;
+          return {
+            clientOperationId: id,
+            projectId: null,
+            phase: 'confirmed',
+            threadId: 'thr-dc-1',
+            error: null,
+          };
+        },
+        async refreshHistory() {
+          return {
+            runtime: { state: 'idle', approvals: [] },
+            messages: [
+              {
+                role: 'assistant',
+                runId: 'turn-dc-1',
+                createdAt: '2027-01-02T12:01:00.000Z',
+                text: '桌面新建首轮完成',
+              },
+            ],
+          };
+        },
+        replyDeliveryStatus(threadId, clientMessageId) {
+          assert.equal(threadId, 'thr-dc-1');
+          assert.equal(clientMessageId, 'first-88888888-4045-4045-8045-000000000001');
+          return { status: 'accepted', receipt: { state: 'completed', turnId: 'turn-dc-1' } };
+        },
+      },
+    });
+    assert.equal(inspectCreationCalls, 1);
+    assert.equal(recoveredCodex?.phase, 'completed');
+    assert.equal(recoveredCodex?.summary, '桌面新建首轮完成');
+    assert.equal(recoveredCodex?.finishedAt, '2027-01-02T12:01:00.000Z');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

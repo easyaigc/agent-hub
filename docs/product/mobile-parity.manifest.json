@@ -28143,6 +28143,18 @@
         "packages/protocol/src/index.ts": "cafc7968e37c73e57cb99b99a8f0fec56f88e956d47592ce1acef3b7e4793b7d",
         "packages/protocol/src/relay-transport.ts": "e8d7a7dcf7e3ea5ba44924c001ddb3c25e20dc4ad241047b7cdad943ed9ed1c5"
       }
+    },
+    {
+      "id": "scheduled-task-dispatch-reliability-20270102",
+      "baseCommit": "1e266b53a111d00f063a794e76e1d5963c98632f",
+      "features": ["F79"],
+      "summary": "Host 定时任务投递与对账可靠性加固：复用会话优先原生排队、严格前置拒收零重复重试、冻结每轮快照与三端回执/撤队对齐。本次未修改 iOS 或 Android 界面与验收状态。",
+      "files": {
+        "apps/host-agent/src/runtime-server.ts": "1f45bdf7e8644896e4552856959a26ecf69b6eb8f0e6780001ed78f394841cd0",
+        "apps/host-agent/src/scheduled-task-dispatch.ts": "9750e181b10263df5bee0afae826ad0136fa310d6a05e90d3e987431b1264fa3",
+        "apps/host-agent/src/scheduled-tasks.ts": "c8d5835f224e5868991d528c91a7ca8d993f5f99a5401d746370ae386a1a9d8e",
+        "packages/protocol/src/scheduled-tasks.ts": "5138e0329ffdeb86fd594f6114d346438ce8a28c8cf04efa390cc4d4c92fc6d2"
+      }
     }
   ]
 }

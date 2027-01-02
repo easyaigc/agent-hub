@@ -1962,7 +1962,7 @@ export async function runAgentHubCli(
         printBoundedJson(
           {
             operation: 'schedule:run',
-            deliveryConfirmed: run.status !== 'failed',
+            deliveryConfirmed: run.status !== 'failed' && run.dispatchPending !== true,
             run,
           },
           activeSecrets,

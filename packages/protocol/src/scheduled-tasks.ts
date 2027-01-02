@@ -75,6 +75,20 @@ export interface ScheduledTaskRunRecord {
   errorCode?: string | null;
   errorMessage?: string | null;
   lastUpstreamIdleAt?: string | null;
+  /** True only after a confirmed pre-intake transient rejection; cleared on disk before each retry so crashes mid-dispatch never replay. */
+  dispatchPending?: boolean;
+  /** Total dispatch attempts started for this run. */
+  dispatchAttempts?: number;
+  /** Earliest ISO timestamp for the next bounded retry while dispatchPending is true. */
+  nextDispatchRetryAt?: string | null;
+  /** Frozen ISO timestamp used to render prompt variables so retries produce the exact byte-identical payload for idempotency checks. */
+  promptRenderedAt?: string;
+  /** Upstream receipt/message identifier when it differs from run.operationId (e.g. 'first-<opId>' for Codex desktop creation). */
+  dispatchReceiptId?: string | null;
+  /** True when Codex new-session creation used DesktopCreationBroker instead of direct createThread + submit. */
+  dispatchViaDesktopCreation?: boolean;
+  /** True when a locally cancelled/timed-out queued run still awaits confirmed upstream queue cancellation. */
+  queueCancelPending?: boolean;
   updatedAt: string;
 }
 

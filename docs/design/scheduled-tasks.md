@@ -14,9 +14,10 @@
 
 ### 2.1 免点击后台直发
 
-- **Antigravity**：Host 后台直接通过 `apps/host-agent/src/antigravity/bridge.ts`（Sidecar v2）投递新建或续聊消息，无需人工点「启动」，桌面 GUI 关闭照常触发。
-- **Codex**：Host 后台直连原桌面运行时，默认按 `full-access` 无人值守执行，支持忙时原生队列（`queue`）。
-- **EasyWork**：通过 `:4319` EWDAP/1 加密通道投递，默认 `allow_all` 免弹窗执行。
+- **Antigravity**：Host 后台直接通过 `apps/host-agent/src/antigravity/bridge.ts`（Sidecar v2）投递新建或续聊消息，无需人工点「启动」，桌面 GUI 关闭照常触发。复用已有会话（`reuse`）在 `machine-v2` 下始终优先走原生队列（`mode: 'queue'`），避免因目标会话此刻正在处理其他消息而 409 拒发或擅自新建会话破坏上下文。
+- **Codex**：Host 后台直连原桌面运行时，默认按 `full-access` 无人值守执行；复用会话空闲时直发，忙时优先复用兼容原生队列或在严格前置拦截（未创建回执）后安全退避等待。
+- **EasyWork**：通过 `:4319` EWDAP/1 加密通道投递，默认 `allow_all` 免弹窗执行；复用会话走 `auto` 自动忙时入队。
+- **不重复投递的前置重试边界**：仅当上游返回已确认的「入队前 / 建回执前」瞬时忙碌或未就绪拒绝（如 Sidecar 未就绪、Codex 运行时未连接或忙时前置 409）时，引擎才保持 `queued` 状态并复用同一 `operationId` 与冻结提示词做有界退避重试；每次发起投递前先在磁盘清除待重试标记，崩溃或遇到未知/入队后错误绝不自动重放。
 
 ### 2.2 混合收口模式（解决多轮 / 跨机异步误判结束）
 

@@ -1,12 +1,9 @@
 import { startOptionalCpuProfile } from './cpu-profile-control.js';
 import { antigravityDesktop, deriveAntigravityTarget } from './antigravity/routes.js';
 import {
-  accept as acceptAntigravityCommand,
   acceptChatAction as acceptAntigravityChatAction,
   BridgeError,
-  commands as listAntigravityCommands,
   readConversationsSnapshot as readAntigravityConversationsSnapshot,
-  receipt as readAntigravityReceipt,
 } from './antigravity/bridge.js';
 import {
   ANTIGRAVITY_VOICE_PROVIDER_ID,
@@ -72,17 +69,26 @@ import {
   type NetworkMode,
 } from '@codex-manage/protocol';
 import {
-  createEasyWorkThread,
-  fetchEasyWorkHistory,
   fetchEasyWorkWorkspace,
   resolveDefaultFileTransferDirectory,
-  sendEasyWorkMessage,
   setEasyWorkThreadArchived,
   summarizeNetworkConfig,
   UnifiedPeerRegistry,
   UserSettingsStore,
 } from '@codex-manage/service-runtime';
 import { ScheduledTaskEngine, type ScheduledTaskDispatcher } from './scheduled-tasks.js';
+import {
+  cancelScheduledAntigravityQueue,
+  cancelScheduledCodexQueue,
+  cancelScheduledEasyWorkQueue,
+  dispatchScheduledAntigravity,
+  dispatchScheduledCodex,
+  dispatchScheduledEasyWork,
+  findLocalEasyWorkPeer,
+  inspectScheduledAntigravity,
+  inspectScheduledCodex,
+  inspectScheduledEasyWork,
+} from './scheduled-task-dispatch.js';
 import { AttentionEventHub, type ReconcileAttentionItemInput } from './attention-hub.js';
 import { RemoteAttentionSubscriber } from './remote-attention-subscriber.js';
 import { EventActionDispatcher } from './event-action-dispatcher.js';
@@ -968,7 +974,7 @@ export async function startRuntimeServer() {
   ];
   const scheduledTaskDispatcher: ScheduledTaskDispatcher = {
     async dispatch({ task, run, renderedPrompt }) {
-      if (task.agent === 'antigravity') {
+      if (run.agent === 'antigravity') {
         if (!antigravity) {
           return {
             state: 'failed',
@@ -976,255 +982,69 @@ export async function startRuntimeServer() {
             errorMessage: '本机尚未配置 Antigravity Sidecar v2 绑定',
           };
         }
-        const reuse = task.sessionMode === 'reuse' && Boolean(task.threadId);
-        const accepted = acceptAntigravityCommand(antigravity.binding, {
-          operationId: run.operationId,
-          action: reuse ? 'send' : 'create',
+        return dispatchScheduledAntigravity({
+          binding: antigravity.binding,
           targetKey: machineRuntimeTargetKey(antigravity.target),
-          ...(reuse && task.threadId ? { conversationId: task.threadId } : {}),
-          ...(!reuse ? { title: `[定时] ${task.name}` } : {}),
-          ...(task.projectId ? { projectId: task.projectId } : {}),
-          ...(task.model ? { model: task.model } : {}),
-          ...(task.effort ? { effort: task.effort } : {}),
-          asUser: true,
-          ...(reuse && task.onBusy === 'queue' ? { mode: 'queue' } : {}),
-          text: renderedPrompt,
+          task,
+          run,
+          renderedPrompt,
         });
-        const rec = accepted as unknown as Record<string, unknown>;
-        const stateStr = typeof rec.state === 'string' ? rec.state : 'accepted';
-        const convId =
-          typeof rec.conversationId === 'string'
-            ? rec.conversationId
-            : reuse
-              ? task.threadId
-              : null;
-        return {
-          state: stateStr === 'queued' ? 'queued' : stateStr === 'failed' ? 'failed' : 'running',
-          conversationId: convId,
-          threadId: convId,
-          sessionTitle: `[定时] ${task.name}`,
-        };
       }
 
-      if (task.agent === 'codex') {
-        let targetThreadId = task.sessionMode === 'reuse' ? task.threadId : null;
-        if (!targetThreadId) {
-          const created = (await session.createThread(
-            task.projectId,
-            `${run.operationId}-create`,
-          )) as unknown as Record<string, unknown>;
-          const threadObj = created.thread as Record<string, unknown> | undefined;
-          targetThreadId =
-            (typeof created.threadId === 'string' ? created.threadId : null) ??
-            (typeof threadObj?.id === 'string' ? threadObj.id : null);
-          if (!targetThreadId) {
-            return {
-              state: 'failed',
-              errorCode: 'CODEX_THREAD_CREATE_FAILED',
-              errorMessage: 'Codex 新建定时会话失败',
-            };
-          }
-        }
-        const mode =
-          task.sessionMode === 'reuse' && task.onBusy === 'queue' ? 'queue' : 'next-turn';
-        const submitted = (await session.submit({
-          hostId: session.hostId,
-          threadId: targetThreadId,
-          clientMessageId: run.operationId,
-          text: renderedPrompt,
-          attachmentIds: [],
-          mode,
-          permissionMode: 'full-access',
-          ...(task.model ? { model: task.model } : {}),
-          ...(task.effort ? { effort: task.effort } : {}),
-        })) as unknown as Record<string, unknown>;
-        const subState =
-          typeof submitted.state === 'string'
-            ? submitted.state
-            : typeof submitted.status === 'string'
-              ? submitted.status
-              : 'running';
-        const turnId =
-          typeof submitted.turnId === 'string'
-            ? submitted.turnId
-            : typeof submitted.acceptedTurnId === 'string'
-              ? submitted.acceptedTurnId
-              : null;
-        return {
-          state: subState === 'queued' ? 'queued' : subState === 'failed' ? 'failed' : 'running',
-          threadId: targetThreadId,
-          turnId,
-          sessionTitle: `[定时] ${task.name}`,
-        };
+      if (run.agent === 'codex') {
+        return await dispatchScheduledCodex({
+          session,
+          task,
+          run,
+          renderedPrompt,
+        });
       }
 
-      // EasyWork via local paired EWDAP/1 peer
-      const registry = new UnifiedPeerRegistry();
-      const ewPeers = registry
-        .listPeers()
-        .filter((p) => p.agentId === 'easywork' && p.authorizationStatus === 'authorized');
-      const ewPeer =
-        ewPeers.find((p) =>
-          p.routes.some(
-            (r) => r.endpoint.includes('127.0.0.1') || r.endpoint.includes('localhost'),
-          ),
-        ) ?? ewPeers[0];
-      if (!ewPeer) {
-        return {
-          state: 'failed',
-          errorCode: 'EASYWORK_PEER_NOT_PAIRED',
-          errorMessage: '本机尚未配对 EasyWork，请先在 Host Manager 或 CLI 完成 EasyWork 配对',
-        };
-      }
-      const reuse = task.sessionMode === 'reuse' && Boolean(task.threadId);
-      if (reuse && task.threadId) {
-        const res = (await sendEasyWorkMessage(registry, ewPeer.id, {
-          threadId: task.threadId,
-          text: renderedPrompt,
-          operationId: run.operationId,
-          mode: task.onBusy === 'queue' ? 'queue' : 'auto',
-          permissionMode: 'allow_all',
-          ...(task.model ? { model: task.model } : {}),
-          ...(task.effort ? { effort: task.effort } : {}),
-        })) as unknown as Record<string, unknown>;
-        return {
-          state: res.state === 'queued' ? 'queued' : 'running',
-          threadId: task.threadId,
-          turnId: typeof res.turnId === 'string' ? res.turnId : null,
-          sessionTitle: `[定时] ${task.name}`,
-        };
-      }
-      const created = (await createEasyWorkThread(registry, ewPeer.id, {
-        ...(task.projectId ? { projectId: task.projectId } : {}),
-        text: renderedPrompt,
-        operationId: run.operationId,
-        permissionMode: 'allow_all',
-        ...(task.model ? { model: task.model } : {}),
-        ...(task.effort ? { effort: task.effort } : {}),
-      })) as unknown as Record<string, unknown>;
-      return {
-        state: 'running',
-        threadId: typeof created.threadId === 'string' ? created.threadId : null,
-        turnId: typeof created.turnId === 'string' ? created.turnId : null,
-        sessionTitle: `[定时] ${task.name}`,
-      };
+      return await dispatchScheduledEasyWork({
+        task,
+        run,
+        renderedPrompt,
+      });
     },
 
-    async inspectRun({ task, run }) {
-      if (task.agent === 'antigravity' && antigravity) {
-        const cmd = listAntigravityCommands(antigravity.binding).find(
-          (c) => c.operationId === run.operationId,
-        );
-        if (!cmd) return null;
-        const rec = readAntigravityReceipt(antigravity.binding, cmd) as unknown as Record<
-          string,
-          unknown
-        >;
-        const completion = rec.completion as Record<string, unknown> | undefined;
-        const convId =
-          typeof rec.conversationId === 'string'
-            ? rec.conversationId
-            : (run.conversationId ?? null);
-        if (completion) {
-          const outcome = typeof completion.outcome === 'string' ? completion.outcome : 'completed';
-          const finishedAt =
-            typeof completion.finishedAt === 'string' ? completion.finishedAt : undefined;
-          const reply =
-            typeof completion.reply === 'string' ? completion.reply.trim().slice(0, 220) : null;
-          return {
-            phase:
-              outcome === 'failed' ? 'failed' : outcome === 'cancelled' ? 'cancelled' : 'completed',
-            ...(finishedAt ? { finishedAt } : {}),
-            conversationId: convId,
-            threadId: convId,
-            summary: reply || 'Antigravity 定时轮次已结束',
-          };
-        }
-        const st = typeof rec.state === 'string' ? rec.state : 'running';
-        return {
-          phase: st === 'queued' ? 'queued' : 'running',
-          conversationId: convId,
-          threadId: convId,
-        };
+    async inspectRun({ task, run, renderedPrompt }) {
+      if (run.agent === 'antigravity' && antigravity) {
+        const reuse = task.sessionMode === 'reuse' && Boolean(task.threadId);
+        return inspectScheduledAntigravity({
+          binding: antigravity.binding,
+          run,
+          expectedIntent: {
+            action: reuse ? 'send' : 'create',
+            conversationId: reuse ? (task.threadId ?? null) : null,
+            ...(renderedPrompt !== undefined ? { text: renderedPrompt } : {}),
+            targetKey: machineRuntimeTargetKey(antigravity.target),
+          },
+        });
       }
-
-      if (task.agent === 'codex' && run.threadId) {
-        try {
-          const hist = (await session.refreshHistory(run.threadId, undefined, true)) as unknown as {
-            runtime?: { state?: string; approvals?: unknown[]; turnId?: string | null };
-            messages?: Array<{ role?: string; text?: string; status?: string; updatedAt?: string }>;
-          };
-          const rtState = hist?.runtime?.state ?? 'unknown';
-          const hasApproval =
-            Array.isArray(hist?.runtime?.approvals) && hist.runtime!.approvals!.length > 0;
-          if (rtState === 'idle') {
-            const lastAssistant = [...(hist.messages ?? [])]
-              .reverse()
-              .find((m) => m.role === 'assistant');
-            return {
-              phase: 'completed',
-              hasPendingApproval: hasApproval,
-              ...(lastAssistant?.updatedAt ? { finishedAt: lastAssistant.updatedAt } : {}),
-              summary: lastAssistant?.text?.trim().slice(0, 220) || 'Codex 定时轮次已结束',
-            };
-          }
-          return {
-            phase: rtState === 'running' ? 'running' : 'unknown',
-            hasPendingApproval: hasApproval,
-            ...(hist?.runtime?.turnId ? { turnId: hist.runtime.turnId } : {}),
-          };
-        } catch {
-          return null;
-        }
+      if (run.agent === 'codex') {
+        return await inspectScheduledCodex({ session, task, run });
       }
-
-      if (task.agent === 'easywork' && run.threadId) {
-        try {
-          const registry = new UnifiedPeerRegistry();
-          const ewPeers = registry
-            .listPeers()
-            .filter((p) => p.agentId === 'easywork' && p.authorizationStatus === 'authorized');
-          const ewPeer =
-            ewPeers.find((p) =>
-              p.routes.some(
-                (r) => r.endpoint.includes('127.0.0.1') || r.endpoint.includes('localhost'),
-              ),
-            ) ?? ewPeers[0];
-          if (!ewPeer) return null;
-          const hist = (await fetchEasyWorkHistory(registry, ewPeer.id, {
-            threadId: run.threadId,
-            limit: 5,
-          })) as unknown as {
-            runtime?: { state?: string; approvals?: unknown[] };
-            messages?: Array<{ role?: string; text?: string; updatedAt?: string }>;
-          };
-          const rtState = hist?.runtime?.state ?? 'unknown';
-          const hasApproval =
-            Array.isArray(hist?.runtime?.approvals) && hist.runtime!.approvals!.length > 0;
-          if (rtState === 'idle') {
-            const lastAssistant = [...(hist.messages ?? [])]
-              .reverse()
-              .find((m) => m.role === 'assistant');
-            return {
-              phase: 'completed',
-              hasPendingApproval: hasApproval,
-              ...(lastAssistant?.updatedAt ? { finishedAt: lastAssistant.updatedAt } : {}),
-              summary: lastAssistant?.text?.trim().slice(0, 220) || 'EasyWork 定时轮次已结束',
-            };
-          }
-          return {
-            phase: rtState === 'running' ? 'running' : 'unknown',
-            hasPendingApproval: hasApproval,
-          };
-        } catch {
-          return null;
-        }
+      if (run.agent === 'easywork') {
+        return await inspectScheduledEasyWork({ run });
       }
       return null;
     },
 
-    async archiveSession({ task, run }) {
-      if (task.agent === 'antigravity' && antigravity && run.conversationId) {
+    async cancelQueuedRun({ run }) {
+      if (run.agent === 'antigravity' && antigravity) {
+        return cancelScheduledAntigravityQueue({ binding: antigravity.binding, run });
+      }
+      if (run.agent === 'codex') {
+        return await cancelScheduledCodexQueue({ session, run });
+      }
+      if (run.agent === 'easywork') {
+        return await cancelScheduledEasyWorkQueue({ run });
+      }
+      return true;
+    },
+
+    async archiveSession({ run }) {
+      if (run.agent === 'antigravity' && antigravity && run.conversationId) {
         acceptAntigravityChatAction(antigravity.binding, {
           clientOperationId: randomUUID(),
           hostId: session.hostId,
@@ -1233,7 +1053,7 @@ export async function startRuntimeServer() {
           threadId: run.conversationId,
           action: 'archive',
         });
-      } else if (task.agent === 'codex' && chatActions && run.threadId) {
+      } else if (run.agent === 'codex' && chatActions && run.threadId) {
         await chatActions.submit(
           parseChatActionRequest({
             clientOperationId: randomUUID(),
@@ -1243,22 +1063,15 @@ export async function startRuntimeServer() {
             target: session.readingTarget(),
           }),
         );
-      } else if (task.agent === 'easywork' && run.threadId) {
+      } else if (run.agent === 'easywork' && run.threadId) {
         const registry = new UnifiedPeerRegistry();
-        const ewPeers = registry
-          .listPeers()
-          .filter((p) => p.agentId === 'easywork' && p.authorizationStatus === 'authorized');
-        const ewPeer =
-          ewPeers.find((p) =>
-            p.routes.some(
-              (r) => r.endpoint.includes('127.0.0.1') || r.endpoint.includes('localhost'),
-            ),
-          ) ?? ewPeers[0];
+        const ewPeer = findLocalEasyWorkPeer(registry);
         if (ewPeer) {
           await setEasyWorkThreadArchived(registry, ewPeer.id, {
             threadId: run.threadId,
             archived: true,
             operationId: randomUUID(),
+            loopbackOnly: true,
           });
         }
       }

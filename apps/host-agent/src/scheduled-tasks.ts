@@ -18,6 +18,7 @@ import {
   type ScheduledTaskCalendarBlock,
   type ScheduledTaskRecord,
   type ScheduledTaskRunRecord,
+  type ScheduledTaskSessionMode,
   type ScheduledTasksCalendarResult,
   type ScheduledTasksListResult,
   type ScheduledTaskTriggerSource,
@@ -33,23 +34,33 @@ import {
 const MAX_RUNS_PER_TASK = 100;
 const MISSED_RUN_GRACE_MS = 30 * 60_000;
 const ROLLING_AVG_WINDOW = 5;
+const DEFAULT_DISPATCH_RETRY_BACKOFF_MS = [5_000, 10_000, 15_000, 30_000] as const;
+const DEFAULT_DISPATCH_RETRY_MAX_WINDOW_MS = 10 * 60_000;
+const DEFAULT_DISPATCH_RETRY_MAX_ATTEMPTS = 25;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WEEKDAY_ZH = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'] as const;
 
 export interface ScheduledDispatchResult {
-  state: 'queued' | 'running' | 'succeeded' | 'failed';
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'retry_pending';
   threadId?: string | null;
   conversationId?: string | null;
   turnId?: string | null;
+  dispatchReceiptId?: string | null;
+  dispatchViaDesktopCreation?: boolean;
   sessionTitle?: string | null;
   startedAt?: string;
   finishedAt?: string;
   summary?: string | null;
   errorCode?: string | null;
   errorMessage?: string | null;
+  /** Optional hint (ms) before the next bounded retry when state === 'retry_pending'. */
+  retryAfterMs?: number;
 }
 
 export interface ScheduledUpstreamStatus {
   phase: 'queued' | 'running' | 'idle' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+  /** True only when the upstream terminal/completed status was verified against this exact run's receipt/operationId. */
+  exactOperationMatch?: boolean;
   startedAt?: string;
   finishedAt?: string;
   hasPendingApproval?: boolean;
@@ -61,6 +72,16 @@ export interface ScheduledUpstreamStatus {
   errorMessage?: string | null;
 }
 
+export interface ScheduledTaskRunDispatchSnapshot {
+  sessionMode: ScheduledTaskSessionMode;
+  projectId: string | null;
+  targetThreadId: string | null;
+  model: string | null;
+  effort: string | null;
+  sessionTitle: string;
+  renderedPrompt: string;
+}
+
 export interface ScheduledTaskDispatcher {
   dispatch(params: {
     task: ScheduledTaskRecord;
@@ -70,7 +91,13 @@ export interface ScheduledTaskDispatcher {
   inspectRun?(params: {
     task: ScheduledTaskRecord;
     run: ScheduledTaskRunRecord;
+    renderedPrompt?: string;
   }): Promise<ScheduledUpstreamStatus | null>;
+  /** Best-effort upstream queue cancellation. Return true when confirmed cancelled or no longer queued; false to keep queueCancelPending=true for retry. */
+  cancelQueuedRun?(params: {
+    task: ScheduledTaskRecord;
+    run: ScheduledTaskRunRecord;
+  }): Promise<boolean | void>;
   archiveSession?(params: {
     task: ScheduledTaskRecord;
     run: ScheduledTaskRunRecord;
@@ -87,6 +114,8 @@ interface PersistedRunsFile {
   version: typeof SCHEDULED_TASKS_SCHEMA_VERSION;
   runs: ScheduledTaskRunRecord[];
   runOpIndex: Record<string, string>;
+  /** Internal frozen dispatch snapshots kept out of public ScheduledTaskRunRecord responses to prevent 16 KiB CLI payload bloat. */
+  dispatchSnapshots?: Record<string, ScheduledTaskRunDispatchSnapshot>;
 }
 
 function writePrivateJsonAtomic(filePath: string, value: unknown): void {
@@ -147,6 +176,9 @@ export interface ScheduledTaskEngineOptions {
   hostName: string;
   dispatcher: ScheduledTaskDispatcher;
   tickIntervalMs?: number;
+  dispatchRetryBackoffMs?: readonly number[];
+  dispatchRetryMaxWindowMs?: number;
+  dispatchRetryMaxAttempts?: number;
   now?: () => Date;
   autoStart?: boolean;
 }
@@ -156,12 +188,18 @@ export class ScheduledTaskEngine {
   private readonly runsFile: string;
   private readonly nowFn: () => Date;
   private readonly tickIntervalMs: number;
+  private readonly dispatchRetryBackoffMs: readonly number[];
+  private readonly dispatchRetryMaxWindowMs: number;
+  private readonly dispatchRetryMaxAttempts: number;
   private tasks = new Map<string, ScheduledTaskRecord>();
   private createOpIndex = new Map<string, string>();
   private runsById = new Map<string, ScheduledTaskRunRecord>();
   private runOpIndex = new Map<string, string>();
+  private dispatchSnapshots = new Map<string, ScheduledTaskRunDispatchSnapshot>();
+  private dispatchingRunIds = new Set<string>();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
+  private reconciling = false;
   private closed = false;
 
   constructor(private readonly options: ScheduledTaskEngineOptions) {
@@ -173,6 +211,14 @@ export class ScheduledTaskEngine {
     this.runsFile = join(options.directory, 'scheduled-task-runs-v1.json');
     this.nowFn = options.now ?? (() => new Date());
     this.tickIntervalMs = options.tickIntervalMs ?? 5_000;
+    this.dispatchRetryBackoffMs =
+      options.dispatchRetryBackoffMs && options.dispatchRetryBackoffMs.length > 0
+        ? options.dispatchRetryBackoffMs
+        : DEFAULT_DISPATCH_RETRY_BACKOFF_MS;
+    this.dispatchRetryMaxWindowMs =
+      options.dispatchRetryMaxWindowMs ?? DEFAULT_DISPATCH_RETRY_MAX_WINDOW_MS;
+    this.dispatchRetryMaxAttempts =
+      options.dispatchRetryMaxAttempts ?? DEFAULT_DISPATCH_RETRY_MAX_ATTEMPTS;
     this.loadFromDisk();
     if (options.autoStart !== false) {
       this.start();
@@ -198,11 +244,23 @@ export class ScheduledTaskEngine {
       for (const run of runDoc.runs) {
         if (run && typeof run.runId === 'string') {
           this.runsById.set(run.runId, run);
+          if (typeof run.operationId === 'string' && run.operationId) {
+            this.runOpIndex.set(run.operationId.toLowerCase(), run.runId);
+          }
         }
       }
       if (runDoc.runOpIndex && typeof runDoc.runOpIndex === 'object') {
         for (const [k, v] of Object.entries(runDoc.runOpIndex)) {
-          if (typeof v === 'string') this.runOpIndex.set(k, v);
+          if (typeof v === 'string' && this.runsById.has(v)) {
+            this.runOpIndex.set(k.toLowerCase(), v);
+          }
+        }
+      }
+      if (runDoc.dispatchSnapshots && typeof runDoc.dispatchSnapshots === 'object') {
+        for (const [runId, snap] of Object.entries(runDoc.dispatchSnapshots)) {
+          if (this.runsById.has(runId) && snap && typeof snap === 'object') {
+            this.dispatchSnapshots.set(runId, snap);
+          }
         }
       }
     }
@@ -239,10 +297,16 @@ export class ScheduledTaskEngine {
     for (const [opId, runId] of this.runOpIndex.entries()) {
       if (!keptIds.has(runId)) this.runOpIndex.delete(opId);
     }
+    for (const runId of this.dispatchSnapshots.keys()) {
+      if (!keptIds.has(runId)) this.dispatchSnapshots.delete(runId);
+    }
     const doc: PersistedRunsFile = {
       version: SCHEDULED_TASKS_SCHEMA_VERSION,
       runs: kept,
       runOpIndex: Object.fromEntries(this.runOpIndex.entries()),
+      ...(this.dispatchSnapshots.size > 0
+        ? { dispatchSnapshots: Object.fromEntries(this.dispatchSnapshots.entries()) }
+        : {}),
     };
     writePrivateJsonAtomic(this.runsFile, doc);
   }
@@ -457,7 +521,10 @@ export class ScheduledTaskEngine {
     this.getTask(scheduleId);
     this.tasks.delete(scheduleId);
     for (const [runId, run] of this.runsById.entries()) {
-      if (run.scheduleId === scheduleId) this.runsById.delete(runId);
+      if (run.scheduleId === scheduleId) {
+        this.runsById.delete(runId);
+        this.dispatchSnapshots.delete(runId);
+      }
     }
     this.persistTasks();
     this.persistRuns();
@@ -478,7 +545,10 @@ export class ScheduledTaskEngine {
 
   private hasActiveRun(scheduleId: string): boolean {
     for (const r of this.runsById.values()) {
-      if (r.scheduleId === scheduleId && !isTerminalScheduledRunStatus(r.status)) {
+      if (
+        r.scheduleId === scheduleId &&
+        (!isTerminalScheduledRunStatus(r.status) || r.queueCancelPending === true)
+      ) {
         return true;
       }
     }
@@ -492,23 +562,37 @@ export class ScheduledTaskEngine {
     scheduledAtIso?: string;
   }): Promise<ScheduledTaskRunRecord> {
     const task = this.getTask(params.scheduleId);
-    if (params.clientOperationId) {
-      const existingRunId = this.runOpIndex.get(params.clientOperationId);
+    let normalizedOpId: string | undefined;
+    if (params.clientOperationId !== undefined) {
+      const trimmed = params.clientOperationId.trim();
+      if (!UUID_PATTERN.test(trimmed)) {
+        throw new RuntimeError(400, 'clientOperationId 须为有效 UUID', 'INVALID_OPERATION_ID');
+      }
+      normalizedOpId = trimmed.toLowerCase();
+      const existingRunId = this.runOpIndex.get(normalizedOpId);
       if (existingRunId && this.runsById.has(existingRunId)) {
-        return this.runsById.get(existingRunId)!;
+        const existingRun = this.runsById.get(existingRunId)!;
+        if (existingRun.scheduleId !== task.id) {
+          throw new RuntimeError(
+            409,
+            'clientOperationId 已绑定其他定时任务，拒绝复用',
+            'OPERATION_ID_CONFLICT',
+          );
+        }
+        return existingRun;
       }
     }
     if (this.hasActiveRun(task.id)) {
       throw new RuntimeError(
         409,
-        '该定时任务已有运行中或等待回调的轮次，并发保护已阻止重复触发',
+        '该定时任务已有运行中、等待回调或待确认撤销队列的轮次，并发保护已阻止重复触发',
         'SCHEDULED_TASK_ALREADY_RUNNING',
       );
     }
     return await this.executeDispatch(
       task,
       params.triggerSource ?? 'manual',
-      params.clientOperationId ?? randomUUID(),
+      normalizedOpId ?? randomUUID(),
       params.scheduledAtIso,
     );
   }
@@ -521,10 +605,13 @@ export class ScheduledTaskEngine {
   ): Promise<ScheduledTaskRunRecord> {
     const now = this.nowFn();
     const nowIso = now.toISOString();
+    const canonicalOpId = operationId.toLowerCase();
+    const sessionTitle = `[定时] ${task.name}`;
+    const targetThreadId = task.sessionMode === 'reuse' ? (task.threadId ?? null) : null;
     const run: ScheduledTaskRunRecord = {
       runId: `run-${randomUUID().slice(0, 12)}`,
       scheduleId: task.id,
-      operationId,
+      operationId: canonicalOpId,
       hostId: this.options.hostId,
       agent: task.agent,
       triggerSource,
@@ -532,64 +619,281 @@ export class ScheduledTaskEngine {
       status: 'running',
       scheduledAt: scheduledAtIso ?? nowIso,
       startedAt: nowIso,
+      promptRenderedAt: nowIso,
+      dispatchPending: false,
+      dispatchAttempts: 1,
+      nextDispatchRetryAt: null,
       durationSource: 'live',
-      threadId: task.sessionMode === 'reuse' ? task.threadId : null,
-      conversationId:
-        task.agent === 'antigravity' && task.sessionMode === 'reuse' ? task.threadId : null,
-      sessionTitle: `[定时] ${task.name}`,
+      threadId: targetThreadId,
+      conversationId: task.agent === 'antigravity' ? targetThreadId : null,
+      sessionTitle,
       summary: null,
       errorCode: null,
       errorMessage: null,
       lastUpstreamIdleAt: null,
       updatedAt: nowIso,
     };
+    const renderedPrompt = renderScheduledPromptWithContext(task, run, now);
+    this.dispatchSnapshots.set(run.runId, {
+      sessionMode: task.sessionMode,
+      projectId: task.projectId ?? null,
+      targetThreadId,
+      model: task.model ?? null,
+      effort: task.effort ?? null,
+      sessionTitle,
+      renderedPrompt,
+    });
 
     this.runsById.set(run.runId, run);
-    this.runOpIndex.set(operationId, run.runId);
+    this.runOpIndex.set(canonicalOpId, run.runId);
     this.refreshTaskRollup(task.id);
     this.persistRuns();
     this.persistTasks();
 
-    const renderedPrompt = renderScheduledPromptWithContext(task, run, now);
+    await this.attemptDispatch(task, run);
+    return run;
+  }
+
+  private frozenTaskForRun(
+    task: ScheduledTaskRecord,
+    run: ScheduledTaskRunRecord,
+  ): { effectiveTask: ScheduledTaskRecord; renderedPrompt: string } {
+    const snap = this.dispatchSnapshots.get(run.runId);
+    if (snap) {
+      return {
+        effectiveTask: {
+          ...task,
+          agent: run.agent,
+          sessionMode: snap.sessionMode,
+          projectId: snap.projectId,
+          threadId: snap.targetThreadId,
+          model: snap.model,
+          effort: snap.effort,
+          completionMode: run.completionMode,
+        },
+        renderedPrompt: snap.renderedPrompt,
+      };
+    }
+    const renderDate = new Date(run.promptRenderedAt ?? run.scheduledAt);
+    return {
+      effectiveTask: {
+        ...task,
+        agent: run.agent,
+        completionMode: run.completionMode,
+      },
+      renderedPrompt: renderScheduledPromptWithContext(
+        task,
+        run,
+        Number.isFinite(renderDate.getTime()) ? renderDate : this.nowFn(),
+      ),
+    };
+  }
+
+  private async tryCancelUpstreamQueue(
+    task: ScheduledTaskRecord,
+    run: ScheduledTaskRunRecord,
+  ): Promise<boolean> {
+    if (!this.options.dispatcher.cancelQueuedRun) return true;
+    const { effectiveTask } = this.frozenTaskForRun(task, run);
     try {
-      const res = await this.options.dispatcher.dispatch({ task, run, renderedPrompt });
-      const afterIso = this.nowFn().toISOString();
+      const confirmed = await this.options.dispatcher.cancelQueuedRun({
+        task: effectiveTask,
+        run,
+      });
+      return confirmed !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  private async attemptDispatch(
+    task: ScheduledTaskRecord,
+    run: ScheduledTaskRunRecord,
+  ): Promise<void> {
+    if (this.dispatchingRunIds.has(run.runId) || isTerminalScheduledRunStatus(run.status)) {
+      return;
+    }
+    this.dispatchingRunIds.add(run.runId);
+    try {
+      // Live hard deadline check before issuing any retry attempt.
+      const preNow = this.nowFn();
+      const preNowMs = preNow.getTime();
+      const preNowIso = preNow.toISOString();
+      const originMs = Date.parse(run.promptRenderedAt ?? run.queuedAt ?? run.scheduledAt);
+      const timeoutMs = task.timeoutMinutes * 60_000;
+      const maxWindowMs = Math.min(this.dispatchRetryMaxWindowMs, timeoutMs);
+      if (Number.isFinite(originMs)) {
+        if (preNowMs - originMs >= timeoutMs) {
+          await this.sealRun(task, run, {
+            status: 'timed_out',
+            finishedAt: preNowIso,
+            errorCode: 'SCHEDULED_RUN_TIMEOUT',
+            errorMessage: `超过单次超时上限（${task.timeoutMinutes} 分钟）未收到终态结单`,
+            summary: `执行超时（>${task.timeoutMinutes} 分钟）`,
+            reportedByAgent: false,
+          });
+          return;
+        }
+        if ((run.dispatchAttempts ?? 1) > 1 && preNowMs - originMs >= maxWindowMs) {
+          const reason = run.errorMessage ?? '目标会话/服务持续忙碌，超过重试窗口仍未投递';
+          await this.sealRun(task, run, {
+            status: 'failed',
+            finishedAt: preNowIso,
+            errorCode: run.errorCode ?? 'DISPATCH_RETRY_EXHAUSTED',
+            errorMessage: reason,
+            summary: reason,
+            reportedByAgent: false,
+          });
+          return;
+        }
+      }
+
+      // Crash-safety write-ahead barrier: persist dispatchPending=false BEFORE invoking
+      // upstream dispatch so a crash mid-call never auto-replays an unknown in-flight input.
+      if (run.dispatchPending || run.nextDispatchRetryAt) {
+        run.dispatchPending = false;
+        run.nextDispatchRetryAt = null;
+        this.persistRuns();
+      }
+
+      const { effectiveTask, renderedPrompt } = this.frozenTaskForRun(task, run);
+      const res = await this.options.dispatcher.dispatch({
+        task: effectiveTask,
+        run,
+        renderedPrompt,
+      });
+      // If the run was manually sealed or task deleted while dispatch was awaiting, stop here.
+      // However, if a late 'queued' admission arrived after local cancellation/timeout,
+      // cancel the upstream queued item (and mark queueCancelPending if unconfirmed) so it
+      // cannot later fire alongside the next scheduled cycle.
+      if (!this.tasks.has(task.id) || !this.runsById.has(run.runId)) {
+        return;
+      }
+      if (isTerminalScheduledRunStatus(run.status)) {
+        if (res.state === 'queued' && (run.status === 'cancelled' || run.status === 'timed_out')) {
+          run.threadId = res.threadId ?? run.threadId ?? null;
+          run.conversationId = res.conversationId ?? run.conversationId ?? null;
+          if (res.dispatchReceiptId !== undefined) run.dispatchReceiptId = res.dispatchReceiptId;
+          const confirmed = await this.tryCancelUpstreamQueue(task, run);
+          if (!confirmed) {
+            run.queueCancelPending = true;
+          } else {
+            delete run.queueCancelPending;
+          }
+          this.refreshTaskRollup(task.id);
+          this.persistRuns();
+          this.persistTasks();
+        }
+        return;
+      }
+
+      const after = this.nowFn();
+      const afterMs = after.getTime();
+      const afterIso = after.toISOString();
       run.threadId = res.threadId ?? run.threadId ?? null;
       run.conversationId = res.conversationId ?? run.conversationId ?? null;
       run.turnId = res.turnId ?? run.turnId ?? null;
+      if (res.dispatchReceiptId !== undefined) run.dispatchReceiptId = res.dispatchReceiptId;
+      if (res.dispatchViaDesktopCreation !== undefined) {
+        run.dispatchViaDesktopCreation = res.dispatchViaDesktopCreation;
+      }
       run.sessionTitle = res.sessionTitle ?? run.sessionTitle ?? null;
-      if (res.state === 'queued') {
-        run.status = 'queued';
-        run.queuedAt = afterIso;
-        delete run.startedAt;
-      } else if (res.state === 'running') {
-        run.status = 'running';
-        run.startedAt = res.startedAt ?? run.startedAt ?? afterIso;
-      } else if (res.state === 'succeeded') {
-        if (task.completionMode === 'explicit') {
-          // Explicit mode never seals immediately from dispatch response; wait for agent report.
-          run.status = 'running';
-          run.lastUpstreamIdleAt = res.finishedAt ?? afterIso;
-        } else {
+
+      if (res.state === 'retry_pending') {
+        const attempts = run.dispatchAttempts ?? 1;
+        const elapsedMs = Number.isFinite(originMs) ? Math.max(0, afterMs - originMs) : 0;
+        if (attempts >= this.dispatchRetryMaxAttempts || elapsedMs >= maxWindowMs) {
+          const reason = res.errorMessage ?? '目标会话/服务持续忙碌，超过重试窗口仍未投递';
           await this.sealRun(task, run, {
-            status: 'succeeded',
+            status: 'failed',
+            finishedAt: afterIso,
+            errorCode: res.errorCode ?? 'DISPATCH_RETRY_EXHAUSTED',
+            errorMessage: reason,
+            summary: reason,
+            reportedByAgent: false,
+          });
+        } else {
+          const backoffIdx = Math.min(attempts - 1, this.dispatchRetryBackoffMs.length - 1);
+          const requestedDelay =
+            typeof res.retryAfterMs === 'number' && res.retryAfterMs > 0
+              ? res.retryAfterMs
+              : this.dispatchRetryBackoffMs[backoffIdx]!;
+          const remainingMs = Math.max(1_000, maxWindowMs - elapsedMs);
+          const delayMs = Math.min(requestedDelay, remainingMs);
+          run.status = 'queued';
+          run.queuedAt = run.queuedAt ?? afterIso;
+          delete run.startedAt;
+          run.dispatchPending = true;
+          run.nextDispatchRetryAt = new Date(afterMs + delayMs).toISOString();
+          run.errorCode = res.errorCode ?? null;
+          run.errorMessage = res.errorMessage ?? null;
+          run.summary = res.summary ?? '目标会话/服务暂忙，等待自动重试投递';
+          run.updatedAt = afterIso;
+        }
+      } else {
+        delete run.dispatchPending;
+        delete run.nextDispatchRetryAt;
+        if (res.state === 'queued') {
+          run.status = 'queued';
+          run.queuedAt = run.queuedAt ?? afterIso;
+          delete run.startedAt;
+          run.errorCode = null;
+          run.errorMessage = null;
+          run.summary = res.summary ?? null;
+        } else if (res.state === 'running') {
+          run.status = 'running';
+          run.startedAt = res.startedAt ?? run.startedAt ?? afterIso;
+          run.errorCode = null;
+          run.errorMessage = null;
+          run.summary = res.summary ?? null;
+        } else if (res.state === 'cancelled') {
+          await this.sealRun(task, run, {
+            status: 'cancelled',
             finishedAt: res.finishedAt ?? afterIso,
-            summary: res.summary ?? '定时任务自动执行完成',
+            errorCode: res.errorCode ?? 'UPSTREAM_CANCELLED',
+            errorMessage: res.errorMessage ?? '上游执行已取消或中断',
+            summary: res.summary ?? res.errorMessage ?? '上游执行已取消或中断',
+            reportedByAgent: false,
+          });
+        } else if (res.state === 'succeeded') {
+          if (run.completionMode === 'explicit') {
+            // Explicit mode never seals immediately from dispatch response; wait for agent report.
+            run.status = 'running';
+            run.startedAt = res.startedAt ?? run.startedAt ?? afterIso;
+            run.lastUpstreamIdleAt = res.finishedAt ?? afterIso;
+            run.errorCode = null;
+            run.errorMessage = null;
+            run.summary = res.summary ?? null;
+          } else {
+            await this.sealRun(task, run, {
+              status: 'succeeded',
+              finishedAt: res.finishedAt ?? afterIso,
+              summary: res.summary ?? '定时任务自动执行完成',
+              errorCode: null,
+              errorMessage: null,
+              reportedByAgent: false,
+            });
+          }
+        } else if (res.state === 'failed') {
+          await this.sealRun(task, run, {
+            status: 'failed',
+            finishedAt: res.finishedAt ?? afterIso,
+            errorCode: res.errorCode ?? 'DISPATCH_FAILED',
+            errorMessage: res.errorMessage ?? '投递执行失败',
+            summary: res.errorMessage ?? '投递执行失败',
             reportedByAgent: false,
           });
         }
-      } else if (res.state === 'failed') {
-        await this.sealRun(task, run, {
-          status: 'failed',
-          finishedAt: res.finishedAt ?? afterIso,
-          errorCode: res.errorCode ?? 'DISPATCH_FAILED',
-          errorMessage: res.errorMessage ?? '投递执行失败',
-          summary: res.errorMessage ?? '投递执行失败',
-          reportedByAgent: false,
-        });
+        run.updatedAt = afterIso;
       }
-      run.updatedAt = afterIso;
     } catch (err) {
+      if (
+        !this.tasks.has(task.id) ||
+        !this.runsById.has(run.runId) ||
+        isTerminalScheduledRunStatus(run.status)
+      ) {
+        return;
+      }
       const errObj = err as { code?: string; message?: string };
       await this.sealRun(task, run, {
         status: 'failed',
@@ -599,12 +903,15 @@ export class ScheduledTaskEngine {
         summary: errObj?.message || String(err),
         reportedByAgent: false,
       });
+    } finally {
+      this.dispatchingRunIds.delete(run.runId);
     }
 
-    this.refreshTaskRollup(task.id);
-    this.persistRuns();
-    this.persistTasks();
-    return run;
+    if (this.tasks.has(task.id) && this.runsById.has(run.runId)) {
+      this.refreshTaskRollup(task.id);
+      this.persistRuns();
+      this.persistTasks();
+    }
   }
 
   async reportRun(rawReport: ReportScheduledTaskRunInput): Promise<ScheduledTaskRunRecord> {
@@ -626,6 +933,8 @@ export class ScheduledTaskEngine {
     const nowIso = this.nowFn().toISOString();
     if (report.status === 'running' || report.status === 'waiting') {
       run.status = report.status;
+      delete run.dispatchPending;
+      delete run.nextDispatchRetryAt;
       if (!run.startedAt) run.startedAt = nowIso;
       if (report.summary !== undefined) run.summary = report.summary;
       run.reportedByAgent = report.reportedByAgent ?? true;
@@ -664,9 +973,12 @@ export class ScheduledTaskEngine {
       durationPrecision?: 'measured' | 'estimated';
     },
   ): Promise<void> {
+    const wasUpstreamQueued = run.status === 'queued' && !run.dispatchPending;
     run.status = outcome.status;
+    delete run.dispatchPending;
+    delete run.nextDispatchRetryAt;
     run.finishedAt = outcome.finishedAt;
-    const startMs = Date.parse(run.startedAt ?? run.scheduledAt);
+    const startMs = Date.parse(run.startedAt ?? run.queuedAt ?? run.scheduledAt);
     const endMs = Date.parse(outcome.finishedAt);
     if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
       run.durationMs = Math.max(1000, endMs - startMs);
@@ -678,15 +990,35 @@ export class ScheduledTaskEngine {
     if (outcome.reportedByAgent !== undefined) run.reportedByAgent = outcome.reportedByAgent;
     run.updatedAt = outcome.finishedAt;
 
-    // Auto-archive temporary session ONLY after terminal seal (never prematurely before waiting/explicit finish!)
+    // Best-effort upstream queue cancellation when a queued run is manually cancelled
+    // or timed out locally, tracking queueCancelPending=true until upstream confirms so
+    // a stale queued item cannot fire alongside the next cycle.
+    if (
+      wasUpstreamQueued &&
+      (outcome.status === 'cancelled' || outcome.status === 'timed_out') &&
+      this.options.dispatcher.cancelQueuedRun
+    ) {
+      const confirmed = await this.tryCancelUpstreamQueue(task, run);
+      if (!confirmed) {
+        run.queueCancelPending = true;
+      } else {
+        delete run.queueCancelPending;
+      }
+    }
+
+    // Auto-archive temporary session ONLY after terminal seal and ONLY based on this
+    // run's frozen sessionMode (never archive a reused thread if the task was later edited).
+    const frozenSnap = this.dispatchSnapshots.get(run.runId);
+    const frozenSessionMode = frozenSnap?.sessionMode ?? task.sessionMode;
     if (
       outcome.status === 'succeeded' &&
-      task.sessionMode === 'new-archive' &&
+      frozenSessionMode === 'new-archive' &&
       this.options.dispatcher.archiveSession &&
       (run.threadId || run.conversationId)
     ) {
       try {
-        await this.options.dispatcher.archiveSession({ task, run });
+        const { effectiveTask } = this.frozenTaskForRun(task, run);
+        await this.options.dispatcher.archiveSession({ task: effectiveTask, run });
       } catch {
         /* Best-effort session archive must never overturn a confirmed succeeded run. */
       }
@@ -694,111 +1026,209 @@ export class ScheduledTaskEngine {
   }
 
   async reconcileActiveRuns(): Promise<void> {
-    const now = this.nowFn();
-    const nowMs = now.getTime();
+    if (this.reconciling) return;
+    this.reconciling = true;
     let changed = false;
 
-    for (const run of this.runsById.values()) {
-      if (isTerminalScheduledRunStatus(run.status)) continue;
-      const task = this.tasks.get(run.scheduleId);
-      if (!task) continue;
+    try {
+      for (const run of [...this.runsById.values()]) {
+        if (this.dispatchingRunIds.has(run.runId)) continue;
+        const task = this.tasks.get(run.scheduleId);
+        if (!task) continue;
 
-      // 1. Hard timeout guard
-      const startRefMs = Date.parse(run.startedAt ?? run.queuedAt ?? run.scheduledAt);
-      const timeoutMs = task.timeoutMinutes * 60_000;
-      if (Number.isFinite(startRefMs) && nowMs - startRefMs >= timeoutMs) {
-        await this.sealRun(task, run, {
-          status: 'timed_out',
-          finishedAt: now.toISOString(),
-          errorCode: 'SCHEDULED_RUN_TIMEOUT',
-          errorMessage: `超过单次超时上限（${task.timeoutMinutes} 分钟）未收到终态结单`,
-          summary: `执行超时（>${task.timeoutMinutes} 分钟）`,
-          reportedByAgent: false,
-        });
-        changed = true;
-        continue;
-      }
-
-      // 2. Inspect upstream live/receipt state (read-only, never replays!)
-      if (this.options.dispatcher.inspectRun) {
-        let upstream: ScheduledUpstreamStatus | null;
-        try {
-          upstream = await this.options.dispatcher.inspectRun({ task, run });
-        } catch {
-          upstream = null;
+        if (isTerminalScheduledRunStatus(run.status)) {
+          // Retry unconfirmed upstream queue cancellation until confirmed, preventing
+          // a subsequent scheduled cycle from running concurrently with a stale queued item.
+          if (run.queueCancelPending === true) {
+            const confirmed = await this.tryCancelUpstreamQueue(task, run);
+            if (confirmed) {
+              delete run.queueCancelPending;
+              run.updatedAt = this.nowFn().toISOString();
+              changed = true;
+            }
+          }
+          continue;
         }
-        if (upstream) {
-          if (upstream.threadId && !run.threadId) {
-            run.threadId = upstream.threadId;
-            changed = true;
-          }
-          if (upstream.conversationId && !run.conversationId) {
-            run.conversationId = upstream.conversationId;
-            changed = true;
-          }
-          if (upstream.turnId && !run.turnId) {
-            run.turnId = upstream.turnId;
-            changed = true;
-          }
-          if (run.status === 'queued' && upstream.phase === 'running') {
-            run.status = 'running';
-            run.startedAt = upstream.startedAt ?? now.toISOString();
-            run.updatedAt = now.toISOString();
-            changed = true;
-          } else if (upstream.phase === 'failed' || upstream.phase === 'cancelled') {
+
+        const now = this.nowFn();
+        const nowMs = now.getTime();
+        const nowIso = now.toISOString();
+
+        // 1. Hard timeout guard (evaluated against this run's immutable origin & live clock)
+        const originMs = Date.parse(
+          run.promptRenderedAt ?? run.startedAt ?? run.queuedAt ?? run.scheduledAt,
+        );
+        const timeoutMs = task.timeoutMinutes * 60_000;
+        if (Number.isFinite(originMs) && nowMs - originMs >= timeoutMs) {
+          await this.sealRun(task, run, {
+            status: 'timed_out',
+            finishedAt: nowIso,
+            errorCode: 'SCHEDULED_RUN_TIMEOUT',
+            errorMessage: `超过单次超时上限（${task.timeoutMinutes} 分钟）未收到终态结单`,
+            summary: `执行超时（>${task.timeoutMinutes} 分钟）`,
+            reportedByAgent: false,
+          });
+          changed = true;
+          continue;
+        }
+
+        // 1.5 Bounded retry ONLY for runs with a confirmed pre-intake rejection (dispatchPending === true).
+        // Skip generic inspectRun while dispatchPending so an idle reused thread is never
+        // falsely sealed as completed before our message was actually submitted.
+        if (run.dispatchPending === true) {
+          const maxWindowMs = Math.min(this.dispatchRetryMaxWindowMs, timeoutMs);
+          if (Number.isFinite(originMs) && nowMs - originMs >= maxWindowMs) {
+            const reason = run.errorMessage ?? '目标会话/服务持续忙碌，超过重试窗口仍未投递';
             await this.sealRun(task, run, {
-              status: upstream.phase,
-              finishedAt: upstream.finishedAt ?? now.toISOString(),
-              errorCode:
-                upstream.errorCode ??
-                (upstream.phase === 'cancelled' ? 'UPSTREAM_CANCELLED' : 'UPSTREAM_FAILED'),
-              errorMessage: upstream.errorMessage ?? '上游执行异常终止',
-              summary: upstream.summary ?? upstream.errorMessage ?? '上游执行异常终止',
+              status: 'failed',
+              finishedAt: nowIso,
+              errorCode: run.errorCode ?? 'DISPATCH_RETRY_EXHAUSTED',
+              errorMessage: reason,
+              summary: reason,
               reportedByAgent: false,
             });
             changed = true;
             continue;
-          } else if (upstream.phase === 'completed' || upstream.phase === 'idle') {
-            // Hybrid Completion Logic:
-            // - In 'auto' mode AND NOT explicitly declared 'waiting' AND no pending approval -> auto-seal!
-            // - In 'explicit' mode OR explicitly 'waiting' -> record idle time and alert if exceeds idleWarnMinutes!
-            if (
-              task.completionMode === 'auto' &&
-              run.status === 'running' &&
-              !upstream.hasPendingApproval
-            ) {
+          }
+          const nextRetryMs = run.nextDispatchRetryAt ? Date.parse(run.nextDispatchRetryAt) : 0;
+          if (!Number.isFinite(nextRetryMs) || nowMs >= nextRetryMs) {
+            run.dispatchAttempts = (run.dispatchAttempts ?? 1) + 1;
+            await this.attemptDispatch(task, run);
+            changed = true;
+          }
+          continue;
+        }
+
+        // 2. Inspect upstream live/receipt state (read-only, never replays!)
+        if (this.options.dispatcher.inspectRun) {
+          let upstream: ScheduledUpstreamStatus | null;
+          try {
+            const { effectiveTask, renderedPrompt } = this.frozenTaskForRun(task, run);
+            upstream = await this.options.dispatcher.inspectRun({
+              task: effectiveTask,
+              run,
+              renderedPrompt,
+            });
+          } catch {
+            upstream = null;
+          }
+          // Re-verify live state after async inspectRun: reportRun(), deleteTask(), or
+          // a concurrent dispatch may have sealed/mutated this run while awaiting.
+          if (
+            !this.tasks.has(task.id) ||
+            !this.runsById.has(run.runId) ||
+            isTerminalScheduledRunStatus(run.status) ||
+            this.dispatchingRunIds.has(run.runId)
+          ) {
+            continue;
+          }
+          if (upstream) {
+            const postNow = this.nowFn();
+            const postNowMs = postNow.getTime();
+            const postNowIso = postNow.toISOString();
+            const minFinishMs = Date.parse(run.startedAt ?? run.queuedAt ?? run.scheduledAt);
+            const rawFinishMs = upstream.finishedAt ? Date.parse(upstream.finishedAt) : NaN;
+            const safeFinishedAt =
+              Number.isFinite(rawFinishMs) &&
+              (!Number.isFinite(minFinishMs) || rawFinishMs >= minFinishMs)
+                ? upstream.finishedAt!
+                : undefined;
+
+            if (upstream.threadId && !run.threadId) {
+              run.threadId = upstream.threadId;
+              changed = true;
+            }
+            if (upstream.conversationId && !run.conversationId) {
+              run.conversationId = upstream.conversationId;
+              changed = true;
+            }
+            if (upstream.turnId && !run.turnId) {
+              run.turnId = upstream.turnId;
+              changed = true;
+            }
+            if (run.status === 'running' && upstream.phase === 'queued') {
+              // Crash recovery: upstream actually queued this run before local status persisted.
+              run.status = 'queued';
+              run.queuedAt = run.queuedAt ?? run.startedAt ?? postNowIso;
+              delete run.startedAt;
+              run.updatedAt = postNowIso;
+              changed = true;
+            } else if (run.status === 'queued' && upstream.phase === 'running') {
+              run.status = 'running';
+              run.startedAt = upstream.startedAt ?? postNowIso;
+              run.updatedAt = postNowIso;
+              changed = true;
+            } else if (upstream.phase === 'failed' || upstream.phase === 'cancelled') {
               await this.sealRun(task, run, {
-                status: 'succeeded',
-                finishedAt: upstream.finishedAt ?? now.toISOString(),
-                summary: upstream.summary ?? '单轮自动执行完成',
+                status: upstream.phase,
+                finishedAt: safeFinishedAt ?? postNowIso,
+                errorCode:
+                  upstream.errorCode ??
+                  (upstream.phase === 'cancelled' ? 'UPSTREAM_CANCELLED' : 'UPSTREAM_FAILED'),
+                errorMessage: upstream.errorMessage ?? '上游执行异常终止',
+                summary: upstream.summary ?? upstream.errorMessage ?? '上游执行异常终止',
                 reportedByAgent: false,
-                durationPrecision: upstream.finishedAt ? 'measured' : 'estimated',
               });
               changed = true;
               continue;
-            } else if (!upstream.hasPendingApproval) {
-              if (!run.lastUpstreamIdleAt) {
-                run.lastUpstreamIdleAt = upstream.finishedAt ?? now.toISOString();
-                run.updatedAt = now.toISOString();
+            } else if (upstream.phase === 'completed' || upstream.phase === 'idle') {
+              // Hybrid Completion Logic:
+              // - In 'auto' mode AND NOT explicitly declared 'waiting' AND no pending approval:
+              //   - running -> auto-seal on completed/idle
+              //   - queued -> auto-seal ONLY when upstream confirmed exact operation completion
+              //     (e.g. fast Antigravity/Codex queued turn finished between 5s ticks or across restart)
+              // - In 'explicit' mode OR explicitly 'waiting' -> record idle time and alert if exceeds idleWarnMinutes!
+              const exactQueuedCompletion =
+                run.status === 'queued' &&
+                upstream.phase === 'completed' &&
+                upstream.exactOperationMatch === true;
+              if (
+                run.completionMode === 'auto' &&
+                !upstream.hasPendingApproval &&
+                (run.status === 'running' || exactQueuedCompletion)
+              ) {
+                await this.sealRun(task, run, {
+                  status: 'succeeded',
+                  finishedAt: safeFinishedAt ?? postNowIso,
+                  summary: upstream.summary ?? '单轮自动执行完成',
+                  reportedByAgent: false,
+                  durationPrecision: safeFinishedAt ? 'measured' : 'estimated',
+                });
                 changed = true;
+                continue;
+              } else if (
+                !upstream.hasPendingApproval &&
+                (run.status !== 'queued' || exactQueuedCompletion)
+              ) {
+                if (exactQueuedCompletion) {
+                  run.status = 'running';
+                  run.startedAt = run.startedAt ?? run.queuedAt ?? run.scheduledAt;
+                }
+                if (!run.lastUpstreamIdleAt) {
+                  run.lastUpstreamIdleAt = safeFinishedAt ?? postNowIso;
+                  run.updatedAt = postNowIso;
+                  changed = true;
+                }
+                const idleMs = postNowMs - Date.parse(run.lastUpstreamIdleAt);
+                if (idleMs >= task.idleWarnMinutes * 60_000 && run.status !== 'idle_unreported') {
+                  run.status = 'idle_unreported';
+                  run.summary = `会话已空闲超过 ${task.idleWarnMinutes} 分钟但尚未收到 agent-hub schedule report 结单回报`;
+                  run.updatedAt = postNowIso;
+                  changed = true;
+                }
               }
-              const idleMs = nowMs - Date.parse(run.lastUpstreamIdleAt);
-              if (idleMs >= task.idleWarnMinutes * 60_000 && run.status !== 'idle_unreported') {
-                run.status = 'idle_unreported';
-                run.summary = `会话已空闲超过 ${task.idleWarnMinutes} 分钟但尚未收到 agent-hub schedule report 结单回报`;
-                run.updatedAt = now.toISOString();
-                changed = true;
-              }
+            } else if (upstream.phase === 'running' && run.lastUpstreamIdleAt) {
+              // Multi-turn woke up again (e.g., cross-host callback arrived)! Clear idle warning cleanly.
+              run.lastUpstreamIdleAt = null;
+              if (run.status === 'idle_unreported') run.status = 'running';
+              run.updatedAt = postNowIso;
+              changed = true;
             }
-          } else if (upstream.phase === 'running' && run.lastUpstreamIdleAt) {
-            // Multi-turn woke up again (e.g., cross-host callback arrived)! Clear idle warning cleanly.
-            run.lastUpstreamIdleAt = null;
-            if (run.status === 'idle_unreported') run.status = 'running';
-            run.updatedAt = now.toISOString();
-            changed = true;
           }
         }
       }
+    } finally {
+      this.reconciling = false;
     }
 
     if (changed) {

@@ -1024,3 +1024,92 @@ test('resolveWindowsNativeTaskHelper strictly binds companion CLI to digest-veri
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('protectWindowsPrivateEntry uses WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS (10_000ms) for native helper ACL actions and propagates ETIMEDOUT without fallback', async () => {
+  const hostLifecycle = await import('../packages/service-runtime/dist/host-lifecycle.js');
+  const serviceRuntime = await import('../packages/service-runtime/dist/index.js');
+
+  assert.equal(hostLifecycle.WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS, 10_000);
+  assert.equal(
+    serviceRuntime.WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS,
+    hostLifecycle.WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS,
+  );
+
+  const helperBin = 'C:\\app\\agent-hub-win-helper.exe';
+  const calls = [];
+  const recordRun = (bin, args, opts) => {
+    calls.push({ bin, args, opts });
+    return Buffer.from('PRIVATE_STATE_OK');
+  };
+
+  hostLifecycle.protectWindowsPrivateEntry('C:\\Users\\ASUS\\.config\\agent-hub', true, {
+    platform: 'win32',
+    createDir: true,
+    resolveHelper: () => helperBin,
+    runExecFileSync: recordRun,
+  });
+  hostLifecycle.protectWindowsPrivateEntry('C:\\Users\\ASUS\\.config\\agent-hub', true, {
+    platform: 'win32',
+    resolveHelper: () => helperBin,
+    runExecFileSync: recordRun,
+  });
+  hostLifecycle.protectWindowsPrivateEntry(
+    'C:\\Users\\ASUS\\.config\\agent-hub\\peers-v2.json',
+    false,
+    {
+      platform: 'win32',
+      resolveHelper: () => helperBin,
+      runExecFileSync: recordRun,
+    },
+  );
+
+  assert.deepEqual(
+    calls.map((call) => ({
+      bin: call.bin,
+      args: call.args,
+      timeout: call.opts?.timeout,
+      windowsHide: call.opts?.windowsHide,
+      stdio: call.opts?.stdio,
+    })),
+    [
+      {
+        bin: helperBin,
+        args: ['create-directory', 'C:\\Users\\ASUS\\.config\\agent-hub'],
+        timeout: 10_000,
+        windowsHide: true,
+        stdio: 'pipe',
+      },
+      {
+        bin: helperBin,
+        args: ['protect', 'C:\\Users\\ASUS\\.config\\agent-hub'],
+        timeout: 10_000,
+        windowsHide: true,
+        stdio: 'pipe',
+      },
+      {
+        bin: helperBin,
+        args: ['protect-file', 'C:\\Users\\ASUS\\.config\\agent-hub\\peers-v2.json'],
+        timeout: 10_000,
+        windowsHide: true,
+        stdio: 'pipe',
+      },
+    ],
+  );
+
+  let attempts = 0;
+  assert.throws(
+    () =>
+      hostLifecycle.protectWindowsPrivateEntry('C:\\Users\\ASUS\\.config\\agent-hub', true, {
+        platform: 'win32',
+        resolveHelper: () => helperBin,
+        runExecFileSync: () => {
+          attempts += 1;
+          throw Object.assign(new Error('spawnSync agent-hub-win-helper.exe ETIMEDOUT'), {
+            code: 'ETIMEDOUT',
+          });
+        },
+      }),
+    (err) => err?.code === 'ETIMEDOUT',
+  );
+  assert.equal(attempts, 1);
+});

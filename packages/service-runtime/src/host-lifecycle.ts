@@ -28,6 +28,7 @@ import {
 
 export const DEFAULT_MACOS_HOST_LABEL = 'com.codexmanage.host.desktop';
 export const HOST_PROGRAM_CONFIRMATION_MS = 12_000;
+export const WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS = 10_000;
 export const DEFAULT_WINDOWS_HOST_TASK_NAME = 'CodexManage Host Agent';
 export const HOST_INTENT_FILENAME = 'host-manager-intent-v1.json';
 export const HOST_LOCK_FILENAME = 'lifecycle.lock';
@@ -234,7 +235,11 @@ export function protectWindowsPrivateEntry(
       : resolveWindowsNativeTaskHelper();
   if (helper) {
     const action = isDir ? (options?.createDir ? 'create-directory' : 'protect') : 'protect-file';
-    run(helper, [action, targetPath], { stdio: 'pipe', windowsHide: true, timeout: 2_000 });
+    run(helper, [action, targetPath], {
+      stdio: 'pipe',
+      windowsHide: true,
+      timeout: WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS,
+    });
     return;
   }
   const sourceEnv = options?.env ?? process.env;
@@ -245,7 +250,7 @@ export function protectWindowsPrivateEntry(
   run(
     ps,
     ['-NoProfile', '-NonInteractive', '-Command', buildWindowsPrivateAclPowerShellScript(isDir)],
-    { stdio: 'pipe', windowsHide: true, timeout: 10_000, env },
+    { stdio: 'pipe', windowsHide: true, timeout: WINDOWS_NATIVE_HELPER_PROTECT_TIMEOUT_MS, env },
   );
 }
 

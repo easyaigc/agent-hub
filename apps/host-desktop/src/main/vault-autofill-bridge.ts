@@ -8,6 +8,8 @@ export interface TypeStep {
   kind: 'text' | 'key';
   value?: string;
   key?: 'tab' | 'enter';
+  /** Marks password/secret steps so native helper verifies secure text field before typing */
+  isSecret?: boolean;
 }
 
 export interface TypeSequenceResult {
@@ -162,15 +164,15 @@ export function buildAutoTypeSteps(
   mode: 'sequence' | 'username-only' | 'password-only' | 'totp-only',
 ): TypeStep[] {
   if (mode === 'username-only') {
-    return item.username ? [{ kind: 'text', value: item.username }] : [];
+    return item.username ? [{ kind: 'text', value: item.username, isSecret: false }] : [];
   }
   if (mode === 'password-only') {
-    return item.password ? [{ kind: 'text', value: item.password }] : [];
+    return item.password ? [{ kind: 'text', value: item.password, isSecret: true }] : [];
   }
   if (mode === 'totp-only') {
     if (!item.totpSecret) return [];
     const code = generateTotpCode(item.totpSecret).code;
-    return [{ kind: 'text', value: code }];
+    return [{ kind: 'text', value: code, isSecret: false }];
   }
 
   const sequence = (item.autoTypeSequence || DEFAULT_AUTO_TYPE_SEQUENCE).trim();
@@ -178,19 +180,23 @@ export function buildAutoTypeSteps(
   const steps: TypeStep[] = [];
   for (const tok of tokens) {
     if (tok === '{USERNAME}') {
-      if (item.username) steps.push({ kind: 'text', value: item.username });
+      if (item.username) steps.push({ kind: 'text', value: item.username, isSecret: false });
     } else if (tok === '{PASSWORD}') {
-      if (item.password) steps.push({ kind: 'text', value: item.password });
+      if (item.password) steps.push({ kind: 'text', value: item.password, isSecret: true });
     } else if (tok === '{TOTP}') {
       if (item.totpSecret) {
-        steps.push({ kind: 'text', value: generateTotpCode(item.totpSecret).code });
+        steps.push({
+          kind: 'text',
+          value: generateTotpCode(item.totpSecret).code,
+          isSecret: false,
+        });
       }
     } else if (tok === '{TAB}') {
       steps.push({ kind: 'key', key: 'tab' });
     } else if (tok === '{ENTER}') {
       steps.push({ kind: 'key', key: 'enter' });
     } else if (tok.length > 0) {
-      steps.push({ kind: 'text', value: tok });
+      steps.push({ kind: 'text', value: tok, isSecret: false });
     }
   }
   return steps;

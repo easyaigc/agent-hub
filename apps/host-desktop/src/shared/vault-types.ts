@@ -29,6 +29,52 @@ export interface InstalledLocalAppOption {
   appPath?: string | undefined;
 }
 
+export type VaultCliAccessPolicy = 'deny' | 'ask' | 'allow';
+
+export type VaultItemAgentAccess = 'inherit' | 'deny' | 'ask' | 'allow-blind' | 'allow-all';
+
+export type VaultCliActionKind =
+  | 'status'
+  | 'list'
+  | 'get'
+  | 'audit'
+  | 'create'
+  | 'update'
+  | 'delete'
+  | 'fill-web'
+  | 'type'
+  | 'run'
+  | 'pipe';
+
+export interface VaultCliSettings {
+  /** Master switch for local agent-hub tools vault CLI access */
+  enabled: boolean;
+  /** Default policy for blind credential delivery (fill-web / type) */
+  blindFillPolicy: VaultCliAccessPolicy;
+  /** Default policy for controlled subprocess injection (run / pipe) */
+  processInjectionPolicy: VaultCliAccessPolicy;
+  /** Policy for CLI creating new vault items */
+  createPolicy: VaultCliAccessPolicy;
+  /** Policy for CLI modifying/soft-deleting existing items (URL/App binding changes always require ask) */
+  modifyPolicy: VaultCliAccessPolicy;
+  /** Timed approval cache duration in minutes (0 = always ask once) */
+  sessionApprovalMinutes: 0 | 5 | 15 | 60;
+  /** Whether CLI --wait-unlock may prompt the desktop unlock window when locked */
+  allowPromptUnlock: boolean;
+}
+
+export interface VaultCliAuditEntry {
+  id: string;
+  timestamp: string;
+  action: VaultCliActionKind;
+  itemId?: string | undefined;
+  itemTitle?: string | undefined;
+  targetScope?: string | undefined;
+  decision: 'allowed' | 'approved-once' | 'approved-session' | 'denied';
+  outcome: 'ok' | 'partial' | 'failed' | 'cancelled' | 'denied';
+  errorCode?: string | undefined;
+}
+
 export interface VaultPasswordHistoryEntry {
   password: string;
   changedAt: string;
@@ -48,6 +94,8 @@ export interface VaultItemRecord {
   autoTypeSequence: string;
   notes: string;
   tags: string[];
+  /** Per-item Agent/CLI access override (undefined treated as 'inherit') */
+  agentAccess?: VaultItemAgentAccess | undefined;
   passwordHistory: VaultPasswordHistoryEntry[];
   createdAt: string;
   updatedAt: string;
@@ -72,6 +120,9 @@ export interface VaultItemSummary {
   autoTypeSequence: string;
   notesPreview: string;
   tags: string[];
+  agentAccess: VaultItemAgentAccess;
+  effectiveBlindAccess: VaultCliAccessPolicy;
+  effectiveProcessAccess: VaultCliAccessPolicy;
   passwordHistoryCount: number;
   strengthScore: 0 | 1 | 2 | 3 | 4;
   strengthLabel: '极弱' | '偏弱' | '一般' | '强' | '极强';
@@ -117,6 +168,7 @@ export interface VaultSettings {
   sessionTouchIdEnabled: boolean;
   quickFillShortcut: string;
   defaultAutoTypeSequence: string;
+  cli?: VaultCliSettings | undefined;
 }
 
 export interface VaultPayloadV1 {
@@ -126,6 +178,24 @@ export interface VaultPayloadV1 {
   updatedAt: string;
   settings: VaultSettings;
   items: VaultItemRecord[];
+  cliAudit?: VaultCliAuditEntry[] | undefined;
+}
+
+export interface VaultItemPatchInput {
+  id: string;
+  category?: VaultItemCategory | undefined;
+  title?: string | undefined;
+  favorite?: boolean | undefined;
+  username?: string | undefined;
+  password?: string | undefined;
+  generatePassword?: Partial<RandomPasswordOptions> | true | undefined;
+  totpSecret?: string | null | undefined;
+  urls?: VaultUrlRule[] | undefined;
+  apps?: VaultAppBinding[] | undefined;
+  autoTypeSequence?: string | undefined;
+  notes?: string | null | undefined;
+  tags?: string[] | undefined;
+  agentAccess?: VaultItemAgentAccess | undefined;
 }
 
 export interface RandomPasswordOptions {
@@ -190,6 +260,145 @@ export interface VaultHealthReport {
 
 export const DEFAULT_AUTO_TYPE_SEQUENCE = '{USERNAME}{TAB}{PASSWORD}';
 
+export const DEFAULT_VAULT_CLI_SETTINGS: VaultCliSettings = {
+  enabled: true,
+  blindFillPolicy: 'ask',
+  processInjectionPolicy: 'ask',
+  createPolicy: 'ask',
+  modifyPolicy: 'ask',
+  sessionApprovalMinutes: 15,
+  allowPromptUnlock: true,
+};
+
+export function isValidVaultCliAccessPolicy(value: unknown): value is VaultCliAccessPolicy {
+  return value === 'deny' || value === 'ask' || value === 'allow';
+}
+
+export function isValidVaultItemAgentAccess(value: unknown): value is VaultItemAgentAccess {
+  return (
+    value === 'inherit' ||
+    value === 'deny' ||
+    value === 'ask' ||
+    value === 'allow-blind' ||
+    value === 'allow-all'
+  );
+}
+
+export function normalizeVaultCliSettings(
+  raw?: Partial<VaultCliSettings> | null,
+): VaultCliSettings {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const minutesRaw = Number(src.sessionApprovalMinutes);
+  const sessionApprovalMinutes: 0 | 5 | 15 | 60 =
+    minutesRaw === 0 || minutesRaw === 5 || minutesRaw === 15 || minutesRaw === 60
+      ? minutesRaw
+      : DEFAULT_VAULT_CLI_SETTINGS.sessionApprovalMinutes;
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_VAULT_CLI_SETTINGS.enabled,
+    blindFillPolicy: isValidVaultCliAccessPolicy(src.blindFillPolicy)
+      ? src.blindFillPolicy
+      : DEFAULT_VAULT_CLI_SETTINGS.blindFillPolicy,
+    processInjectionPolicy: isValidVaultCliAccessPolicy(src.processInjectionPolicy)
+      ? src.processInjectionPolicy
+      : DEFAULT_VAULT_CLI_SETTINGS.processInjectionPolicy,
+    createPolicy: isValidVaultCliAccessPolicy(src.createPolicy)
+      ? src.createPolicy
+      : DEFAULT_VAULT_CLI_SETTINGS.createPolicy,
+    modifyPolicy: isValidVaultCliAccessPolicy(src.modifyPolicy)
+      ? src.modifyPolicy
+      : DEFAULT_VAULT_CLI_SETTINGS.modifyPolicy,
+    sessionApprovalMinutes,
+    allowPromptUnlock:
+      typeof src.allowPromptUnlock === 'boolean'
+        ? src.allowPromptUnlock
+        : DEFAULT_VAULT_CLI_SETTINGS.allowPromptUnlock,
+  };
+}
+
+export function normalizeVaultSettings(raw?: Partial<VaultSettings> | null): VaultSettings {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const autoLockMinutes =
+    typeof src.autoLockMinutes === 'number' &&
+    Number.isFinite(src.autoLockMinutes) &&
+    src.autoLockMinutes >= 0 &&
+    src.autoLockMinutes <= 240
+      ? src.autoLockMinutes
+      : DEFAULT_VAULT_SETTINGS.autoLockMinutes;
+  const clipboardClearSeconds =
+    src.clipboardClearSeconds === 15 ||
+    src.clipboardClearSeconds === 30 ||
+    src.clipboardClearSeconds === 60
+      ? src.clipboardClearSeconds
+      : DEFAULT_VAULT_SETTINGS.clipboardClearSeconds;
+  return {
+    autoLockMinutes,
+    lockOnSystemSleep:
+      typeof src.lockOnSystemSleep === 'boolean'
+        ? src.lockOnSystemSleep
+        : DEFAULT_VAULT_SETTINGS.lockOnSystemSleep,
+    clipboardClearSeconds,
+    contentProtectionEnabled:
+      typeof src.contentProtectionEnabled === 'boolean'
+        ? src.contentProtectionEnabled
+        : DEFAULT_VAULT_SETTINGS.contentProtectionEnabled,
+    sessionTouchIdEnabled:
+      typeof src.sessionTouchIdEnabled === 'boolean'
+        ? src.sessionTouchIdEnabled
+        : DEFAULT_VAULT_SETTINGS.sessionTouchIdEnabled,
+    quickFillShortcut:
+      typeof src.quickFillShortcut === 'string' && src.quickFillShortcut.trim().length > 0
+        ? src.quickFillShortcut
+        : DEFAULT_VAULT_SETTINGS.quickFillShortcut,
+    defaultAutoTypeSequence:
+      typeof src.defaultAutoTypeSequence === 'string' &&
+      src.defaultAutoTypeSequence.trim().length > 0
+        ? src.defaultAutoTypeSequence
+        : DEFAULT_VAULT_SETTINGS.defaultAutoTypeSequence,
+    cli: normalizeVaultCliSettings(src.cli),
+  };
+}
+
+export function resolveEffectiveBlindAccess(
+  itemAccess: VaultItemAgentAccess | undefined,
+  cliSettings: VaultCliSettings,
+): VaultCliAccessPolicy {
+  const mode = isValidVaultItemAgentAccess(itemAccess) ? itemAccess : 'inherit';
+  if (mode === 'deny') return 'deny';
+  if (mode === 'ask') return 'ask';
+  if (mode === 'allow-blind' || mode === 'allow-all') return 'allow';
+  return cliSettings.blindFillPolicy;
+}
+
+export function resolveEffectiveProcessAccess(
+  itemAccess: VaultItemAgentAccess | undefined,
+  cliSettings: VaultCliSettings,
+): VaultCliAccessPolicy {
+  const mode = isValidVaultItemAgentAccess(itemAccess) ? itemAccess : 'inherit';
+  if (mode === 'deny') return 'deny';
+  if (mode === 'ask') return 'ask';
+  if (mode === 'allow-all') return 'allow';
+  if (mode === 'allow-blind') {
+    // allow-blind NEVER auto-allows process injection; cap at min(processInjectionPolicy, 'ask')
+    return cliSettings.processInjectionPolicy === 'deny' ? 'deny' : 'ask';
+  }
+  return cliSettings.processInjectionPolicy;
+}
+
+export function isItemVisibleToCli(
+  item: Pick<VaultItemRecord, 'deletedAt' | 'agentAccess'>,
+  cliSettings: VaultCliSettings,
+): boolean {
+  if (item.deletedAt) return false;
+  const mode = isValidVaultItemAgentAccess(item.agentAccess) ? item.agentAccess : 'inherit';
+  if (mode === 'deny') return false;
+  if (mode === 'inherit') {
+    return !(
+      cliSettings.blindFillPolicy === 'deny' && cliSettings.processInjectionPolicy === 'deny'
+    );
+  }
+  return true;
+}
+
 export const DEFAULT_VAULT_SETTINGS: VaultSettings = {
   autoLockMinutes: 15,
   lockOnSystemSleep: true,
@@ -198,6 +407,7 @@ export const DEFAULT_VAULT_SETTINGS: VaultSettings = {
   sessionTouchIdEnabled: true,
   quickFillShortcut: 'CommandOrControl+Shift+\\',
   defaultAutoTypeSequence: DEFAULT_AUTO_TYPE_SEQUENCE,
+  cli: { ...DEFAULT_VAULT_CLI_SETTINGS },
 };
 
 export const DEFAULT_RANDOM_PASSWORD_OPTIONS: RandomPasswordOptions = {

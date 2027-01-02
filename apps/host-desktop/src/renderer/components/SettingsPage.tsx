@@ -9,6 +9,7 @@ import type {
   UserSettingsSnapshotDto,
   VaultSnapshotDto,
 } from '../../shared/ipc-contract.js';
+import type { VaultCliAccessPolicy } from '../../shared/vault-types.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import {
   applyAgentModelSelection,
@@ -608,6 +609,316 @@ export function SettingsPage({
                   }}
                 />
               </Row>
+            )}
+          </section>
+
+          <section data-section="password-vault-cli-settings">
+            <h2>CLI 与 Agent 访问策略（agent-hub tools vault）</h2>
+            <Row
+              label="启用本机 CLI 访问"
+              description="允许同机 agent-hub tools vault 通过私有加密 IPC 访问密码箱（主密钥与明文不离开桌面主进程）。"
+            >
+              <input
+                type="checkbox"
+                data-testid="vault-cli-enabled"
+                checked={Boolean(vaultSnapshot?.settings.cli?.enabled ?? true)}
+                disabled={!vaultSnapshot || vaultSnapshot.locked || vaultBusy}
+                onChange={(e) => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({
+                      cli: {
+                        ...(vaultSnapshot?.settings.cli ?? {
+                          enabled: true,
+                          blindFillPolicy: 'ask',
+                          processInjectionPolicy: 'ask',
+                          createPolicy: 'ask',
+                          modifyPolicy: 'ask',
+                          sessionApprovalMinutes: 15,
+                          allowPromptUnlock: true,
+                        }),
+                        enabled: e.target.checked,
+                      },
+                    })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast(
+                        e.target.checked ? '已开启密码箱 CLI 访问' : '已关闭密码箱 CLI 访问',
+                        'neutral',
+                      );
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              />
+            </Row>
+            <Row
+              label="浏览器直填 / 原生盲打默认策略"
+              description="控制 fill-web（Chrome DevTools 零上下文直填）与 type（原生应用盲打）的全局默认策略，可在单条密码中覆盖。"
+            >
+              <select
+                data-testid="vault-cli-blind-policy"
+                value={vaultSnapshot?.settings.cli?.blindFillPolicy ?? 'ask'}
+                disabled={
+                  !vaultSnapshot ||
+                  vaultSnapshot.locked ||
+                  vaultBusy ||
+                  !(vaultSnapshot.settings.cli?.enabled ?? true)
+                }
+                onChange={(e) => {
+                  const val = e.target.value as VaultCliAccessPolicy;
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({
+                      cli: {
+                        ...vaultSnapshot!.settings.cli!,
+                        blindFillPolicy: val,
+                      },
+                    })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已更新盲填默认权限策略');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                <option value="ask">每次弹窗确认（推荐）</option>
+                <option value="allow">解锁后直接允许</option>
+                <option value="deny">默认禁止（仅单条白名单可用）</option>
+              </select>
+            </Row>
+            <Row
+              label="受控命令注入默认策略（run / pipe）"
+              description="控制由主进程启动子进程并注入环境变量或 stdin（流式脱敏）的策略；独立于网页直填策略，防脚本外发风险。"
+            >
+              <select
+                data-testid="vault-cli-process-policy"
+                value={vaultSnapshot?.settings.cli?.processInjectionPolicy ?? 'ask'}
+                disabled={
+                  !vaultSnapshot ||
+                  vaultSnapshot.locked ||
+                  vaultBusy ||
+                  !(vaultSnapshot.settings.cli?.enabled ?? true)
+                }
+                onChange={(e) => {
+                  const val = e.target.value as VaultCliAccessPolicy;
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({
+                      cli: {
+                        ...vaultSnapshot!.settings.cli!,
+                        processInjectionPolicy: val,
+                      },
+                    })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已更新受控命令注入策略');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                <option value="ask">每次弹窗确认（推荐）</option>
+                <option value="deny">默认禁止</option>
+                <option value="allow">解锁后直接允许（高风险）</option>
+              </select>
+            </Row>
+            <Row
+              label="CLI 新建密码条目策略（create）"
+              description="允许 Agent 注册新平台或重置密码时通过 --generate 直接生成并加密写入密码箱。"
+            >
+              <select
+                data-testid="vault-cli-create-policy"
+                value={vaultSnapshot?.settings.cli?.createPolicy ?? 'ask'}
+                disabled={
+                  !vaultSnapshot ||
+                  vaultSnapshot.locked ||
+                  vaultBusy ||
+                  !(vaultSnapshot.settings.cli?.enabled ?? true)
+                }
+                onChange={(e) => {
+                  const val = e.target.value as VaultCliAccessPolicy;
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({
+                      cli: {
+                        ...vaultSnapshot!.settings.cli!,
+                        createPolicy: val,
+                      },
+                    })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已更新 CLI 新建条目策略');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                <option value="ask">每次弹窗确认（推荐）</option>
+                <option value="allow">解锁后直接允许</option>
+                <option value="deny">禁止新建（只读）</option>
+              </select>
+            </Row>
+            <Row
+              label="CLI 更新/移入回收站策略（update / delete）"
+              description="修改存量条目的 URL/App 目标绑定始终额外弹出确认，且 CLI 禁止提权或永久销毁。"
+            >
+              <select
+                data-testid="vault-cli-modify-policy"
+                value={vaultSnapshot?.settings.cli?.modifyPolicy ?? 'ask'}
+                disabled={
+                  !vaultSnapshot ||
+                  vaultSnapshot.locked ||
+                  vaultBusy ||
+                  !(vaultSnapshot.settings.cli?.enabled ?? true)
+                }
+                onChange={(e) => {
+                  const val = e.target.value as VaultCliAccessPolicy;
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({
+                      cli: {
+                        ...vaultSnapshot!.settings.cli!,
+                        modifyPolicy: val,
+                      },
+                    })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已更新 CLI 修改条目策略');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                <option value="ask">每次弹窗确认（推荐）</option>
+                <option value="allow">解锁后允许普通字段更新</option>
+                <option value="deny">禁止修改与删除</option>
+              </select>
+            </Row>
+            <Row
+              label="确认后临时放行时长"
+              description="弹窗选择「允许 XX 分钟」后对同一目标的短时放行窗口；锁定密码箱或修改策略会立即清空。"
+            >
+              <select
+                data-testid="vault-cli-approval-minutes"
+                value={String(vaultSnapshot?.settings.cli?.sessionApprovalMinutes ?? 15)}
+                disabled={
+                  !vaultSnapshot ||
+                  vaultSnapshot.locked ||
+                  vaultBusy ||
+                  !(vaultSnapshot.settings.cli?.enabled ?? true)
+                }
+                onChange={(e) => {
+                  const val = Number(e.target.value) as 0 | 5 | 15 | 60;
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({
+                      cli: {
+                        ...vaultSnapshot!.settings.cli!,
+                        sessionApprovalMinutes: val,
+                      },
+                    })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已更新临时放行时长');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                <option value="0">永不缓存（每次必确认）</option>
+                <option value="5">5 分钟</option>
+                <option value="15">15 分钟（推荐）</option>
+                <option value="60">60 分钟</option>
+              </select>
+            </Row>
+            <Row
+              label="锁定时允许 --wait-unlock 唤起解锁窗"
+              description="关闭后，密码箱锁定期间 CLI 无法弹出桌面解锁窗，必须先手动解锁。"
+            >
+              <input
+                type="checkbox"
+                data-testid="vault-cli-prompt-unlock"
+                checked={Boolean(vaultSnapshot?.settings.cli?.allowPromptUnlock ?? true)}
+                disabled={!vaultSnapshot || vaultSnapshot.locked || vaultBusy}
+                onChange={(e) => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultUpdateSettings({
+                      cli: {
+                        ...vaultSnapshot!.settings.cli!,
+                        allowPromptUnlock: e.target.checked,
+                      },
+                    })
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已更新锁定唤起设置');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '保存设置失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              />
+            </Row>
+            <Row
+              label="CLI 通道状态与临时授权"
+              description={
+                vaultSnapshot?.cliStatus.running
+                  ? `本机加密通道运行中 · 当前有效临时放行 ${vaultSnapshot.cliStatus.activeApprovalsCount} 项`
+                  : '本机 CLI 通道未就绪'
+              }
+            >
+              <button
+                type="button"
+                className="pref-button"
+                data-testid="vault-cli-clear-approvals"
+                disabled={
+                  !vaultSnapshot ||
+                  vaultSnapshot.locked ||
+                  vaultBusy ||
+                  vaultSnapshot.cliStatus.activeApprovalsCount === 0
+                }
+                onClick={() => {
+                  setVaultBusy(true);
+                  void window.hostDesktop
+                    .vaultClearCliApprovals()
+                    .then((next) => {
+                      onVaultSnapshotChange?.(next);
+                      onToast('已清除全部 CLI 临时放行授权', 'neutral');
+                    })
+                    .catch((err) => setVaultError(formatUserVisibleError(err, '清除失败')))
+                    .finally(() => setVaultBusy(false));
+                }}
+              >
+                清除临时放行
+              </button>
+            </Row>
+            {vaultSnapshot && vaultSnapshot.recentCliAudit.length > 0 && (
+              <div className="pref-dir-box" data-testid="vault-cli-audit-list">
+                <div className="pref-desc" style={{ marginBottom: 6 }}>
+                  近期 CLI 访问审计（共 {vaultSnapshot.recentCliAudit.length} 条，随加密库保存）：
+                </div>
+                {vaultSnapshot.recentCliAudit.slice(0, 8).map((ev) => (
+                  <div
+                    key={ev.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      fontSize: 12,
+                      padding: '3px 0',
+                      borderBottom: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <span>
+                      <code>{ev.action}</code> · {ev.itemTitle || ev.targetScope || '—'}
+                    </span>
+                    <span className="muted">
+                      {ev.decision} / {ev.outcome} · {ev.timestamp.slice(11, 19)}
+                    </span>
+                  </div>
+                ))}
+              </div>
             )}
           </section>
 

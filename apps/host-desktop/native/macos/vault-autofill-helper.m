@@ -269,7 +269,24 @@ static void handleTypeSequence(void) {
 
     NSDictionary *step = [steps[i] isKindOfClass:[NSDictionary class]] ? steps[i] : nil;
     NSString *kind = step[@"kind"];
+    BOOL isSecretStep = [step[@"isSecret"] boolValue];
     if ([kind isEqualToString:@"text"]) {
+      if (isSecretStep && verifyAfterTab) {
+        NSDictionary *axCheck = readAxInfo(expectedPid);
+        NSString *focusedRole = [axCheck[@"focusedRole"] isKindOfClass:[NSString class]] ? axCheck[@"focusedRole"] : @"";
+        BOOL isSecureField = [axCheck[@"isSecureField"] boolValue];
+        // When AX reports a concrete text field role that is explicitly NOT a secure field, abort before typing password.
+        if (focusedRole.length > 0 && !isSecureField) {
+          CFRelease(source);
+          emitJson(@{
+            @"ok": @NO,
+            @"completedSteps": @(completed),
+            @"errorCode": @"NOT_SECURE_PASSWORD_FIELD",
+            @"message": @"当前聚焦控件不是受保护密码输入框，已安全中止键入",
+          });
+          return;
+        }
+      }
       NSString *val = [step[@"value"] isKindOfClass:[NSString class]] ? step[@"value"] : @"";
       if (!postUnicodeText(val, source)) {
         CFRelease(source);

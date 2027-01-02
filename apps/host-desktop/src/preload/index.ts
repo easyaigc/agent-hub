@@ -183,6 +183,9 @@ const api: HostDesktopApi = {
   vaultRestoreItem: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultRestoreItem, itemId),
   vaultPurgeItem: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultPurgeItem, itemId),
   vaultToggleFavorite: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultToggleFavorite, itemId),
+  vaultSetItemAgentAccess: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultSetItemAgentAccess, input),
+  vaultClearCliApprovals: () => ipcRenderer.invoke(IPC_CHANNELS.vaultClearCliApprovals),
   vaultRevealSecret: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultRevealSecret, itemId),
   vaultGetTotp: (itemId) => ipcRenderer.invoke(IPC_CHANNELS.vaultGetTotp, itemId),
   vaultCopyField: (input) => ipcRenderer.invoke(IPC_CHANNELS.vaultCopyField, input),

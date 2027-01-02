@@ -34,7 +34,9 @@ import type {
   RandomPasswordOptions,
   TotpCodeResult,
   VaultAppBinding,
+  VaultCliAuditEntry,
   VaultHealthReport,
+  VaultItemAgentAccess,
   VaultItemCategory,
   VaultItemSummary,
   VaultSettings,
@@ -154,6 +156,8 @@ export const IPC_CHANNELS = {
   vaultRestoreItem: 'hostDesktop:vaultRestoreItem',
   vaultPurgeItem: 'hostDesktop:vaultPurgeItem',
   vaultToggleFavorite: 'hostDesktop:vaultToggleFavorite',
+  vaultSetItemAgentAccess: 'hostDesktop:vaultSetItemAgentAccess',
+  vaultClearCliApprovals: 'hostDesktop:vaultClearCliApprovals',
   vaultRevealSecret: 'hostDesktop:vaultRevealSecret',
   vaultGetTotp: 'hostDesktop:vaultGetTotp',
   vaultCopyField: 'hostDesktop:vaultCopyField',
@@ -891,6 +895,12 @@ export interface VaultAutofillStatusDto {
   } | null;
 }
 
+export interface VaultCliStatusDto {
+  running: boolean;
+  endpoint: string | null;
+  activeApprovalsCount: number;
+}
+
 export interface VaultSnapshotDto {
   initialized: boolean;
   locked: boolean;
@@ -903,6 +913,8 @@ export interface VaultSnapshotDto {
   health: VaultHealthReport;
   clipboard: VaultClipboardStatusDto;
   autofill: VaultAutofillStatusDto;
+  cliStatus: VaultCliStatusDto;
+  recentCliAudit: readonly VaultCliAuditEntry[];
 }
 
 export interface VaultUpsertItemInputDto {
@@ -918,6 +930,7 @@ export interface VaultUpsertItemInputDto {
   autoTypeSequence?: string | undefined;
   notes?: string | undefined;
   tags?: string[] | undefined;
+  agentAccess?: VaultItemAgentAccess | undefined;
 }
 
 export interface VaultRevealedSecretDto {
@@ -1339,6 +1352,11 @@ export interface HostDesktopApi {
   vaultRestoreItem: (itemId: string) => Promise<VaultSnapshotDto>;
   vaultPurgeItem: (itemId: string) => Promise<VaultSnapshotDto>;
   vaultToggleFavorite: (itemId: string) => Promise<VaultSnapshotDto>;
+  vaultSetItemAgentAccess: (input: {
+    itemId: string;
+    agentAccess: VaultItemAgentAccess;
+  }) => Promise<VaultSnapshotDto>;
+  vaultClearCliApprovals: () => Promise<VaultSnapshotDto>;
   vaultRevealSecret: (itemId: string) => Promise<VaultRevealedSecretDto>;
   vaultGetTotp: (itemId: string) => Promise<TotpCodeResult | null>;
   vaultCopyField: (input: {

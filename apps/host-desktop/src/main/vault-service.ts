@@ -1,7 +1,18 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { clipboard, powerMonitor, systemPreferences } from 'electron';
+import type { BrowserWindow } from 'electron';
+import { createRequire } from 'node:module';
+
+const nodeRequire = createRequire(import.meta.url);
+function getElectronModule(): typeof import('electron') | null {
+  if (!process.versions.electron) return null;
+  try {
+    return nodeRequire('electron') as typeof import('electron');
+  } catch {
+    return null;
+  }
+}
 import { ensurePrivateDirectory, writeAtomicPrivateFile } from '@codex-manage/service-runtime';
 import {
   createDefaultKdfParams,
@@ -17,8 +28,11 @@ import {
   generateRandomPassword,
   generateTotpCode,
   importVaultData,
+  isValidVaultItemAgentAccess,
   matchVaultItemsForApp,
   matchVaultItemsForOrigin,
+  normalizeVaultCliSettings,
+  normalizeVaultSettings,
   parseVaultEnvelope,
   summarizeVaultItems,
   wipeBuffer,
@@ -28,7 +42,11 @@ import {
   type PasswordStrengthResult,
   type RandomPasswordOptions,
   type TotpCodeResult,
+  type VaultCliAuditEntry,
+  type VaultCliSettings,
   type VaultEnvelopeV1,
+  type VaultItemAgentAccess,
+  type VaultItemPatchInput,
   type VaultItemRecord,
   type VaultKdfParamsScrypt,
   type VaultPayloadV1,
@@ -52,6 +70,11 @@ import {
   VaultAutofillBridge,
 } from './vault-autofill-bridge.js';
 import {
+  VaultCliServer,
+  type VaultCliApprovalDecision,
+  type VaultCliApprovalPromptRequest,
+} from './vault-cli-server.js';
+import {
   getBrowserManifestTargets,
   resolveExtensionBundleDir,
   resolveStableNmProxyPath,
@@ -64,9 +87,16 @@ export interface VaultServiceOptions {
   onStateChanged?: (snapshot: VaultSnapshotDto) => void;
   onQuickFillShortcutChanged?: (shortcut: string) => boolean;
   onContentProtectionChanged?: (enabled: boolean) => void;
+  getParentWindow?: () => BrowserWindow | null;
+  requestUnlockUi?: () => void;
+  allowTestEnvOverrides?: boolean;
+  cliApprovalPrompter?: (req: VaultCliApprovalPromptRequest) => Promise<VaultCliApprovalDecision>;
 }
 
 const VAULT_FILENAME = 'vault-v1.ahvault';
+const CLI_GATE_FILENAME = 'vault-cli-gate.json';
+const MAX_CLI_AUDIT_ENTRIES = 200;
+const MAX_LOCKED_AUDIT_ENTRIES = 50;
 
 /**
  * Main-process zero-knowledge Password Vault service.
@@ -79,8 +109,10 @@ const VAULT_FILENAME = 'vault-v1.ahvault';
  */
 export class VaultService {
   readonly vaultFilePath: string;
+  readonly cliGateFilePath: string;
   readonly autofillBridge = new VaultAutofillBridge();
   readonly nmServer: VaultNativeMessagingServer;
+  readonly cliServer: VaultCliServer;
 
   private unlockedPayload: VaultPayloadV1 | null = null;
   private activeVaultKey: Buffer | null = null;
@@ -92,6 +124,7 @@ export class VaultService {
   private sessionWrappedVaultKey: { iv: Buffer; tag: Buffer; ciphertext: Buffer } | null = null;
 
   private lockGeneration = 0;
+  private policyVersion = 1;
   private autoLockTimer: NodeJS.Timeout | null = null;
   private quickFillRegistered = false;
   private lastAccessibilityTrusted: boolean | null = null;
@@ -104,8 +137,17 @@ export class VaultService {
   private lastFrontmostContext: FrontmostAppContext | null = null;
   private sleepHandlersBound = false;
 
+  private cliApprovals = new Map<
+    string,
+    { expiresAtMs: number; vaultId: string; lockGeneration: number; policyVersion: number }
+  >();
+  private lockedCliAudit: VaultCliAuditEntry[] = [];
+  private lockListeners = new Set<() => void>();
+  private unlockListeners = new Set<() => void>();
+
   constructor(private readonly options: VaultServiceOptions) {
     this.vaultFilePath = join(options.stateDir, VAULT_FILENAME);
+    this.cliGateFilePath = join(options.stateDir, CLI_GATE_FILENAME);
     this.nmServer = new VaultNativeMessagingServer(options.configDir, {
       getLockStatus: () => ({
         initialized: this.isInitialized(),
@@ -117,6 +159,14 @@ export class VaultService {
       generateStrongPassword: () => generateRandomPassword(DEFAULT_RANDOM_PASSWORD_OPTIONS),
       onPairingsChanged: () => this.emitChanged(),
     });
+    this.cliServer = new VaultCliServer({
+      configDir: options.configDir,
+      vaultService: this,
+      allowTestEnvOverrides: options.allowTestEnvOverrides,
+      getParentWindow: options.getParentWindow,
+      requestUnlockUi: options.requestUnlockUi,
+      approvalPrompter: options.cliApprovalPrompter,
+    });
   }
 
   async start(): Promise<void> {
@@ -125,6 +175,11 @@ export class VaultService {
       await this.nmServer.start();
     } catch {
       // Non-fatal if another instance holds the bridge socket
+    }
+    try {
+      await this.cliServer.start();
+    } catch {
+      // Non-fatal if another instance holds the CLI bridge socket
     }
     const front = await this.autofillBridge.inspectFrontmostApp().catch(() => null);
     if (front && typeof front.accessibilityTrusted === 'boolean') {
@@ -135,7 +190,188 @@ export class VaultService {
   async stop(): Promise<void> {
     this.lock(true);
     this.clearClipboardTimerOnly();
+    await this.cliServer.stop();
     await this.nmServer.stop();
+  }
+
+  onLock(listener: () => void): () => void {
+    this.lockListeners.add(listener);
+    return () => {
+      this.lockListeners.delete(listener);
+    };
+  }
+
+  onUnlock(listener: () => void): () => void {
+    this.unlockListeners.add(listener);
+    return () => {
+      this.unlockListeners.delete(listener);
+    };
+  }
+
+  getLockGeneration(): number {
+    return this.lockGeneration;
+  }
+
+  getPolicyVersion(): number {
+    return this.policyVersion;
+  }
+
+  getVaultId(): string | null {
+    return this.unlockedPayload?.vaultId ?? null;
+  }
+
+  getCliSettings(): VaultCliSettings {
+    return normalizeVaultCliSettings(this.unlockedPayload?.settings?.cli);
+  }
+
+  getLockedCliGate(): { enabled: boolean; allowPromptUnlock: boolean } {
+    if (!this.isLocked() && this.unlockedPayload) {
+      const cli = this.getCliSettings();
+      return { enabled: cli.enabled, allowPromptUnlock: cli.allowPromptUnlock };
+    }
+    try {
+      if (!existsSync(this.cliGateFilePath)) {
+        // Conservative default when gate file is absent: CLI enabled, do not auto-popup unlock until verified
+        return { enabled: true, allowPromptUnlock: false };
+      }
+      const parsed = JSON.parse(readFileSync(this.cliGateFilePath, 'utf8')) as {
+        enabled?: unknown;
+        allowPromptUnlock?: unknown;
+      };
+      return {
+        enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+        allowPromptUnlock:
+          typeof parsed.allowPromptUnlock === 'boolean' ? parsed.allowPromptUnlock : false,
+      };
+    } catch {
+      return { enabled: true, allowPromptUnlock: false };
+    }
+  }
+
+  private syncLockedCliGate(cli: VaultCliSettings): void {
+    try {
+      ensurePrivateDirectory(this.options.stateDir);
+      writeAtomicPrivateFile(
+        this.cliGateFilePath,
+        JSON.stringify(
+          {
+            version: 1,
+            enabled: Boolean(cli.enabled),
+            allowPromptUnlock: Boolean(cli.allowPromptUnlock),
+          },
+          null,
+          2,
+        ) + '\n',
+      );
+    } catch {
+      // Non-fatal; encrypted vault remains authoritative once unlocked
+    }
+  }
+
+  getUnlockedItemsReadOnly(): readonly VaultItemRecord[] {
+    return this.unlockedPayload?.items ?? [];
+  }
+
+  getUnlockedItemByIdReadOnly(itemId: string): VaultItemRecord | undefined {
+    return this.unlockedPayload?.items.find((i) => i.id === itemId);
+  }
+
+  buildCliApprovalCacheKey(action: string, parts: readonly string[]): string {
+    return [
+      this.unlockedPayload?.vaultId ?? 'none',
+      String(this.lockGeneration),
+      String(this.policyVersion),
+      action,
+      ...parts,
+    ].join('\u001f');
+  }
+
+  hasValidCliApproval(cacheKey: string): boolean {
+    const entry = this.cliApprovals.get(cacheKey);
+    if (!entry) return false;
+    if (
+      Date.now() > entry.expiresAtMs ||
+      entry.vaultId !== (this.unlockedPayload?.vaultId ?? '') ||
+      entry.lockGeneration !== this.lockGeneration ||
+      entry.policyVersion !== this.policyVersion
+    ) {
+      this.cliApprovals.delete(cacheKey);
+      return false;
+    }
+    return true;
+  }
+
+  grantCliApproval(cacheKey: string, minutes: number): void {
+    if (!this.unlockedPayload || minutes <= 0) return;
+    this.cliApprovals.set(cacheKey, {
+      expiresAtMs: Date.now() + minutes * 60 * 1000,
+      vaultId: this.unlockedPayload.vaultId,
+      lockGeneration: this.lockGeneration,
+      policyVersion: this.policyVersion,
+    });
+    this.emitChanged();
+  }
+
+  getActiveCliApprovalsCount(): number {
+    const now = Date.now();
+    let count = 0;
+    for (const [k, v] of this.cliApprovals.entries()) {
+      if (
+        now > v.expiresAtMs ||
+        v.vaultId !== (this.unlockedPayload?.vaultId ?? '') ||
+        v.lockGeneration !== this.lockGeneration ||
+        v.policyVersion !== this.policyVersion
+      ) {
+        this.cliApprovals.delete(k);
+      } else {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  clearCliApprovals(): VaultSnapshotDto {
+    this.cliApprovals.clear();
+    this.policyVersion += 1;
+    this.emitChanged();
+    return this.getSnapshot();
+  }
+
+  getCliAuditEntries(): readonly VaultCliAuditEntry[] {
+    if (!this.isLocked() && this.unlockedPayload) {
+      return this.unlockedPayload.cliAudit ?? [];
+    }
+    return this.lockedCliAudit;
+  }
+
+  recordCliAudit(input: Omit<VaultCliAuditEntry, 'id' | 'timestamp'>): void {
+    const entry: VaultCliAuditEntry = {
+      id: randomUUID(),
+      timestamp: new Date().toISOString(),
+      ...input,
+    };
+    if (!this.isLocked() && this.unlockedPayload) {
+      try {
+        this.commitUnlockedMutation((draft) => {
+          const prev = Array.isArray(draft.cliAudit) ? draft.cliAudit : [];
+          draft.cliAudit = [entry, ...prev].slice(0, MAX_CLI_AUDIT_ENTRIES);
+        });
+      } catch {
+        // Non-fatal if audit disk persistence fails
+      }
+      return;
+    }
+    this.lockedCliAudit = [entry, ...this.lockedCliAudit].slice(0, MAX_LOCKED_AUDIT_ENTRIES);
+  }
+
+  touchItemLastUsed(itemId: string): void {
+    if (this.isLocked() || !this.unlockedPayload) return;
+    this.commitUnlockedMutation((draft) => {
+      const target = draft.items.find((i) => i.id === itemId && !i.deletedAt);
+      if (target) {
+        target.lastUsedAt = new Date().toISOString();
+      }
+    });
   }
 
   setQuickFillRegistered(registered: boolean): void {
@@ -153,8 +389,9 @@ export class VaultService {
       }
     };
     try {
-      powerMonitor.on('suspend', onSystemLockOrSleep);
-      powerMonitor.on('lock-screen', onSystemLockOrSleep);
+      const electron = getElectronModule();
+      electron?.powerMonitor?.on('suspend', onSystemLockOrSleep);
+      electron?.powerMonitor?.on('lock-screen', onSystemLockOrSleep);
     } catch {
       // powerMonitor may not be available in headless unit tests
     }
@@ -175,7 +412,7 @@ export class VaultService {
   private isBiometricSupported(): boolean {
     if (process.platform !== 'darwin') return false;
     try {
-      return Boolean(systemPreferences.canPromptTouchID?.());
+      return Boolean(getElectronModule()?.systemPreferences?.canPromptTouchID?.());
     } catch {
       return false;
     }
@@ -192,7 +429,7 @@ export class VaultService {
   }
 
   private getEffectiveSettings(): VaultSettings {
-    return this.unlockedPayload?.settings ?? DEFAULT_VAULT_SETTINGS;
+    return normalizeVaultSettings(this.unlockedPayload?.settings ?? DEFAULT_VAULT_SETTINGS);
   }
 
   private resetAutoLockTimer(): void {
@@ -228,16 +465,49 @@ export class VaultService {
     }
     ensurePrivateDirectory(this.options.stateDir);
     const now = new Date().toISOString();
-    this.unlockedPayload.updatedAt = now;
-    this.activeRevision += 1;
+    const nextRevision = this.activeRevision + 1;
+    const candidatePayload: VaultPayloadV1 = {
+      ...this.unlockedPayload,
+      updatedAt: now,
+    };
     const envelope = encryptVaultPayloadWithKey({
-      payload: this.unlockedPayload,
+      payload: candidatePayload,
       vaultKey: this.activeVaultKey,
       kdf: this.activeKdf,
-      revision: this.activeRevision,
+      revision: nextRevision,
       updatedAt: now,
     });
     writeAtomicPrivateFile(this.vaultFilePath, JSON.stringify(envelope, null, 2) + '\n');
+    this.unlockedPayload.updatedAt = now;
+    this.activeRevision = nextRevision;
+  }
+
+  /**
+   * Transactional mutation: clones unlocked payload, applies mutation to draft,
+   * encrypts & atomically writes to disk FIRST, and only publishes to memory + UI on success.
+   */
+  private commitUnlockedMutation<T>(mutator: (draft: VaultPayloadV1) => T): T {
+    if (!this.unlockedPayload || !this.activeVaultKey || !this.activeKdf) {
+      throw new Error('VAULT_LOCKED');
+    }
+    const draft = structuredClone(this.unlockedPayload);
+    const result = mutator(draft);
+    ensurePrivateDirectory(this.options.stateDir);
+    const now = new Date().toISOString();
+    draft.updatedAt = now;
+    const nextRevision = this.activeRevision + 1;
+    const envelope = encryptVaultPayloadWithKey({
+      payload: draft,
+      vaultKey: this.activeVaultKey,
+      kdf: this.activeKdf,
+      revision: nextRevision,
+      updatedAt: now,
+    });
+    writeAtomicPrivateFile(this.vaultFilePath, JSON.stringify(envelope, null, 2) + '\n');
+    this.unlockedPayload = draft;
+    this.activeRevision = nextRevision;
+    this.emitChanged();
+    return result;
   }
 
   private refreshSessionBiometricKey(vaultKey: Buffer, settings: VaultSettings): void {
@@ -297,8 +567,14 @@ export class VaultService {
     const initialized = this.isInitialized();
     const locked = this.isLocked();
     const settings = this.getEffectiveSettings();
+    const cliStatus = {
+      running: this.cliServer.isRunning(),
+      endpoint: this.cliServer.endpoint,
+      activeApprovalsCount: this.getActiveCliApprovalsCount(),
+    };
 
     if (locked || !this.unlockedPayload) {
+      const gate = this.getLockedCliGate();
       return {
         initialized,
         locked: true,
@@ -306,15 +582,29 @@ export class VaultService {
         biometricSupported: this.isBiometricSupported(),
         vaultFileLabel: '~/.config/agent-hub/desktop-manager/vault-v1.ahvault',
         itemCount: 0,
-        settings,
+        settings: {
+          ...settings,
+          cli: {
+            ...normalizeVaultCliSettings(settings.cli),
+            enabled: gate.enabled,
+            allowPromptUnlock: gate.allowPromptUnlock,
+          },
+        },
         items: [],
         health: { totalActive: 0, weakIds: [], reusedIds: [], staleIds: [] },
         clipboard: this.clipboardStatus,
         autofill: this.getAutofillStatus(),
+        cliStatus,
+        recentCliAudit: this.lockedCliAudit.slice(0, 30),
       };
     }
 
-    const { summaries, health } = summarizeVaultItems(this.unlockedPayload.items);
+    const cliSettings = this.getCliSettings();
+    const { summaries, health } = summarizeVaultItems(
+      this.unlockedPayload.items,
+      Date.now(),
+      cliSettings,
+    );
     return {
       initialized: true,
       locked: false,
@@ -327,6 +617,8 @@ export class VaultService {
       health,
       clipboard: this.clipboardStatus,
       autofill: this.getAutofillStatus(),
+      cliStatus,
+      recentCliAudit: (this.unlockedPayload.cliAudit ?? []).slice(0, 30),
     };
   }
 
@@ -350,18 +642,21 @@ export class VaultService {
       vaultId: randomUUID(),
       createdAt: now,
       updatedAt: now,
-      settings: { ...DEFAULT_VAULT_SETTINGS },
+      settings: normalizeVaultSettings(DEFAULT_VAULT_SETTINGS),
       items: [],
+      cliAudit: [],
     };
     this.unlockedPayload = payload;
     this.activeVaultKey = vaultKey;
     this.activeKdf = kdf;
     this.activeRevision = 0;
     this.persistUnlockedVault();
+    this.syncLockedCliGate(normalizeVaultCliSettings(payload.settings.cli));
     this.refreshSessionBiometricKey(vaultKey, payload.settings);
     this.resetAutoLockTimer();
     this.options.onContentProtectionChanged?.(payload.settings.contentProtectionEnabled);
     this.emitChanged();
+    for (const l of this.unlockListeners) l();
     return this.getSnapshot();
   }
 
@@ -380,14 +675,18 @@ export class VaultService {
       throw new Error('解锁已因锁定操作中止');
     }
     wipeBuffer(this.activeVaultKey);
+    payload.settings = normalizeVaultSettings(payload.settings);
+    if (!Array.isArray(payload.cliAudit)) payload.cliAudit = [];
     this.unlockedPayload = payload;
     this.activeVaultKey = vaultKey;
     this.activeKdf = envelope.kdf;
     this.activeRevision = envelope.revision;
+    this.syncLockedCliGate(normalizeVaultCliSettings(payload.settings.cli));
     this.refreshSessionBiometricKey(vaultKey, payload.settings);
     this.resetAutoLockTimer();
     this.options.onContentProtectionChanged?.(payload.settings.contentProtectionEnabled);
     this.emitChanged();
+    for (const l of this.unlockListeners) l();
     return this.getSnapshot();
   }
 
@@ -396,7 +695,11 @@ export class VaultService {
       throw new Error('当前会话无法使用生物识别快捷解锁，请输入主密码');
     }
     const genAtStart = this.lockGeneration;
-    await systemPreferences.promptTouchID('解锁 Agent Hub 密码箱');
+    const electron = getElectronModule();
+    if (!electron?.systemPreferences?.promptTouchID) {
+      throw new Error('当前环境不支持生物识别解锁');
+    }
+    await electron.systemPreferences.promptTouchID('解锁 Agent Hub 密码箱');
     if (
       genAtStart !== this.lockGeneration ||
       !this.sessionWrapKey ||
@@ -418,13 +721,17 @@ export class VaultService {
       const envelope = this.readEnvelopeFromDisk();
       const { decryptVaultEnvelopeWithKey } = await import('./vault-core/index.js');
       const payload = decryptVaultEnvelopeWithKey(envelope, vaultKey);
+      payload.settings = normalizeVaultSettings(payload.settings);
+      if (!Array.isArray(payload.cliAudit)) payload.cliAudit = [];
       this.unlockedPayload = payload;
       this.activeVaultKey = vaultKey;
       this.activeKdf = envelope.kdf;
       this.activeRevision = envelope.revision;
+      this.syncLockedCliGate(normalizeVaultCliSettings(payload.settings.cli));
       this.resetAutoLockTimer();
       this.options.onContentProtectionChanged?.(payload.settings.contentProtectionEnabled);
       this.emitChanged();
+      for (const l of this.unlockListeners) l();
       return this.getSnapshot();
     } catch (err) {
       wipeBuffer(vaultKey);
@@ -435,6 +742,8 @@ export class VaultService {
 
   lock(clearSessionBiometric = false): VaultSnapshotDto {
     this.lockGeneration += 1;
+    this.policyVersion += 1;
+    this.cliApprovals.clear();
     if (this.autoLockTimer) {
       clearTimeout(this.autoLockTimer);
       this.autoLockTimer = null;
@@ -444,6 +753,13 @@ export class VaultService {
     this.unlockedPayload = null;
     if (clearSessionBiometric) {
       this.clearSessionBiometricKey();
+    }
+    for (const l of this.lockListeners) {
+      try {
+        l();
+      } catch {
+        // Ignore
+      }
     }
     this.options.onContentProtectionChanged?.(false);
     this.emitChanged();
@@ -512,54 +828,171 @@ export class VaultService {
       DEFAULT_AUTO_TYPE_SEQUENCE;
 
     if (input.id) {
-      const existing = payload.items.find((it) => it.id === input.id);
-      if (!existing) {
-        throw new Error('未找到要编辑的条目');
-      }
-      if (existing.password && existing.password !== input.password) {
-        existing.passwordHistory = [
-          { password: existing.password, changedAt: now },
-          ...existing.passwordHistory,
-        ].slice(0, 20);
-      }
-      existing.category = input.category;
-      existing.title = title;
-      existing.favorite = input.favorite ?? existing.favorite;
-      existing.username = input.username.trim();
-      existing.password = input.password;
-      existing.totpSecret = input.totpSecret?.trim() || undefined;
-      existing.urls = cleanUrls;
-      existing.apps = cleanApps;
-      existing.autoTypeSequence = autoTypeSequence;
-      existing.notes = (input.notes ?? '').trim();
-      existing.tags = (input.tags ?? []).map((t) => t.trim()).filter(Boolean);
-      existing.updatedAt = now;
-      this.persistUnlockedVault();
-      this.emitChanged();
-      return { itemId: existing.id, snapshot: this.getSnapshot() };
+      const updatedId = this.commitUnlockedMutation((draft) => {
+        const existing = draft.items.find((it) => it.id === input.id);
+        if (!existing) {
+          throw new Error('未找到要编辑的条目');
+        }
+        if (existing.password && existing.password !== input.password) {
+          existing.passwordHistory = [
+            { password: existing.password, changedAt: now },
+            ...existing.passwordHistory,
+          ].slice(0, 20);
+        }
+        existing.category = input.category;
+        existing.title = title;
+        existing.favorite = input.favorite ?? existing.favorite;
+        existing.username = input.username.trim();
+        existing.password = input.password;
+        existing.totpSecret = input.totpSecret?.trim() || undefined;
+        existing.urls = cleanUrls;
+        existing.apps = cleanApps;
+        existing.autoTypeSequence = autoTypeSequence;
+        existing.notes = (input.notes ?? '').trim();
+        existing.tags = (input.tags ?? []).map((t) => t.trim()).filter(Boolean);
+        existing.agentAccess =
+          input.agentAccess !== undefined && isValidVaultItemAgentAccess(input.agentAccess)
+            ? input.agentAccess
+            : (existing.agentAccess ?? 'inherit');
+        existing.updatedAt = now;
+        return existing.id;
+      });
+      this.policyVersion += 1;
+      this.cliApprovals.clear();
+      return { itemId: updatedId, snapshot: this.getSnapshot() };
     }
 
-    const created: VaultItemRecord = {
-      id: randomUUID(),
-      category: input.category,
-      title,
-      favorite: Boolean(input.favorite),
-      username: input.username.trim(),
-      password: input.password,
-      totpSecret: input.totpSecret?.trim() || undefined,
-      urls: cleanUrls,
-      apps: cleanApps,
-      autoTypeSequence,
-      notes: (input.notes ?? '').trim(),
-      tags: (input.tags ?? []).map((t) => t.trim()).filter(Boolean),
-      passwordHistory: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-    payload.items.unshift(created);
-    this.persistUnlockedVault();
-    this.emitChanged();
-    return { itemId: created.id, snapshot: this.getSnapshot() };
+    const createdId = this.commitUnlockedMutation((draft) => {
+      const created: VaultItemRecord = {
+        id: randomUUID(),
+        category: input.category,
+        title,
+        favorite: Boolean(input.favorite),
+        username: input.username.trim(),
+        password: input.password,
+        totpSecret: input.totpSecret?.trim() || undefined,
+        urls: cleanUrls,
+        apps: cleanApps,
+        autoTypeSequence,
+        notes: (input.notes ?? '').trim(),
+        tags: (input.tags ?? []).map((t) => t.trim()).filter(Boolean),
+        agentAccess:
+          input.agentAccess !== undefined && isValidVaultItemAgentAccess(input.agentAccess)
+            ? input.agentAccess
+            : 'inherit',
+        passwordHistory: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      draft.items.unshift(created);
+      return created.id;
+    });
+    return { itemId: createdId, snapshot: this.getSnapshot() };
+  }
+
+  /**
+   * Lossless incremental item patch: preserves all omitted fields (multi-URL, multi-App, tags, history, agentAccess).
+   * Atomically writes to disk BEFORE updating memory or notifying listeners.
+   */
+  patchItem(
+    patch: VaultItemPatchInput,
+    options?: { expectedUpdatedAt?: string },
+  ): { itemId: string; generated: boolean; snapshot: VaultSnapshotDto } {
+    this.requireUnlocked();
+    const now = new Date().toISOString();
+    let generated = false;
+
+    const itemId = this.commitUnlockedMutation((draft) => {
+      const existing = draft.items.find((it) => it.id === patch.id);
+      if (!existing || existing.deletedAt) {
+        throw Object.assign(new Error('未找到要更新的条目'), { code: 'ITEM_NOT_FOUND' });
+      }
+      if (options?.expectedUpdatedAt && existing.updatedAt !== options.expectedUpdatedAt) {
+        throw Object.assign(new Error('条目在等待确认期间已被其他操作修改，请重试'), {
+          code: 'ITEM_CONCURRENT_MODIFIED',
+        });
+      }
+      if (patch.title !== undefined) {
+        const cleanTitle = patch.title.trim();
+        if (!cleanTitle) throw new Error('条目名称不能为空');
+        existing.title = cleanTitle;
+      }
+      if (patch.category !== undefined) existing.category = patch.category;
+      if (patch.favorite !== undefined) existing.favorite = Boolean(patch.favorite);
+      if (patch.username !== undefined) existing.username = patch.username.trim();
+      if (patch.generatePassword) {
+        const nextPwd = this.generatePassword(
+          patch.generatePassword === true ? undefined : patch.generatePassword,
+        ).password;
+        if (existing.password && existing.password !== nextPwd) {
+          existing.passwordHistory = [
+            { password: existing.password, changedAt: now },
+            ...existing.passwordHistory,
+          ].slice(0, 20);
+        }
+        existing.password = nextPwd;
+        generated = true;
+      } else if (patch.password !== undefined) {
+        if (existing.password && existing.password !== patch.password) {
+          existing.passwordHistory = [
+            { password: existing.password, changedAt: now },
+            ...existing.passwordHistory,
+          ].slice(0, 20);
+        }
+        existing.password = patch.password;
+      }
+      if (patch.totpSecret === null) {
+        existing.totpSecret = undefined;
+      } else if (patch.totpSecret !== undefined) {
+        existing.totpSecret = patch.totpSecret.trim() || undefined;
+      }
+      if (patch.urls !== undefined) {
+        existing.urls = patch.urls
+          .map((u) => ({ url: u.url.trim(), matchMode: u.matchMode || 'origin' }))
+          .filter((u) => u.url.length > 0);
+      }
+      if (patch.apps !== undefined) {
+        existing.apps = patch.apps
+          .map((a) => ({
+            platform: a.platform,
+            appIdentifier: a.appIdentifier.trim(),
+            displayName: (a.displayName || a.appIdentifier).trim(),
+            windowTitleContains: a.windowTitleContains?.trim() || undefined,
+          }))
+          .filter((a) => a.appIdentifier.length > 0);
+      }
+      if (patch.autoTypeSequence !== undefined) {
+        existing.autoTypeSequence = patch.autoTypeSequence.trim() || DEFAULT_AUTO_TYPE_SEQUENCE;
+      }
+      if (patch.notes === null) {
+        existing.notes = '';
+      } else if (patch.notes !== undefined) {
+        existing.notes = patch.notes;
+      }
+      if (patch.tags !== undefined) {
+        existing.tags = patch.tags.map((t) => t.trim()).filter(Boolean);
+      }
+      if (patch.agentAccess !== undefined) {
+        if (!isValidVaultItemAgentAccess(patch.agentAccess)) {
+          throw new Error('无效的 Agent 访问权限配置');
+        }
+        existing.agentAccess = patch.agentAccess;
+      }
+      existing.updatedAt = now;
+      return existing.id;
+    });
+
+    this.policyVersion += 1;
+    this.cliApprovals.clear();
+    return { itemId, generated, snapshot: this.getSnapshot() };
+  }
+
+  setItemAgentAccess(itemId: string, agentAccess: VaultItemAgentAccess): VaultSnapshotDto {
+    if (!isValidVaultItemAgentAccess(agentAccess)) {
+      throw new Error('无效的 Agent 访问权限');
+    }
+    this.patchItem({ id: itemId, agentAccess });
+    return this.getSnapshot();
   }
 
   deleteItem(itemId: string): VaultSnapshotDto {
@@ -645,7 +1078,7 @@ export class VaultService {
       if (helperRes.ok && typeof helperRes.token === 'number') {
         this.clipboardToken = helperRes.token;
       } else {
-        clipboard.writeText(secretText);
+        getElectronModule()?.clipboard?.writeText(secretText);
         const { createHash } = await import('node:crypto');
         this.clipboardFallbackHash = createHash('sha256').update(secretText, 'utf8').digest('hex');
       }
@@ -659,7 +1092,7 @@ export class VaultService {
       return this.clipboardStatus;
     }
 
-    clipboard.writeText(secretText);
+    getElectronModule()?.clipboard?.writeText(secretText);
     return { active: false };
   }
 
@@ -698,10 +1131,11 @@ export class VaultService {
       await this.autofillBridge.clearClipboardIfMatch(token).catch(() => false);
     } else if (fallbackHash) {
       const { createHash } = await import('node:crypto');
-      const current = await Promise.resolve(clipboard.readText());
+      const clip = getElectronModule()?.clipboard;
+      const current = clip ? await Promise.resolve(clip.readText()) : '';
       const currentHash = createHash('sha256').update(current, 'utf8').digest('hex');
       if (currentHash === fallbackHash) {
-        clipboard.clear();
+        clip?.clear();
       }
     }
     this.emitChanged();
@@ -739,18 +1173,30 @@ export class VaultService {
   updateSettings(partial: Partial<VaultSettings>): VaultSnapshotDto {
     const payload = this.requireUnlocked();
     const prevShortcut = payload.settings.quickFillShortcut;
-    const next: VaultSettings = {
+    const mergedCli =
+      partial.cli !== undefined
+        ? normalizeVaultCliSettings({
+            ...normalizeVaultCliSettings(payload.settings.cli),
+            ...partial.cli,
+          })
+        : normalizeVaultCliSettings(payload.settings.cli);
+    const next: VaultSettings = normalizeVaultSettings({
       ...payload.settings,
       ...partial,
-    };
-    if (next.autoLockMinutes < 0 || next.autoLockMinutes > 240) {
+      cli: mergedCli,
+    });
+    if (
+      partial.autoLockMinutes !== undefined &&
+      (partial.autoLockMinutes < 0 || partial.autoLockMinutes > 240)
+    ) {
       throw new Error('自动锁定时间范围无效');
     }
-    if (![15, 30, 60].includes(next.clipboardClearSeconds)) {
-      next.clipboardClearSeconds = 30;
-    }
-    payload.settings = next;
-    this.persistUnlockedVault();
+    this.commitUnlockedMutation((draft) => {
+      draft.settings = next;
+    });
+    this.policyVersion += 1;
+    this.cliApprovals.clear();
+    this.syncLockedCliGate(mergedCli);
     if (this.activeVaultKey) {
       this.refreshSessionBiometricKey(this.activeVaultKey, next);
     }
@@ -802,13 +1248,19 @@ export class VaultService {
     ensurePrivateDirectory(this.options.stateDir);
     writeAtomicPrivateFile(this.vaultFilePath, JSON.stringify(envelope, null, 2) + '\n');
     wipeBuffer(this.activeVaultKey);
+    payload.settings = normalizeVaultSettings(payload.settings);
+    if (!Array.isArray(payload.cliAudit)) payload.cliAudit = [];
     this.unlockedPayload = payload;
     this.activeVaultKey = vaultKey;
     this.activeKdf = envelope.kdf;
     this.activeRevision = envelope.revision;
+    this.policyVersion += 1;
+    this.cliApprovals.clear();
+    this.syncLockedCliGate(normalizeVaultCliSettings(payload.settings.cli));
     this.refreshSessionBiometricKey(vaultKey, payload.settings);
     this.resetAutoLockTimer();
     this.emitChanged();
+    for (const l of this.unlockListeners) l();
     return this.getSnapshot();
   }
 
@@ -840,7 +1292,7 @@ export class VaultService {
     const matched = this.lastFrontmostContext
       ? matchVaultItemsForApp(activeItems, this.lastFrontmostContext)
       : [];
-    const { summaries } = summarizeVaultItems(activeItems);
+    const { summaries } = summarizeVaultItems(activeItems, Date.now(), this.getCliSettings());
     return {
       initialized: true,
       locked: false,
@@ -991,6 +1443,7 @@ export class VaultService {
         autoTypeSequence: existing.autoTypeSequence,
         notes: existing.notes,
         tags: existing.tags,
+        agentAccess: existing.agentAccess,
       });
       return { ok: true, itemId, updated: true };
     }

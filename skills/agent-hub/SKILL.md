@@ -81,6 +81,16 @@ Codex、EasyWork 与 Antigravity（v2 对端声明 `antigravity:queue:v1` 时）
      - 由定时任务触发的提示词顶部会附带 `[定时任务触发｜scheduleId｜runId｜收口模式]`。
      - 当任务需要跨机异步等待、后台长任务等待或明确阶段汇报时，调用 `agent-hub schedule report --run-id <runId> --status waiting --summary "已派发对端/等待中"`（`auto` 模式下上报 `waiting` 后，Host 不会因当前轮空闲而提前封口或归档会话）。
      - 当整件事真正做完、失败或需取消时，调用 `agent-hub schedule report --run-id <runId> --status succeeded|failed|cancelled --summary "简洁结果摘要"` 封口结束时间并触发 `new-archive` 收尾归档；在 `explicit` 显式收口模式下，Host 仅以该上报（或人工标记）作为完成依据，超时未报会标记 `idle_unreported` 或 `timed_out`。
+7. **工具箱扩展与零知识密码箱（`agent-hub tools`）**
+   - 统一扩展前缀 `agent-hub tools list`（当前包含 `vault` / 别名 `password-vault` 与 `transfer` / 别名 `file-transfer`；原顶层 `agent-hub transfer` 继续兼容保留）。
+   - **安全原则**：密码箱主密钥与库内明文密码永不离开桌面端主进程，**不提供向 stdout 输出明文密码或 TOTP 验证码的命令**；禁止通过命令行字面量传递 `--password`/`--totp-secret`。
+   - 只读检索条目元数据与安全占位引用：`agent-hub tools vault status`、`agent-hub tools vault list [--query ...] [--url ...]`、`agent-hub tools vault get --id <itemId>`（仅返回脱敏摘要与 `ahvault://<itemId>/password` 占位符）。
+   - 无痕写入/更新密码：`agent-hub tools vault create --title "..." --username "..." --url "https://..." --generate`（主进程直生强密码并加密落盘，0 明文进入上下文；已有密码用 `--password-stdin` / `--password-file` / `--password-env`）。
+   - **零上下文登录平台**：
+     - **Chrome DevTools / CDP 直填**：`agent-hub tools vault fill-web --item <itemId> [--cdp-url http://127.0.0.1:PORT] [--tab-id <id>] [--fields auto|username,password,totp] [--submit]`（主进程直连本机 loopback CDP、核验完整 `window.location.href` 与节点身份后同步注入，仅返回脱敏回执）；
+     - **原生应用盲打**：`agent-hub tools vault type --item <itemId> [--mode sequence|username-only|password-only|totp-only] [--expected-app <bundleId|exe>]`；
+     - **受控子进程盲注（脚本/CLI 登录）**：`agent-hub tools vault run --env LOGIN_PASS=ahvault://<itemId>/password -- <cmd> [args...]` 或 `agent-hub tools vault pipe --item <itemId> --field password -- <cmd> [args...]`（由桌面主进程冻结命令并启动子进程，对 `stdout`/`stderr` 做 `Buffer` 级多变体流式脱敏）。
+   - 权限策略可在 **Agent Hub Host Manager → 设置 → 密码箱 → CLI 与 Agent 访问策略** 按场景独立配置（盲填默认策略 / 命令注入策略 / 新建策略 / 修改策略 / 单条覆盖）。
 
 完整参数与返回格式见 [CLI 命令参考](references/cli-reference.md)。
 

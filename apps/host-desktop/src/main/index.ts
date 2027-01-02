@@ -51,6 +51,7 @@ import type {
   ImportFormat,
   PassphraseOptions,
   RandomPasswordOptions,
+  VaultItemAgentAccess,
   VaultSettings,
 } from './vault-core/index.js';
 import { extractClipboardFilesForTransfer } from './clipboard-files.js';
@@ -791,6 +792,12 @@ function registerSecureIpc(
   handle(IPC_CHANNELS.vaultToggleFavorite, async (itemId: string) =>
     vaultService.toggleFavorite(String(itemId ?? '')),
   );
+  handle(
+    IPC_CHANNELS.vaultSetItemAgentAccess,
+    async (input: { itemId: string; agentAccess: VaultItemAgentAccess }) =>
+      vaultService.setItemAgentAccess(String(input?.itemId ?? ''), input?.agentAccess),
+  );
+  handle(IPC_CHANNELS.vaultClearCliApprovals, async () => vaultService.clearCliApprovals());
   handle(IPC_CHANNELS.vaultRevealSecret, async (itemId: string) =>
     vaultService.revealSecret(String(itemId ?? '')),
   );
@@ -2191,6 +2198,23 @@ if (!squirrelEvent.handled) {
       const vaultService: VaultService = new VaultService({
         stateDir: vaultStateDir,
         configDir: vaultConfigDir,
+        allowTestEnvOverrides: allowTestOverrides,
+        getParentWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+        requestUnlockUi: () => {
+          if (quickFill) {
+            void quickFill.trigger().catch(() => {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.show();
+                mainWindow.focus();
+                mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'password-vault');
+              }
+            });
+          } else if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.show();
+            mainWindow.focus();
+            mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'password-vault');
+          }
+        },
         onStateChanged: (snapshot) => {
           if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
             mainWindow.webContents.send(IPC_CHANNELS.onVaultStateChanged, snapshot);

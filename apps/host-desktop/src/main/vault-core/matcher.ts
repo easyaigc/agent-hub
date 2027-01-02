@@ -60,10 +60,21 @@ const MULTI_LABEL_PUBLIC_OR_PRIVATE_SUFFIXES = new Set([
   'firebaseapp.com',
   'azurewebsites.net',
   'cloudfront.net',
+  'aiforce.cloud',
+]);
+
+/**
+ * Multi-level regional/service cloud suffixes where tenants occupy 4+ labels
+ * (e.g. tenant-a.s3.amazonaws.com, a.oss-cn-hangzhou.aliyuncs.com).
+ * Never collapse these into a shared registrable domain for cross-subdomain recommendations.
+ */
+const MULTI_TENANT_CLOUD_ROOT_DOMAINS = new Set([
   'amazonaws.com',
   'aliyuncs.com',
   'myqcloud.com',
-  'aiforce.cloud',
+  'storage.googleapis.com',
+  'blob.core.windows.net',
+  'r2.dev',
 ]);
 
 function isIpLiteral(hostname: string): boolean {
@@ -106,6 +117,11 @@ export function extractRegistrableDomain(hostnameInput: string): string | null {
   if (labels.length < 2) return null;
 
   const lastTwo = labels.slice(-2).join('.');
+  for (const cloudRoot of MULTI_TENANT_CLOUD_ROOT_DOMAINS) {
+    if (hostname === cloudRoot || hostname.endsWith(`.${cloudRoot}`)) {
+      return null;
+    }
+  }
   if (MULTI_LABEL_PUBLIC_OR_PRIVATE_SUFFIXES.has(lastTwo)) {
     if (labels.length < 3) return null; // bare public/private suffix is not registrable
     return labels.slice(-3).join('.');

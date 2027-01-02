@@ -379,6 +379,67 @@ agent-hub schedule report [--peer <peer>] --run-id <runId> \
 - `completionMode = auto`（默认）：普通单轮任务若 Agent 未上报 `waiting` 且无待审批项，上游运行轮空闲结束即自动封口 `finishedAt` 并按 `sessionMode` 归档；若 Agent 在跨机异步派发或后台等待前调用了 `schedule report --status waiting`，Host 会升级为显式等待态，不因单轮空闲提前关闭会话，直到 Agent 上报 `succeeded`/`failed`/`cancelled` 或到达 `timeoutMinutes`。
 - `completionMode = explicit`：严格等待 `agent-hub schedule report --status succeeded|failed|cancelled`（或人工在界面/CLI 标记完成）；若上游会话静默超过 `idleWarnMinutes`（默认 15 分钟）仍未上报，状态标为 `idle_unreported` 并在界面提醒。
 
+## 6.5 工具箱扩展与密码箱 CLI（`agent-hub tools`）
+
+`agent-hub tools` 提供统一工具箱扩展入口，当前内置 `vault`（别名 `password-vault`）与 `transfer`（别名 `file-transfer`，与顶层 `agent-hub transfer` 完全等价）。
+
+```bash
+# 列出已注册工具箱 CLI 扩展
+agent-hub tools list
+
+# 文件互传别名（原顶层 agent-hub transfer 保持完全兼容）
+agent-hub tools transfer send|status|resume ...
+
+# 密码箱只读状态、检索、详情与审计（永不含明文密码、totpSecret、totpCode 或 notes）
+agent-hub tools vault status
+agent-hub tools vault list [--query <q>] [--url <url>] [--app <id>] [--category web|app|secret] [--tag <t>] [--limit 50] [--offset 0] [--wait-unlock]
+agent-hub tools vault get --id <itemId> [--wait-unlock]
+agent-hub tools vault audit [--limit 20] [--wait-unlock]
+
+# 密码箱无痕写入、无损增量更新与软删除（严禁 --password / --totp-secret 命令行明文参数）
+agent-hub tools vault create --title "平台名" --username "alice@example.com" \
+  --url "https://app.example.com" [--url-match origin|base-domain|host|starts-with|exact] \
+  (--generate [--length 20] | --password-stdin | --password-file <0600路径> | --password-env <VAR>) \
+  [--totp-stdin | --totp-file <0600路径> | --totp-env <VAR>] \
+  [--agent-access inherit|ask|deny] [--operation-id <uuid>] [--wait-unlock]
+
+agent-hub tools vault update --id <itemId> [--title ...] [--username ...] \
+  [--url ...] [--clear-urls] [--generate | --password-stdin | --password-file <path> | --password-env <VAR>] \
+  [--agent-access inherit|ask|deny] [--operation-id <uuid>] [--wait-unlock]
+
+agent-hub tools vault delete --id <itemId> [--operation-id <uuid>] [--wait-unlock]
+
+# 方式 1：Chrome DevTools / CDP 零上下文网页直填（明文全程不离开桌面主进程）
+agent-hub tools vault fill-web --item <itemId> \
+  [--cdp-url <http://127.0.0.1:PORT | ws://127.0.0.1:...>] \
+  [--user-data-dir <dir>] [--tab-id <targetId>] [--tab-url <substr>] \
+  [--fields auto|username,password,totp] \
+  [--username-selector <css>] [--password-selector <css>] [--totp-selector <css>] \
+  [--allow-recommended-domain] [--submit] [--submit-selector <css>] \
+  [--wait-unlock] [--timeout-ms 15000]
+
+# 方式 2：原生桌面应用安全盲打（复用 VaultAutofillBridge；macOS 密码步校验安全控件）
+agent-hub tools vault type --item <itemId> \
+  [--mode sequence|username-only|password-only|totp-only] \
+  [--expected-app <bundleId|exe>] [--wait-unlock]
+
+# 方式 3：主进程冻结命令并受控启动子进程盲注 + Buffer 级多变体流式脱敏
+agent-hub tools vault run \
+  --env LOGIN_USER="ahvault://<itemId>/username" \
+  --env LOGIN_PASS="ahvault://<itemId>/password" \
+  --env LOGIN_TOTP="ahvault://<itemId>/totp" \
+  [--env-file <path>] [--wait-unlock] [--timeout-ms 120000] \
+  -- <cmd> [args...]
+
+agent-hub tools vault pipe --item <itemId> [--field password|totp|username|notes] \
+  [--wait-unlock] [--timeout-ms 120000] \
+  -- <cmd> [args...]
+```
+
+**安全边界与可配置策略**：
+- `fill-web` 仅允许本机 loopback CDP（`127.0.0.1`/`localhost`/`[::1]`），自动核验监听进程是否为受信任浏览器，按完整实时 `window.location.href` 校验条目 URL 规则，并通过绑定 `objectId` 的同步 `Runtime.callFunctionOn` 原子复核与写入；CLI 仅收到脱敏回执。
+- 权限策略由用户在桌面端 **设置 → 密码箱 → CLI 与 Agent 访问策略** 自由配置（`blindFillPolicy` / `processInjectionPolicy` / `createPolicy` / `modifyPolicy` 均可选 `ask` / `allow` / `deny`，并支持单条覆盖）；CLI 严禁自提权设置 `allow-blind`/`allow-all`，修改存量条目的 URL/App 目标绑定始终弹出独立确认。
+
 ## 7. 常见错误码
 
 （仅部分认证／授权类错误码附带 `hint` 字段。）

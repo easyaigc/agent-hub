@@ -45,6 +45,7 @@ import {
 } from './conversation-attention.js';
 import { respondDesktopRequest, type ResponseOptions } from './conversation-response.js';
 import { auditPeerHost } from './peer-audit.js';
+import { extractToolsInvocation, runToolsCli } from './tools-registry.js';
 import {
   cancelPeerAntigravityQueuedMessage,
   createPeerCodexThread,
@@ -81,7 +82,7 @@ import {
   type PeerStructuredError,
 } from './peer-transport.js';
 
-export const AGENT_HUB_CLI_VERSION = '0.5.0';
+export const AGENT_HUB_CLI_VERSION = '0.6.0';
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024;
 
 function extractConversationListOptions(
@@ -173,6 +174,7 @@ function evaluateAntigravityDelivery(receipt: Record<string, unknown>): {
 }
 
 const NON_SECRET_FIELD_NAMES = new Set(['permissionKey', 'argName']);
+const SAFE_VAULT_REF_RE = /^ahvault:\/\/[0-9a-f-]{36}\/(username|password|totp|notes)$/i;
 
 function redactValue(value: unknown, secrets: readonly string[]): unknown {
   if (typeof value === 'string') {
@@ -191,7 +193,8 @@ function redactValue(value: unknown, secrets: readonly string[]): unknown {
       if (
         !NON_SECRET_FIELD_NAMES.has(k) &&
         /token|key|secret|password|private/i.test(k) &&
-        typeof v === 'string'
+        typeof v === 'string' &&
+        !SAFE_VAULT_REF_RE.test(v)
       ) {
         out[k] = '[REDACTED]';
       } else {
@@ -355,6 +358,9 @@ const USAGE = [
   '  agent-hub transfer send --peer <name|alias|hostId> --file <path> [--operation-id <uuid>] [--media-type <mime>]',
   '  agent-hub transfer status --peer <name|alias|hostId> --operation-id <uuid>',
   '  agent-hub transfer resume --peer <name|alias|hostId> --operation-id <uuid>',
+  '  agent-hub tools list',
+  '  agent-hub tools vault <status|list|get|audit|create|update|delete|fill-web|type|run|pipe> [options]  (alias: password-vault)',
+  '  agent-hub tools transfer <send|status|resume> [options]  (alias for agent-hub transfer)',
   '  agent-hub schedule list [--peer <peer>] [--status all|enabled|running|waiting|paused|failed|idle_unreported] [--agent codex|antigravity|easywork]',
   '  agent-hub schedule calendar [--peer <peer>] [--range day|week|month] [--date YYYY-MM-DD] [--include-paused]',
   '  agent-hub schedule get --id <scheduleId> [--peer <peer>]',
@@ -373,9 +379,45 @@ export async function runAgentHubCli(
   options: {
     configDir?: string;
     stdout?: (line: string) => void;
+    stderr?: (line: string) => void;
+    writeRawStdout?: (chunk: Buffer) => void;
+    writeRawStderr?: (chunk: Buffer) => void;
   } = {},
 ): Promise<number> {
   const stdout = options.stdout ?? ((line: string) => console.log(line));
+  const stderr = options.stderr ?? ((line: string) => console.error(line));
+  const writeRawStdout = options.writeRawStdout ?? ((chunk: Buffer) => process.stdout.write(chunk));
+  const writeRawStderr = options.writeRawStderr ?? ((chunk: Buffer) => process.stderr.write(chunk));
+
+  // Route `agent-hub tools ...` BEFORE global strict parseArgs and peer registry loading
+  // so tool subcommands own their own flags, repeatable args, `--` splitting, and `--help`.
+  const toolsInvocation = extractToolsInvocation(argv);
+  if (toolsInvocation.isTools) {
+    try {
+      return await runToolsCli(toolsInvocation.rest, {
+        configDir: toolsInvocation.configDir ?? options.configDir,
+        stdout,
+        stderr,
+        writeRawStdout,
+        writeRawStderr,
+        delegateTopLevel: (delegatedArgv) => runAgentHubCli(delegatedArgv, options),
+        printBoundedJson: (payload) => printBoundedJson(payload, [], stdout),
+      });
+    } catch (error) {
+      const err = error as Partial<PeerStructuredError> & NodeJS.ErrnoException;
+      printBoundedJson(
+        {
+          status: 'failed',
+          error: err.code ?? 'TOOLS_CLI_ERROR',
+          message: err.message ?? '工具箱命令执行失败',
+        },
+        [],
+        stdout,
+      );
+      return 1;
+    }
+  }
+
   const registry = new UnifiedPeerRegistry(options.configDir);
   let activeSecrets = registry.collectKnownSecrets();
   const prevEnvNetworkMode = process.env.AGENT_HUB_NETWORK_MODE;

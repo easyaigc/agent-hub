@@ -10,6 +10,8 @@ export * from './peer-audit.js';
 export * from './peer-transport.js';
 export * from './easywork-client.js';
 export * from './agent-hub-cli.js';
+export * from './tools-registry.js';
+export * from './vault-cli-client.js';
 export * from './companion-installer.js';
 export * from './release-manifest.js';
 export * from './relay-crypto.js';

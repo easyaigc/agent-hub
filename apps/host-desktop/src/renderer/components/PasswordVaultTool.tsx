@@ -3,8 +3,11 @@ import type {
   InstalledLocalAppOption,
   PasswordStrengthResult,
   TotpCodeResult,
+  VaultAppBinding,
+  VaultItemAgentAccess,
   VaultItemCategory,
   VaultItemSummary,
+  VaultUrlRule,
 } from '../../shared/vault-types.js';
 import type {
   VaultCopyFieldKind,
@@ -36,14 +39,21 @@ interface ItemFormState {
   username: string;
   password: string;
   url: string;
+  extraUrls: VaultUrlRule[];
+  firstUrlMatchMode: VaultUrlRule['matchMode'];
   category: VaultItemCategory;
   categoryTouched: boolean;
   appIdentifier: string;
   appDisplayName: string;
   windowTitleContains: string;
+  extraApps: VaultAppBinding[];
+  firstAppPlatform?: 'darwin' | 'win32' | undefined;
+  firstAppDisplayName?: string | undefined;
   totpSecret: string;
   autoTypeSequence: string;
   notes: string;
+  tags: string[];
+  agentAccess: VaultItemAgentAccess;
 }
 
 function createEmptyForm(): ItemFormState {
@@ -52,14 +62,19 @@ function createEmptyForm(): ItemFormState {
     username: '',
     password: '',
     url: '',
+    extraUrls: [],
+    firstUrlMatchMode: 'origin',
     category: 'web',
     categoryTouched: false,
     appIdentifier: '',
     appDisplayName: '',
     windowTitleContains: '',
+    extraApps: [],
     totpSecret: '',
     autoTypeSequence: DEFAULT_AUTO_TYPE,
     notes: '',
+    tags: [],
+    agentAccess: 'inherit',
   };
 }
 
@@ -550,14 +565,21 @@ export function PasswordVaultTool({
         username: item.username,
         password: sec.password,
         url: item.urls[0]?.url ?? '',
+        extraUrls: item.urls.slice(1),
+        firstUrlMatchMode: item.urls[0]?.matchMode ?? 'origin',
         category: item.category,
         categoryTouched: true, // Preserve existing category even when collapsed!
         appIdentifier: nextAppId,
         appDisplayName: nextAppName,
         windowTitleContains: firstApp?.windowTitleContains ?? '',
+        extraApps: item.apps.slice(1),
+        firstAppPlatform: firstApp?.platform,
+        firstAppDisplayName: firstApp?.displayName,
         totpSecret: sec.totpSecret ?? '',
         autoTypeSequence: item.autoTypeSequence || DEFAULT_AUTO_TYPE,
         notes: sec.notes,
+        tags: [...item.tags],
+        agentAccess: item.agentAccess ?? 'inherit',
       });
       setAppQuery(nextAppName);
       setAppDropdownOpen(false);
@@ -610,19 +632,31 @@ export function PasswordVaultTool({
         username: itemForm.username.trim(),
         password: itemForm.password,
         totpSecret: itemForm.totpSecret.trim() || undefined,
-        urls: cleanUrl ? [{ url: cleanUrl, matchMode: 'origin' }] : [],
-        apps: cleanApp
-          ? [
-              {
-                platform: window.hostDesktop.platform === 'win32' ? 'win32' : 'darwin',
-                appIdentifier: cleanApp,
-                displayName: itemForm.appDisplayName.trim() || cleanApp,
-                windowTitleContains: itemForm.windowTitleContains.trim() || undefined,
-              },
-            ]
-          : [],
+        urls: [
+          ...(cleanUrl
+            ? [{ url: cleanUrl, matchMode: itemForm.firstUrlMatchMode || 'origin' }]
+            : []),
+          ...itemForm.extraUrls,
+        ],
+        apps: [
+          ...(cleanApp
+            ? [
+                {
+                  platform:
+                    itemForm.firstAppPlatform ??
+                    (window.hostDesktop.platform === 'win32' ? 'win32' : 'darwin'),
+                  appIdentifier: cleanApp,
+                  displayName: itemForm.appDisplayName.trim() || itemForm.firstAppDisplayName || cleanApp,
+                  windowTitleContains: itemForm.windowTitleContains.trim() || undefined,
+                },
+              ]
+            : []),
+          ...itemForm.extraApps,
+        ],
         autoTypeSequence: itemForm.autoTypeSequence.trim() || DEFAULT_AUTO_TYPE,
         notes: itemForm.notes.trim(),
+        tags: itemForm.tags,
+        agentAccess: itemForm.agentAccess,
       };
       const res = await window.hostDesktop.vaultUpsertItem(payload);
       onSnapshotChange(res.snapshot);
@@ -1149,6 +1183,57 @@ export function PasswordVaultTool({
                       <span>回填序列：</span>
                       <code>{selectedItem.autoTypeSequence}</code>
                     </div>
+                    {!selectedItem.deletedAt && (
+                      <div
+                        className="vault-binding-line"
+                        style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
+                      >
+                        <span>Agent / CLI 权限：</span>
+                        <select
+                          className="vault-input"
+                          style={{ width: 'auto', padding: '2px 8px', fontSize: 12 }}
+                          data-testid="vault-detail-agent-access"
+                          value={selectedItem.agentAccess ?? 'inherit'}
+                          onChange={(e) => {
+                            const nextAccess = e.target.value as VaultItemAgentAccess;
+                            void window.hostDesktop
+                              .vaultSetItemAgentAccess({
+                                itemId: selectedItem.id,
+                                agentAccess: nextAccess,
+                              })
+                              .then((next) => {
+                                onSnapshotChange(next);
+                                onToast('已更新该条目的 Agent / CLI 权限');
+                              })
+                              .catch((err) =>
+                                onToast(formatUserVisibleError(err, '更新权限失败'), 'danger'),
+                              );
+                          }}
+                        >
+                          <option value="inherit">
+                            跟随全局（盲填:{selectedItem.effectiveBlindAccess} / 命令:
+                            {selectedItem.effectiveProcessAccess}）
+                          </option>
+                          <option value="ask">每次弹窗确认</option>
+                          <option value="allow-blind">允许盲填（fill-web / type）</option>
+                          <option value="allow-all">完全允许（含 run / pipe，高风险）</option>
+                          <option value="deny">禁止 Agent 访问</option>
+                        </select>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          data-testid="vault-copy-ref-btn"
+                          onClick={() => {
+                            void navigator.clipboard
+                              .writeText(`ahvault://${selectedItem.id}/password`)
+                              .then(() => onToast('已复制安全占位引用（不含明文密码）'))
+                              .catch(() => onToast('复制引用失败', 'danger'));
+                          }}
+                        >
+                          复制引用 ID
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {selectedItem.notesPreview && (
@@ -1520,6 +1605,26 @@ export function PasswordVaultTool({
                         setItemForm((p) => ({ ...p, autoTypeSequence: e.target.value }))
                       }
                     />
+                  </label>
+                  <label className="vault-form-field">
+                    <span>Agent / CLI 访问权限</span>
+                    <select
+                      className="vault-input"
+                      data-testid="vault-form-agent-access"
+                      value={itemForm.agentAccess}
+                      onChange={(e) =>
+                        setItemForm((p) => ({
+                          ...p,
+                          agentAccess: e.target.value as VaultItemAgentAccess,
+                        }))
+                      }
+                    >
+                      <option value="inherit">跟随全局密码箱 CLI 设置（默认）</option>
+                      <option value="ask">每次弹窗确认</option>
+                      <option value="allow-blind">允许盲填（Chrome 直填 / 原生盲打）</option>
+                      <option value="allow-all">完全允许（含受控命令 run / pipe，高风险）</option>
+                      <option value="deny">禁止 Agent 与 CLI 访问</option>
+                    </select>
                   </label>
                   <label className="vault-form-field">
                     <span>备注</span>

@@ -1,9 +1,14 @@
 import { createHash } from 'node:crypto';
 import { estimatePasswordStrength } from './generator.js';
-import type {
-  VaultHealthReport,
-  VaultItemRecord,
-  VaultItemSummary,
+import {
+  DEFAULT_VAULT_CLI_SETTINGS,
+  isValidVaultItemAgentAccess,
+  resolveEffectiveBlindAccess,
+  resolveEffectiveProcessAccess,
+  type VaultCliSettings,
+  type VaultHealthReport,
+  type VaultItemRecord,
+  type VaultItemSummary,
 } from '../../shared/vault-types.js';
 
 const STALE_DAYS_MS = 180 * 24 * 60 * 60 * 1000;
@@ -56,6 +61,7 @@ export function analyzeVaultHealth(
 export function summarizeVaultItems(
   items: readonly VaultItemRecord[],
   nowMs = Date.now(),
+  cliSettings: VaultCliSettings = DEFAULT_VAULT_CLI_SETTINGS,
 ): { summaries: VaultItemSummary[]; health: VaultHealthReport } {
   const health = analyzeVaultHealth(items, nowMs);
   const weakSet = new Set(health.weakIds);
@@ -64,6 +70,9 @@ export function summarizeVaultItems(
   const summaries: VaultItemSummary[] = items.map((item) => {
     const strength = estimatePasswordStrength(item.password);
     const notesPreview = item.notes.length > 120 ? `${item.notes.slice(0, 117)}...` : item.notes;
+    const agentAccess = isValidVaultItemAgentAccess(item.agentAccess)
+      ? item.agentAccess
+      : 'inherit';
     return {
       id: item.id,
       category: item.category,
@@ -77,6 +86,9 @@ export function summarizeVaultItems(
       autoTypeSequence: item.autoTypeSequence,
       notesPreview,
       tags: item.tags,
+      agentAccess,
+      effectiveBlindAccess: resolveEffectiveBlindAccess(agentAccess, cliSettings),
+      effectiveProcessAccess: resolveEffectiveProcessAccess(agentAccess, cliSettings),
       passwordHistoryCount: item.passwordHistory.length,
       strengthScore: strength.score,
       strengthLabel: strength.label,

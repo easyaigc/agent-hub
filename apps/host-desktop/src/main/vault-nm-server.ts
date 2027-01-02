@@ -32,8 +32,14 @@ import type {
 import { resolveNativeMessagingProxyBinaryPath } from './vault-autofill-bridge.js';
 
 export const NATIVE_MESSAGING_HOST_NAME = 'com.bcai.agenthub.vault';
-/** Deterministic Chromium MV3 extension ID derived from manifest.json public key */
+/** Official Chrome Web Store extension ID */
+export const CHROMIUM_STORE_EXTENSION_ID = 'ncdepjagiakoakailnjebncjbnllaola';
+/** Deterministic Chromium MV3 dev extension ID derived from manifest.json public key */
 export const CHROMIUM_EXTENSION_ID = 'cglipaoenkclilegbcgbjfehmeknfjia';
+export const CHROMIUM_ALLOWED_EXTENSION_IDS = [
+  CHROMIUM_STORE_EXTENSION_ID,
+  CHROMIUM_EXTENSION_ID,
+] as const;
 export const FIREFOX_EXTENSION_ID = 'vault@agenthub.bcai.dev';
 
 const MAX_FRAME_BYTES = 1024 * 1024;
@@ -332,7 +338,7 @@ export class VaultNativeMessagingServer {
     }
 
     const allowedOrigins = [
-      `chrome-extension://${CHROMIUM_EXTENSION_ID}/`,
+      ...CHROMIUM_ALLOWED_EXTENSION_IDS.map((id) => `chrome-extension://${id}/`),
       ...(customExtensionIds ?? [])
         .map((id) => id.trim())
         .filter((id) => /^[a-p]{32}$/.test(id))

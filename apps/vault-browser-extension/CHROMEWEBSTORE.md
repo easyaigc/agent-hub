@@ -41,7 +41,7 @@
    ```
    产物输出到 `/tmp/agent-hub-vault-extension-store-v0.1.0.zip`（或指定输出路径参数）。
 2. 在 Chrome Web Store / Edge Add-ons 后台上传 ZIP，补充至少 1 张 `1280×800` 截图与 128×128 图标（已内置 `icons/icon-128.png`）。
-3. **重要：上架获取商店分配的正式 Extension ID 后**，将该 ID 同步回 `apps/host-desktop/src/main/vault-nm-server.ts` 的 `allowed_origins` 列表（保留开发 ID + 新增商店正式 ID），以便桌面端一键注册通道同时兼容商店正式版与本地开发版。
+3. **商店正式 Extension ID**：`ncdepjagiakoakailnjebncjbnllaola`（商店页 `https://chromewebstore.google.com/detail/ncdepjagiakoakailnjebncjbnllaola`），已同步写入 `apps/host-desktop/src/main/vault-nm-server.ts` 的 `CHROMIUM_ALLOWED_EXTENSION_IDS` / `allowed_origins`（同时保留本地开发 ID `cglipaoenkclilegbcgbjfehmeknfjia`）。
 
 ## 5. Version History
 

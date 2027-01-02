@@ -31,7 +31,12 @@ const nmServerUrl = pathToFileURL(
 const vaultCore = await import(vaultCoreUrl);
 const toolboxRegistry = await import(toolboxRegistryUrl);
 const redaction = await import(redactionUrl);
-const { VaultNativeMessagingServer } = await import(nmServerUrl);
+const {
+  CHROMIUM_ALLOWED_EXTENSION_IDS,
+  CHROMIUM_EXTENSION_ID,
+  CHROMIUM_STORE_EXTENSION_ID,
+  VaultNativeMessagingServer,
+} = await import(nmServerUrl);
 
 function encodeNativeFrame(obj) {
   const payload = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -317,6 +322,14 @@ describe('Password Vault Core & Security Invariants', () => {
     assert.equal(toolboxRegistry.isKnownDesktopToolId('file-transfer'), true);
     assert.equal(toolboxRegistry.isKnownDesktopToolId('password-vault'), true);
     assert.equal(toolboxRegistry.DESKTOP_TOOL_REGISTRY.length, 2);
+
+    // Native Messaging Chromium allowlist covers both Chrome Web Store release ID and local dev ID
+    assert.equal(CHROMIUM_STORE_EXTENSION_ID, 'ncdepjagiakoakailnjebncjbnllaola');
+    assert.equal(CHROMIUM_EXTENSION_ID, 'cglipaoenkclilegbcgbjfehmeknfjia');
+    assert.deepEqual([...CHROMIUM_ALLOWED_EXTENSION_IDS], [
+      'ncdepjagiakoakailnjebncjbnllaola',
+      'cglipaoenkclilegbcgbjfehmeknfjia',
+    ]);
   });
 
   it('completes real end-to-end X25519 Native Messaging pairing, fill, replay-block & revoke through compiled proxy', async () => {

@@ -152,8 +152,35 @@ import type { DesktopManagerStore } from './store.js';
 import { runManagedProgram } from './managed-runtime.js';
 import { HostDesktopUpdater } from './updater.js';
 
-/** Bounded per-peer timeout for multi-host scheduled-task aggregation reads so offline peers fail fast. */
-const REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS = 5_000;
+/** Bounded total wall-clock timeout per peer for multi-host scheduled-task reads so offline peers fail fast. */
+const REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS = 3_000;
+/** Slightly longer budget when the user explicitly targets a single remote peer. */
+const REMOTE_SCHEDULED_TASKS_SINGLE_HOST_TIMEOUT_MS = 5_000;
+/** Cooldown before re-probing a peer that failed or returned 404 during non-forced bulk reads. */
+const REMOTE_SCHEDULED_TASKS_PROBE_COOLDOWN_MS = 60_000;
+
+async function withTotalReadDeadline<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage = 'NETWORK_TIMEOUT',
+): Promise<T> {
+  // Prevent late unhandled rejections if the underlying network call settles after timeout.
+  promise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(Object.assign(new Error(timeoutMessage), { code: 'TIMEOUT' }));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export interface LocalEasyWorkProbeResult {
   peerId?: string;
@@ -179,6 +206,11 @@ export interface ServiceControllerOptions {
   runManagedProgram?: typeof runManagedProgram;
   /** Optional override for unified peer probing (for deterministic tests). */
   probeUnifiedPeer?: typeof probeUnifiedPeer;
+  /** Optional overrides for remote scheduled-task reads (for deterministic tests). */
+  fetchPeerScheduledTasks?: typeof fetchPeerScheduledTasks;
+  fetchPeerScheduledTaskCalendar?: typeof fetchPeerScheduledTaskCalendar;
+  /** Optional override for remote scheduled-task read timeout in tests. */
+  remoteScheduledTasksReadTimeoutMs?: number;
   /** Retry delay (ms) when local peer verification overlaps a managed Host runtime reload. */
   localPostSyncRetryDelayMs?: number;
   /** Total retry window (ms) when local peer verification overlaps a managed Host runtime reload. */
@@ -455,6 +487,10 @@ export class HostDesktopServiceController {
   private relayDiscoveryError: string | null = null;
   private relayDiscoveryGeneration = 0;
   private readonly unifiedLiveState = new Map<string, UnifiedPeerLiveState>();
+  private readonly remoteScheduleProbeCache = new Map<
+    string,
+    { checkedAt: number; reachable: boolean; supported: boolean; error?: string }
+  >();
   private readonly verifiedAntigravityLive = new Map<string, PeerAntigravitySummaryDto>();
   private readonly antigravityProbeGen = new Map<string, number>();
 
@@ -2855,6 +2891,8 @@ export class HostDesktopServiceController {
       const now = new Date().toISOString();
       if (verified.connectionStatus === 'connected') {
         this.invalidateAntigravityLive(verified.id);
+        this.remoteScheduleProbeCache.delete(verified.id);
+        this.remoteScheduleProbeCache.delete(verified.target.hostId);
         this.unifiedLiveState.set(verified.id, {
           reachabilityStatus: 'reachable',
           connectionStatus: 'connected',
@@ -2899,6 +2937,8 @@ export class HostDesktopServiceController {
           try {
             await probeFn(this.unifiedRegistry, target.id);
             this.invalidateAntigravityLive(target.id);
+            this.remoteScheduleProbeCache.delete(target.id);
+            this.remoteScheduleProbeCache.delete(target.target.hostId);
             this.unifiedLiveState.set(target.id, {
               reachabilityStatus: 'reachable',
               connectionStatus: 'connected',
@@ -3183,6 +3223,8 @@ export class HostDesktopServiceController {
       this.invalidateAntigravityLive(storeEntry.id);
       this.unifiedLiveState.delete(storeEntry.id);
       this.unifiedLiveState.delete(storeEntry.target.hostId);
+      this.remoteScheduleProbeCache.delete(storeEntry.id);
+      this.remoteScheduleProbeCache.delete(storeEntry.target.hostId);
     }
     if (this.unifiedRegistry) {
       const allUnified = this.unifiedRegistry.listPeers();
@@ -3196,6 +3238,8 @@ export class HostDesktopServiceController {
         this.invalidateAntigravityLive(target.id);
         this.unifiedLiveState.delete(target.id);
         this.unifiedLiveState.delete(target.target.hostId);
+        this.remoteScheduleProbeCache.delete(target.id);
+        this.remoteScheduleProbeCache.delete(target.target.hostId);
         if (removedUnified) removed = true;
       }
     }
@@ -4149,17 +4193,127 @@ export class HostDesktopServiceController {
     };
   }
 
+  private getRemoteScheduleFastSkipHostSummary(
+    peer: UnifiedPeerEntry,
+    options: { force: boolean; targeted: boolean },
+  ): ScheduledTaskHostSummaryDto | null {
+    const hostName = peer.alias || peer.name;
+    if (peer.authorizationStatus !== 'authorized') {
+      return {
+        hostKey: peer.id,
+        hostId: peer.target.hostId,
+        hostName,
+        isLocal: false,
+        supported: true,
+        reachable: false,
+        error: '该设备尚未完成配对授权',
+      };
+    }
+    const live =
+      this.unifiedLiveState.get(peer.id) ?? this.unifiedLiveState.get(peer.target.hostId);
+    if (!options.targeted && live?.lastErrorCode === 'USER_DISCONNECTED') {
+      return {
+        hostKey: peer.id,
+        hostId: peer.target.hostId,
+        hostName,
+        isLocal: false,
+        supported: true,
+        reachable: false,
+        error: '已手动断开连接',
+      };
+    }
+    if (options.force || options.targeted) {
+      return null;
+    }
+    if (live && live.connectionStatus !== 'connected') {
+      return {
+        hostKey: peer.id,
+        hostId: peer.target.hostId,
+        hostName,
+        isLocal: false,
+        supported: true,
+        reachable: false,
+        error: live.lastError || '设备未连接',
+      };
+    }
+    const cached =
+      this.remoteScheduleProbeCache.get(peer.id) ??
+      this.remoteScheduleProbeCache.get(peer.target.hostId);
+    if (cached && Date.now() - cached.checkedAt < REMOTE_SCHEDULED_TASKS_PROBE_COOLDOWN_MS) {
+      if (!cached.reachable || !cached.supported) {
+        return {
+          hostKey: peer.id,
+          hostId: peer.target.hostId,
+          hostName,
+          isLocal: false,
+          supported: cached.supported,
+          reachable: cached.reachable,
+          error:
+            cached.error ??
+            (cached.reachable ? '对端 Host 版本较旧，暂不支持定时任务' : '设备未连接'),
+        };
+      }
+    }
+    return null;
+  }
+
+  private recordRemoteScheduleProbeSuccess(peer: UnifiedPeerEntry): void {
+    this.remoteScheduleProbeCache.set(peer.id, {
+      checkedAt: Date.now(),
+      reachable: true,
+      supported: true,
+    });
+    const live =
+      this.unifiedLiveState.get(peer.id) ?? this.unifiedLiveState.get(peer.target.hostId);
+    if (
+      live &&
+      live.connectionStatus !== 'connected' &&
+      live.lastErrorCode !== 'USER_DISCONNECTED'
+    ) {
+      this.unifiedLiveState.set(peer.id, {
+        reachabilityStatus: 'reachable',
+        connectionStatus: 'connected',
+        checkedAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  private recordRemoteScheduleProbeFailure(
+    peer: UnifiedPeerEntry,
+    reason: unknown,
+  ): ScheduledTaskHostSummaryDto {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    const isUnsupported = msg.includes('404') || msg.includes('Not Found');
+    const error = isUnsupported ? '对端 Host 版本较旧，暂不支持定时任务' : msg;
+    this.remoteScheduleProbeCache.set(peer.id, {
+      checkedAt: Date.now(),
+      reachable: isUnsupported,
+      supported: !isUnsupported,
+      error,
+    });
+    return {
+      hostKey: peer.id,
+      hostId: peer.target.hostId,
+      hostName: peer.alias || peer.name,
+      isLocal: false,
+      supported: !isUnsupported,
+      reachable: isUnsupported,
+      error,
+    };
+  }
+
   async listScheduledTasks(options?: {
     hostKey?: string;
     agent?: ScheduledTaskAgent;
     enabled?: boolean;
+    force?: boolean;
   }): Promise<DesktopScheduledTasksSnapshotDto> {
     const checkedAt = new Date().toISOString();
     const filterHostKey =
       options?.hostKey && options.hostKey !== 'all' ? options.hostKey : undefined;
+    const force = options?.force === true;
+    const targeted = Boolean(filterHostKey);
     const { localInfo, remotePeers } = await this.resolveScheduledTaskHosts(filterHostKey);
-    const hosts: ScheduledTaskHostSummaryDto[] = [];
-    const tasks: DesktopScheduledTaskDto[] = [];
 
     const matchFilter = (t: { agent: ScheduledTaskAgent; enabled: boolean }): boolean => {
       if (options?.agent && t.agent !== options.agent) return false;
@@ -4169,49 +4323,55 @@ export class HostDesktopServiceController {
 
     const includeLocal =
       !filterHostKey || filterHostKey === 'local' || filterHostKey === localInfo.hostId;
-    if (includeLocal) {
-      if (!localInfo.endpoint) {
-        hosts.push({
-          hostKey: 'local',
-          hostId: localInfo.hostId,
-          hostName: localInfo.hostName,
-          isLocal: true,
-          supported: false,
-          reachable: false,
-          error: localInfo.running ? '当前 Host 版本暂未开启定时任务管理' : '本机 Host 未运行',
-        });
-      } else {
-        try {
-          const { client, target, capabilities } = await this.resolveLocalAdminTarget();
-          const supported = capabilities.includes(SCHEDULED_TASKS_CAPABILITY);
-          if (!supported) {
-            const syncReason = this.programSync
-              ? '本机 Host 正在同步更新，请稍后刷新'
-              : this.programWarning
-                ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
-                : '本机 Host 版本较旧，暂不支持定时任务';
-            hosts.push({
-              hostKey: 'local',
-              hostId: target.hostId,
-              hostName: localInfo.hostName,
-              isLocal: true,
-              supported: false,
-              reachable: true,
-              error: syncReason,
-            });
-          } else {
+    const localPromise: Promise<{
+      host: ScheduledTaskHostSummaryDto | null;
+      tasks: DesktopScheduledTaskDto[];
+    }> = !includeLocal
+      ? Promise.resolve({ host: null, tasks: [] })
+      : (async () => {
+          if (!localInfo.endpoint) {
+            return {
+              host: {
+                hostKey: 'local',
+                hostId: localInfo.hostId,
+                hostName: localInfo.hostName,
+                isLocal: true,
+                supported: false,
+                reachable: false,
+                error: localInfo.running
+                  ? '当前 Host 版本暂未开启定时任务管理'
+                  : '本机 Host 未运行',
+              },
+              tasks: [],
+            };
+          }
+          try {
+            const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+            const supported = capabilities.includes(SCHEDULED_TASKS_CAPABILITY);
+            if (!supported) {
+              const syncReason = this.programSync
+                ? '本机 Host 正在同步更新，请稍后刷新'
+                : this.programWarning
+                  ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
+                  : '本机 Host 版本较旧，暂不支持定时任务';
+              return {
+                host: {
+                  hostKey: 'local',
+                  hostId: target.hostId,
+                  hostName: localInfo.hostName,
+                  isLocal: true,
+                  supported: false,
+                  reachable: true,
+                  error: syncReason,
+                },
+                tasks: [],
+              };
+            }
             const res = await client.listScheduledTasks(target);
-            hosts.push({
-              hostKey: 'local',
-              hostId: target.hostId,
-              hostName: localInfo.hostName,
-              isLocal: true,
-              supported: true,
-              reachable: true,
-            });
+            const localTasks: DesktopScheduledTaskDto[] = [];
             for (const task of res.tasks) {
               if (!matchFilter(task)) continue;
-              tasks.push({
+              localTasks.push({
                 hostKey: 'local',
                 hostId: target.hostId,
                 hostName: localInfo.hostName,
@@ -4219,67 +4379,102 @@ export class HostDesktopServiceController {
                 task,
               });
             }
+            return {
+              host: {
+                hostKey: 'local',
+                hostId: target.hostId,
+                hostName: localInfo.hostName,
+                isLocal: true,
+                supported: true,
+                reachable: true,
+              },
+              tasks: localTasks,
+            };
+          } catch (err) {
+            return {
+              host: {
+                hostKey: 'local',
+                hostId: localInfo.hostId,
+                hostName: localInfo.hostName,
+                isLocal: true,
+                supported: false,
+                reachable: false,
+                error: err instanceof Error ? err.message : String(err),
+              },
+              tasks: [],
+            };
           }
-        } catch (err) {
-          hosts.push({
-            hostKey: 'local',
-            hostId: localInfo.hostId,
-            hostName: localInfo.hostName,
-            isLocal: true,
-            supported: false,
-            reachable: false,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    }
+        })();
 
-    if (this.unifiedRegistry && remotePeers.length > 0) {
-      const reg = this.unifiedRegistry;
-      const results = await Promise.allSettled(
-        remotePeers.map(async (peer) => {
-          const res = await fetchPeerScheduledTasks(reg, peer.id, {
-            timeoutMs: REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS,
-          });
-          return { peer, res };
-        }),
-      );
-      for (let i = 0; i < results.length; i++) {
-        const peer = remotePeers[i]!;
-        const r = results[i]!;
-        if (r.status === 'fulfilled') {
-          hosts.push({
-            hostKey: peer.id,
-            hostId: peer.target.hostId,
-            hostName: peer.alias || peer.name,
-            isLocal: false,
-            supported: true,
-            reachable: true,
-          });
-          for (const task of r.value.res.tasks) {
-            if (!matchFilter(task)) continue;
-            tasks.push({
-              hostKey: peer.id,
-              hostId: peer.target.hostId,
-              hostName: peer.alias || peer.name,
-              isLocal: false,
-              task,
-            });
-          }
-        } else {
-          const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
-          const isUnsupported = msg.includes('404') || msg.includes('Not Found');
-          hosts.push({
-            hostKey: peer.id,
-            hostId: peer.target.hostId,
-            hostName: peer.alias || peer.name,
-            isLocal: false,
-            supported: !isUnsupported,
-            reachable: isUnsupported,
-            error: isUnsupported ? '对端 Host 版本较旧，暂不支持定时任务' : msg,
-          });
-        }
-      }
+    const fetchTasksFn = this.options.fetchPeerScheduledTasks ?? fetchPeerScheduledTasks;
+    const readTimeoutMs =
+      this.options.remoteScheduledTasksReadTimeoutMs ??
+      (targeted
+        ? REMOTE_SCHEDULED_TASKS_SINGLE_HOST_TIMEOUT_MS
+        : REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS);
+
+    const remotePromise: Promise<
+      Array<{ host: ScheduledTaskHostSummaryDto; tasks: DesktopScheduledTaskDto[] }>
+    > =
+      this.unifiedRegistry && remotePeers.length > 0
+        ? (async () => {
+            const reg = this.unifiedRegistry!;
+            return await Promise.all(
+              remotePeers.map(async (peer) => {
+                const fastSkip = this.getRemoteScheduleFastSkipHostSummary(peer, {
+                  force,
+                  targeted,
+                });
+                if (fastSkip) {
+                  return { host: fastSkip, tasks: [] };
+                }
+                try {
+                  const res = await withTotalReadDeadline(
+                    fetchTasksFn(reg, peer.id, { timeoutMs: readTimeoutMs }),
+                    readTimeoutMs,
+                  );
+                  this.recordRemoteScheduleProbeSuccess(peer);
+                  const peerTasks: DesktopScheduledTaskDto[] = [];
+                  for (const task of res.tasks) {
+                    if (!matchFilter(task)) continue;
+                    peerTasks.push({
+                      hostKey: peer.id,
+                      hostId: peer.target.hostId,
+                      hostName: peer.alias || peer.name,
+                      isLocal: false,
+                      task,
+                    });
+                  }
+                  return {
+                    host: {
+                      hostKey: peer.id,
+                      hostId: peer.target.hostId,
+                      hostName: peer.alias || peer.name,
+                      isLocal: false,
+                      supported: true,
+                      reachable: true,
+                    },
+                    tasks: peerTasks,
+                  };
+                } catch (reason) {
+                  return {
+                    host: this.recordRemoteScheduleProbeFailure(peer, reason),
+                    tasks: [],
+                  };
+                }
+              }),
+            );
+          })()
+        : Promise.resolve([]);
+
+    const [localResult, remoteResults] = await Promise.all([localPromise, remotePromise]);
+    const hosts: ScheduledTaskHostSummaryDto[] = [];
+    const tasks: DesktopScheduledTaskDto[] = [];
+    if (localResult.host) hosts.push(localResult.host);
+    tasks.push(...localResult.tasks);
+    for (const item of remoteResults) {
+      hosts.push(item.host);
+      tasks.push(...item.tasks);
     }
 
     return { checkedAt, hosts, tasks };
@@ -4290,11 +4485,9 @@ export class HostDesktopServiceController {
   ): Promise<DesktopScheduledTaskCalendarSnapshotDto> {
     const checkedAt = new Date().toISOString();
     const filterHostKey = query.hostKey && query.hostKey !== 'all' ? query.hostKey : undefined;
+    const force = query.force === true;
+    const targeted = Boolean(filterHostKey);
     const { localInfo, remotePeers } = await this.resolveScheduledTaskHosts(filterHostKey);
-    const hosts: ScheduledTaskHostSummaryDto[] = [];
-    const blocks: DesktopScheduledTaskCalendarBlockDto[] = [];
-    let rangeFrom = query.date ?? checkedAt;
-    let rangeTo = query.date ?? checkedAt;
 
     const calParams = {
       range: query.range,
@@ -4304,118 +4497,164 @@ export class HostDesktopServiceController {
 
     const includeLocal =
       !filterHostKey || filterHostKey === 'local' || filterHostKey === localInfo.hostId;
-    if (includeLocal) {
-      if (!localInfo.endpoint) {
-        hosts.push({
-          hostKey: 'local',
-          hostId: localInfo.hostId,
-          hostName: localInfo.hostName,
-          isLocal: true,
-          supported: false,
-          reachable: false,
-          error: localInfo.running ? '当前 Host 版本暂未开启定时任务管理' : '本机 Host 未运行',
-        });
-      } else {
-        try {
-          const { client, target, capabilities } = await this.resolveLocalAdminTarget();
-          if (!capabilities.includes(SCHEDULED_TASKS_CAPABILITY)) {
-            const syncReason = this.programSync
-              ? '本机 Host 正在同步更新，请稍后刷新'
-              : this.programWarning
-                ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
-                : '本机 Host 版本较旧，暂不支持定时任务';
-            hosts.push({
-              hostKey: 'local',
-              hostId: target.hostId,
-              hostName: localInfo.hostName,
-              isLocal: true,
-              supported: false,
-              reachable: true,
-              error: syncReason,
-            });
-          } else {
+    const localPromise: Promise<{
+      host: ScheduledTaskHostSummaryDto | null;
+      blocks: DesktopScheduledTaskCalendarBlockDto[];
+      from?: string;
+      to?: string;
+    }> = !includeLocal
+      ? Promise.resolve({ host: null, blocks: [] })
+      : (async () => {
+          if (!localInfo.endpoint) {
+            return {
+              host: {
+                hostKey: 'local',
+                hostId: localInfo.hostId,
+                hostName: localInfo.hostName,
+                isLocal: true,
+                supported: false,
+                reachable: false,
+                error: localInfo.running
+                  ? '当前 Host 版本暂未开启定时任务管理'
+                  : '本机 Host 未运行',
+              },
+              blocks: [],
+            };
+          }
+          try {
+            const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+            if (!capabilities.includes(SCHEDULED_TASKS_CAPABILITY)) {
+              const syncReason = this.programSync
+                ? '本机 Host 正在同步更新，请稍后刷新'
+                : this.programWarning
+                  ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
+                  : '本机 Host 版本较旧，暂不支持定时任务';
+              return {
+                host: {
+                  hostKey: 'local',
+                  hostId: target.hostId,
+                  hostName: localInfo.hostName,
+                  isLocal: true,
+                  supported: false,
+                  reachable: true,
+                  error: syncReason,
+                },
+                blocks: [],
+              };
+            }
             const res = await client.getScheduledTaskCalendar(target, calParams);
-            rangeFrom = res.from;
-            rangeTo = res.to;
-            hosts.push({
-              hostKey: 'local',
-              hostId: target.hostId,
-              hostName: localInfo.hostName,
-              isLocal: true,
-              supported: true,
-              reachable: true,
-            });
-            for (const block of res.blocks) {
-              blocks.push({
+            return {
+              host: {
+                hostKey: 'local',
+                hostId: target.hostId,
+                hostName: localInfo.hostName,
+                isLocal: true,
+                supported: true,
+                reachable: true,
+              },
+              blocks: res.blocks.map((block) => ({
                 hostKey: 'local',
                 hostId: target.hostId,
                 hostName: localInfo.hostName,
                 isLocal: true,
                 block,
-              });
-            }
+              })),
+              from: res.from,
+              to: res.to,
+            };
+          } catch (err) {
+            return {
+              host: {
+                hostKey: 'local',
+                hostId: localInfo.hostId,
+                hostName: localInfo.hostName,
+                isLocal: true,
+                supported: false,
+                reachable: false,
+                error: err instanceof Error ? err.message : String(err),
+              },
+              blocks: [],
+            };
           }
-        } catch (err) {
-          hosts.push({
-            hostKey: 'local',
-            hostId: localInfo.hostId,
-            hostName: localInfo.hostName,
-            isLocal: true,
-            supported: false,
-            reachable: false,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    }
+        })();
 
-    if (this.unifiedRegistry && remotePeers.length > 0) {
-      const reg = this.unifiedRegistry;
-      const results = await Promise.allSettled(
-        remotePeers.map(async (peer) => {
-          const res = await fetchPeerScheduledTaskCalendar(reg, peer.id, calParams, {
-            timeoutMs: REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS,
-          });
-          return { peer, res };
-        }),
-      );
-      for (let i = 0; i < results.length; i++) {
-        const peer = remotePeers[i]!;
-        const r = results[i]!;
-        if (r.status === 'fulfilled') {
-          rangeFrom = r.value.res.from;
-          rangeTo = r.value.res.to;
-          hosts.push({
-            hostKey: peer.id,
-            hostId: peer.target.hostId,
-            hostName: peer.alias || peer.name,
-            isLocal: false,
-            supported: true,
-            reachable: true,
-          });
-          for (const block of r.value.res.blocks) {
-            blocks.push({
-              hostKey: peer.id,
-              hostId: peer.target.hostId,
-              hostName: peer.alias || peer.name,
-              isLocal: false,
-              block,
-            });
-          }
-        } else {
-          const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
-          const isUnsupported = msg.includes('404') || msg.includes('Not Found');
-          hosts.push({
-            hostKey: peer.id,
-            hostId: peer.target.hostId,
-            hostName: peer.alias || peer.name,
-            isLocal: false,
-            supported: !isUnsupported,
-            reachable: isUnsupported,
-            error: isUnsupported ? '对端 Host 版本较旧，暂不支持定时任务' : msg,
-          });
-        }
-      }
+    const fetchCalendarFn =
+      this.options.fetchPeerScheduledTaskCalendar ?? fetchPeerScheduledTaskCalendar;
+    const readTimeoutMs =
+      this.options.remoteScheduledTasksReadTimeoutMs ??
+      (targeted
+        ? REMOTE_SCHEDULED_TASKS_SINGLE_HOST_TIMEOUT_MS
+        : REMOTE_SCHEDULED_TASKS_READ_TIMEOUT_MS);
+
+    const remotePromise: Promise<
+      Array<{
+        host: ScheduledTaskHostSummaryDto;
+        blocks: DesktopScheduledTaskCalendarBlockDto[];
+        from?: string;
+        to?: string;
+      }>
+    > =
+      this.unifiedRegistry && remotePeers.length > 0
+        ? (async () => {
+            const reg = this.unifiedRegistry!;
+            return await Promise.all(
+              remotePeers.map(async (peer) => {
+                const fastSkip = this.getRemoteScheduleFastSkipHostSummary(peer, {
+                  force,
+                  targeted,
+                });
+                if (fastSkip) {
+                  return { host: fastSkip, blocks: [] };
+                }
+                try {
+                  const res = await withTotalReadDeadline(
+                    fetchCalendarFn(reg, peer.id, calParams, { timeoutMs: readTimeoutMs }),
+                    readTimeoutMs,
+                  );
+                  this.recordRemoteScheduleProbeSuccess(peer);
+                  return {
+                    host: {
+                      hostKey: peer.id,
+                      hostId: peer.target.hostId,
+                      hostName: peer.alias || peer.name,
+                      isLocal: false,
+                      supported: true,
+                      reachable: true,
+                    },
+                    blocks: res.blocks.map((block) => ({
+                      hostKey: peer.id,
+                      hostId: peer.target.hostId,
+                      hostName: peer.alias || peer.name,
+                      isLocal: false,
+                      block,
+                    })),
+                    from: res.from,
+                    to: res.to,
+                  };
+                } catch (reason) {
+                  return {
+                    host: this.recordRemoteScheduleProbeFailure(peer, reason),
+                    blocks: [],
+                  };
+                }
+              }),
+            );
+          })()
+        : Promise.resolve([]);
+
+    const [localResult, remoteResults] = await Promise.all([localPromise, remotePromise]);
+    const hosts: ScheduledTaskHostSummaryDto[] = [];
+    const blocks: DesktopScheduledTaskCalendarBlockDto[] = [];
+    let rangeFrom = localResult.from ?? query.date ?? checkedAt;
+    let rangeTo = localResult.to ?? query.date ?? checkedAt;
+
+    if (localResult.host) hosts.push(localResult.host);
+    blocks.push(...localResult.blocks);
+    for (const item of remoteResults) {
+      if (item.from) rangeFrom = item.from;
+      if (item.to) rangeTo = item.to;
+      hosts.push(item.host);
+      blocks.push(...item.blocks);
     }
 
     return {

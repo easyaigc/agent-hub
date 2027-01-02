@@ -590,6 +590,7 @@ function registerSecureIpc(
       hostKey?: string;
       agent?: 'codex' | 'antigravity' | 'easywork';
       enabled?: boolean;
+      force?: boolean;
     }) => controller.listScheduledTasks(options),
   );
   handle(IPC_CHANNELS.getScheduledTaskCalendar, (query: DesktopScheduledTaskCalendarQueryDto) =>

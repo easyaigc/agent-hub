@@ -808,6 +808,8 @@ export interface DesktopScheduledTaskCalendarQueryDto {
   range: 'day' | 'week' | 'month';
   date?: string;
   includePaused?: boolean;
+  /** When true, re-probe remote peers that were recently marked offline/unreachable. */
+  force?: boolean;
 }
 
 export type DefaultModelAgentId = 'antigravity' | 'codex' | 'easywork';
@@ -1249,6 +1251,8 @@ export interface HostDesktopApi {
     hostKey?: string;
     agent?: ScheduledTaskAgent;
     enabled?: boolean;
+    /** When true, re-probe remote peers that were recently marked offline/unreachable. */
+    force?: boolean;
   }) => Promise<DesktopScheduledTasksSnapshotDto>;
   getScheduledTaskCalendar: (
     query: DesktopScheduledTaskCalendarQueryDto,

@@ -34,13 +34,24 @@ import {
   scheduleLabel,
 } from '../apps/host-desktop/dist/shared/scheduled-task-frequency.js';
 import {
+  DEFAULT_SCHEDULED_TASK_HOST_FILTER,
+  groupScheduledTasksByHost,
+  matchesScheduledTaskHostFilter,
+  mergeHostScopedScheduledItems,
+  mergeScheduledTaskHosts,
+  scheduledTaskBadgeHostName,
   scheduledTaskHostLabel,
   shouldShowScheduledTaskHostNotice,
 } from '../apps/host-desktop/dist/shared/scheduled-task-host.js';
+import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
+import { HostDesktopServiceController } from '../apps/host-desktop/dist/main/service-controller.js';
 import { ScheduledTaskEngine } from '../apps/host-agent/dist/scheduled-tasks.js';
 import { startHostLocalAdminServer } from '../apps/host-agent/dist/local-admin-ipc.js';
 import { PrivateConnections } from '../apps/host-agent/dist/private-connections.js';
-import { HostLocalAdminClient } from '../packages/service-runtime/dist/index.js';
+import {
+  HostLocalAdminClient,
+  UnifiedPeerRegistry,
+} from '../packages/service-runtime/dist/index.js';
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = resolve('apps/host-desktop/dist/companion/cli/agent-hub.mjs');
@@ -684,4 +695,282 @@ test('desktop timeline helpers: half-hour clicks, drag create/resize/move, timeo
     timeHHMM: '10:30',
     timezone: 'Asia/Shanghai',
   });
+});
+
+test('desktop scheduled-task host helpers preserve all devices when merging single-host refreshes and filtering client-side', () => {
+  const local = {
+    hostKey: 'local',
+    hostId: 'host-local',
+    hostName: 'MacBook Pro',
+    isLocal: true,
+    supported: true,
+    reachable: true,
+  };
+  const m4 = {
+    hostKey: 'peer-m4',
+    hostId: 'host-m4',
+    hostName: 'Mac Mini M4 Pro 24G',
+    isLocal: false,
+    supported: true,
+    reachable: true,
+  };
+  const offline = {
+    hostKey: 'peer-off',
+    hostId: 'host-off',
+    hostName: 'Offline Mini',
+    isLocal: false,
+    supported: true,
+    reachable: false,
+    error: 'NETWORK_TIMEOUT',
+  };
+
+  assert.equal(DEFAULT_SCHEDULED_TASK_HOST_FILTER, 'local');
+  assert.equal(scheduledTaskBadgeHostName(true, 'MacBook Pro'), '本机');
+  assert.equal(scheduledTaskBadgeHostName(false, 'Mac Mini M4 Pro 24G'), 'Mac Mini M4 Pro 24G');
+
+  const grouped = groupScheduledTasksByHost([
+    {
+      hostKey: 'peer-m4',
+      hostId: 'host-m4',
+      hostName: 'Mac Mini M4 Pro 24G',
+      isLocal: false,
+      id: 'r1',
+    },
+    { hostKey: 'local', hostId: 'host-local', hostName: 'MacBook Pro', isLocal: true, id: 'l1' },
+    { hostKey: 'peer-win', hostId: 'host-win', hostName: 'Windows', isLocal: false, id: 'r2' },
+    {
+      hostKey: 'peer-m4',
+      hostId: 'host-m4',
+      hostName: 'Mac Mini M4 Pro 24G',
+      isLocal: false,
+      id: 'r3',
+    },
+  ]);
+  assert.deepEqual(
+    grouped.map((g) => [g.hostKey, g.isLocal, g.items.map((x) => x.id)]),
+    [
+      ['local', true, ['l1']],
+      ['peer-m4', false, ['r1', 'r3']],
+      ['peer-win', false, ['r2']],
+    ],
+  );
+
+  assert.equal(matchesScheduledTaskHostFilter('peer-m4', 'host-m4', 'all'), true);
+  assert.equal(matchesScheduledTaskHostFilter('peer-m4', 'host-m4', 'peer-m4'), true);
+  assert.equal(matchesScheduledTaskHostFilter('peer-m4', 'host-m4', 'host-m4'), true);
+  assert.equal(matchesScheduledTaskHostFilter('peer-m4', 'host-m4', 'local'), false);
+
+  // Partial update for a single peer must keep every other device selectable in the dropdown.
+  const wokeOffline = { ...offline, reachable: true, error: undefined };
+  const mergedHosts = mergeScheduledTaskHosts([local, m4, offline], [wokeOffline], false);
+  assert.equal(mergedHosts.length, 3);
+  assert.deepEqual(
+    mergedHosts.map((h) => [h.hostKey, h.reachable]),
+    [
+      ['local', true],
+      ['peer-m4', true],
+      ['peer-off', true],
+    ],
+  );
+
+  // Partial local-first arrival before remote hosts places local first cleanly.
+  const localFirst = mergeScheduledTaskHosts([m4], [local], false);
+  assert.deepEqual(
+    localFirst.map((h) => h.hostKey),
+    ['local', 'peer-m4'],
+  );
+
+  // Full replace removes forgotten hosts.
+  const replaced = mergeScheduledTaskHosts([local, m4, offline], [local, m4], true);
+  assert.deepEqual(
+    replaced.map((h) => h.hostKey),
+    ['local', 'peer-m4'],
+  );
+
+  // Merging single-host tasks replaces only that host's items and retains all other hosts' items.
+  const existingTasks = [
+    { hostKey: 'local', hostId: 'host-local', id: 't1' },
+    { hostKey: 'peer-m4', hostId: 'host-m4', id: 't2' },
+    { hostKey: 'peer-off', hostId: 'host-off', id: 't3' },
+  ];
+  const mergedTasks = mergeHostScopedScheduledItems(
+    existingTasks,
+    [{ hostKey: 'peer-m4', hostId: 'host-m4', id: 't2-new' }],
+    ['peer-m4', 'host-m4'],
+    false,
+  );
+  assert.deepEqual(
+    mergedTasks.map((t) => t.id),
+    ['t1', 't3', 't2-new'],
+  );
+});
+
+test('service-controller bounds hanging remote peers, skips known-offline peers on bulk reads, and re-probes on force/targeted reads', async () => {
+  const dir = createTempDir('scheduled-tasks-controller-');
+  const unifiedDir = join(dir, 'unified');
+  const storeDir = join(dir, 'store');
+  const hostStateDir = join(dir, 'host-state');
+
+  const registry = new UnifiedPeerRegistry(unifiedDir);
+  const peerOnlineId = JSON.stringify(['codex', 'host-online', 'host-online', 'desktop-runtime']);
+  const peerOfflineId = JSON.stringify([
+    'codex',
+    'host-offline',
+    'host-offline',
+    'desktop-runtime',
+  ]);
+  const basePeer = (id, hostId, name) => ({
+    id,
+    name,
+    agentId: 'codex',
+    target: {
+      agentId: 'codex',
+      hostId,
+      workspaceId: hostId,
+      runtimeId: 'desktop-runtime',
+    },
+    routes: [{ kind: 'lan', endpoint: 'https://192.0.2.10:8796', active: true }],
+    capabilities: [],
+    authorizationStatus: 'authorized',
+    trustedFingerprint: 'ab'.repeat(32),
+    fingerprint: 'ab'.repeat(32),
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  registry.upsertPeer(basePeer(peerOnlineId, 'host-online', 'Online Mac'));
+  registry.upsertPeer(basePeer(peerOfflineId, 'host-offline', 'Offline Mac'));
+
+  let offlineRecovered = false;
+  let onlineListCalls = 0;
+  let offlineListCalls = 0;
+  let offlineCalCalls = 0;
+
+  const store = new DesktopManagerStore(storeDir);
+  const controller = new HostDesktopServiceController(store, {
+    hostStateDir,
+    unifiedConfigDir: unifiedDir,
+    remoteScheduledTasksReadTimeoutMs: 120,
+    fetchPeerScheduledTasks: async (_reg, selector) => {
+      if (selector === peerOnlineId) {
+        onlineListCalls += 1;
+        return {
+          hostId: 'host-online',
+          hostName: 'Online Mac',
+          engineState: 'running',
+          unattendedMode: true,
+          checkedAt: new Date().toISOString(),
+          summary: {
+            total: 0,
+            enabled: 0,
+            running: 0,
+            waiting: 0,
+            paused: 0,
+            failed: 0,
+            idleUnreported: 0,
+          },
+          tasks: [],
+        };
+      }
+      offlineListCalls += 1;
+      if (!offlineRecovered) {
+        // Simulate a dead multi-route peer that would otherwise hang for 10-25s.
+        return await new Promise(() => {});
+      }
+      return {
+        hostId: 'host-offline',
+        hostName: 'Offline Mac',
+        engineState: 'running',
+        unattendedMode: true,
+        checkedAt: new Date().toISOString(),
+        summary: {
+          total: 0,
+          enabled: 0,
+          running: 0,
+          waiting: 0,
+          paused: 0,
+          failed: 0,
+          idleUnreported: 0,
+        },
+        tasks: [],
+      };
+    },
+    fetchPeerScheduledTaskCalendar: async (_reg, selector) => {
+      if (selector === peerOnlineId) {
+        return {
+          hostId: 'host-online',
+          hostName: 'Online Mac',
+          range: 'day',
+          from: '2027-01-02T00:00:00.000Z',
+          to: '2027-01-02T23:59:59.999Z',
+          checkedAt: new Date().toISOString(),
+          blocks: [],
+        };
+      }
+      offlineCalCalls += 1;
+      if (!offlineRecovered) {
+        return await new Promise(() => {});
+      }
+      return {
+        hostId: 'host-offline',
+        hostName: 'Offline Mac',
+        range: 'day',
+        from: '2027-01-02T00:00:00.000Z',
+        to: '2027-01-02T23:59:59.999Z',
+        checkedAt: new Date().toISOString(),
+        blocks: [],
+      };
+    },
+  });
+
+  try {
+    // 1. First bulk read caps hanging offline peer at ~120ms and returns all hosts cleanly.
+    const t0 = Date.now();
+    const first = await controller.listScheduledTasks();
+    const elapsed1 = Date.now() - t0;
+    assert.ok(elapsed1 < 1000, `expected bounded deadline, got ${elapsed1}ms`);
+    assert.equal(onlineListCalls, 1);
+    assert.equal(offlineListCalls, 1);
+    const offlineHost1 = first.hosts.find((h) => h.hostKey === peerOfflineId);
+    assert.ok(offlineHost1);
+    assert.equal(offlineHost1.reachable, false);
+
+    // 2. Immediate follow-up calendar & list reads fast-skip the failed offline peer (0 network calls!).
+    const t1 = Date.now();
+    const cal = await controller.getScheduledTaskCalendar({ range: 'day', date: '2027-01-02' });
+    const second = await controller.listScheduledTasks();
+    const elapsed2 = Date.now() - t1;
+    assert.ok(elapsed2 < 250, `expected instant fast-skip, got ${elapsed2}ms`);
+    assert.equal(offlineCalCalls, 0, 'offline peer must be fast-skipped during cooldown');
+    assert.equal(offlineListCalls, 1, 'offline peer must not be re-dialed during cooldown');
+    assert.equal(cal.hosts.find((h) => h.hostKey === peerOfflineId)?.reachable, false);
+    assert.equal(second.hosts.find((h) => h.hostKey === peerOfflineId)?.reachable, false);
+
+    // 3. Peer recovers: explicit force refresh (or targeting that single peer) wakes it up!
+    offlineRecovered = true;
+    const forced = await controller.listScheduledTasks({ force: true });
+    assert.equal(offlineListCalls, 2);
+    assert.equal(forced.hosts.find((h) => h.hostKey === peerOfflineId)?.reachable, true);
+
+    // 4. Subsequent non-forced bulk reads now include the recovered peer again.
+    const afterRecovery = await controller.getScheduledTaskCalendar({
+      range: 'day',
+      date: '2027-01-02',
+    });
+    assert.equal(offlineCalCalls, 1);
+    assert.equal(afterRecovery.hosts.find((h) => h.hostKey === peerOfflineId)?.reachable, true);
+
+    // 5. User-disconnected peer is skipped even on bulk force refresh, while single-host target still probes.
+    await controller.closePeerConnection(peerOfflineId);
+    const bulkForceAfterDisconnect = await controller.listScheduledTasks({ force: true });
+    assert.equal(offlineListCalls, 2, 'bulk force must respect USER_DISCONNECTED');
+    assert.equal(
+      bulkForceAfterDisconnect.hosts.find((h) => h.hostKey === peerOfflineId)?.reachable,
+      false,
+    );
+    const targetedAfterDisconnect = await controller.listScheduledTasks({ hostKey: peerOfflineId });
+    assert.equal(offlineListCalls, 3, 'explicit single-host select should probe that peer');
+    assert.equal(targetedAfterDisconnect.hosts[0]?.reachable, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

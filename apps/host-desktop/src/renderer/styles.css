@@ -2929,9 +2929,48 @@ body,
   flex-direction: column;
   gap: 2px;
   padding: 0 10px 8px;
-  max-height: 136px;
+  max-height: 152px;
   overflow-y: auto;
   scrollbar-width: thin;
+}
+
+.sched-highfreq-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sched-highfreq-group + .sched-highfreq-group {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(60, 60, 67, 0.12);
+}
+
+.sched-highfreq-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 8px 1px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted, #6e6e73);
+}
+
+.sched-highfreq-group-header.is-remote {
+  color: #1d4ed8;
+}
+
+.sched-highfreq-group-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sched-highfreq-group-count {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
 }
 
 .sched-highfreq-row {
@@ -3258,6 +3297,34 @@ body.sched-dragging-move * {
   font-weight: 500;
   flex-shrink: 0;
 }
+.sched-card-right-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+  min-width: 0;
+}
+.sched-card-host-tag {
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  padding: 0 4px;
+  border-radius: 3px;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sched-card-host-tag.is-local {
+  background: rgba(15, 23, 42, 0.06);
+  color: #55555e;
+}
+.sched-card-host-tag.is-remote {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
 .sched-card-agent-icon {
   display: inline-flex;
   align-items: center;
@@ -3506,10 +3573,15 @@ body.sched-dragging-move * {
   flex-shrink: 0;
 }
 .sched-strip-name {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   color: #1d1d1f;
   font-weight: 500;
+}
+.sched-strip-host {
+  max-width: 60px;
 }
 .sched-month-more {
   font-size: 10px;
@@ -3799,6 +3871,14 @@ details[open] > .sched-disclosure svg:last-child,
   border-radius: 4px;
   background: #ececef;
   color: #4b5563;
+}
+.sched-meta-chip.is-host-local {
+  background: rgba(15, 23, 42, 0.06);
+  color: #4b5563;
+}
+.sched-meta-chip.is-host-remote {
+  background: rgba(37, 99, 235, 0.11);
+  color: #1d4ed8;
 }
 .sched-dot {
   width: 7px;

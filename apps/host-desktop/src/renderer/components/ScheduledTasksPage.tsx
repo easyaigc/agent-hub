@@ -23,6 +23,12 @@ import type {
 } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
 import {
+  DEFAULT_SCHEDULED_TASK_HOST_FILTER,
+  groupScheduledTasksByHost,
+  matchesScheduledTaskHostFilter,
+  mergeHostScopedScheduledItems,
+  mergeScheduledTaskHosts,
+  scheduledTaskBadgeHostName,
   scheduledTaskHostLabel,
   shouldShowScheduledTaskHostNotice,
 } from '../../shared/scheduled-task-host.js';
@@ -109,11 +115,42 @@ const WEEK_HOUR_HEIGHT = 54;
 const MIN_CARD_PX = 20;
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-
 function renderAgentBrandIcon(agent: ScheduledTaskAgent, size = 13) {
   if (agent === 'codex') return <CodexIcon size={size} />;
   if (agent === 'easywork') return <EasyWorkIcon size={size} />;
   return <AntigravityIcon size={size} />;
+}
+
+const MAX_CACHED_CALENDARS = 12;
+
+// Keep the latest scheduled-task snapshots across tab unmounts so returning to the page paints immediately.
+const scheduledTasksPageCache: {
+  hosts: readonly ScheduledTaskHostSummaryDto[] | null;
+  tasks: readonly DesktopScheduledTaskDto[] | null;
+  calendarByKey: Map<string, readonly DesktopScheduledTaskCalendarBlockDto[]>;
+  defaultModels: DefaultModelsSettingsDto | null;
+  modelCatalogs: AgentModelCatalogsSnapshotDto | null;
+} = {
+  hosts: null,
+  tasks: null,
+  calendarByKey: new Map(),
+  defaultModels: null,
+  modelCatalogs: null,
+};
+
+function putCachedCalendar(
+  key: string,
+  blocks: readonly DesktopScheduledTaskCalendarBlockDto[],
+): void {
+  if (scheduledTasksPageCache.calendarByKey.has(key)) {
+    scheduledTasksPageCache.calendarByKey.delete(key);
+  }
+  scheduledTasksPageCache.calendarByKey.set(key, blocks);
+  while (scheduledTasksPageCache.calendarByKey.size > MAX_CACHED_CALENDARS) {
+    const oldest = scheduledTasksPageCache.calendarByKey.keys().next().value;
+    if (oldest === undefined) break;
+    scheduledTasksPageCache.calendarByKey.delete(oldest);
+  }
 }
 function startOfDayLocal(date: Date): Date {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
@@ -353,7 +390,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const [mode, setMode] = useState<CalendarMode>('day');
   const [selectedDate, setSelectedDate] = useState<Date>(() => startOfDayLocal(new Date()));
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
-  const [hostFilter, setHostFilter] = useState<string>('all');
+  const [hostFilter, setHostFilter] = useState<string>(DEFAULT_SCHEDULED_TASK_HOST_FILTER);
   const [agentFilters, setAgentFilters] = useState<Record<ScheduledTaskAgent, boolean>>({
     antigravity: true,
     codex: true,
@@ -363,15 +400,25 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [listStatusFilter, setListStatusFilter] = useState<ListStatusFilter>('all');
 
-  const [hosts, setHosts] = useState<readonly ScheduledTaskHostSummaryDto[]>([]);
-  const [tasks, setTasks] = useState<readonly DesktopScheduledTaskDto[]>([]);
+  const initialCalKey = `day:${localDayKey(selectedDate)}`;
+  const [hosts, setHosts] = useState<readonly ScheduledTaskHostSummaryDto[]>(
+    () => scheduledTasksPageCache.hosts ?? [],
+  );
+  const [tasks, setTasks] = useState<readonly DesktopScheduledTaskDto[]>(
+    () => scheduledTasksPageCache.tasks ?? [],
+  );
   const [calendarBlocks, setCalendarBlocks] = useState<
     readonly DesktopScheduledTaskCalendarBlockDto[]
-  >([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  >(() => scheduledTasksPageCache.calendarByKey.get(initialCalKey) ?? []);
+  const [tasksRefreshing, setTasksRefreshing] = useState<boolean>(false);
+  const [calendarRefreshing, setCalendarRefreshing] = useState<boolean>(false);
+  const [hasCalendarReady, setHasCalendarReady] = useState<boolean>(() =>
+    scheduledTasksPageCache.calendarByKey.has(initialCalKey),
+  );
   const [editor, setEditor] = useState<TaskEditorTarget | null>(null);
   const drawerTimer = useRef<number | undefined>(undefined);
-  const requestId = useRef(0);
+  const tasksRequestId = useRef(0);
+  const calendarRequestId = useRef(0);
   const timeline = useRef<HTMLDivElement>(null);
 
   const [selectedTaskRef, setSelectedTaskRef] = useState<{
@@ -386,8 +433,12 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const [draftSlot, setDraftSlot] = useState<DraftSlotState | null>(null);
   const [existingDragPreview, setExistingDragPreview] = useState<ExistingDragPreview | null>(null);
   const activeDragRef = useRef<ActiveTimelineDrag | null>(null);
-  const [defaultModels, setDefaultModels] = useState<DefaultModelsSettingsDto | null>(null);
-  const [modelCatalogs, setModelCatalogs] = useState<AgentModelCatalogsSnapshotDto | null>(null);
+  const [defaultModels, setDefaultModels] = useState<DefaultModelsSettingsDto | null>(
+    () => scheduledTasksPageCache.defaultModels,
+  );
+  const [modelCatalogs, setModelCatalogs] = useState<AgentModelCatalogsSnapshotDto | null>(
+    () => scheduledTasksPageCache.modelCatalogs,
+  );
   const [runs, setRuns] = useState<readonly ScheduledTaskRunRecord[]>([]);
   const [runsLoading, setRunsLoading] = useState<boolean>(false);
   const [hoveredCard, setHoveredCard] = useState<{
@@ -396,55 +447,237 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     y: number;
   } | null>(null);
 
+  const loading = tasksRefreshing || calendarRefreshing;
   const calendarRangeKind: 'day' | 'week' | 'month' =
-    mode === 'week' ? 'week' : mode === 'month' || mode === 'list' ? 'month' : 'day';
+    mode === 'week' ? 'week' : mode === 'month' ? 'month' : 'day';
+  const selectedDateKey = localDayKey(selectedDate);
+  const activeCalendarKey = `${calendarRangeKind}:${selectedDateKey}`;
+  const activeCalendarKeyRef = useRef(activeCalendarKey);
+  activeCalendarKeyRef.current = activeCalendarKey;
 
-  const refreshData = useCallback(async () => {
-    const request = ++requestId.current;
-    setLoading(true);
-    try {
-      const [tasksRes, calRes] = await Promise.all([
-        window.hostDesktop.listScheduledTasks({
-          ...(hostFilter !== 'all' ? { hostKey: hostFilter } : {}),
-        }),
-        window.hostDesktop.getScheduledTaskCalendar({
-          ...(hostFilter !== 'all' ? { hostKey: hostFilter } : {}),
-          range: calendarRangeKind,
-          date: localDayKey(selectedDate),
-          includePaused: showPaused,
-        }),
+  const loadTasks = useCallback(
+    async (options?: { force?: boolean; progressiveLocal?: boolean }) => {
+      const request = ++tasksRequestId.current;
+      const force = options?.force === true;
+      let fullApplied = false;
+      setTasksRefreshing(true);
+
+      // On cold open, paint local tasks immediately (~10ms) while all remote hosts finish in parallel.
+      const shouldFastLocal = options?.progressiveLocal === true && !scheduledTasksPageCache.tasks;
+      if (shouldFastLocal) {
+        void window.hostDesktop
+          .listScheduledTasks({ hostKey: 'local' })
+          .then((localRes) => {
+            if (request !== tasksRequestId.current || fullApplied) return;
+            setHosts((prev) => mergeScheduledTaskHosts(prev, localRes.hosts, false));
+            setTasks((prev) =>
+              mergeHostScopedScheduledItems(
+                prev,
+                localRes.tasks,
+                localRes.hosts.flatMap((h) => [h.hostKey, h.hostId]),
+                false,
+              ),
+            );
+          })
+          .catch(() => {
+            /* Full request below reports errors if needed. */
+          });
+      }
+
+      try {
+        const tasksRes = await window.hostDesktop.listScheduledTasks(
+          force ? { force: true } : undefined,
+        );
+        if (request !== tasksRequestId.current) return;
+        fullApplied = true;
+        scheduledTasksPageCache.hosts = tasksRes.hosts;
+        scheduledTasksPageCache.tasks = tasksRes.tasks;
+        setHosts(tasksRes.hosts);
+        setTasks(tasksRes.tasks);
+        setHostFilter((current) => {
+          if (
+            current === 'all' ||
+            tasksRes.hosts.some((h) => matchesScheduledTaskHostFilter(h.hostKey, h.hostId, current))
+          ) {
+            return current;
+          }
+          return tasksRes.hosts.some((h) => h.isLocal) ? DEFAULT_SCHEDULED_TASK_HOST_FILTER : 'all';
+        });
+        onTaskCountChange?.(tasksRes.tasks.length);
+      } catch (err) {
+        if (request === tasksRequestId.current)
+          onToast(formatUserVisibleError(err, '读取定时任务失败'), 'danger');
+      } finally {
+        if (request === tasksRequestId.current) setTasksRefreshing(false);
+      }
+    },
+    [onTaskCountChange, onToast],
+  );
+
+  const loadCalendar = useCallback(
+    async (
+      range: 'day' | 'week' | 'month',
+      dateKey: string,
+      options?: { force?: boolean; progressiveLocal?: boolean },
+    ) => {
+      const request = ++calendarRequestId.current;
+      const force = options?.force === true;
+      const calKey = `${range}:${dateKey}`;
+      const cached = scheduledTasksPageCache.calendarByKey.get(calKey);
+      let fullApplied = false;
+
+      if (cached) {
+        setCalendarBlocks(cached);
+        setHasCalendarReady(true);
+      }
+      setCalendarRefreshing(true);
+
+      const shouldFastLocal = options?.progressiveLocal === true && !cached;
+      if (shouldFastLocal) {
+        void window.hostDesktop
+          .getScheduledTaskCalendar({
+            hostKey: 'local',
+            range,
+            date: dateKey,
+            includePaused: true,
+          })
+          .then((localCal) => {
+            if (request !== calendarRequestId.current || fullApplied) return;
+            setCalendarBlocks(localCal.blocks);
+            setHasCalendarReady(true);
+          })
+          .catch(() => {
+            /* Full request below handles errors. */
+          });
+      }
+
+      try {
+        const calRes = await window.hostDesktop.getScheduledTaskCalendar({
+          range,
+          date: dateKey,
+          includePaused: true,
+          ...(force ? { force: true } : {}),
+        });
+        if (request !== calendarRequestId.current) return;
+        fullApplied = true;
+        putCachedCalendar(calKey, calRes.blocks);
+        setCalendarBlocks(calRes.blocks);
+        setHasCalendarReady(true);
+      } catch (err) {
+        if (request === calendarRequestId.current)
+          onToast(formatUserVisibleError(err, '读取定时任务日历失败'), 'danger');
+      } finally {
+        if (request === calendarRequestId.current) setCalendarRefreshing(false);
+      }
+    },
+    [onToast],
+  );
+
+  const refreshSingleHost = useCallback(
+    async (
+      targetHostKey: string,
+      options?: { includeCalendar?: boolean; invalidateOtherDates?: boolean },
+    ) => {
+      const includeCalendar = options?.includeCalendar ?? mode !== 'list';
+      if (options?.invalidateOtherDates) {
+        scheduledTasksPageCache.calendarByKey.clear();
+      }
+      const calKey = activeCalendarKeyRef.current;
+      const [calRange, calDate] = calKey.split(':') as ['day' | 'week' | 'month', string];
+      try {
+        const [tasksRes, calRes] = await Promise.all([
+          window.hostDesktop.listScheduledTasks({ hostKey: targetHostKey, force: true }),
+          includeCalendar
+            ? window.hostDesktop.getScheduledTaskCalendar({
+                hostKey: targetHostKey,
+                range: calRange,
+                date: calDate,
+                includePaused: true,
+                force: true,
+              })
+            : Promise.resolve(null),
+        ]);
+        const scopeKeys = [targetHostKey, ...tasksRes.hosts.flatMap((h) => [h.hostKey, h.hostId])];
+        setHosts((prev) => {
+          const next = mergeScheduledTaskHosts(prev, tasksRes.hosts, false);
+          scheduledTasksPageCache.hosts = next;
+          return next;
+        });
+        setTasks((prev) => {
+          const next = mergeHostScopedScheduledItems(prev, tasksRes.tasks, scopeKeys, false);
+          scheduledTasksPageCache.tasks = next;
+          onTaskCountChange?.(next.length);
+          return next;
+        });
+        if (calRes && activeCalendarKeyRef.current === calKey) {
+          setCalendarBlocks((prev) => {
+            const next = mergeHostScopedScheduledItems(prev, calRes.blocks, scopeKeys, false);
+            putCachedCalendar(calKey, next);
+            return next;
+          });
+          setHasCalendarReady(true);
+        }
+      } catch (err) {
+        onToast(formatUserVisibleError(err, '刷新定时任务失败'), 'danger');
+      }
+    },
+    [mode, onTaskCountChange, onToast],
+  );
+
+  const refreshData = useCallback(
+    async (force = false) => {
+      if (force) {
+        scheduledTasksPageCache.calendarByKey.clear();
+      }
+      await Promise.all([
+        loadTasks({ force, progressiveLocal: !force }),
+        ...(mode !== 'list'
+          ? [loadCalendar(calendarRangeKind, selectedDateKey, { force, progressiveLocal: !force })]
+          : []),
       ]);
-      if (request !== requestId.current) return;
-      setHosts(tasksRes.hosts);
-      setTasks(tasksRes.tasks);
-      setCalendarBlocks(calRes.blocks);
-      onTaskCountChange?.(tasksRes.tasks.length);
-    } catch (err) {
-      if (request === requestId.current)
-        onToast(formatUserVisibleError(err, '读取定时任务失败'), 'danger');
-    } finally {
-      if (request === requestId.current) setLoading(false);
+    },
+    [calendarRangeKind, loadCalendar, loadTasks, mode, selectedDateKey],
+  );
+
+  useEffect(() => {
+    void loadTasks({ progressiveLocal: true });
+  }, [loadTasks]);
+
+  useEffect(() => {
+    if (mode === 'list') return;
+    void loadCalendar(calendarRangeKind, selectedDateKey, { progressiveLocal: true });
+  }, [calendarRangeKind, loadCalendar, mode, selectedDateKey]);
+
+  // Lazy-load model catalogs only when opening the create/edit modal to avoid stalling page entry.
+  useEffect(() => {
+    if (!editor) return;
+    let active = true;
+    if (!defaultModels) {
+      void window.hostDesktop
+        .getUserSettings()
+        .then((snap) => {
+          scheduledTasksPageCache.defaultModels = snap.settings.defaultModels;
+          if (active) setDefaultModels(snap.settings.defaultModels);
+        })
+        .catch(() => {
+          /* Non-blocking default model prefill load. */
+        });
     }
-  }, [calendarRangeKind, hostFilter, onTaskCountChange, onToast, selectedDate, showPaused]);
-
-  useEffect(() => {
-    void refreshData();
-  }, [refreshData]);
-
-  useEffect(() => {
-    void window.hostDesktop
-      .getUserSettings()
-      .then((snap) => setDefaultModels(snap.settings.defaultModels))
-      .catch(() => {
-        /* Non-blocking default model prefill load. */
-      });
-    void window.hostDesktop
-      .listAgentModelCatalogs()
-      .then((cats) => setModelCatalogs(cats))
-      .catch(() => {
-        /* Non-blocking live model catalog load for scheduled task validation. */
-      });
-  }, []);
+    if (!modelCatalogs) {
+      void window.hostDesktop
+        .listAgentModelCatalogs()
+        .then((cats) => {
+          scheduledTasksPageCache.modelCatalogs = cats;
+          if (active) setModelCatalogs(cats);
+        })
+        .catch(() => {
+          /* Non-blocking live model catalog load for scheduled task validation. */
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, [defaultModels, editor, modelCatalogs]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -490,8 +723,14 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
+  const hostScopedTasks = useMemo(() => {
+    return tasks.filter((entry) =>
+      matchesScheduledTaskHostFilter(entry.hostKey, entry.hostId, hostFilter),
+    );
+  }, [hostFilter, tasks]);
+
   const filteredTasks = useMemo(() => {
-    return tasks.filter((entry) => {
+    return hostScopedTasks.filter((entry) => {
       if (!agentFilters[entry.task.agent]) return false;
       if (!showPaused && !entry.task.enabled) return false;
       if (normalizedQuery) {
@@ -501,10 +740,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       }
       return true;
     });
-  }, [agentFilters, normalizedQuery, showPaused, tasks]);
+  }, [agentFilters, hostScopedTasks, normalizedQuery, showPaused]);
 
   const filteredCalendarBlocks = useMemo(() => {
     return calendarBlocks.filter((entry) => {
+      if (!matchesScheduledTaskHostFilter(entry.hostKey, entry.hostId, hostFilter)) return false;
       if (!agentFilters[entry.block.agent]) return false;
       if (!showPaused && !entry.block.enabled) return false;
       if (normalizedQuery) {
@@ -514,15 +754,17 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       }
       return true;
     });
-  }, [agentFilters, calendarBlocks, normalizedQuery, showPaused]);
+  }, [agentFilters, calendarBlocks, hostFilter, normalizedQuery, showPaused]);
 
   const attentionCount = useMemo(
-    () => tasks.filter((t) => isAttentionStatus(t.task.lastRun?.status)).length,
-    [tasks],
+    () => hostScopedTasks.filter((t) => isAttentionStatus(t.task.lastRun?.status)).length,
+    [hostScopedTasks],
   );
 
+  const showHostContext = hostFilter === 'all';
+
   const listFilteredTasks = useMemo(() => {
-    return filteredTasks.filter((entry) => {
+    const filtered = filteredTasks.filter((entry) => {
       switch (listStatusFilter) {
         case 'enabled':
           return entry.task.enabled;
@@ -537,7 +779,14 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           return true;
       }
     });
-  }, [filteredTasks, listStatusFilter]);
+    if (!showHostContext) return filtered;
+    return groupScheduledTasksByHost(filtered).flatMap((group) => group.items);
+  }, [filteredTasks, listStatusFilter, showHostContext]);
+
+  const groupedRightPanelTasks = useMemo(
+    () => groupScheduledTasksByHost(filteredTasks),
+    [filteredTasks],
+  );
 
   const defaultCreateHostKey = useMemo(() => {
     if (hostFilter !== 'all') return hostFilter;
@@ -606,10 +855,16 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const handleSaved = (saved: DesktopScheduledTaskDto) => {
     const creating = !editor?.entry;
     setEditor(null);
-    setTasks((prev) => [
-      ...prev.filter((t) => t.hostKey !== saved.hostKey || t.task.id !== saved.task.id),
-      saved,
-    ]);
+    scheduledTasksPageCache.calendarByKey.clear();
+    setTasks((prev) => {
+      const next = [
+        ...prev.filter((t) => t.hostKey !== saved.hostKey || t.task.id !== saved.task.id),
+        saved,
+      ];
+      scheduledTasksPageCache.tasks = next;
+      onTaskCountChange?.(next.length);
+      return next;
+    });
     setSlotPeerBlocks([]);
     setSelectedTaskRef({ hostKey: saved.hostKey, scheduleId: saved.task.id });
     setInspectorTab('detail');
@@ -624,7 +879,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       (creating || saved.task.schedule.kind === 'once') &&
       !isSameLocalDay(next, selectedDate);
     if (switchDate) setSelectedDate(startOfDayLocal(next));
-    if (!switchHost && !switchDate) void refreshData();
+    void refreshSingleHost(saved.hostKey, {
+      includeCalendar: !switchDate && mode !== 'list',
+      invalidateOtherDates: true,
+    });
     if (
       next &&
       mode === 'day' &&
@@ -694,12 +952,12 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         const timeoutNote =
           relaxedTimeout !== null ? `，超时封顶已自动放宽至 ${relaxedTimeout} 分钟` : '';
         onToast(`已调整「${taskEntry.task.name}」：${timeSummary}${timeoutNote}`);
-        await refreshData();
+        await refreshSingleHost(taskEntry.hostKey, { invalidateOtherDates: true });
       } catch (err) {
         onToast(formatUserVisibleError(err, '调整定时任务时间失败'), 'danger');
       }
     },
-    [onToast, refreshData],
+    [onToast, refreshSingleHost],
   );
 
   useEffect(() => {
@@ -893,7 +1151,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         enabled,
       });
       onToast(enabled ? `已启用「${entry.task.name}」` : `已暂停「${entry.task.name}」`);
-      await refreshData();
+      await refreshSingleHost(entry.hostKey, { invalidateOtherDates: true });
     } catch (err) {
       onToast(formatUserVisibleError(err, '切换状态失败'), 'danger');
     }
@@ -912,7 +1170,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           : `已立即派发「${entry.task.name}」`,
         run.status === 'failed' ? 'danger' : 'success',
       );
-      await refreshData();
+      await refreshSingleHost(entry.hostKey, { invalidateOtherDates: true });
     } catch (err) {
       onToast(formatUserVisibleError(err, '触发执行失败'), 'danger');
     }
@@ -932,7 +1190,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         setDrawerOpen(false);
       }
       onToast(`已删除定时任务「${entry.task.name}」`);
-      await refreshData();
+      await refreshSingleHost(entry.hostKey, { invalidateOtherDates: true });
     } catch (err) {
       onToast(formatUserVisibleError(err, '删除失败'), 'danger');
     }
@@ -959,7 +1217,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         },
       });
       onToast('已更新运行收口状态');
-      await refreshData();
+      await refreshSingleHost(entry.hostKey, { invalidateOtherDates: true });
     } catch (err) {
       onToast(formatUserVisibleError(err, '更新收口状态失败'), 'danger');
     }
@@ -993,7 +1251,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const positionedTimeline = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const el = timeline.current;
-    if (!el || loading || el === positionedTimeline.current) return;
+    if (!el || !hasCalendarReady || el === positionedTimeline.current) return;
     positionedTimeline.current = el;
     if (!el.scrollTop && !activeDragRef.current) {
       el.scrollTop = Math.max(
@@ -1001,7 +1259,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         (dayLayout.cards[0]?.topPx ?? 9 * DAY_HOUR_HEIGHT) - DAY_HOUR_HEIGHT,
       );
     }
-  }, [loading, dayLayout, mode]);
+  }, [hasCalendarReady, dayLayout, mode]);
 
   const weekDays = useMemo(() => {
     const start = startOfWeekSun(selectedDate);
@@ -1056,6 +1314,14 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     const sourceLabel = override ? '预计时长' : durationSourceTag(block.durationSource);
     const st = statusLabelAndTone(block.status);
     const h = override ? override.heightPx : card.heightPx;
+    const hostTag = showHostContext ? (
+      <span
+        className={`sched-card-host-tag${isLocal ? ' is-local' : ' is-remote'}`}
+        title={isLocal ? `${hostName}（本机）` : hostName}
+      >
+        {scheduledTaskBadgeHostName(isLocal, hostName)}
+      </span>
+    ) : null;
 
     if (mode === 'day' && block.kind === 'upcoming' && block.status === 'scheduled') {
       const task = tasksByKey.get(card.entry.hostKey + ':' + block.scheduleId)?.task;
@@ -1072,8 +1338,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                 {repeat ? summary.replace(/ \d\d:\d\d$/, '') : '仅一次'}
               </span>
             )}
-            <span className="sched-card-agent-icon" title={meta.label}>
-              {renderAgentBrandIcon(block.agent, 13)}
+            <span className="sched-card-right-meta">
+              {hostTag}
+              <span className="sched-card-agent-icon" title={meta.label}>
+                {renderAgentBrandIcon(block.agent, 13)}
+              </span>
             </span>
           </div>
           {h >= 48 && (
@@ -1096,8 +1365,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
               {durStr}
             </span>
           ) : (
-            <span className="sched-card-agent-icon" title={meta.label}>
-              {renderAgentBrandIcon(block.agent, 13)}
+            <span className="sched-card-right-meta">
+              {hostTag}
+              <span className="sched-card-agent-icon" title={meta.label}>
+                {renderAgentBrandIcon(block.agent, 13)}
+              </span>
             </span>
           )}
         </div>
@@ -1108,8 +1380,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         <>
           <div className="sched-card-line1">
             <span className="sched-card-title">{block.taskName}</span>
-            <span className="sched-card-agent-icon" title={meta.label}>
-              {renderAgentBrandIcon(block.agent, 14)}
+            <span className="sched-card-right-meta">
+              {hostTag}
+              <span className="sched-card-agent-icon" title={meta.label}>
+                {renderAgentBrandIcon(block.agent, 14)}
+              </span>
             </span>
           </div>
           <div className="sched-card-line2">
@@ -1126,7 +1401,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         <>
           <div className="sched-card-line1">
             <span className="sched-card-title">{block.taskName}</span>
-            <span className={`sched-status-mini tone-${st.tone}`}>{st.label}</span>
+            <span className="sched-card-right-meta">
+              {hostTag}
+              <span className={`sched-status-mini tone-${st.tone}`}>{st.label}</span>
+            </span>
           </div>
           <div className="sched-card-line2">
             <span>
@@ -1147,7 +1425,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       <>
         <div className="sched-card-line1">
           <span className="sched-card-title">{block.taskName}</span>
-          <span className={`sched-status-mini tone-${st.tone}`}>{st.label}</span>
+          <span className="sched-card-right-meta">
+            {hostTag}
+            <span className={`sched-status-mini tone-${st.tone}`}>{st.label}</span>
+          </span>
         </div>
         <div className="sched-card-line2">
           <span>
@@ -1241,30 +1522,69 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
               <span className="sched-highfreq-count">{filteredTasks.length}</span>
             </summary>
             <div className="sched-highfreq-list">
-              {filteredTasks.map((entry) => {
-                const active =
-                  selectedTaskRef?.scheduleId === entry.task.id &&
-                  selectedTaskRef.hostKey === entry.hostKey;
-                return (
-                  <button
-                    key={`${entry.hostKey}-${entry.task.id}`}
-                    type="button"
-                    className={`sched-highfreq-row${active ? ' active' : ''}${entry.task.enabled ? '' : ' is-paused'}`}
-                    title={`${entry.task.name} · ${entry.task.schedule.humanSummary}`}
-                    onClick={() => openTaskInspector(entry.hostKey, entry.task.id)}
-                    onDoubleClick={() => editTask(entry.hostKey, entry.task.id)}
-                  >
-                    <span
-                      className="sched-highfreq-icon"
-                      title={AGENT_META[entry.task.agent].label}
-                    >
-                      {renderAgentBrandIcon(entry.task.agent, 14)}
-                    </span>
-                    <span className="sched-highfreq-name">{entry.task.name}</span>
-                    <span className="sched-highfreq-freq">{entry.task.schedule.humanSummary}</span>
-                  </button>
-                );
-              })}
+              {showHostContext
+                ? groupedRightPanelTasks.map((group) => (
+                    <div key={group.hostKey} className="sched-highfreq-group">
+                      <div
+                        className={`sched-highfreq-group-header${group.isLocal ? ' is-local' : ' is-remote'}`}
+                      >
+                        <span className="sched-highfreq-group-label">{group.label}</span>
+                        <span className="sched-highfreq-group-count">{group.items.length}</span>
+                      </div>
+                      {group.items.map((entry) => {
+                        const active =
+                          selectedTaskRef?.scheduleId === entry.task.id &&
+                          selectedTaskRef.hostKey === entry.hostKey;
+                        return (
+                          <button
+                            key={`${entry.hostKey}-${entry.task.id}`}
+                            type="button"
+                            className={`sched-highfreq-row${active ? ' active' : ''}${entry.task.enabled ? '' : ' is-paused'}`}
+                            title={`${entry.task.name} · ${entry.isLocal ? '本机' : entry.hostName} · ${entry.task.schedule.humanSummary}`}
+                            onClick={() => openTaskInspector(entry.hostKey, entry.task.id)}
+                            onDoubleClick={() => editTask(entry.hostKey, entry.task.id)}
+                          >
+                            <span
+                              className="sched-highfreq-icon"
+                              title={AGENT_META[entry.task.agent].label}
+                            >
+                              {renderAgentBrandIcon(entry.task.agent, 14)}
+                            </span>
+                            <span className="sched-highfreq-name">{entry.task.name}</span>
+                            <span className="sched-highfreq-freq">
+                              {entry.task.schedule.humanSummary}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))
+                : filteredTasks.map((entry) => {
+                    const active =
+                      selectedTaskRef?.scheduleId === entry.task.id &&
+                      selectedTaskRef.hostKey === entry.hostKey;
+                    return (
+                      <button
+                        key={`${entry.hostKey}-${entry.task.id}`}
+                        type="button"
+                        className={`sched-highfreq-row${active ? ' active' : ''}${entry.task.enabled ? '' : ' is-paused'}`}
+                        title={`${entry.task.name} · ${entry.task.schedule.humanSummary}`}
+                        onClick={() => openTaskInspector(entry.hostKey, entry.task.id)}
+                        onDoubleClick={() => editTask(entry.hostKey, entry.task.id)}
+                      >
+                        <span
+                          className="sched-highfreq-icon"
+                          title={AGENT_META[entry.task.agent].label}
+                        >
+                          {renderAgentBrandIcon(entry.task.agent, 14)}
+                        </span>
+                        <span className="sched-highfreq-name">{entry.task.name}</span>
+                        <span className="sched-highfreq-freq">
+                          {entry.task.schedule.humanSummary}
+                        </span>
+                      </button>
+                    );
+                  })}
             </div>
           </details>
         )}
@@ -1595,14 +1915,28 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
             className="sched-host-select"
             value={hostFilter}
             aria-label="筛选电脑"
-            onChange={(e) => setHostFilter(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setHostFilter(next);
+              if (next !== 'all') {
+                const targetHost = hosts.find((h) =>
+                  matchesScheduledTaskHostFilter(h.hostKey, h.hostId, next),
+                );
+                if (targetHost && !targetHost.reachable) {
+                  void refreshSingleHost(next);
+                }
+              }
+            }}
           >
-            <option value="all">全部电脑 ({hosts.length || 1})</option>
+            {!hosts.some((h) => h.hostKey === DEFAULT_SCHEDULED_TASK_HOST_FILTER) && (
+              <option value={DEFAULT_SCHEDULED_TASK_HOST_FILTER}>本机</option>
+            )}
             {hosts.map((h) => (
               <option key={h.hostKey} value={h.hostKey}>
                 {scheduledTaskHostLabel(h)}
               </option>
             ))}
+            <option value="all">全部电脑 ({hosts.length || 1})</option>
           </select>
         </div>
 
@@ -1624,7 +1958,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
               ['day', '日'],
               ['week', '周'],
               ['month', '月'],
-              ['list', `列表 (${tasks.length})`],
+              ['list', `列表 (${hostScopedTasks.length})`],
             ] as const
           ).map(([v, label]) => (
             <button
@@ -1652,7 +1986,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
             type="button"
             className="btn btn-sm"
             disabled={loading}
-            onClick={() => void refreshData()}
+            onClick={() => void refreshData(true)}
           >
             {loading ? '刷新中' : '刷新'}
           </button>
@@ -2279,6 +2613,14 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                               {formatTimeHHMM(new Date(entry.block.startAt))}
                             </span>
                             <span className="sched-strip-name">{entry.block.taskName}</span>
+                            {showHostContext && (
+                              <span
+                                className={`sched-card-host-tag sched-strip-host${entry.isLocal ? ' is-local' : ' is-remote'}`}
+                                title={entry.isLocal ? `${entry.hostName}（本机）` : entry.hostName}
+                              >
+                                {scheduledTaskBadgeHostName(entry.isLocal, entry.hostName)}
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -2387,7 +2729,9 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                               <span className="sched-dot" style={{ backgroundColor: meta.color }} />
                               <strong>{task.name}</strong>
                               <span className="sched-meta-chip">{meta.label}</span>
-                              <span className="sched-meta-chip">
+                              <span
+                                className={`sched-meta-chip${entry.isLocal ? ' is-host-local' : ' is-host-remote'}`}
+                              >
                                 {entry.isLocal ? '本机' : entry.hostName}
                               </span>
                             </div>

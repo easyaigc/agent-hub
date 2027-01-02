@@ -21,7 +21,10 @@ import {
   canShiftScheduleStartTime,
   computeTimelineDragRange,
   formatMinutesHHMM,
+  isCalendarBlockSelected,
   parseCronStartMinutes,
+  rebindShiftedCalendarSelection,
+  reconcileSlotPeerBlocks,
   relaxTimeoutForEstimatedDuration,
   resolveClickedSlotMinutes,
   updateCronStartTime,
@@ -710,6 +713,175 @@ test('desktop timeline helpers: half-hour clicks, drag create/resize/move, timeo
     timeHHMM: '10:30',
     timezone: 'Asia/Shanghai',
   });
+
+  // Calendar block selection matches only the clicked block instance, not all occurrences of a recurring schedule
+  const selectedBlock = {
+    hostKey: 'local',
+    scheduleId: 'sched-recurring',
+    blockId: 'up:sched-recurring:1798866900000',
+  };
+  assert.equal(
+    isCalendarBlockSelected(selectedBlock, {
+      hostKey: 'local',
+      scheduleId: 'sched-recurring',
+      blockId: 'up:sched-recurring:1798866900000',
+    }),
+    true,
+  );
+  assert.equal(
+    isCalendarBlockSelected(selectedBlock, {
+      hostKey: 'local',
+      scheduleId: 'sched-recurring',
+      blockId: 'up:sched-recurring:1798868700000',
+    }),
+    false,
+  );
+  assert.equal(
+    isCalendarBlockSelected(selectedBlock, {
+      hostKey: 'peer-1',
+      scheduleId: 'sched-recurring',
+      blockId: 'up:sched-recurring:1798866900000',
+    }),
+    false,
+  );
+  assert.equal(
+    isCalendarBlockSelected(selectedBlock, {
+      hostKey: 'local',
+      scheduleId: 'sched-other',
+      blockId: 'up:sched-recurring:1798866900000',
+    }),
+    false,
+  );
+  assert.equal(
+    isCalendarBlockSelected(
+      { hostKey: 'local', scheduleId: 'sched-recurring' },
+      {
+        hostKey: 'local',
+        scheduleId: 'sched-recurring',
+        blockId: 'up:sched-recurring:1798866900000',
+      },
+    ),
+    false,
+  );
+  assert.equal(
+    isCalendarBlockSelected(null, {
+      hostKey: 'local',
+      scheduleId: 'sched-recurring',
+      blockId: 'up:sched-recurring:1798866900000',
+    }),
+    false,
+  );
+
+  // Re-binding selection after drag-shift preserves highlight on moved upcoming block,
+  // avoids overwriting a user click that happened mid-flight, and falls back when block disappears
+  const oldStartMs = Date.parse('2027-01-02T09:00:00.000Z');
+  const newStartMs = Date.parse('2027-01-02T10:00:00.000Z');
+  const nextDayMs = Date.parse('2027-01-03T10:00:00.000Z');
+  const refreshedWeekBlocks = [
+    {
+      hostKey: 'local',
+      block: {
+        blockId: `up:sched-daily:${newStartMs}`,
+        scheduleId: 'sched-daily',
+        kind: 'upcoming',
+        startAt: new Date(newStartMs).toISOString(),
+      },
+    },
+    {
+      hostKey: 'local',
+      block: {
+        blockId: `up:sched-daily:${nextDayMs}`,
+        scheduleId: 'sched-daily',
+        kind: 'upcoming',
+        startAt: new Date(nextDayMs).toISOString(),
+      },
+    },
+  ];
+  assert.deepEqual(
+    rebindShiftedCalendarSelection(
+      { hostKey: 'local', scheduleId: 'sched-daily', blockId: `up:sched-daily:${oldStartMs}` },
+      {
+        hostKey: 'local',
+        scheduleId: 'sched-daily',
+        previousBlockId: `up:sched-daily:${oldStartMs}`,
+        expectedStartMs: newStartMs,
+      },
+      refreshedWeekBlocks,
+    ),
+    { hostKey: 'local', scheduleId: 'sched-daily', blockId: `up:sched-daily:${newStartMs}` },
+  );
+  const unrelatedSelection = {
+    hostKey: 'local',
+    scheduleId: 'sched-other',
+    blockId: `up:sched-other:${oldStartMs}`,
+  };
+  assert.equal(
+    rebindShiftedCalendarSelection(
+      unrelatedSelection,
+      {
+        hostKey: 'local',
+        scheduleId: 'sched-daily',
+        previousBlockId: `up:sched-daily:${oldStartMs}`,
+        expectedStartMs: newStartMs,
+      },
+      refreshedWeekBlocks,
+    ),
+    unrelatedSelection,
+  );
+  assert.deepEqual(
+    rebindShiftedCalendarSelection(
+      { hostKey: 'local', scheduleId: 'sched-daily', blockId: `up:sched-daily:${oldStartMs}` },
+      {
+        hostKey: 'local',
+        scheduleId: 'sched-daily',
+        previousBlockId: `up:sched-daily:${oldStartMs}`,
+        expectedStartMs: Date.parse('2027-01-02T01:00:00.000Z'),
+      },
+      refreshedWeekBlocks,
+    ),
+    { hostKey: 'local', scheduleId: 'sched-daily' },
+  );
+
+  // Reconciling same-slot peer blocks drops deleted/moved-away blocks, refreshes surviving peers,
+  // and clears the cluster if the active selection moved out of the slot
+  const peerA = { hostKey: 'local', block: { blockId: 'up:a:100', scheduleId: 'a' }, v: 1 };
+  const peerB = { hostKey: 'local', block: { blockId: 'up:b:100', scheduleId: 'b' }, v: 1 };
+  const peerC = { hostKey: 'peer-1', block: { blockId: 'up:c:100', scheduleId: 'c' }, v: 1 };
+  const liveB = { hostKey: 'local', block: { blockId: 'up:b:100', scheduleId: 'b' }, v: 2 };
+  const liveC = { hostKey: 'peer-1', block: { blockId: 'up:c:100', scheduleId: 'c' }, v: 2 };
+  assert.deepEqual(
+    reconcileSlotPeerBlocks(
+      [peerA, peerB, peerC],
+      [liveB, liveC],
+      new Set(['local:b', 'peer-1:c']),
+      { hostKey: 'local', scheduleId: 'b', blockId: 'up:b:100' },
+    ),
+    [liveB, liveC],
+  );
+  assert.deepEqual(
+    reconcileSlotPeerBlocks([peerA, peerB, peerC], [liveB, liveC], new Set(['local:b']), {
+      hostKey: 'local',
+      scheduleId: 'b',
+      blockId: 'up:b:100',
+    }),
+    [liveB],
+  );
+  assert.deepEqual(
+    reconcileSlotPeerBlocks(
+      [peerA, peerB, peerC],
+      [liveB, liveC],
+      new Set(['local:a', 'local:b', 'peer-1:c']),
+      { hostKey: 'local', scheduleId: 'a', blockId: 'up:a:200' },
+    ),
+    [],
+  );
+  assert.deepEqual(
+    reconcileSlotPeerBlocks([peerA, peerB], [liveB], new Set(['local:a', 'local:b']), {
+      hostKey: 'local',
+      scheduleId: 'a',
+    }),
+    [],
+  );
 });
 
 test('desktop scheduled-task host helpers preserve all devices when merging single-host refreshes and filtering client-side', () => {

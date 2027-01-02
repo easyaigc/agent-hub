@@ -39,11 +39,15 @@ import {
   DEFAULT_DRAFT_DURATION_MINUTES,
   formatMinutesDuration,
   formatMinutesHHMM,
+  isCalendarBlockSelected,
   MAX_ESTIMATED_DURATION_MINUTES,
   MIN_DRAG_DURATION_MINUTES,
   MINUTES_PER_DAY,
+  rebindShiftedCalendarSelection,
+  reconcileSlotPeerBlocks,
   resolveClickedSlotMinutes,
   yPxToRawMinutes,
+  type SelectedScheduledTaskRef,
   type TimelineDragMode,
 } from '../../shared/scheduled-task-timeline.js';
 import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
@@ -103,6 +107,7 @@ interface DraftSlotState {
 }
 
 interface ExistingDragPreview {
+  hostKey: string;
   blockId: string;
   startMinutes: number;
   durationMinutes: number;
@@ -488,10 +493,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const calendarRequestId = useRef(0);
   const timeline = useRef<HTMLDivElement>(null);
 
-  const [selectedTaskRef, setSelectedTaskRef] = useState<{
-    hostKey: string;
-    scheduleId: string;
-  } | null>(null);
+  const [selectedTaskRef, setSelectedTaskRef] = useState<SelectedScheduledTaskRef | null>(null);
   const [slotPeerBlocks, setSlotPeerBlocks] = useState<
     readonly DesktopScheduledTaskCalendarBlockDto[]
   >([]);
@@ -684,8 +686,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           });
           setHasCalendarReady(true);
         }
+        return calRes?.blocks ?? null;
       } catch (err) {
         onToast(formatUserVisibleError(err, '刷新定时任务失败'), 'danger');
+        return null;
       }
     },
     [mode, onTaskCountChange, onToast],
@@ -917,8 +921,9 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       scheduleId: string,
       peersInSlot: readonly DesktopScheduledTaskCalendarBlockDto[] = [],
       tab: InspectorTab = 'detail',
+      blockId?: string,
     ) => {
-      setSelectedTaskRef({ hostKey, scheduleId });
+      setSelectedTaskRef(blockId ? { hostKey, scheduleId, blockId } : { hostKey, scheduleId });
       setSlotPeerBlocks(peersInSlot);
       setInspectorTab(tab);
       // Let the second click reach the same card before the drawer covers the calendar.
@@ -991,6 +996,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const commitExistingCardDrag = useCallback(
     async (
       taskEntry: DesktopScheduledTaskDto,
+      draggedEntry: DesktopScheduledTaskCalendarBlockDto,
       blockStartDate: Date,
       originalStartMinutes: number,
       originalDurationMinutes: number,
@@ -1044,7 +1050,33 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         const timeoutNote =
           relaxedTimeout !== null ? `，超时封顶已自动放宽至 ${relaxedTimeout} 分钟` : '';
         onToast(`已调整「${taskEntry.task.name}」：${timeSummary}${timeoutNote}`);
-        await refreshSingleHost(taskEntry.hostKey, { invalidateOtherDates: true });
+        const refreshedBlocks = await refreshSingleHost(taskEntry.hostKey, {
+          invalidateOtherDates: true,
+        });
+        if (startChanged) {
+          const originalStartMs = Date.parse(draggedEntry.block.startAt);
+          const expectedStartMs = Number.isFinite(originalStartMs)
+            ? originalStartMs +
+              (Math.round(nextStartMinutes) - Math.round(originalStartMinutes)) * 60_000
+            : new Date(
+                blockStartDate.getFullYear(),
+                blockStartDate.getMonth(),
+                blockStartDate.getDate(),
+                Math.floor(Math.round(nextStartMinutes) / 60),
+                Math.round(nextStartMinutes) % 60,
+                0,
+                0,
+              ).getTime();
+          const shiftedTarget = {
+            hostKey: draggedEntry.hostKey,
+            scheduleId: draggedEntry.block.scheduleId,
+            previousBlockId: draggedEntry.block.blockId,
+            expectedStartMs,
+          };
+          setSelectedTaskRef((prev) =>
+            rebindShiftedCalendarSelection(prev, shiftedTarget, refreshedBlocks),
+          );
+        }
       } catch (err) {
         onToast(formatUserVisibleError(err, '调整定时任务时间失败'), 'danger');
       }
@@ -1096,6 +1128,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         });
       } else if (drag.target === 'existing' && drag.existingEntry) {
         setExistingDragPreview({
+          hostKey: drag.existingEntry.hostKey,
           blockId: drag.existingEntry.block.blockId,
           startMinutes: next.startMinutes,
           durationMinutes: next.durationMinutes,
@@ -1125,10 +1158,13 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
             drag.existingEntry.hostKey,
             drag.existingEntry.block.scheduleId,
             drag.peersInSlot ?? [],
+            'detail',
+            drag.existingEntry.block.blockId,
           );
         } else if (drag.existingTask) {
           void commitExistingCardDrag(
             drag.existingTask,
+            drag.existingEntry,
             drag.dayDate,
             drag.initialStartMinutes,
             drag.initialDurationMinutes,
@@ -1202,7 +1238,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
 
     if (!isUpcoming || ((dragMode === 'move' || dragMode === 'resize-top') && !canShift)) {
       if (dragMode === 'move') {
-        openTaskInspector(hostKey, block.scheduleId, peersInSlot);
+        openTaskInspector(hostKey, block.scheduleId, peersInSlot, 'detail', block.blockId);
       }
       return;
     }
@@ -1279,6 +1315,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         selectedTaskRef.hostKey === entry.hostKey
       ) {
         setSelectedTaskRef(null);
+        setSlotPeerBlocks([]);
         setDrawerOpen(false);
       }
       onToast(`已删除定时任务「${entry.task.name}」`);
@@ -1384,6 +1421,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         deletedKeys.has(`${selectedTaskRef.hostKey}:${selectedTaskRef.scheduleId}`)
       ) {
         setSelectedTaskRef(null);
+        setSlotPeerBlocks([]);
         setDrawerOpen(false);
       }
       const succeeded = deletedKeys.size;
@@ -1662,6 +1700,16 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   };
 
   const hostsWithNotice = hosts.filter(shouldShowScheduledTaskHostNotice);
+  const visibleSlotPeerBlocks = useMemo(() => {
+    const liveTaskKeys = new Set(tasksByKey.keys());
+    return reconcileSlotPeerBlocks(
+      slotPeerBlocks,
+      filteredCalendarBlocks,
+      liveTaskKeys,
+      selectedTaskRef,
+    );
+  }, [filteredCalendarBlocks, selectedTaskRef, slotPeerBlocks, tasksByKey]);
+
   const renderInspectorPanel = (isDrawer: boolean) => {
     const activeEntry = selectedEntry;
     const task = activeEntry?.task;
@@ -1856,27 +1904,33 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
             )}
           </div>
 
-          {slotPeerBlocks.length > 1 && (
+          {activeEntry && visibleSlotPeerBlocks.length > 1 && (
             <div className="sched-slot-switcher">
               <div className="sched-slot-switcher-label">
-                同时间段任务 ({slotPeerBlocks.length})
+                同时间段任务 ({visibleSlotPeerBlocks.length})
               </div>
               <div className="sched-slot-pills">
-                {slotPeerBlocks.map((peer) => {
-                  const active =
-                    selectedTaskRef?.scheduleId === peer.block.scheduleId &&
-                    selectedTaskRef?.hostKey === peer.hostKey;
+                {visibleSlotPeerBlocks.map((peer) => {
+                  const active = isCalendarBlockSelected(selectedTaskRef, {
+                    hostKey: peer.hostKey,
+                    scheduleId: peer.block.scheduleId,
+                    blockId: peer.block.blockId,
+                  });
                   const meta = AGENT_META[peer.block.agent];
+                  const peerHostLabel = peer.isLocal ? '本机' : peer.hostName;
                   return (
                     <button
-                      key={peer.block.blockId}
+                      key={`${peer.hostKey}:${peer.block.blockId}`}
                       type="button"
+                      aria-pressed={active}
+                      title={`${formatTimeHHMM(new Date(peer.block.startAt))} ${peer.block.taskName} · ${peerHostLabel}`}
                       className={`sched-slot-pill${active ? ' active' : ''}`}
                       style={{ borderLeftColor: meta.color }}
                       onClick={() => {
                         setSelectedTaskRef({
                           hostKey: peer.hostKey,
                           scheduleId: peer.block.scheduleId,
+                          blockId: peer.block.blockId,
                         });
                         setInspectorTab('detail');
                       }}
@@ -1884,6 +1938,13 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                     >
                       <span>{formatTimeHHMM(new Date(peer.block.startAt))}</span>
                       <span>{peer.block.taskName}</span>
+                      {showHostContext && (
+                        <span
+                          className={`sched-card-host-tag${peer.isLocal ? ' is-local' : ' is-remote'}`}
+                        >
+                          {scheduledTaskBadgeHostName(peer.isLocal, peer.hostName)}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -2369,9 +2430,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                       .map((card) => {
                         const { block, hostKey } = card.entry;
                         const meta = AGENT_META[block.agent];
-                        const isSelected =
-                          selectedTaskRef?.scheduleId === block.scheduleId &&
-                          selectedTaskRef?.hostKey === hostKey;
+                        const isSelected = isCalendarBlockSelected(selectedTaskRef, {
+                          hostKey,
+                          scheduleId: block.scheduleId,
+                          blockId: block.blockId,
+                        });
                         const widthPct = 100 / card.totalCols;
                         const leftPct = card.col * widthPct;
                         const peerGroup =
@@ -2388,6 +2451,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             ? canShiftScheduleStartTime(taskEntry.task.schedule)
                             : false;
                         const preview =
+                          existingDragPreview?.hostKey === hostKey &&
                           existingDragPreview?.blockId === block.blockId
                             ? existingDragPreview
                             : null;
@@ -2402,9 +2466,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           : Math.max(MIN_CARD_PX, card.heightPx - 2);
                         return (
                           <div
-                            key={block.blockId}
+                            key={`${hostKey}:${block.blockId}`}
                             role="button"
                             tabIndex={0}
+                            aria-pressed={isSelected}
                             className={`sched-event-card${isSelected ? ' is-selected' : ''}${block.enabled ? '' : ' is-paused'}${hasAttn ? ' is-attention' : ''}${isUpcoming ? ' is-resizable' : ''}${preview ? ' is-dragging' : ''}`}
                             style={{
                               top: displayTopPx,
@@ -2431,7 +2496,13 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             onKeyDown={(e) => {
                               if (e.key === 'Enter' || e.key === ' ') {
                                 e.preventDefault();
-                                openTaskInspector(hostKey, block.scheduleId, peerGroup);
+                                openTaskInspector(
+                                  hostKey,
+                                  block.scheduleId,
+                                  peerGroup,
+                                  'detail',
+                                  block.blockId,
+                                );
                               }
                             }}
                             onMouseEnter={(e) => {
@@ -2509,7 +2580,13 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                         onClick={(e) => {
                           e.stopPropagation();
                           const first = chip.entries[0]!;
-                          openTaskInspector(first.hostKey, first.block.scheduleId, chip.entries);
+                          openTaskInspector(
+                            first.hostKey,
+                            first.block.scheduleId,
+                            chip.entries,
+                            'detail',
+                            first.block.blockId,
+                          );
                         }}
                       >
                         +{chip.hiddenCount}
@@ -2644,8 +2721,18 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                         .map((card) => {
                           const { block, hostKey } = card.entry;
                           const meta = AGENT_META[block.agent];
+                          const isSelected = isCalendarBlockSelected(selectedTaskRef, {
+                            hostKey,
+                            scheduleId: block.scheduleId,
+                            blockId: block.blockId,
+                          });
                           const widthPct = 100 / card.totalCols;
                           const leftPct = card.col * widthPct;
+                          const peerGroup =
+                            overflowChips.find((o) => o.key === card.overflowGroupKey)?.entries ??
+                            cards
+                              .filter((x) => x.overflowGroupKey === card.overflowGroupKey)
+                              .map((x) => x.entry);
                           const taskEntry = tasksByKey.get(`${hostKey}:${block.scheduleId}`);
                           const isUpcoming = block.kind === 'upcoming' && Boolean(taskEntry);
                           const canShift =
@@ -2653,6 +2740,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                               ? canShiftScheduleStartTime(taskEntry.task.schedule)
                               : false;
                           const preview =
+                            existingDragPreview?.hostKey === hostKey &&
                             existingDragPreview?.blockId === block.blockId
                               ? existingDragPreview
                               : null;
@@ -2667,16 +2755,18 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             : Math.max(MIN_CARD_PX, card.heightPx - 2);
                           return (
                             <div
-                              key={block.blockId}
+                              key={`${hostKey}:${block.blockId}`}
                               role="button"
                               tabIndex={0}
-                              className={`sched-event-card${block.enabled ? '' : ' is-paused'}${isUpcoming ? ' is-resizable' : ''}${preview ? ' is-dragging' : ''}`}
+                              aria-pressed={isSelected}
+                              className={`sched-event-card${isSelected ? ' is-selected' : ''}${block.enabled ? '' : ' is-paused'}${isUpcoming ? ' is-resizable' : ''}${preview ? ' is-dragging' : ''}`}
                               style={{
                                 top: displayTopPx,
                                 height: displayHeightPx,
                                 left: `calc(${leftPct}% + 1px)`,
                                 width: `calc(${widthPct}% - 2px)`,
                                 borderLeftColor: meta.color,
+                                boxShadow: isSelected ? '0 0 0 1.5px ' + meta.color : undefined,
                               }}
                               onPointerDown={(e) =>
                                 startExistingCardPointerDown(
@@ -2686,14 +2776,20 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                                   'move',
                                   WEEK_HOUR_HEIGHT,
                                   '.sched-week-col',
-                                  [],
+                                  peerGroup,
                                 )
                               }
                               onDoubleClick={() => editTask(hostKey, block.scheduleId)}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();
-                                  openTaskInspector(hostKey, block.scheduleId);
+                                  openTaskInspector(
+                                    hostKey,
+                                    block.scheduleId,
+                                    peerGroup,
+                                    'detail',
+                                    block.blockId,
+                                  );
                                 }
                               }}
                               onMouseEnter={(e) => {
@@ -2718,7 +2814,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                                       'resize-top',
                                       WEEK_HOUR_HEIGHT,
                                       '.sched-week-col',
-                                      [],
+                                      peerGroup,
                                     )
                                   }
                                 />
@@ -2745,7 +2841,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                                       'resize-bottom',
                                       WEEK_HOUR_HEIGHT,
                                       '.sched-week-col',
-                                      [],
+                                      peerGroup,
                                     )
                                   }
                                 />
@@ -2762,7 +2858,13 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           onClick={(e) => {
                             e.stopPropagation();
                             const first = chip.entries[0]!;
-                            openTaskInspector(first.hostKey, first.block.scheduleId, chip.entries);
+                            openTaskInspector(
+                              first.hostKey,
+                              first.block.scheduleId,
+                              chip.entries,
+                              'detail',
+                              first.block.blockId,
+                            );
                           }}
                         >
                           +{chip.hiddenCount}
@@ -2826,10 +2928,16 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                     <div className="sched-month-strips">
                       {list.slice(0, 4).map((entry) => {
                         const meta = AGENT_META[entry.block.agent];
+                        const isSelected = isCalendarBlockSelected(selectedTaskRef, {
+                          hostKey: entry.hostKey,
+                          scheduleId: entry.block.scheduleId,
+                          blockId: entry.block.blockId,
+                        });
                         return (
                           <button
-                            key={entry.block.blockId}
+                            key={`${entry.hostKey}:${entry.block.blockId}`}
                             type="button"
+                            aria-pressed={isSelected}
                             className={`sched-month-strip${entry.block.enabled ? '' : ' is-paused'}`}
                             style={{ borderLeftColor: meta.color }}
                             onDoubleClick={(e) => {
@@ -2838,7 +2946,13 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             }}
                             onClick={(e) => {
                               e.stopPropagation();
-                              openTaskInspector(entry.hostKey, entry.block.scheduleId, list);
+                              openTaskInspector(
+                                entry.hostKey,
+                                entry.block.scheduleId,
+                                list,
+                                'detail',
+                                entry.block.blockId,
+                              );
                             }}
                             onMouseEnter={(e) =>
                               setHoveredCard({ entry, x: e.clientX, y: e.clientY })
@@ -3354,8 +3468,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         hoveredCard &&
         !(
           mode === 'day' &&
-          selectedTaskRef?.hostKey === hoveredCard.entry.hostKey &&
-          selectedTaskRef.scheduleId === hoveredCard.entry.block.scheduleId
+          isCalendarBlockSelected(selectedTaskRef, {
+            hostKey: hoveredCard.entry.hostKey,
+            scheduleId: hoveredCard.entry.block.scheduleId,
+            blockId: hoveredCard.entry.block.blockId,
+          })
         ) && (
           <div
             className="sched-hover-popover"

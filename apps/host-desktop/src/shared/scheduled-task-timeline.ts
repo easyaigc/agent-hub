@@ -28,6 +28,132 @@ export interface TimelineSlotRange {
   durationMinutes: number;
 }
 
+export interface SelectedScheduledTaskRef {
+  hostKey: string;
+  scheduleId: string;
+  blockId?: string;
+}
+
+export interface CalendarBlockSelectionTarget {
+  hostKey: string;
+  scheduleId: string;
+  blockId: string;
+}
+
+export interface ShiftedCalendarBlockTarget {
+  hostKey: string;
+  scheduleId: string;
+  previousBlockId: string;
+  expectedStartMs: number;
+}
+
+export interface CalendarBlockSnapshotLike {
+  hostKey: string;
+  block: {
+    blockId: string;
+    scheduleId: string;
+    kind: 'run' | 'upcoming';
+    startAt: string;
+  };
+}
+
+export function isCalendarBlockSelected(
+  selected: SelectedScheduledTaskRef | null,
+  block: CalendarBlockSelectionTarget,
+): boolean {
+  if (!selected?.blockId) return false;
+  return (
+    selected.hostKey === block.hostKey &&
+    selected.scheduleId === block.scheduleId &&
+    selected.blockId === block.blockId
+  );
+}
+
+/**
+ * Re-binds a calendar-block selection after dragging (`move` / `resize-top`) shifts an upcoming
+ * block's start timestamp and therefore changes its backend `up:<scheduleId>:<startMs>` blockId.
+ * Preserves unrelated selections untouched if the user clicked elsewhere while the update ran.
+ */
+export function rebindShiftedCalendarSelection(
+  selected: SelectedScheduledTaskRef | null,
+  shifted: ShiftedCalendarBlockTarget,
+  refreshedBlocks: readonly CalendarBlockSnapshotLike[] | null,
+  toleranceMs = 60_000,
+): SelectedScheduledTaskRef | null {
+  if (
+    !isCalendarBlockSelected(selected, {
+      hostKey: shifted.hostKey,
+      scheduleId: shifted.scheduleId,
+      blockId: shifted.previousBlockId,
+    })
+  ) {
+    return selected;
+  }
+
+  let bestBlockId: string | null = null;
+  let bestDiff = Number.POSITIVE_INFINITY;
+  if (refreshedBlocks) {
+    for (const entry of refreshedBlocks) {
+      if (
+        entry.hostKey !== shifted.hostKey ||
+        entry.block.scheduleId !== shifted.scheduleId ||
+        entry.block.kind !== 'upcoming'
+      ) {
+        continue;
+      }
+      const startMs = Date.parse(entry.block.startAt);
+      if (!Number.isFinite(startMs)) continue;
+      const diff = Math.abs(startMs - shifted.expectedStartMs);
+      if (diff <= toleranceMs && diff < bestDiff) {
+        bestDiff = diff;
+        bestBlockId = entry.block.blockId;
+      }
+    }
+  }
+
+  return bestBlockId
+    ? { hostKey: shifted.hostKey, scheduleId: shifted.scheduleId, blockId: bestBlockId }
+    : { hostKey: shifted.hostKey, scheduleId: shifted.scheduleId };
+}
+
+/**
+ * Reconciles cached same-slot peer blocks against the latest live calendar blocks, tasks, and
+ * active block selection. Drops moved/deleted stale entries, returns up-to-date snapshots for
+ * surviving peers, and hides the cluster if the active selection no longer belongs to it.
+ */
+export function reconcileSlotPeerBlocks<
+  T extends { hostKey: string; block: { blockId: string; scheduleId: string } },
+>(
+  slotPeers: readonly T[],
+  liveBlocks: readonly T[],
+  liveTaskKeys: ReadonlySet<string>,
+  selected: SelectedScheduledTaskRef | null,
+): T[] {
+  if (slotPeers.length === 0 || !selected?.blockId) return [];
+  const liveByKey = new Map<string, T>();
+  for (const entry of liveBlocks) {
+    liveByKey.set(`${entry.hostKey}:${entry.block.blockId}`, entry);
+  }
+  const next: T[] = [];
+  let containsSelected = false;
+  for (const peer of slotPeers) {
+    if (!liveTaskKeys.has(`${peer.hostKey}:${peer.block.scheduleId}`)) continue;
+    const fresh = liveByKey.get(`${peer.hostKey}:${peer.block.blockId}`);
+    if (!fresh) continue;
+    next.push(fresh);
+    if (
+      isCalendarBlockSelected(selected, {
+        hostKey: fresh.hostKey,
+        scheduleId: fresh.block.scheduleId,
+        blockId: fresh.block.blockId,
+      })
+    ) {
+      containsSelected = true;
+    }
+  }
+  return containsSelected ? next : [];
+}
+
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }

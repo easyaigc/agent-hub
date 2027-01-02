@@ -21,6 +21,7 @@ import type {
   VaultSnapshotDto,
 } from '../shared/ipc-contract.js';
 import { buildComputerLists } from '../shared/peer-groups.js';
+import { getDesktopToolDescriptor } from '../shared/toolbox-registry.js';
 import { hostInstallationReady, hostInstallErrorCode } from '../shared/host-install.js';
 import { formatUserVisibleError } from '../shared/redaction.js';
 import { AgentInstallModal } from './components/AgentInstallModal.js';
@@ -88,6 +89,7 @@ export function App() {
   const installPending = useRef(false);
   const installationRead = useRef(0);
   const grantsRead = useRef(0);
+  const toolboxRead = useRef(0);
   const [networkSnapshot, setNetworkSnapshot] = useState<NetworkModeSnapshotDto | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [discovery, setDiscovery] = useState<DiscoverySessionDto>(INITIAL_DISCOVERY);
@@ -201,6 +203,7 @@ export function App() {
   const refreshAll = useCallback(async () => {
     const read = ++installationRead.current;
     const grantRead = ++grantsRead.current;
+    const tbRead = ++toolboxRead.current;
     const safe = <T,>(fn: () => Promise<T>): Promise<T> => {
       try {
         return fn();
@@ -265,7 +268,9 @@ export function App() {
     if (agentInstallsRes.status === 'fulfilled') setAgentInstallStates(agentInstallsRes.value);
     if (companionRes.status === 'fulfilled') setCompanion(companionRes.value);
     if (networkRes.status === 'fulfilled') setNetworkSnapshot(networkRes.value);
-    if (toolboxRes.status === 'fulfilled') setToolboxState(toolboxRes.value);
+    if (tbRead === toolboxRead.current && toolboxRes.status === 'fulfilled') {
+      setToolboxState(toolboxRes.value);
+    }
     if (fileTransferRes.status === 'fulfilled') setFileTransferSnapshot(fileTransferRes.value);
     if (vaultRes.status === 'fulfilled') setVaultSnapshot(vaultRes.value);
     setInitialLoading(false);
@@ -1065,11 +1070,50 @@ export function App() {
   const handleOpenTool = useCallback((toolId: DesktopToolIdDto) => {
     setTab('toolbox');
     setActiveTool(toolId);
+    const seq = ++toolboxRead.current;
     void window.hostDesktop
       .recordToolUsage(toolId)
-      .then(setToolboxState)
+      .then((next) => {
+        if (seq === toolboxRead.current) setToolboxState(next);
+      })
       .catch(() => {});
   }, []);
+
+  const handleToggleToolPin = useCallback(
+    (toolId: DesktopToolIdDto) => {
+      const seq = ++toolboxRead.current;
+      void window.hostDesktop
+        .toggleToolPin(toolId)
+        .then((next) => {
+          if (seq === toolboxRead.current) setToolboxState(next);
+          const toolName = getDesktopToolDescriptor(toolId).name;
+          const nowPinned = next.pinnedTools.includes(toolId);
+          showToast(
+            nowPinned ? `已将「${toolName}」固定到首页` : `已取消固定「${toolName}」`,
+            'neutral',
+          );
+        })
+        .catch(() => {});
+    },
+    [showToast],
+  );
+
+  const handleTogglePinToolboxToOverview = useCallback(
+    (pinned: boolean) => {
+      const seq = ++toolboxRead.current;
+      void window.hostDesktop
+        .setToolboxPinnedToOverview(pinned)
+        .then((next) => {
+          if (seq === toolboxRead.current) setToolboxState(next);
+          showToast(
+            next.pinToolboxToOverview ? '已将工具箱固定到首页顶部' : '已取消固定工具箱到首页顶部',
+            'neutral',
+          );
+        })
+        .catch(() => {});
+    },
+    [showToast],
+  );
 
   const handleNavigateTab = useCallback((nextTab: NavTab) => {
     if (nextTab === 'toolbox') {
@@ -1297,6 +1341,8 @@ export function App() {
                   activeTransferCount={activeTransferCount}
                   vaultSnapshot={vaultSnapshot}
                   onOpenTool={handleOpenTool}
+                  onToggleToolPin={handleToggleToolPin}
+                  onTogglePinToolboxToOverview={handleTogglePinToolboxToOverview}
                   onOpenToolbox={() => handleNavigateTab('toolbox')}
                 />
               )}
@@ -1304,12 +1350,15 @@ export function App() {
               {tab === 'toolbox' && (
                 <ToolboxPage
                   activeTool={activeTool}
+                  toolboxState={toolboxState}
                   activeTransferCount={activeTransferCount}
                   peers={peers}
                   fileTransferSnapshot={fileTransferSnapshot}
                   vaultSnapshot={vaultSnapshot}
                   vaultOpenGeneratorSignal={vaultOpenGeneratorSignal}
                   onSelectTool={handleOpenTool}
+                  onToggleToolPin={handleToggleToolPin}
+                  onTogglePinToolboxToOverview={handleTogglePinToolboxToOverview}
                   onBackToToolbox={() => setActiveTool(null)}
                   onFileTransferSnapshotChange={setFileTransferSnapshot}
                   onVaultSnapshotChange={setVaultSnapshot}

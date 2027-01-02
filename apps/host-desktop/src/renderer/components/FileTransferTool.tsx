@@ -12,6 +12,8 @@ import { SidebarIcon } from './SidebarIcon.js';
 interface FileTransferToolProps {
   peers: readonly PeerComputerDto[];
   snapshot: FileTransferSnapshotDto | null;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   onSnapshotChange: (next: FileTransferSnapshotDto) => void;
   onBackToToolbox: () => void;
   onOpenSettings: () => void;
@@ -83,6 +85,8 @@ function statusMeta(item: OutgoingFileTransferItemDto): {
 export function FileTransferTool({
   peers,
   snapshot,
+  pinned = false,
+  onTogglePin,
   onSnapshotChange,
   onBackToToolbox,
   onOpenSettings,
@@ -397,6 +401,17 @@ export function FileTransferTool({
           <span className="ft-breadcrumb-current">文件互传</span>
         </div>
         <div className="ft-top-actions">
+          {onTogglePin && (
+            <button
+              type="button"
+              className={`btn btn-sm${pinned ? ' btn-primary' : ''}`}
+              data-action="toggle-pin-file-transfer"
+              aria-pressed={pinned}
+              onClick={onTogglePin}
+            >
+              {pinned ? '已固定到首页' : '固定到首页'}
+            </button>
+          )}
           {saveDir && (
             <button
               type="button"

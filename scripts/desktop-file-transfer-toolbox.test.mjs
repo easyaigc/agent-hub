@@ -12,7 +12,10 @@ import {
   parseWin32CfHdropBuffer,
   parseWin32FileNameWBuffer,
 } from '../apps/host-desktop/dist/main/clipboard-files.js';
-import { resolveRecentTools } from '../apps/host-desktop/dist/shared/toolbox-registry.js';
+import {
+  resolveOverviewTools,
+  resolveRecentTools,
+} from '../apps/host-desktop/dist/shared/toolbox-registry.js';
 import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
 
 function makeManifest(hostId, name, bytes) {
@@ -186,22 +189,44 @@ test('Clipboard parsers handle macOS XML plist and Windows CF_HDROP multi-file b
   );
 });
 
-test('Toolbox registry and DesktopManagerStore persist recent tool usage safely', async () => {
+test('Toolbox registry and DesktopManagerStore persist recent tools and pin-to-Overview state safely', async () => {
   const defaultRecent = resolveRecentTools([]);
   assert.equal(defaultRecent[0]?.id, 'file-transfer');
+
+  const overviewOrdered = resolveOverviewTools(
+    ['password-vault'],
+    [{ toolId: 'file-transfer', lastUsedAt: '2027-01-02T05:00:00.000Z', useCount: 3 }],
+  );
+  assert.equal(overviewOrdered[0]?.tool.id, 'password-vault');
+  assert.equal(overviewOrdered[0]?.pinned, true);
+  assert.equal(overviewOrdered[1]?.tool.id, 'file-transfer');
+  assert.equal(overviewOrdered[1]?.pinned, false);
 
   const root = await realpath(await mkdtemp(join(tmpdir(), 'desktop-store-tb-')));
   try {
     const store = new DesktopManagerStore(root);
     assert.deepEqual(store.getToolboxState().recentTools, []);
+    assert.deepEqual(store.getToolboxState().pinnedTools, []);
+    assert.equal(store.getToolboxState().pinToolboxToOverview, false);
+
     const after = store.recordToolUsage('file-transfer');
     assert.equal(after.recentTools.length, 1);
     assert.equal(after.recentTools[0]?.useCount, 1);
     store.setLastFileTransferPeerId('peer-win-1');
 
+    const pinned = store.toggleToolPin('password-vault');
+    assert.deepEqual(pinned.pinnedTools, ['password-vault']);
+    const overviewPinned = store.setToolboxPinnedToOverview(true);
+    assert.equal(overviewPinned.pinToolboxToOverview, true);
+
     const reloaded = new DesktopManagerStore(root);
     assert.equal(reloaded.getToolboxState().recentTools[0]?.toolId, 'file-transfer');
+    assert.deepEqual(reloaded.getToolboxState().pinnedTools, ['password-vault']);
+    assert.equal(reloaded.getToolboxState().pinToolboxToOverview, true);
     assert.equal(reloaded.getToolboxState().lastFileTransferPeerId, 'peer-win-1');
+
+    const unpinned = reloaded.toggleToolPin('password-vault');
+    assert.deepEqual(unpinned.pinnedTools, []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

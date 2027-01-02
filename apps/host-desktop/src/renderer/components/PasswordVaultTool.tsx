@@ -19,6 +19,8 @@ type VaultFilterKind = 'all' | 'favorite' | 'web' | 'app' | 'secret' | 'health' 
 interface PasswordVaultToolProps {
   snapshot: VaultSnapshotDto | null;
   openGeneratorSignal: number;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   onSnapshotChange: (next: VaultSnapshotDto) => void;
   onBackToToolbox: () => void;
   onOpenSettings: () => void;
@@ -61,6 +63,8 @@ function createEmptyForm(): ItemFormState {
 export function PasswordVaultTool({
   snapshot,
   openGeneratorSignal,
+  pinned = false,
+  onTogglePin,
   onSnapshotChange,
   onBackToToolbox,
   onOpenSettings,
@@ -623,6 +627,17 @@ export function PasswordVaultTool({
           )}
         </div>
         <div className="ft-top-actions">
+          {onTogglePin && (
+            <button
+              type="button"
+              className={`btn btn-sm${pinned ? ' btn-primary' : ''}`}
+              data-action="toggle-pin-password-vault"
+              aria-pressed={pinned}
+              onClick={onTogglePin}
+            >
+              {pinned ? '已固定到首页' : '固定到首页'}
+            </button>
+          )}
           {clipboardRemaining > 0 && (
             <button
               type="button"

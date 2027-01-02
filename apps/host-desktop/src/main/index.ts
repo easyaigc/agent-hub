@@ -639,6 +639,18 @@ function registerSecureIpc(
     }
     return controller.recordToolUsage(toolId);
   });
+  handle(IPC_CHANNELS.toggleToolPin, (toolId: DesktopToolIdDto) => {
+    if (!isKnownDesktopToolId(toolId)) {
+      throw new Error('Unsupported desktop tool');
+    }
+    return controller.toggleToolPin(toolId);
+  });
+  handle(IPC_CHANNELS.setToolboxPinnedToOverview, (pinned: boolean) => {
+    if (typeof pinned !== 'boolean') {
+      throw new Error('Invalid pinToolboxToOverview value');
+    }
+    return controller.setToolboxPinnedToOverview(pinned);
+  });
   handle(IPC_CHANNELS.getFileTransferSnapshot, () => controller.getFileTransferSnapshot());
   handle(IPC_CHANNELS.pickLocalFilesForTransfer, async () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
@@ -930,9 +942,6 @@ function configureWindowsTitlebarMenu(controller: HostDesktopServiceController):
 
 let trayInstallation: LocalInstallationDto | undefined;
 
-let activeVaultService: VaultService | null = null;
-let activeQuickFillController: QuickFillWindowController | null = null;
-
 async function updateTrayMenu(
   controller: HostDesktopServiceController,
   updateOnly?: DesktopUpdateStateDto,
@@ -979,41 +988,6 @@ async function updateTrayMenu(
             if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
               mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'file-transfer');
             }
-          },
-        },
-        {
-          label: '密码箱',
-          click: () => {
-            showMainWindow();
-            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
-              mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'password-vault');
-            }
-          },
-        },
-        {
-          label:
-            process.platform === 'darwin' ? '快速回填浮窗 (⌘⇧\\)' : '快速回填浮窗 (Ctrl+Shift+\\)',
-          click: () => {
-            void activeQuickFillController?.trigger();
-          },
-        },
-        {
-          label: '生成强密码',
-          click: () => {
-            showMainWindow();
-            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
-              mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'password-vault');
-              mainWindow.webContents.send(IPC_CHANNELS.onOpenVaultGenerator);
-            }
-          },
-        },
-        { type: 'separator' },
-        {
-          label: '立即锁定密码箱',
-          enabled: Boolean(activeVaultService && !activeVaultService.isLocked()),
-          click: () => {
-            activeVaultService?.lock(true);
-            void updateTrayMenu(controller).catch(() => {});
           },
         },
       ],
@@ -2143,8 +2117,6 @@ if (!squirrelEvent.handled) {
         },
       });
       quickFill = new QuickFillWindowController(vaultService);
-      activeVaultService = vaultService;
-      activeQuickFillController = quickFill;
       quickFill.registerIpc();
       void vaultService.start().catch(() => {});
       if (!acceptanceCaptureDir && !prereleaseE2eConfig) {

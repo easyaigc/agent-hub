@@ -143,6 +143,8 @@ export interface DesktopManagerPersistedState {
   };
   toolbox?: {
     recentTools: ToolboxRecentToolEntryDto[];
+    pinnedTools?: DesktopToolIdDto[];
+    pinToolboxToOverview?: boolean;
     lastFileTransferPeerId?: string;
   };
   diagnostics: DiagnosticEntryDto[];
@@ -238,6 +240,18 @@ export class DesktopManagerStore {
         }
       }
     }
+    const pinnedTools: DesktopToolIdDto[] = [];
+    if (rawToolbox && typeof rawToolbox === 'object' && Array.isArray(rawToolbox.pinnedTools)) {
+      for (const toolId of rawToolbox.pinnedTools) {
+        if (isKnownDesktopToolId(toolId) && !pinnedTools.includes(toolId)) {
+          pinnedTools.push(toolId);
+        }
+      }
+    }
+    const pinToolboxToOverview =
+      rawToolbox &&
+      typeof rawToolbox === 'object' &&
+      rawToolbox.pinToolboxToOverview === true;
     const lastFileTransferPeerId =
       rawToolbox &&
       typeof rawToolbox === 'object' &&
@@ -258,10 +272,15 @@ export class DesktopManagerStore {
         minAcceptedSequence: seq,
         ...(minSecurityVersion ? { minSecurityVersion } : {}),
       },
-      ...(recentTools.length > 0 || lastFileTransferPeerId
+      ...(recentTools.length > 0 ||
+      pinnedTools.length > 0 ||
+      pinToolboxToOverview ||
+      lastFileTransferPeerId
         ? {
             toolbox: {
               recentTools,
+              ...(pinnedTools.length > 0 ? { pinnedTools } : {}),
+              ...(pinToolboxToOverview ? { pinToolboxToOverview: true } : {}),
               ...(lastFileTransferPeerId ? { lastFileTransferPeerId } : {}),
             },
           }
@@ -603,8 +622,40 @@ export class DesktopManagerStore {
     const tb = this.state.toolbox;
     return {
       recentTools: tb ? [...tb.recentTools] : [],
+      pinnedTools: tb?.pinnedTools ? [...tb.pinnedTools] : [],
+      pinToolboxToOverview: tb?.pinToolboxToOverview === true,
       ...(tb?.lastFileTransferPeerId ? { lastFileTransferPeerId: tb.lastFileTransferPeerId } : {}),
     };
+  }
+
+  toggleToolPin(toolId: DesktopToolIdDto): ToolboxStateDto {
+    const prevPinned = this.state.toolbox?.pinnedTools ?? [];
+    const nextPinned = prevPinned.includes(toolId)
+      ? prevPinned.filter((id) => id !== toolId)
+      : [...prevPinned, toolId];
+    this.state.toolbox = {
+      ...(this.state.toolbox ?? { recentTools: [] }),
+      pinnedTools: nextPinned,
+    };
+    try {
+      this.persist();
+    } catch {
+      /* Non-fatal UI preference update. */
+    }
+    return this.getToolboxState();
+  }
+
+  setToolboxPinnedToOverview(pinned: boolean): ToolboxStateDto {
+    this.state.toolbox = {
+      ...(this.state.toolbox ?? { recentTools: [] }),
+      pinToolboxToOverview: Boolean(pinned),
+    };
+    try {
+      this.persist();
+    } catch {
+      /* Non-fatal UI preference update. */
+    }
+    return this.getToolboxState();
   }
 
   recordToolUsage(toolId: DesktopToolIdDto): ToolboxStateDto {
@@ -634,7 +685,7 @@ export class DesktopManagerStore {
     if (!trimmed) return;
     if (this.state.toolbox?.lastFileTransferPeerId === trimmed) return;
     this.state.toolbox = {
-      recentTools: this.state.toolbox?.recentTools ?? [],
+      ...(this.state.toolbox ?? { recentTools: [] }),
       lastFileTransferPeerId: trimmed,
     };
     try {

@@ -127,6 +127,8 @@ export const IPC_CHANNELS = {
   listAgentModelCatalogs: 'hostDesktop:listAgentModelCatalogs',
   getToolboxState: 'hostDesktop:getToolboxState',
   recordToolUsage: 'hostDesktop:recordToolUsage',
+  toggleToolPin: 'hostDesktop:toggleToolPin',
+  setToolboxPinnedToOverview: 'hostDesktop:setToolboxPinnedToOverview',
   getFileTransferSnapshot: 'hostDesktop:getFileTransferSnapshot',
   pickLocalFilesForTransfer: 'hostDesktop:pickLocalFilesForTransfer',
   enqueueFileTransfers: 'hostDesktop:enqueueFileTransfers',
@@ -979,6 +981,8 @@ export interface ToolboxRecentToolEntryDto {
 
 export interface ToolboxStateDto {
   recentTools: readonly ToolboxRecentToolEntryDto[];
+  pinnedTools: readonly DesktopToolIdDto[];
+  pinToolboxToOverview: boolean;
   lastFileTransferPeerId?: string;
 }
 
@@ -1275,6 +1279,8 @@ export interface HostDesktopApi {
   }) => Promise<AgentModelCatalogsSnapshotDto>;
   getToolboxState: () => Promise<ToolboxStateDto>;
   recordToolUsage: (toolId: DesktopToolIdDto) => Promise<ToolboxStateDto>;
+  toggleToolPin: (toolId: DesktopToolIdDto) => Promise<ToolboxStateDto>;
+  setToolboxPinnedToOverview: (pinned: boolean) => Promise<ToolboxStateDto>;
   getFileTransferSnapshot: () => Promise<FileTransferSnapshotDto>;
   pickLocalFilesForTransfer: () => Promise<{ canceled: boolean; filePaths: readonly string[] }>;
   enqueueFileTransfers: (input: {

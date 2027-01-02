@@ -12,7 +12,7 @@ import type {
   ToolboxStateDto,
   VaultSnapshotDto,
 } from '../../shared/ipc-contract.js';
-import { resolveRecentTools } from '../../shared/toolbox-registry.js';
+import { resolveOverviewTools } from '../../shared/toolbox-registry.js';
 import {
   AntigravityIcon,
   CodexIcon,
@@ -69,6 +69,8 @@ interface Props {
   activeTransferCount: number;
   vaultSnapshot?: VaultSnapshotDto | null;
   onOpenTool: (toolId: DesktopToolIdDto) => void;
+  onToggleToolPin: (toolId: DesktopToolIdDto) => void;
+  onTogglePinToolboxToOverview: (pinned: boolean) => void;
   onOpenToolbox: () => void;
 }
 
@@ -117,9 +119,17 @@ export function OverviewPage({
   activeTransferCount,
   vaultSnapshot,
   onOpenTool,
+  onToggleToolPin,
+  onTogglePinToolboxToOverview,
   onOpenToolbox,
 }: Props) {
-  const recentTools = resolveRecentTools(toolboxState?.recentTools ?? [], 4);
+  const pinToolboxToOverview = Boolean(toolboxState?.pinToolboxToOverview);
+  const pinnedTools = toolboxState?.pinnedTools ?? [];
+  const overviewTools = resolveOverviewTools(pinnedTools, toolboxState?.recentTools ?? [], {
+    limit: 6,
+    includeAll: pinToolboxToOverview,
+  });
+  const hasPinnedTools = pinnedTools.length > 0;
   const pill = installation
     ? serviceStatePill(installation.state)
     : { label: '读取中', cls: 'pill-neutral' };
@@ -541,6 +551,63 @@ export function OverviewPage({
         </div>
       </div>
 
+      {/* Pinned Toolbox Card (above LAN computers when user pins Toolbox to Overview top) */}
+      {pinToolboxToOverview && (
+        <div className="card" data-testid="overview-recent-tools-card" data-toolbox-pinned="true">
+          <div className="card-header" style={{ marginBottom: 12 }}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <h2 className="card-title">工具箱</h2>
+                <span className="pill pill-neutral">已固定到首页</span>
+              </div>
+              <div className="card-subtitle">已固定展示在首页顶部，点开即可使用</div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="overview-toggle-toolbox-pin-btn"
+                onClick={() => onTogglePinToolboxToOverview(false)}
+              >
+                取消固定
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="overview-all-tools-btn"
+                onClick={onOpenToolbox}
+              >
+                全部工具
+              </button>
+            </div>
+          </div>
+          <div className="tool-card-grid">
+            {overviewTools.map(({ tool, pinned }) => {
+              const vaultBadge =
+                tool.id === 'password-vault' && vaultSnapshot
+                  ? vaultSnapshot.initialized
+                    ? vaultSnapshot.locked
+                      ? { text: '已锁定', tone: 'neutral' as const }
+                      : { text: '已解锁', tone: 'success' as const }
+                    : { text: '未设置', tone: 'neutral' as const }
+                  : null;
+              return (
+                <ToolCard
+                  key={tool.id}
+                  tool={tool}
+                  activeCount={tool.id === 'file-transfer' ? activeTransferCount : 0}
+                  statusBadge={vaultBadge}
+                  pinned={pinned}
+                  onTogglePin={() => onToggleToolPin(tool.id)}
+                  onClick={() => onOpenTool(tool.id)}
+                  testId={`overview-tool-card-${tool.id}`}
+                />
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Merged-Computer / Per-Agent Table */}
       <div className="card">
         <div className="card-header">
@@ -598,45 +665,63 @@ export function OverviewPage({
         )}
       </div>
 
-      {/* Recently Used Tools Card */}
-      <div className="card" data-testid="overview-recent-tools-card">
-        <div className="card-header" style={{ marginBottom: 12 }}>
-          <div>
-            <h2 className="card-title">最近使用的工具</h2>
-            <div className="card-subtitle">快捷进入常用跨电脑工具</div>
+      {/* Recently Used / Pinned Tools Card (default position below LAN computers) */}
+      {!pinToolboxToOverview && (
+        <div className="card" data-testid="overview-recent-tools-card" data-toolbox-pinned="false">
+          <div className="card-header" style={{ marginBottom: 12 }}>
+            <div>
+              <h2 className="card-title">{hasPinnedTools ? '常用工具' : '最近使用的工具'}</h2>
+              <div className="card-subtitle">
+                {hasPinnedTools
+                  ? '已固定工具始终置顶，其余按最近使用排序'
+                  : '快捷进入常用工具，也可将工具箱固定到首页顶部'}
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="overview-toggle-toolbox-pin-btn"
+                onClick={() => onTogglePinToolboxToOverview(true)}
+              >
+                固定到顶部
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="overview-all-tools-btn"
+                onClick={onOpenToolbox}
+              >
+                全部工具
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            data-testid="overview-all-tools-btn"
-            onClick={onOpenToolbox}
-          >
-            全部工具
-          </button>
+          <div className="tool-card-grid">
+            {overviewTools.map(({ tool, pinned }) => {
+              const vaultBadge =
+                tool.id === 'password-vault' && vaultSnapshot
+                  ? vaultSnapshot.initialized
+                    ? vaultSnapshot.locked
+                      ? { text: '已锁定', tone: 'neutral' as const }
+                      : { text: '已解锁', tone: 'success' as const }
+                    : { text: '未设置', tone: 'neutral' as const }
+                  : null;
+              return (
+                <ToolCard
+                  key={tool.id}
+                  tool={tool}
+                  activeCount={tool.id === 'file-transfer' ? activeTransferCount : 0}
+                  statusBadge={vaultBadge}
+                  pinned={pinned}
+                  onTogglePin={() => onToggleToolPin(tool.id)}
+                  onClick={() => onOpenTool(tool.id)}
+                  testId={`overview-tool-card-${tool.id}`}
+                />
+              );
+            })}
+          </div>
         </div>
-        <div className="tool-card-grid">
-          {recentTools.map((tool) => {
-            const vaultBadge =
-              tool.id === 'password-vault' && vaultSnapshot
-                ? vaultSnapshot.initialized
-                  ? vaultSnapshot.locked
-                    ? { text: '已锁定', tone: 'neutral' as const }
-                    : { text: '已解锁', tone: 'success' as const }
-                  : { text: '未设置', tone: 'neutral' as const }
-                : null;
-            return (
-              <ToolCard
-                key={tool.id}
-                tool={tool}
-                activeCount={tool.id === 'file-transfer' ? activeTransferCount : 0}
-                statusBadge={vaultBadge}
-                onClick={() => onOpenTool(tool.id)}
-                testId={`overview-tool-card-${tool.id}`}
-              />
-            );
-          })}
-        </div>
-      </div>
+      )}
     </div>
   );
 }

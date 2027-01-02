@@ -28155,6 +28155,26 @@
         "apps/host-agent/src/scheduled-tasks.ts": "c8d5835f224e5868991d528c91a7ca8d993f5f99a5401d746370ae386a1a9d8e",
         "packages/protocol/src/scheduled-tasks.ts": "5138e0329ffdeb86fd594f6114d346438ce8a28c8cf04efa390cc4d4c92fc6d2"
       }
+    },
+    {
+      "id": "event-subscriptions-410-20270102",
+      "baseCommit": "5a96547a7ba7fac658d0415b3075ed39878582fd",
+      "features": ["F08", "F40", "F41"],
+      "summary": "#410 更新事件订阅预设、对话搜索与新建对话的路由规则，未修改移动端界面或验收状态。",
+      "files": {
+        "apps/host-agent/src/event-action-dispatcher.ts": "6e204896f382f4471dd22e1fa28cd902652ffe128ac182d2e43b40723d73e6ed",
+        "apps/host-agent/src/event-subscriptions.ts": "3922b4e8f7319f309b9eaee8143d0734670c94c9c5060d7afd9fb46b08ada7b6",
+        "packages/protocol/src/event-subscriptions.ts": "f4f064b264fc1766792df1e19a05102fc3f3b8facf803f3a302faa6988ba63d5"
+      }
+    },
+    {
+      "id": "windows-host-recovery-412-20270102",
+      "baseCommit": "2f2708c36522f111199fd7c6bcb5b32723cee9c4",
+      "features": ["F05"],
+      "summary": "#412 补充 Windows Host 停服与恢复测试，覆盖进程身份变化、查询失败和计划任务恢复校验，未修改移动端验收状态。",
+      "files": {
+        "scripts/windows-control-smoke.mjs": "9766d7e4eb7333c0b272927fc0b3ace63bdf7c18953d2156e8145be433a06ebe"
+      }
     }
   ]
 }

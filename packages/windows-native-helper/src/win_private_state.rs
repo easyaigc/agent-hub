@@ -172,7 +172,11 @@ fn normalize_extended_path(raw: &str) -> Result<String, PrivateStateError> {
             "normalize-path",
         ));
     }
-    let stripped = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    let stripped = if raw
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
         format!(r"\\{}", &raw[8..])
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
         let b = rest.as_bytes();
@@ -219,7 +223,11 @@ fn normalize_extended_path(raw: &str) -> Result<String, PrivateStateError> {
 }
 
 fn parent_directory(extended: &str) -> Result<Option<String>, PrivateStateError> {
-    let root = if extended.len() >= 8 && extended[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    let root = if extended
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
         let tail = &extended[8..];
         let server_end = tail.find('\\').ok_or_else(|| PrivateStateError::new("IOException"))?;
         if server_end == 0 {
@@ -690,6 +698,24 @@ fn generate_reservation_token() -> String {
         .unwrap_or(0);
     let raw = format!("{pid:016x}:{count:016x}:{nanos:032x}");
     crate::sha256_hex(raw.as_bytes())[..32].to_owned()
+}
+
+#[test]
+fn multibyte_utf8_path_crossing_byte_8_does_not_panic() {
+    assert_eq!(
+        normalize_extended_path(r"D:\数据\agent-hub").unwrap(),
+        r"\\?\D:\数据\agent-hub"
+    );
+    assert_eq!(
+        parent_directory(r"\\?\D:\数据\agent-hub").unwrap().as_deref(),
+        Some(r"\\?\D:\数据")
+    );
+    let root = std::env::temp_dir().join(format!("数据-{}", generate_reservation_token()));
+    let target = root.join("agent-hub");
+    let raw = target.to_str().unwrap();
+    execute_once("create-directory", raw).unwrap();
+    execute_once("protect", raw).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

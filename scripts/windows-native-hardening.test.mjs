@@ -700,4 +700,327 @@ test('Windows private-state protect pre-check only strips inherited read/execute
   assert.match(ts, /\[int\]\[Security\.AccessControl\.AceFlags\]::Inherited/);
   assert.match(ts, /0x60000/);
   assert.match(ts, /-bnot 0x1200A9/);
+
+  // Rust win_private_state uses byte-safe UNC prefix checks so multibyte UTF-8 paths crossing byte 8 never panic.
+  assert.doesNotMatch(rs, /raw\[\.\.8\]|extended\[\.\.8\]/);
+  assert.match(
+    rs,
+    /raw\s*\.as_bytes\(\)\s*\.get\(\.\.8\)\s*\.is_some_and\([\s\S]*?br"\\\\\?\\UNC\\"\)/,
+  );
+  assert.match(
+    rs,
+    /extended\s*\.as_bytes\(\)\s*\.get\(\.\.8\)\s*\.is_some_and\([\s\S]*?br"\\\\\?\\UNC\\"\)/,
+  );
+});
+
+test('protectWindowsPrivateEntry strips inherited PS7 PSModulePath, imports PS5.1 modules, and propagates failures/timeouts', async () => {
+  const { buildWindowsPrivateAclPowerShellScript, protectWindowsPrivateEntry } =
+    await import('../packages/service-runtime/dist/host-lifecycle.js');
+
+  const captured = [];
+  protectWindowsPrivateEntry('C:\\Users\\ASUS\\.config\\agent-hub\\operations', true, {
+    platform: 'win32',
+    resolveHelper: () => undefined,
+    env: {
+      SystemRoot: 'C:\\Windows',
+      Path: 'C:\\Windows\\System32',
+      PSModulePath:
+        'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.7.1.0_x64__8wekyb3d8bbwe\\Modules;C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules',
+      psmodulepath: 'D:\\shadow\\Modules',
+      agent_hub_acl_target: 'C:\\stale\\path',
+    },
+    runExecFileSync: (bin, args, opts) => {
+      captured.push({ bin, args, opts });
+      return Buffer.from('');
+    },
+  });
+
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].opts.timeout, 10_000);
+  const envKeysUpper = Object.keys(captured[0].opts.env).map((k) => k.toUpperCase());
+  assert.equal(envKeysUpper.includes('PSMODULEPATH'), false);
+  assert.equal(envKeysUpper.filter((k) => k === 'AGENT_HUB_ACL_TARGET').length, 1);
+  assert.equal(
+    captured[0].opts.env.AGENT_HUB_ACL_TARGET,
+    'C:\\Users\\ASUS\\.config\\agent-hub\\operations',
+  );
+  assert.equal(captured[0].opts.env.Path, 'C:\\Windows\\System32');
+
+  // Timeout / error from PowerShell fallback propagates rather than silently succeeding
+  assert.throws(
+    () =>
+      protectWindowsPrivateEntry('C:\\Users\\ASUS\\.config\\agent-hub\\operations', true, {
+        platform: 'win32',
+        resolveHelper: () => undefined,
+        runExecFileSync: () => {
+          throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        },
+      }),
+    /ETIMEDOUT/,
+  );
+
+  // Upgrade-skew guard: non-ASCII within first 8 UTF-8 bytes pre-emptively routes to isolated PS5.1
+  // so a newer CLI never crashes an older windows-host-v1 helper on `raw[..8]`/`extended[..8]`.
+  const skewCalls = [];
+  protectWindowsPrivateEntry('D:\\数据\\agent-hub', true, {
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows', PSModulePath: 'C:\\PS7\\Modules' },
+    runExecFileSync: (bin, args, opts) => {
+      skewCalls.push({ bin, args, opts });
+      return Buffer.from('');
+    },
+  });
+  assert.equal(skewCalls.length, 1);
+  assert.match(skewCalls[0].bin, /powershell\.exe$/i);
+  assert.equal(skewCalls[0].opts.env.AGENT_HUB_ACL_TARGET, 'D:\\数据\\agent-hub');
+  assert.equal('PSModulePath' in skewCalls[0].opts.env, false);
+
+  for (const isDir of [true, false]) {
+    const script = buildWindowsPrivateAclPowerShellScript(isDir);
+    const secIdx = script.indexOf(
+      'Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1" -ErrorAction Stop',
+    );
+    const mgmtIdx = script.indexOf(
+      'Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Management/Microsoft.PowerShell.Management.psd1" -ErrorAction Stop',
+    );
+    const getItemIdx = script.indexOf('Get-Item -LiteralPath $p -Force');
+    const getAclIdx = script.indexOf('Get-Acl -LiteralPath $p');
+    assert.ok(secIdx > 0 && mgmtIdx > secIdx, 'must import Security and Management from $PSHOME');
+    assert.ok(mgmtIdx < getItemIdx && getItemIdx < getAclIdx);
+  }
+});
+
+test('resolveWindowsNativeTaskHelper strictly binds companion CLI to digest-verified windows-host-v1 helper, isolates unowned bins, and enforces packaged isolation', async () => {
+  const { createHash } = await import('node:crypto');
+  const { truncateSync } = await import('node:fs');
+  const { isWindowsCompanionCliDir, resolveWindowsNativeTaskHelper } =
+    await import('../packages/service-runtime/dist/host-lifecycle.js');
+
+  const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+
+  // Companion layout detection across Windows backslashes, trailing slash, and mixed case
+  assert.equal(
+    isWindowsCompanionCliDir('C:\\Users\\Alice\\AppData\\Local\\AGENT-HUB\\Companion\\CLI\\'),
+    true,
+  );
+  assert.equal(
+    isWindowsCompanionCliDir(
+      'C:\\Users\\Alice\\.config\\agent-hub\\windows-host-v1\\programs\\abc\\packages\\service-runtime\\dist',
+    ),
+    false,
+  );
+
+  const base = mkdtempSync(join(tmpdir(), 'agent-hub-win-cli-helper-'));
+  try {
+    const localAppData = join(base, 'AppData', 'Local');
+    const homeDir = join(base, 'UserHome');
+    const cliDir = join(localAppData, 'agent-hub', 'companion', 'cli');
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+
+    // 1. Companion CLI ignores unowned relative bins (Local/bin, AppData/bin, companion/bin) and unbound Squirrel dirs
+    for (const untrustedBin of [
+      join(localAppData, 'bin'),
+      join(base, 'AppData', 'bin'),
+      join(localAppData, 'agent-hub', 'companion', 'bin'),
+      join(localAppData, 'AgentHubHostManager', 'app-0.1.46', 'resources', 'windows-native'),
+    ]) {
+      mkdirSync(untrustedBin, { recursive: true });
+      writeFileSync(join(untrustedBin, 'agent-hub-win-helper.exe'), 'untrusted');
+    }
+    assert.equal(resolveWindowsNativeTaskHelper({ moduleDir: cliDir, homeDir }), undefined);
+
+    // 2. Non-companion Host runtime layout still resolves its own bundled ../../../bin helper
+    const hostDistDir = join(base, 'host-runtime', 'packages', 'service-runtime', 'dist');
+    const hostBinDir = join(base, 'host-runtime', 'bin');
+    mkdirSync(hostDistDir, { recursive: true });
+    mkdirSync(hostBinDir, { recursive: true });
+    writeFileSync(join(hostBinDir, 'agent-hub-win-helper.exe'), 'host-bin');
+    assert.equal(
+      resolveWindowsNativeTaskHelper({ moduleDir: hostDistDir, homeDir }),
+      join(hostBinDir, 'agent-hub-win-helper.exe'),
+    );
+
+    // 3. windows-host-v1 binds current.json -> runtime-manifest.json -> helper bytes & sha256
+    const v1Root = join(homeDir, '.config', 'agent-hub', 'windows-host-v1');
+    const helperBytes = Buffer.from('verified-v1-helper'); // 18 bytes
+    const manifestBytes = Buffer.from(
+      JSON.stringify({
+        format: 'windows-host-regular-runtime-v1',
+        files: {
+          'bin/agent-hub-win-helper.exe': {
+            bytes: helperBytes.length,
+            sha256: sha256(helperBytes),
+          },
+        },
+      }) + '\n',
+    );
+    const runtimeSha = sha256(manifestBytes);
+    const v1Program = join(v1Root, 'programs', runtimeSha);
+    const v1Bin = join(v1Program, 'bin');
+    mkdirSync(v1Bin, { recursive: true });
+    writeFileSync(join(v1Program, 'runtime-manifest.json'), manifestBytes);
+    writeFileSync(join(v1Bin, 'agent-hub-win-helper.exe'), helperBytes);
+
+    // Existing alternate directory referenced via raw ".." traversal is rejected
+    const altProgram = join(v1Root, 'evil', runtimeSha);
+    mkdirSync(join(altProgram, 'bin'), { recursive: true });
+    writeFileSync(join(altProgram, 'runtime-manifest.json'), manifestBytes);
+    writeFileSync(join(altProgram, 'bin', 'agent-hub-win-helper.exe'), helperBytes);
+
+    const hostId = 'feba17ab-d91c-41eb-8dcb-0b1da3386eab';
+
+    // 3a. Raw traversal string rejected
+    writeFileSync(
+      join(v1Root, 'current.json'),
+      JSON.stringify({
+        format: 'windows-host-regular-installation-v1',
+        hostId,
+        runtimeSha256: runtimeSha,
+        program: `${join(v1Root, 'programs')}/../evil/${runtimeSha}`,
+      }),
+    );
+    assert.equal(resolveWindowsNativeTaskHelper({ moduleDir: cliDir, homeDir }), undefined);
+
+    // 3b. runtimeSha256 mismatch with program tail rejected
+    writeFileSync(
+      join(v1Root, 'current.json'),
+      JSON.stringify({
+        format: 'windows-host-regular-installation-v1',
+        hostId,
+        runtimeSha256: 'b'.repeat(64),
+        program: v1Program,
+      }),
+    );
+    assert.equal(resolveWindowsNativeTaskHelper({ moduleDir: cliDir, homeDir }), undefined);
+
+    // 3c. Valid current.json + manifest + helper digest accepted
+    writeFileSync(
+      join(v1Root, 'current.json'),
+      JSON.stringify({
+        format: 'windows-host-regular-installation-v1',
+        hostId,
+        runtimeSha256: runtimeSha,
+        program: v1Program,
+      }),
+    );
+    assert.equal(
+      resolveWindowsNativeTaskHelper({ moduleDir: cliDir, homeDir }),
+      join(v1Bin, 'agent-hub-win-helper.exe'),
+    );
+
+    // 3d. Equal-length tampered helper binary rejected (proves SHA-256 check, not just length)
+    const tamperedSameLen = Buffer.from('tampered-v1-helper');
+    assert.equal(tamperedSameLen.length, helperBytes.length);
+    writeFileSync(join(v1Bin, 'agent-hub-win-helper.exe'), tamperedSameLen);
+    assert.equal(resolveWindowsNativeTaskHelper({ moduleDir: cliDir, homeDir }), undefined);
+    writeFileSync(join(v1Bin, 'agent-hub-win-helper.exe'), helperBytes);
+
+    // 3e. Manifest lacking helper entry AND rejected digest read (oversized >64MiB, works cross-platform incl. Windows)
+    // must NOT pass undefined===undefined even while lstatSync still sees a regular file.
+    const noHelperManifest = Buffer.from(
+      JSON.stringify({ format: 'windows-host-regular-runtime-v1', files: {} }) + '\n',
+    );
+    const noHelperSha = sha256(noHelperManifest);
+    const noHelperProg = join(v1Root, 'programs', noHelperSha);
+    const noHelperBin = join(noHelperProg, 'bin');
+    mkdirSync(noHelperBin, { recursive: true });
+    writeFileSync(join(noHelperProg, 'runtime-manifest.json'), noHelperManifest);
+    const oversizedHelper = join(noHelperBin, 'agent-hub-win-helper.exe');
+    writeFileSync(oversizedHelper, '');
+    truncateSync(oversizedHelper, 67_108_865);
+    writeFileSync(
+      join(v1Root, 'current.json'),
+      JSON.stringify({
+        format: 'windows-host-regular-installation-v1',
+        hostId,
+        runtimeSha256: noHelperSha,
+        program: noHelperProg,
+      }),
+    );
+    assert.equal(resolveWindowsNativeTaskHelper({ moduleDir: cliDir, homeDir }), undefined);
+
+    // Restore valid current.json for packaged isolation check
+    writeFileSync(
+      join(v1Root, 'current.json'),
+      JSON.stringify({
+        format: 'windows-host-regular-installation-v1',
+        hostId,
+        runtimeSha256: runtimeSha,
+        program: v1Program,
+      }),
+    );
+
+    // 3f. Upgrade-skew guard: with a verified windows-host-v1 helper on disk, ASCII-prefix paths
+    // (including C:\Users\测试用户\...) use the native helper, while D:\数据\agent-hub pre-emptively
+    // routes to isolated PS5.1 so an un-upgraded helper never panics on UTF-8 byte offset 8.
+    const { protectWindowsPrivateEntry } =
+      await import('../packages/service-runtime/dist/host-lifecycle.js');
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    try {
+      process.env.HOME = homeDir;
+      process.env.USERPROFILE = homeDir;
+      const calls = [];
+      for (const target of ['C:\\Users\\测试用户\\.config\\agent-hub', 'D:\\数据\\agent-hub']) {
+        protectWindowsPrivateEntry(target, true, {
+          platform: 'win32',
+          env: { SystemRoot: 'C:\\Windows', PSModulePath: 'C:\\PS7\\Modules' },
+          runExecFileSync: (bin, args, opts) => {
+            calls.push({ target, bin, args, env: opts?.env });
+            return Buffer.from('');
+          },
+        });
+      }
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0].bin, join(v1Bin, 'agent-hub-win-helper.exe'));
+      assert.match(calls[1].bin, /powershell\.exe$/i);
+      assert.equal(calls[1].env.AGENT_HUB_ACL_TARGET, 'D:\\数据\\agent-hub');
+      assert.equal('PSModulePath' in calls[1].env, false);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+    }
+
+    // 4. Packaged Electron (resourcesPath without defaultApp) strictly ignores external candidates
+    const prevResources = process.resourcesPath;
+    const prevDefaultApp = process.defaultApp;
+    try {
+      Object.defineProperty(process, 'resourcesPath', {
+        value: join(base, 'empty-packaged-resources'),
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(process, 'defaultApp', {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      assert.equal(resolveWindowsNativeTaskHelper({ moduleDir: cliDir, homeDir }), undefined);
+      Object.defineProperty(process, 'defaultApp', {
+        value: true,
+        configurable: true,
+        writable: true,
+      });
+      assert.equal(
+        resolveWindowsNativeTaskHelper({ moduleDir: cliDir, homeDir }),
+        join(v1Bin, 'agent-hub-win-helper.exe'),
+      );
+    } finally {
+      Object.defineProperty(process, 'resourcesPath', {
+        value: prevResources,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(process, 'defaultApp', {
+        value: prevDefaultApp,
+        configurable: true,
+        writable: true,
+      });
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

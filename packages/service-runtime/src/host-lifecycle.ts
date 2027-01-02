@@ -156,6 +156,8 @@ export function buildWindowsPrivateAclPowerShellScript(isDir: boolean): string {
   const expectContainer = isDir ? '$true' : '$false';
   return [
     "$ErrorActionPreference='Stop';Set-StrictMode -Version Latest",
+    'Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1" -ErrorAction Stop',
+    'Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Management/Microsoft.PowerShell.Management.psd1" -ErrorAction Stop',
     '$p=$env:AGENT_HUB_ACL_TARGET;if([string]::IsNullOrWhiteSpace($p)){throw "UNSAFE_PRIVATE_PATH"}',
     `$i=Get-Item -LiteralPath $p -Force;if($i.PSIsContainer -ne ${expectContainer} -or (([int]$i.Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)){throw "UNSAFE_PRIVATE_PATH"}`,
     '$u=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$allowed=@($u,"S-1-5-18","S-1-5-32-544")',
@@ -188,11 +190,36 @@ export function buildWindowsPrivateAclPowerShellScript(isDir: boolean): string {
   ].join(';');
 }
 
+function buildWindowsPowerShell51Env(
+  sourceEnv: NodeJS.ProcessEnv,
+  extra: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const skip = new Set(['PSMODULEPATH', ...Object.keys(extra).map((k) => k.toUpperCase())]);
+  const kept = Object.entries(sourceEnv).filter(
+    ([k, v]) => v !== undefined && !skip.has(k.toUpperCase()),
+  );
+  return { ...Object.fromEntries(kept), ...extra };
+}
+
+function mayHitLegacyWindowsUtf8SliceBug(targetPath: string): boolean {
+  const { resourcesPath, defaultApp } = process as NodeJS.Process & {
+    resourcesPath?: string;
+    defaultApp?: boolean;
+  };
+  if (resourcesPath && !defaultApp) return false;
+  const check = (p: string) =>
+    Buffer.from(p, 'utf8')
+      .subarray(0, 8)
+      .some((b) => b >= 0x80);
+  return check(targetPath) || (!isAbsolute(targetPath) && check(resolve(targetPath)));
+}
+
 export function protectWindowsPrivateEntry(
   targetPath: string,
   isDir: boolean,
   options?: {
     createDir?: boolean;
+    env?: NodeJS.ProcessEnv;
     platform?: string;
     resolveHelper?: () => string | undefined;
     runExecFileSync?: typeof execFileSync;
@@ -200,28 +227,25 @@ export function protectWindowsPrivateEntry(
 ): void {
   if ((options?.platform ?? process.platform) !== 'win32') return;
   const run = options?.runExecFileSync ?? execFileSync;
-  const helper = (options?.resolveHelper ?? resolveWindowsNativeTaskHelper)();
+  const helper = options?.resolveHelper
+    ? options.resolveHelper()
+    : mayHitLegacyWindowsUtf8SliceBug(targetPath)
+      ? undefined
+      : resolveWindowsNativeTaskHelper();
   if (helper) {
     const action = isDir ? (options?.createDir ? 'create-directory' : 'protect') : 'protect-file';
     run(helper, [action, targetPath], { stdio: 'pipe', windowsHide: true, timeout: 2_000 });
     return;
   }
-  const ps = join(
-    process.env.SystemRoot ?? 'C:\\Windows',
-    'System32',
-    'WindowsPowerShell',
-    'v1.0',
-    'powershell.exe',
-  );
+  const sourceEnv = options?.env ?? process.env;
+  const systemRoot = sourceEnv.SystemRoot ?? sourceEnv.SYSTEMROOT ?? 'C:\\Windows';
+  const ps = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // Avoid inherited PowerShell 7 PSModulePath colliding with Windows PowerShell 5.1 modules.
+  const env = buildWindowsPowerShell51Env(sourceEnv, { AGENT_HUB_ACL_TARGET: targetPath });
   run(
     ps,
     ['-NoProfile', '-NonInteractive', '-Command', buildWindowsPrivateAclPowerShellScript(isDir)],
-    {
-      stdio: 'pipe',
-      windowsHide: true,
-      timeout: 5_000,
-      env: { ...process.env, AGENT_HUB_ACL_TARGET: targetPath },
-    },
+    { stdio: 'pipe', windowsHide: true, timeout: 10_000, env },
   );
 }
 
@@ -250,12 +274,19 @@ export function ensurePrivateDirectory(
     platform === 'win32' &&
     !existed &&
     !options?.protectWindowsPrivatePath &&
-    resolveWindowsNativeTaskHelper()
+    !mayHitLegacyWindowsUtf8SliceBug(dirPath)
   ) {
-    protectWindowsPrivateEntry(dirPath, true, { createDir: true, platform });
-    assertNotSymlink(dirPath, true);
-    protectedWindowsDirs.add(resolve(dirPath).toLowerCase());
-    return;
+    const helper = resolveWindowsNativeTaskHelper();
+    if (helper) {
+      protectWindowsPrivateEntry(dirPath, true, {
+        createDir: true,
+        platform,
+        resolveHelper: () => helper,
+      });
+      assertNotSymlink(dirPath, true);
+      protectedWindowsDirs.add(resolve(dirPath).toLowerCase());
+      return;
+    }
   }
   mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   assertNotSymlink(dirPath, true);
@@ -867,10 +898,107 @@ export function resolveWindowsManagerHelper(
   return undefined;
 }
 
-function resolveWindowsNativeTaskHelper(): string | undefined {
+function regularChain(root: string, segs: readonly string[]): string | null {
+  let cur = root;
+  for (const seg of [null, ...segs]) {
+    if (seg !== null) cur = join(cur, seg);
+    try {
+      if (!isAbsolute(cur) || !lstatSync(cur).isDirectory()) return null;
+    } catch {
+      return null;
+    }
+  }
+  return cur;
+}
+
+function readRegularDigest(filePath: string, max: number) {
+  try {
+    const st = isAbsolute(filePath) ? lstatSync(filePath) : null;
+    if (!st?.isFile() || st.size > max) return null;
+    const buf = readFileSync(filePath);
+    const json = (): Record<string, unknown> | null => {
+      try {
+        const v = JSON.parse(buf.toString('utf8'));
+        return v && typeof v === 'object' && !Array.isArray(v)
+          ? (v as Record<string, unknown>)
+          : null;
+      } catch {
+        return null;
+      }
+    };
+    return { buf, sha256: createHash('sha256').update(buf).digest('hex'), json };
+  } catch {
+    return null;
+  }
+}
+
+export function isWindowsCompanionCliDir(moduleDir: string): boolean {
+  return /[\\/]agent-hub[\\/]companion[\\/]cli$/i.test(moduleDir.replace(/[\\/]+$/, ''));
+}
+
+function resolveWindowsHostV1HelperDirs(homeDir: string): string[] {
+  const base = regularChain(homeDir, ['.config', 'agent-hub', 'windows-host-v1']);
+  const programs = base ? regularChain(base, ['programs']) : null;
+  const cur = base ? readRegularDigest(join(base, 'current.json'), 4096)?.json() : null;
+  const sha = typeof cur?.runtimeSha256 === 'string' ? cur.runtimeSha256 : '';
+  const progDir = programs ? join(programs, sha) : '';
+  const norm = (p: string) =>
+    p
+      .trim()
+      .replace(/[\\/]+$/, '')
+      .replace(/\\/g, '/')
+      .toLowerCase();
+  if (
+    !programs ||
+    cur?.format !== 'windows-host-regular-installation-v1' ||
+    !/^[a-f0-9]{64}$/.test(sha) ||
+    typeof cur.hostId !== 'string' ||
+    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(cur.hostId) ||
+    typeof cur.program !== 'string' ||
+    norm(cur.program) !== norm(resolve(progDir))
+  )
+    return [];
+  const binDir = regularChain(progDir, ['bin']);
+  const mFile = binDir
+    ? readRegularDigest(join(progDir, 'runtime-manifest.json'), 2_097_152)
+    : null;
+  const m = mFile?.sha256 === sha ? mFile.json() : null;
+  const e = (m?.files as Record<string, { bytes?: unknown; sha256?: unknown }> | undefined)?.[
+    'bin/agent-hub-win-helper.exe'
+  ];
+  const h = binDir ? readRegularDigest(join(binDir, 'agent-hub-win-helper.exe'), 67_108_864) : null;
+  if (
+    !binDir ||
+    m?.format !== 'windows-host-regular-runtime-v1' ||
+    typeof e?.bytes !== 'number' ||
+    !Number.isSafeInteger(e.bytes) ||
+    e.bytes <= 0 ||
+    typeof e.sha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(e.sha256) ||
+    !h ||
+    h.buf.length !== e.bytes ||
+    h.sha256 !== e.sha256
+  )
+    return [];
+  return [binDir];
+}
+
+export function resolveWindowsNativeTaskHelper(options?: {
+  moduleDir?: string;
+  homeDir?: string;
+}): string | undefined {
+  const { resourcesPath, defaultApp } = process as NodeJS.Process & {
+    resourcesPath?: string;
+    defaultApp?: boolean;
+  };
+  if (resourcesPath && !defaultApp) return resolveWindowsManagerHelper([]);
+  const moduleDir = resolve(options?.moduleDir ?? import.meta.dirname);
+  const relativeBins = isWindowsCompanionCliDir(moduleDir)
+    ? []
+    : [join(moduleDir, '..', '..', '..', 'bin'), join(moduleDir, '..', '..', '..', '..', 'bin')];
   return resolveWindowsManagerHelper([
-    join(import.meta.dirname, '..', '..', '..', 'bin'),
-    join(import.meta.dirname, '..', '..', '..', '..', 'bin'),
+    ...relativeBins,
+    ...resolveWindowsHostV1HelperDirs(options?.homeDir ?? homedir()),
   ]);
 }
 

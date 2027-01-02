@@ -1024,14 +1024,14 @@ test('cron expressions render into user-friendly Chinese descriptions', () => {
 
 test('desktop list sorting defaults to enabled-first, supports all columns, friendly mode copy and batch selection', () => {
   const makeEntry = (id, overrides = {}) => ({
-    hostKey: 'local',
-    hostId: 'host-local',
-    hostName: '本机',
-    isLocal: true,
+    hostKey: overrides.hostKey ?? 'local',
+    hostId: overrides.hostId ?? 'host-local',
+    hostName: overrides.hostName ?? '本机',
+    isLocal: overrides.isLocal ?? true,
     task: {
       id,
       name: overrides.name ?? id,
-      agent: 'codex',
+      agent: overrides.agent ?? 'codex',
       enabled: overrides.enabled ?? true,
       schedule:
         overrides.schedule ??
@@ -1136,6 +1136,43 @@ test('desktop list sorting defaults to enabled-first, supports all columns, frie
     sortScheduledTasks(entries, { key: 'status', direction: 'asc' })[0].task.id,
     'enabled-daily',
   );
+
+  // Target sorting groups by agent then local-first hostName
+  const targetEntries = [
+    makeEntry('ew-remote', {
+      agent: 'easywork',
+      hostKey: 'peer-2',
+      hostName: 'ThinkPad',
+      isLocal: false,
+    }),
+    makeEntry('agy-remote', {
+      agent: 'antigravity',
+      hostKey: 'peer-1',
+      hostName: 'Mac Mini 24',
+      isLocal: false,
+    }),
+    makeEntry('agy-local', {
+      agent: 'antigravity',
+      hostKey: 'local',
+      hostName: 'Mac Studio',
+      isLocal: true,
+    }),
+    makeEntry('cdx-local', {
+      agent: 'codex',
+      hostKey: 'local',
+      hostName: 'Mac Studio',
+      isLocal: true,
+    }),
+  ];
+  assert.deepEqual(
+    sortScheduledTasks(targetEntries, { key: 'target', direction: 'asc' }).map((e) => e.task.id),
+    ['agy-local', 'agy-remote', 'cdx-local', 'ew-remote'],
+  );
+  assert.deepEqual(parseSortValue('target:asc'), { key: 'target', direction: 'asc' });
+  assert.deepEqual(cycleColumnSort(DEFAULT_SCHEDULED_TASK_SORT, 'target'), {
+    key: 'target',
+    direction: 'asc',
+  });
 
   // Sort dropdown value round-trip
   assert.equal(sortStateToValue(DEFAULT_SCHEDULED_TASK_SORT), 'default:asc');

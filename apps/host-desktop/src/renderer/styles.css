@@ -3999,7 +3999,9 @@ details[open] > .sched-disclosure svg:last-child,
 }
 
 /* Task editor: the actions remain visible when advanced options expand. */
-.sched-editor {
+.sched-editor,
+.sched-list-dialog {
+  margin: auto;
   width: min(558px, calc(100vw - 32px));
   max-width: none;
   max-height: calc(100vh - 54px);
@@ -4012,11 +4014,13 @@ details[open] > .sched-disclosure svg:last-child,
   overflow: hidden;
   font-size: 13px;
 }
-.sched-editor[open] {
+.sched-editor[open],
+.sched-list-dialog[open] {
   display: flex;
   flex-direction: column;
 }
-.sched-editor::backdrop {
+.sched-editor::backdrop,
+.sched-list-dialog::backdrop {
   background: rgba(23, 25, 54, 0.29);
   backdrop-filter: blur(2px);
 }
@@ -4323,6 +4327,7 @@ details[open] > .sched-disclosure svg:last-child,
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
+  white-space: nowrap;
 }
 .sched-status-pill.tone-running {
   background: rgba(37, 99, 235, 0.12);
@@ -4451,30 +4456,40 @@ details[open] > .sched-disclosure svg:last-child,
 .sched-list-table-wrap {
   flex: 1;
   overflow: auto;
+  container-type: inline-size;
 }
 .sched-list-table {
   width: 100%;
+  min-width: 840px;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
+/* Fixed-width metadata columns keep task title/prompt and summary balanced across widths. */
 .sched-col-select {
-  width: 36px;
+  width: 32px;
 }
 .sched-col-toggle {
-  width: 56px;
+  width: 52px;
+}
+.sched-col-target {
+  width: 108px;
 }
 .sched-col-frequency {
-  width: 13.5%;
+  width: 120px;
 }
 .sched-col-duration {
-  width: 90px;
+  width: 80px;
 }
 .sched-col-next {
-  width: 92px;
+  width: 84px;
+}
+.sched-col-status {
+  width: 88px;
 }
 .sched-col-actions {
-  width: 108px;
+  width: 98px;
 }
 .sched-list-table :is(th, td):last-child {
   text-align: right;
@@ -4482,9 +4497,10 @@ details[open] > .sched-disclosure svg:last-child,
 .sched-list-table th {
   position: sticky;
   top: 0;
+  z-index: 2;
   background: #f8f8fa;
   text-align: left;
-  padding: 8px 12px;
+  padding: 7px 8px;
   border-bottom: 1px solid #e5e5ea;
   font-size: 11px;
   color: #6e6e73;
@@ -4537,9 +4553,11 @@ details[open] > .sched-disclosure svg:last-child,
   transform: translateX(13px);
 }
 .sched-list-table td {
-  padding: 10px 12px;
+  height: 50px;
+  padding: 6px 8px;
   border-bottom: 1px solid #f0f0f4;
-  vertical-align: top;
+  vertical-align: middle;
+  line-height: 1.35;
 }
 .sched-list-table tbody tr {
   cursor: pointer;
@@ -4559,24 +4577,72 @@ details[open] > .sched-disclosure svg:last-child,
 .sched-list-table tbody tr.is-paused.is-selected {
   opacity: 0.9;
 }
-.sched-list-name-row {
+.sched-list-preview {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.sched-list-preview:is(:hover, :focus-visible)
+  :is(.sched-list-title, .sched-list-sub, .sched-list-summary-clamp) {
+  color: var(--accent, #0071e3);
+}
+.sched-list-title {
+  font-weight: 600;
+  color: var(--text-primary, #1d1d1f);
+}
+.sched-list-agent-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
 }
-.sched-list-prompt {
-  font-size: 11px;
-  color: #6e6e73;
-  margin-top: 3px;
-  max-width: 340px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.sched-list-agent-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.sched-list-agent-label {
+  font-weight: 500;
+  color: var(--text-primary, #1d1d1f);
+}
+.sched-agent-short {
+  display: none;
+}
+.sched-list-host-text.is-remote {
+  color: #1d4ed8;
 }
 .sched-list-sub {
+  margin-top: 2px;
   font-size: 11px;
   color: #8e8e93;
+}
+.sched-td-status {
+  white-space: nowrap;
+}
+.sched-list-summary-clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: #4b5563;
+  word-break: break-word;
+}
+.sched-list-summary-clamp.is-error {
+  color: #b91c1c;
+}
+.sched-list-summary-empty {
+  color: #b0b0b8;
+  font-size: 11.5px;
 }
 .sched-row-actions {
   display: inline-flex;
@@ -4587,6 +4653,72 @@ details[open] > .sched-disclosure svg:last-child,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+@container (max-width: 960px) {
+  .sched-list-table :is(th, td) {
+    padding-inline: 6px;
+  }
+  .sched-col-select {
+    width: 28px;
+  }
+  .sched-col-toggle {
+    width: 46px;
+  }
+  .sched-col-target {
+    width: 90px;
+  }
+  .sched-col-frequency {
+    width: 102px;
+  }
+  .sched-col-duration {
+    width: 72px;
+  }
+  .sched-col-next {
+    width: 76px;
+  }
+  .sched-col-status {
+    width: 80px;
+  }
+  .sched-col-actions {
+    width: 90px;
+  }
+  .sched-agent-full {
+    display: none;
+  }
+  .sched-agent-short {
+    display: inline;
+  }
+}
+
+.sched-list-dialog {
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(640px, calc(100vh - 54px));
+}
+.sched-list-dialog .sched-inspector {
+  max-height: inherit;
+}
+.sched-list-dialog .sched-inspector-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0 24px 20px;
+}
+.sched-list-dialog .sched-inspector-top {
+  flex: none;
+}
+.sched-list-dialog :is(.sched-detail, .sched-history-list) {
+  margin-right: -12px;
+  padding-right: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.sched-list-dialog .sched-between {
+  gap: 10px;
+}
+.sched-list-dialog .sched-between > strong {
+  flex: 1;
+}
+.sched-list-dialog .sched-content {
+  margin-top: 14px;
 }
 
 .sched-confirm-dialog {

@@ -8,7 +8,15 @@ import type { DesktopScheduledTaskDto } from './ipc-contract.js';
 import { scheduleLabel } from './scheduled-task-frequency.js';
 
 export type ScheduledTaskSortKey =
-  'default' | 'enabled' | 'name' | 'schedule' | 'duration' | 'nextRun' | 'status' | 'createdAt';
+  | 'default'
+  | 'enabled'
+  | 'name'
+  | 'target'
+  | 'schedule'
+  | 'duration'
+  | 'nextRun'
+  | 'status'
+  | 'createdAt';
 
 export type SortDirection = 'asc' | 'desc';
 
@@ -55,6 +63,11 @@ export const SCHEDULED_TASK_SORT_PRESETS: readonly ScheduledTaskSortPreset[] = [
     state: { key: 'name', direction: 'desc' },
   },
   {
+    value: 'target:asc',
+    label: '执行目标（Agent / 电脑）',
+    state: { key: 'target', direction: 'asc' },
+  },
+  {
     value: 'schedule:asc',
     label: '触发频率（高频→低频）',
     state: { key: 'schedule', direction: 'asc' },
@@ -96,11 +109,13 @@ export const SCHEDULED_TASK_SORT_PRESETS: readonly ScheduledTaskSortPreset[] = [
   },
 ] as const;
 
-export type SortableColumnKey = 'enabled' | 'name' | 'schedule' | 'duration' | 'nextRun' | 'status';
+export type SortableColumnKey =
+  'enabled' | 'name' | 'target' | 'schedule' | 'duration' | 'nextRun' | 'status';
 
 const COLUMN_DEFAULT_DIRECTION: Record<SortableColumnKey, SortDirection> = {
   enabled: 'asc',
   name: 'asc',
+  target: 'asc',
   schedule: 'asc',
   duration: 'desc',
   nextRun: 'asc',
@@ -121,6 +136,7 @@ export function parseSortValue(value: string): ScheduledTaskSortState {
   switch (rawKey) {
     case 'enabled':
     case 'name':
+    case 'target':
     case 'schedule':
     case 'duration':
     case 'nextRun':
@@ -291,6 +307,16 @@ export function sortScheduledTasks(
       case 'name': {
         const diff = compareZh(a.task.name, b.task.name) * dirSign;
         if (diff !== 0) return diff;
+        return compareEnabledFirst(a, b);
+      }
+      case 'target': {
+        const agentDiff = compareZh(a.task.agent, b.task.agent) * dirSign;
+        if (agentDiff !== 0) return agentDiff;
+        if (a.isLocal !== b.isLocal) {
+          return (a.isLocal ? -1 : 1) * dirSign;
+        }
+        const hostDiff = compareZh(a.hostName, b.hostName) * dirSign;
+        if (hostDiff !== 0) return hostDiff;
         return compareEnabledFirst(a, b);
       }
       case 'schedule': {

@@ -69,7 +69,7 @@ import {
 
 type CalendarMode = 'day' | 'week' | 'month' | 'list';
 type ListStatusFilter = 'all' | 'enabled' | 'active' | 'paused' | 'attention';
-type InspectorTab = 'detail' | 'history';
+type InspectorTab = 'detail' | 'latest' | 'history';
 
 interface ScheduledTasksPageProps {
   onToast: (text: string, tone?: 'success' | 'danger' | 'neutral') => void;
@@ -407,6 +407,42 @@ function showConfirmDialog(dialog: HTMLDialogElement | null) {
   dialog.showModal();
   dialog.querySelector<HTMLButtonElement>('[data-confirm-cancel]')?.focus();
   return () => dialog.close();
+}
+
+// Close while the dialog is still mounted so native focus restoration can reach the list.
+function showListDialog(dialog: HTMLDialogElement | null) {
+  if (!dialog) return;
+  dialog.showModal();
+  dialog.querySelector<HTMLButtonElement>('.sched-subtab.active')?.focus();
+  return () => dialog.close();
+}
+
+function LatestRunDetails({ name, run }: { name: string; run: ScheduledTaskRunRecord }) {
+  const status = statusLabelAndTone(run.status);
+  return (
+    <div className="sched-detail">
+      <div className="sched-between">
+        <span className={`sched-status-pill tone-${status.tone}`}>{status.label}</span>
+        <strong className="sched-list-ellipsis">{name}</strong>
+        <span className="sched-run-time">
+          {formatDateTimeShort(run.startedAt ?? run.scheduledAt)} · 耗时{' '}
+          {formatDurationMs(run.durationMs)}
+        </span>
+      </div>
+      {run.errorMessage && (
+        <div className="sched-content">
+          <strong>错误信息</strong>
+          <p>{run.errorMessage}</p>
+        </div>
+      )}
+      {run.summary && run.summary !== run.errorMessage && (
+        <div className="sched-content">
+          <strong>执行摘要</strong>
+          <p>{run.summary}</p>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTasksPageProps) {
@@ -880,10 +916,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       hostKey: string,
       scheduleId: string,
       peersInSlot: readonly DesktopScheduledTaskCalendarBlockDto[] = [],
+      tab: InspectorTab = 'detail',
     ) => {
       setSelectedTaskRef({ hostKey, scheduleId });
       setSlotPeerBlocks(peersInSlot);
-      setInspectorTab('detail');
+      setInspectorTab(tab);
       // Let the second click reach the same card before the drawer covers the calendar.
       if (mode !== 'day') {
         window.clearTimeout(drawerTimer.current);
@@ -1628,6 +1665,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const renderInspectorPanel = (isDrawer: boolean) => {
     const activeEntry = selectedEntry;
     const task = activeEntry?.task;
+    const latest = mode === 'list' ? task?.lastRun : null;
 
     return (
       <div className={`sched-inspector${isDrawer ? ' is-drawer' : ''}`}>
@@ -1777,6 +1815,15 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
               >
                 任务详情
               </button>
+              {latest && (
+                <button
+                  type="button"
+                  className={`sched-subtab${inspectorTab === 'latest' ? ' active' : ''}`}
+                  onClick={() => setInspectorTab('latest')}
+                >
+                  最近执行
+                </button>
+              )}
               <button
                 type="button"
                 className={`sched-subtab${inspectorTab === 'history' ? ' active' : ''}`}
@@ -1858,9 +1905,15 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                 + 新建定时任务
               </button>
             </div>
-          ) : inspectorTab === 'detail' ? (
+          ) : inspectorTab === 'latest' && latest ? (
+            <LatestRunDetails name={task.name} run={latest} />
+          ) : inspectorTab !== 'history' ? (
             <div className="sched-detail">
-              <div onDoubleClick={() => editTask(activeEntry.hostKey, task.id)}>
+              <div
+                onDoubleClick={
+                  mode === 'list' ? undefined : () => editTask(activeEntry.hostKey, task.id)
+                }
+              >
                 <div className="sched-between sched-heading">
                   <h3>{task.name}</h3>
                   <span
@@ -1923,6 +1976,12 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                       ? ' · 均值 ' + formatDurationMs(task.averageDurationMs)
                       : ''}
                   </dd>
+                  {latest && (
+                    <>
+                      <dt>上次耗时</dt>
+                      <dd>{formatDurationMs(latest.durationMs)}</dd>
+                    </>
+                  )}
                 </dl>
               </div>
               <details>
@@ -2948,11 +3007,13 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                   <colgroup>
                     <col className="sched-col-select" />
                     <col className="sched-col-toggle" />
-                    <col />
+                    <col className="sched-col-task" />
+                    <col className="sched-col-target" />
                     <col className="sched-col-frequency" />
                     <col className="sched-col-duration" />
                     <col className="sched-col-next" />
-                    <col />
+                    <col className="sched-col-status" />
+                    <col className="sched-col-summary" />
                     <col className="sched-col-actions" />
                   </colgroup>
                   <thead>
@@ -2975,10 +3036,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                         [
                           ['enabled', '启停', 'sched-th-center'],
                           ['name', '任务名称 / 目标', ''],
+                          ['target', 'Agent / 电脑', ''],
                           ['schedule', '触发周期', ''],
                           ['duration', '实测耗时', ''],
                           ['nextRun', '下次触发', ''],
-                          ['status', '最近状态与摘要', ''],
+                          ['status', '状态', ''],
                         ] as readonly [SortableColumnKey, string, string][]
                       ).map(([colKey, colLabel, thClass]) => {
                         const isActive =
@@ -3009,6 +3071,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           </th>
                         );
                       })}
+                      <th>最近摘要</th>
                       <th>操作</th>
                     </tr>
                   </thead>
@@ -3018,6 +3081,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                       const selectionKey = scheduledTaskSelectionKey(entry);
                       const isSelected = selectedTaskKeys.has(selectionKey);
                       const meta = AGENT_META[task.agent];
+                      const result = task.lastRun?.errorMessage || task.lastRun?.summary;
+                      const hostLabel = scheduledTaskBadgeHostName(entry.isLocal, entry.hostName);
+                      const hostTitle = entry.isLocal
+                        ? `${entry.hostName}（本机）`
+                        : entry.hostName;
                       const st = task.lastRun?.status
                         ? statusLabelAndTone(task.lastRun.status)
                         : task.enabled
@@ -3031,7 +3099,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                           onDoubleClick={(e) => {
                             if (
                               !(e.target as HTMLElement).closest(
-                                'button,input,td:nth-child(1),td:nth-child(2),td:last-child',
+                                'button:not(.sched-list-preview),input,td:nth-child(1),td:nth-child(2),td:last-child',
                               )
                             ) {
                               editTask(entry.hostKey, task.id);
@@ -3064,17 +3132,42 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             />
                           </td>
                           <td>
-                            <div className="sched-list-name-row">
-                              <span className="sched-dot" style={{ backgroundColor: meta.color }} />
-                              <strong>{task.name}</strong>
-                              <span className="sched-meta-chip">{meta.label}</span>
-                              <span
-                                className={`sched-meta-chip${entry.isLocal ? ' is-host-local' : ' is-host-remote'}`}
+                            <button
+                              type="button"
+                              className="sched-list-preview"
+                              aria-haspopup="dialog"
+                              aria-label={`查看任务详情：${task.name}`}
+                            >
+                              <strong
+                                className="sched-list-title sched-list-ellipsis"
+                                title={task.name}
                               >
-                                {entry.isLocal ? '本机' : entry.hostName}
+                                {task.name}
+                              </strong>
+                              <span
+                                className="sched-list-sub sched-list-ellipsis"
+                                title={task.prompt}
+                              >
+                                {task.prompt}
+                              </span>
+                            </button>
+                          </td>
+                          <td>
+                            <div className="sched-list-agent-row" title={meta.label}>
+                              <span className="sched-list-agent-icon">
+                                {renderAgentBrandIcon(task.agent, 13)}
+                              </span>
+                              <span className="sched-list-agent-label sched-list-ellipsis">
+                                <span className="sched-agent-full">{meta.label}</span>
+                                <span className="sched-agent-short">{meta.short}</span>
                               </span>
                             </div>
-                            <div className="sched-list-prompt">{task.prompt}</div>
+                            <div
+                              className={`sched-list-sub sched-list-ellipsis sched-list-host-text${entry.isLocal ? ' is-local' : ' is-remote'}`}
+                              title={hostTitle}
+                            >
+                              {hostLabel}
+                            </div>
                           </td>
                           <td
                             title={task.schedule.cron ? `Cron: ${task.schedule.cron}` : undefined}
@@ -3090,18 +3183,42 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             </div>
                           </td>
                           <td>
-                            <div>均值 {formatDurationMs(task.averageDurationMs)}</div>
-                            <div className="sched-list-sub">
+                            <div className="sched-list-ellipsis">
+                              均值 {formatDurationMs(task.averageDurationMs)}
+                            </div>
+                            <div className="sched-list-sub sched-list-ellipsis">
                               上次 {formatDurationMs(task.lastRun?.durationMs)}
                             </div>
                           </td>
-                          <td>{task.enabled ? formatDateTimeShort(task.nextRunAt) : '已暂停'}</td>
                           <td>
+                            <div className="sched-list-ellipsis">
+                              {task.enabled ? formatDateTimeShort(task.nextRunAt) : '已暂停'}
+                            </div>
+                          </td>
+                          <td className="sched-td-status">
                             <span className={`sched-status-pill tone-${st.tone}`}>{st.label}</span>
-                            {(task.lastRun?.errorMessage || task.lastRun?.summary) && (
-                              <div className="sched-list-sub" style={{ marginTop: 3 }}>
-                                {task.lastRun?.errorMessage || task.lastRun?.summary}
-                              </div>
+                          </td>
+                          <td>
+                            {result && task.lastRun ? (
+                              <button
+                                type="button"
+                                className="sched-list-preview"
+                                aria-haspopup="dialog"
+                                aria-label={`查看最近执行摘要：${task.name}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  openTaskInspector(entry.hostKey, task.id, [], 'latest');
+                                }}
+                              >
+                                <span
+                                  className={`sched-list-summary-clamp${task.lastRun.errorMessage ? ' is-error' : ''}`}
+                                  title={result}
+                                >
+                                  {result}
+                                </span>
+                              </button>
+                            ) : (
+                              <span className="sched-list-summary-empty">—</span>
                             )}
                           </td>
                           <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
@@ -3196,7 +3313,20 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         </dialog>
       )}
 
-      {mode !== 'day' && drawerOpen && (
+      {mode === 'list' && drawerOpen && (
+        <dialog
+          className="sched-list-dialog"
+          ref={showListDialog}
+          aria-label="定时任务详情"
+          onCancel={() => setDrawerOpen(false)}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setDrawerOpen(false);
+          }}
+        >
+          {renderInspectorPanel(true)}
+        </dialog>
+      )}
+      {(mode === 'week' || mode === 'month') && drawerOpen && (
         <div
           className="sched-drawer-backdrop"
           onClick={() => {

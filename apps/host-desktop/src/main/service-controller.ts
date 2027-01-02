@@ -1213,17 +1213,47 @@ export class HostDesktopServiceController {
     await this.programSync.catch(() => undefined);
   }
 
-  private shouldRetryLocalVerifyAfterProgramSync(
-    isLocalCodex: boolean,
-    errorCode: string | undefined,
-  ): boolean {
-    if (!isLocalCodex || !this.isTransientLocalConnectErrorCode(errorCode)) return false;
+  private isWithinLocalPostSyncWindow(): boolean {
     const retryWindowMs = Math.max(12_000, this.options.localPostSyncRetryTimeoutMs ?? 8_000);
     return (
       Boolean(this.programSync) ||
       (this.lastProgramSyncCompletedAt > 0 &&
         Date.now() - this.lastProgramSyncCompletedAt < retryWindowMs)
     );
+  }
+
+  private isTransientLocalAdminError(err: unknown): boolean {
+    if (err instanceof LegacyHostAdminUnavailableError) return true;
+    const code = (err as { code?: string } | undefined)?.code;
+    if (code === 'LEGACY_HOST_ADMIN_UNAVAILABLE' || code === 'LOCAL_ADMIN_TIMEOUT') return true;
+    if (this.isTransientLocalConnectErrorCode(code)) return true;
+    const message = err instanceof Error ? err.message : '';
+    return message.includes('本机管理连接在返回响应前已关闭');
+  }
+
+  private async awaitProgramSyncBounded(timeoutMs: number): Promise<boolean> {
+    const active = this.programSync;
+    if (!active) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        active.catch(() => undefined),
+        new Promise<void>((resolveWait) => {
+          timer = setTimeout(resolveWait, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return this.programSync === undefined;
+  }
+
+  private shouldRetryLocalVerifyAfterProgramSync(
+    isLocalCodex: boolean,
+    errorCode: string | undefined,
+  ): boolean {
+    if (!isLocalCodex || !this.isTransientLocalConnectErrorCode(errorCode)) return false;
+    return this.isWithinLocalPostSyncWindow();
   }
 
   private findAuthorizedLocalCodexPeer(): { id: string; hostId: string } | null {
@@ -3302,21 +3332,64 @@ export class HostDesktopServiceController {
     return this.peers.setPeerAlias(peerId, alias);
   }
 
-  private async resolveLocalAdminTarget(force = false): Promise<{
+  private async resolveLocalAdminTarget(
+    options: boolean | { force?: boolean; waitForSync?: boolean } = false,
+  ): Promise<{
     client: HostLocalAdminClient;
     target: HostLocalAdminMachineTarget;
     capabilities: readonly string[];
   }> {
-    const snap = await this.inspectRawAsync();
-    if (!snap.localAdminEndpoint) {
-      throw new LegacyHostAdminUnavailableError();
+    const forceInitial = typeof options === 'boolean' ? options : Boolean(options.force);
+    const waitForSync = typeof options === 'boolean' ? false : Boolean(options.waitForSync);
+    const retryTimeoutMs = this.options.localPostSyncRetryTimeoutMs ?? 8_000;
+    const syncWaitTimeoutMs = this.options.localPostSyncRetryTimeoutMs ?? 12_000;
+    const retryDelayMs = this.options.localPostSyncRetryDelayMs ?? 350;
+
+    let force = forceInitial;
+    if (waitForSync && this.programSync) {
+      await this.awaitProgramSyncBounded(syncWaitTimeoutMs);
+      force = true;
     }
-    const client = new HostLocalAdminClient(snap.localAdminEndpoint, 5_000);
-    const health = await this.probeLocalAdminHealth(snap.localAdminEndpoint, 5_000, force);
-    if ((snap.hostId && snap.hostId !== health.hostId) || health.hostId !== health.target.hostId) {
-      throw new Error('HOST_ID_UNCONFIRMED');
+
+    let deadline = Date.now() + retryTimeoutMs;
+    while (true) {
+      try {
+        const snap = await this.inspectRawAsync(force);
+        if (!snap.localAdminEndpoint) {
+          throw new LegacyHostAdminUnavailableError();
+        }
+        const client = new HostLocalAdminClient(snap.localAdminEndpoint, 5_000);
+        const health = await this.probeLocalAdminHealth(snap.localAdminEndpoint, 5_000, force);
+        if (
+          (snap.hostId && snap.hostId !== health.hostId) ||
+          health.hostId !== health.target.hostId
+        ) {
+          throw new Error('HOST_ID_UNCONFIRMED');
+        }
+        return { client, target: health.target, capabilities: health.capabilities };
+      } catch (err) {
+        if (
+          !waitForSync ||
+          !this.isTransientLocalAdminError(err) ||
+          !this.isWithinLocalPostSyncWindow()
+        ) {
+          throw err;
+        }
+        if (this.programSync) {
+          if (Date.now() >= deadline) throw err;
+          const settled = await this.awaitProgramSyncBounded(Math.max(50, deadline - Date.now()));
+          if (!settled) throw err;
+          deadline = Date.now() + retryTimeoutMs;
+          force = true;
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw err;
+        }
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, retryDelayMs));
+        force = true;
+      }
     }
-    return { client, target: health.target, capabilities: health.capabilities };
   }
 
   async listInboundBindings(): Promise<InboundBindingsSnapshotDto> {
@@ -3344,6 +3417,14 @@ export class HostDesktopServiceController {
       };
     } catch (error) {
       if (error instanceof LegacyHostAdminUnavailableError) {
+        if (this.programSync) {
+          return {
+            supported: true,
+            stale: true,
+            checkedAt: cached.checkedAt,
+            bindings: attachAliases(cached.bindings),
+          };
+        }
         const notice = '此 Host 版本不提供本机授权列表';
         return {
           supported: false,
@@ -3485,6 +3566,16 @@ export class HostDesktopServiceController {
       };
     } catch (error) {
       if (error instanceof LegacyHostAdminUnavailableError) {
+        if (this.programSync) {
+          return {
+            ...syncInfo,
+            supported: true,
+            reciprocalSupported: false,
+            stale: true,
+            checkedAt: null,
+            grants: [],
+          };
+        }
         return {
           ...syncInfo,
           supported: false,
@@ -4329,6 +4420,72 @@ export class HostDesktopServiceController {
     };
   }
 
+  private async buildLocalScheduledHostFailure(
+    localInfo: { hostId: string; hostName: string; running: boolean },
+    err: unknown,
+  ): Promise<ScheduledTaskHostSummaryDto> {
+    if (this.programSync) {
+      return {
+        hostKey: 'local',
+        hostId: localInfo.hostId,
+        hostName: localInfo.hostName,
+        isLocal: true,
+        supported: true,
+        reachable: false,
+        syncing: true,
+        error: '本机 Host 正在同步更新，稍后将自动刷新',
+      };
+    }
+    if (err instanceof LegacyHostAdminUnavailableError) {
+      const freshSnap = await this.inspectRawAsync(true).catch(() => null);
+      if (this.programSync) {
+        return {
+          hostKey: 'local',
+          hostId: freshSnap?.hostId ?? localInfo.hostId,
+          hostName: freshSnap?.hostName ?? localInfo.hostName,
+          isLocal: true,
+          supported: true,
+          reachable: false,
+          syncing: true,
+          error: '本机 Host 正在同步更新，稍后将自动刷新',
+        };
+      }
+      const running = freshSnap ? freshSnap.running : localInfo.running;
+      if (!running) {
+        return {
+          hostKey: 'local',
+          hostId: freshSnap?.hostId ?? localInfo.hostId,
+          hostName: freshSnap?.hostName ?? localInfo.hostName,
+          isLocal: true,
+          supported: true,
+          reachable: false,
+          error: '本机 Host 未运行',
+        };
+      }
+      const reason = this.programWarning
+        ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
+        : '本机 Host 版本较旧，暂不支持定时任务';
+      return {
+        hostKey: 'local',
+        hostId: freshSnap?.hostId ?? localInfo.hostId,
+        hostName: freshSnap?.hostName ?? localInfo.hostName,
+        isLocal: true,
+        supported: false,
+        reachable: true,
+        error: reason,
+      };
+    }
+    return {
+      hostKey: 'local',
+      hostId: localInfo.hostId,
+      hostName: localInfo.hostName,
+      isLocal: true,
+      supported: false,
+      reachable: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
   async listScheduledTasks(options?: {
     hostKey?: string;
     agent?: ScheduledTaskAgent;
@@ -4356,28 +4513,16 @@ export class HostDesktopServiceController {
     }> = !includeLocal
       ? Promise.resolve({ host: null, tasks: [] })
       : (async () => {
-          if (!localInfo.endpoint) {
-            return {
-              host: {
-                hostKey: 'local',
-                hostId: localInfo.hostId,
-                hostName: localInfo.hostName,
-                isLocal: true,
-                supported: false,
-                reachable: false,
-                error: localInfo.running
-                  ? '当前 Host 版本暂未开启定时任务管理'
-                  : '本机 Host 未运行',
-              },
-              tasks: [],
-            };
-          }
           try {
-            const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+            const { client, target, capabilities } = await this.resolveLocalAdminTarget({
+              force,
+              waitForSync: true,
+            });
             const supported = capabilities.includes(SCHEDULED_TASKS_CAPABILITY);
             if (!supported) {
-              const syncReason = this.programSync
-                ? '本机 Host 正在同步更新，请稍后刷新'
+              const syncing = Boolean(this.programSync);
+              const syncReason = syncing
+                ? '本机 Host 正在同步更新，稍后将自动刷新'
                 : this.programWarning
                   ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
                   : '本机 Host 版本较旧，暂不支持定时任务';
@@ -4389,6 +4534,7 @@ export class HostDesktopServiceController {
                   isLocal: true,
                   supported: false,
                   reachable: true,
+                  ...(syncing ? { syncing: true } : {}),
                   error: syncReason,
                 },
                 tasks: [],
@@ -4419,15 +4565,7 @@ export class HostDesktopServiceController {
             };
           } catch (err) {
             return {
-              host: {
-                hostKey: 'local',
-                hostId: localInfo.hostId,
-                hostName: localInfo.hostName,
-                isLocal: true,
-                supported: false,
-                reachable: false,
-                error: err instanceof Error ? err.message : String(err),
-              },
+              host: await this.buildLocalScheduledHostFailure(localInfo, err),
               tasks: [],
             };
           }
@@ -4532,27 +4670,15 @@ export class HostDesktopServiceController {
     }> = !includeLocal
       ? Promise.resolve({ host: null, blocks: [] })
       : (async () => {
-          if (!localInfo.endpoint) {
-            return {
-              host: {
-                hostKey: 'local',
-                hostId: localInfo.hostId,
-                hostName: localInfo.hostName,
-                isLocal: true,
-                supported: false,
-                reachable: false,
-                error: localInfo.running
-                  ? '当前 Host 版本暂未开启定时任务管理'
-                  : '本机 Host 未运行',
-              },
-              blocks: [],
-            };
-          }
           try {
-            const { client, target, capabilities } = await this.resolveLocalAdminTarget();
+            const { client, target, capabilities } = await this.resolveLocalAdminTarget({
+              force,
+              waitForSync: true,
+            });
             if (!capabilities.includes(SCHEDULED_TASKS_CAPABILITY)) {
-              const syncReason = this.programSync
-                ? '本机 Host 正在同步更新，请稍后刷新'
+              const syncing = Boolean(this.programSync);
+              const syncReason = syncing
+                ? '本机 Host 正在同步更新，稍后将自动刷新'
                 : this.programWarning
                   ? `本机 Host 版本较旧，暂不支持定时任务（${this.programWarning}）`
                   : '本机 Host 版本较旧，暂不支持定时任务';
@@ -4564,6 +4690,7 @@ export class HostDesktopServiceController {
                   isLocal: true,
                   supported: false,
                   reachable: true,
+                  ...(syncing ? { syncing: true } : {}),
                   error: syncReason,
                 },
                 blocks: [],
@@ -4591,15 +4718,7 @@ export class HostDesktopServiceController {
             };
           } catch (err) {
             return {
-              host: {
-                hostKey: 'local',
-                hostId: localInfo.hostId,
-                hostName: localInfo.hostName,
-                isLocal: true,
-                supported: false,
-                reachable: false,
-                error: err instanceof Error ? err.message : String(err),
-              },
+              host: await this.buildLocalScheduledHostFailure(localInfo, err),
               blocks: [],
             };
           }
@@ -5562,7 +5681,7 @@ export class HostDesktopServiceController {
 
     try {
       if (isLocalTarget) {
-        const { client, target } = await this.resolveLocalAdminTarget();
+        const { client, target } = await this.resolveLocalAdminTarget({ waitForSync: true });
         const result = await client.listEventSubscriptions(target);
         hosts[0] = {
           ...hosts[0]!,
@@ -5602,6 +5721,36 @@ export class HostDesktopServiceController {
       const status =
         (err as { statusCode?: number; status?: number })?.statusCode ??
         (err as { status?: number })?.status;
+      if (isLocalTarget && (this.programSync || err instanceof LegacyHostAdminUnavailableError)) {
+        const freshSnap = this.programSync
+          ? null
+          : await this.inspectRawAsync(true).catch(() => null);
+        const syncing = Boolean(this.programSync);
+        const running = freshSnap ? freshSnap.running : localInfo.running;
+        const supported = syncing || !running;
+        const reachable = !syncing && running;
+        const errorText = syncing
+          ? '本机 Host 正在同步更新，稍后将自动刷新'
+          : !running
+            ? '本机 Host 未运行'
+            : '该主机版本较旧，尚未支持事件订阅与路由';
+        const idx = hosts.findIndex((h) => h.hostKey === 'local');
+        if (idx >= 0) {
+          hosts[idx] = {
+            ...hosts[idx]!,
+            supported,
+            reachable,
+            error: errorText,
+          };
+        }
+        return {
+          checkedAt: new Date().toISOString(),
+          hostKey: 'local',
+          hosts,
+          result: null,
+          error: errorText,
+        };
+      }
       const unsupported =
         status === 404 ||
         status === 501 ||

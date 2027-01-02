@@ -755,6 +755,7 @@ export interface ScheduledTaskHostSummaryDto {
   isLocal: boolean;
   supported: boolean;
   reachable: boolean;
+  syncing?: boolean;
   error?: string;
 }
 

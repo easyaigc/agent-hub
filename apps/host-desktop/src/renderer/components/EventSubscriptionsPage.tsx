@@ -78,6 +78,10 @@ export function EventSubscriptionsPage({
     sendingReal: boolean;
   } | null>(null);
   const loadSeqRef = useRef(0);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
   const activeHostKey = snapshot ? loadedHostKey : selectedHostKey;
 
   const refreshAttention = useCallback(async (hostKey: string, expectedSeq?: number) => {
@@ -150,6 +154,16 @@ export function EventSubscriptionsPage({
     setDeliveriesModal(null);
     void loadData(selectedHostKey);
   }, [selectedHostKey, loadData]);
+
+  useEffect(() => {
+    const unsubscribe = window.hostDesktop.onStateChanged(() => {
+      if (loadingRef.current) return;
+      const current = snapshotRef.current;
+      if (!current || current.hostKey !== 'local' || current.result) return;
+      void loadData('local');
+    });
+    return unsubscribe;
+  }, [loadData]);
 
   useEffect(() => {
     if (!showAttentionBoard) return;

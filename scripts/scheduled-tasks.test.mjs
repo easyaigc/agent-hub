@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -59,6 +59,7 @@ import {
   mergeScheduledTaskHosts,
   scheduledTaskBadgeHostName,
   scheduledTaskHostLabel,
+  shouldAutoRecoverLocalScheduledHost,
   shouldShowScheduledTaskHostNotice,
 } from '../apps/host-desktop/dist/shared/scheduled-task-host.js';
 import { DesktopManagerStore } from '../apps/host-desktop/dist/main/store.js';
@@ -1368,4 +1369,227 @@ test('desktop list sorting defaults to enabled-first, supports all columns, frie
   assert.equal(summary.canEnableEntries.length, 1);
   assert.equal(summary.allVisibleSelected, false);
   assert.equal(summary.someVisibleSelected, true);
+});
+
+test('desktop scheduled-task helpers suppress modal during local sync and flag auto-recovery', () => {
+  const syncingLocal = {
+    hostKey: 'local',
+    hostId: 'host-local',
+    hostName: 'wangbo 的 MacBook Pro',
+    isLocal: true,
+    supported: true,
+    reachable: false,
+    syncing: true,
+    error: '本机 Host 正在同步更新，稍后将自动刷新',
+  };
+  const stoppedLocal = {
+    hostKey: 'local',
+    hostId: 'host-local',
+    hostName: 'wangbo 的 MacBook Pro',
+    isLocal: true,
+    supported: true,
+    reachable: false,
+    error: '本机 Host 未运行',
+  };
+  const healthyLocal = {
+    hostKey: 'local',
+    hostId: 'host-local',
+    hostName: 'wangbo 的 MacBook Pro',
+    isLocal: true,
+    supported: true,
+    reachable: true,
+  };
+
+  assert.equal(shouldShowScheduledTaskHostNotice(syncingLocal), false);
+  assert.equal(scheduledTaskHostLabel(syncingLocal), 'wangbo 的 MacBook Pro（本机）（正在同步）');
+  assert.equal(shouldAutoRecoverLocalScheduledHost([syncingLocal]), true);
+  assert.equal(shouldShowScheduledTaskHostNotice(stoppedLocal), true);
+  assert.equal(shouldAutoRecoverLocalScheduledHost([stoppedLocal]), true);
+  assert.equal(shouldShowScheduledTaskHostNotice(healthyLocal), false);
+  assert.equal(shouldAutoRecoverLocalScheduledHost([healthyLocal]), false);
+});
+
+test('desktop local scheduled tasks & event subscriptions wait across post-update programSync and never leak inbound legacy copy', async () => {
+  const dir = createTempDir('sched-post-update-sync-');
+  const hostStateDir = join(dir, 'host-state');
+  mkdirSync(hostStateDir, { recursive: true, mode: 0o700 });
+  const sockDir = mkdtempSync(join('/tmp', 'ah-sched-sync-'));
+  chmodSync(sockDir, 0o700);
+  const sockPath = join(sockDir, 'a.sock');
+  const hostId = '11111111-2222-4333-8444-555555555556';
+  writeFileSync(join(hostStateDir, 'runtime.json'), JSON.stringify({ hostId }), { mode: 0o600 });
+  writeFileSync(
+    join(hostStateDir, 'host-agent.plist'),
+    '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>\n',
+    { mode: 0o600 },
+  );
+  const hostTarget = {
+    hostId,
+    hostName: 'wangbo 的 MacBook Pro',
+    platform: process.platform,
+    arch: process.arch,
+    agentId: 'codex',
+    workspaceId: hostId,
+    runtimeId: 'desktop-runtime',
+  };
+
+  let adminServer = null;
+  try {
+    const connections = new PrivateConnections(join(dir, 'connections'));
+    const engine = new ScheduledTaskEngine({
+      directory: join(dir, 'schedules'),
+      hostId,
+      hostName: hostTarget.hostName,
+      dispatcher: {
+        async dispatch() {
+          return {
+            state: 'running',
+            threadId: 'thr-1',
+            conversationId: null,
+            turnId: 'turn-1',
+            sessionTitle: 'test',
+          };
+        },
+      },
+      autoStart: false,
+    });
+    engine.createTask({
+      name: '升级后自动巡检',
+      agent: 'codex',
+      schedule: { kind: 'daily', timeHHMM: '09:00', timezone: 'Asia/Shanghai' },
+      prompt: '检查状态',
+    });
+
+    const store = new DesktopManagerStore(join(dir, 'store'), { allowPlaintextFallback: true });
+    let releaseSync;
+    const syncGate = new Promise((resolveGate) => {
+      releaseSync = resolveGate;
+    });
+
+    const controller = new HostDesktopServiceController(store, {
+      hostStateDir,
+      serviceLabel: 'com.codexmanage.test.sched-sync',
+      loginAgentsDir: join(dir, 'launch-agents'),
+      unifiedConfigDir: dir,
+      managedRuntimeSource: join(dir, 'runtime-src'),
+      localAdminEndpointOverride: sockPath,
+      localPostSyncRetryDelayMs: 30,
+      localPostSyncRetryTimeoutMs: 1_500,
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+      runManagedProgram: async () => {
+        await syncGate;
+        // Simulate Host finishing restart and binding local-admin socket ~60ms AFTER programSync returns
+        setTimeout(() => {
+          void startHostLocalAdminServer({
+            directory: sockDir,
+            endpoint: sockPath,
+            connections,
+            target: () => hostTarget,
+            scheduledTasks: engine,
+          }).then((srv) => {
+            adminServer = srv;
+          });
+        }, 60);
+        return {
+          version: 1,
+          operationId: 'op-sync-1',
+          kind: 'start',
+          state: 'confirmed',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          desiredListening: true,
+          loginAutostartPreference: true,
+        };
+      },
+    });
+
+    // 1. Start post-update programSync while local-admin socket is still absent (old Host stopped).
+    const syncPromise = controller.reconcileInstalledProgram();
+
+    // Non-blocking startup probes (inbound/grants) must NOT stall confirmRendererReady or flash legacy notice while syncing.
+    const inboundDuringSync = await controller.listInboundBindings();
+    assert.equal(inboundDuringSync.supported, true);
+    assert.equal(inboundDuringSync.legacyNotice, undefined);
+    const grantsDuringSync = await controller.listAccessGrants();
+    assert.equal(grantsDuringSync.supported, true);
+    assert.equal(grantsDuringSync.legacyNotice, undefined);
+
+    // 2. Scheduled tasks & calendar called mid-sync wait cleanly for sync + delayed socket bind.
+    const listPromise = controller.listScheduledTasks();
+    const calPromise = controller.getScheduledTaskCalendar({ range: 'day', date: '2027-01-02' });
+    await new Promise((r) => setTimeout(r, 40));
+    releaseSync();
+
+    const [, listRes, calRes] = await Promise.all([syncPromise, listPromise, calPromise]);
+    const localHost = listRes.hosts.find((h) => h.isLocal);
+    assert.ok(localHost);
+    assert.equal(localHost.reachable, true);
+    assert.equal(localHost.supported, true);
+    assert.equal(localHost.error, undefined);
+    assert.equal(listRes.tasks.length, 1);
+    assert.equal(listRes.tasks[0].task.name, '升级后自动巡检');
+    assert.equal(calRes.hosts.find((h) => h.isLocal)?.reachable, true);
+
+    // 3. When local Host is genuinely stopped (no active sync and socket absent), report "本机 Host 未运行"
+    //    instead of leaking "此 Host 版本不提供本机授权列表".
+    await adminServer?.close();
+    adminServer = null;
+    const stoppedController = new HostDesktopServiceController(store, {
+      hostStateDir,
+      serviceLabel: 'com.codexmanage.test.sched-stopped',
+      loginAgentsDir: join(dir, 'launch-agents'),
+      unifiedConfigDir: dir,
+      localAdminEndpointOverride: sockPath,
+      localPostSyncRetryDelayMs: 20,
+      localPostSyncRetryTimeoutMs: 120,
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+    });
+    const stoppedRes = await stoppedController.listScheduledTasks();
+    const stoppedLocal = stoppedRes.hosts.find((h) => h.isLocal);
+    assert.ok(stoppedLocal);
+    assert.equal(stoppedLocal.reachable, false);
+    assert.equal(stoppedLocal.supported, true);
+    assert.equal(stoppedLocal.error, '本机 Host 未运行');
+    assert.doesNotMatch(stoppedLocal.error ?? '', /不提供本机授权列表/);
+
+    const stoppedEvents = await stoppedController.listEventSubscriptions({ hostKey: 'local' });
+    assert.equal(stoppedEvents.error, '本机 Host 未运行');
+    assert.equal(stoppedEvents.hosts.find((h) => h.isLocal)?.supported, true);
+
+    // 4. If programSync exceeds the bounded wait window, return syncing=true so UI never pops an error modal.
+    let releaseSlowSync;
+    const slowSyncGate = new Promise((resolveGate) => {
+      releaseSlowSync = resolveGate;
+    });
+    const slowController = new HostDesktopServiceController(store, {
+      hostStateDir,
+      serviceLabel: 'com.codexmanage.test.sched-slow-sync',
+      loginAgentsDir: join(dir, 'launch-agents'),
+      unifiedConfigDir: dir,
+      managedRuntimeSource: join(dir, 'runtime-src'),
+      localAdminEndpointOverride: sockPath,
+      localPostSyncRetryDelayMs: 20,
+      localPostSyncRetryTimeoutMs: 100,
+      probeLocalEasyWork: async () => ({ listening: false, endpoint: null }),
+      runManagedProgram: async () => {
+        await slowSyncGate;
+        return undefined;
+      },
+    });
+    const slowSyncPromise = slowController.reconcileInstalledProgram();
+    const syncingRes = await slowController.listScheduledTasks();
+    const syncingLocal = syncingRes.hosts.find((h) => h.isLocal);
+    assert.ok(syncingLocal);
+    assert.equal(syncingLocal.syncing, true);
+    assert.equal(shouldShowScheduledTaskHostNotice(syncingLocal), false);
+    assert.equal(shouldAutoRecoverLocalScheduledHost(syncingRes.hosts), true);
+    assert.doesNotMatch(syncingLocal.error ?? '', /不提供本机授权列表/);
+    releaseSlowSync();
+    await slowSyncPromise;
+  } finally {
+    await adminServer?.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(sockDir, { recursive: true, force: true });
+  }
 });

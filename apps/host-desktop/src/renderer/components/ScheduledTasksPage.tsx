@@ -30,6 +30,7 @@ import {
   mergeScheduledTaskHosts,
   scheduledTaskBadgeHostName,
   scheduledTaskHostLabel,
+  shouldAutoRecoverLocalScheduledHost,
   shouldShowScheduledTaskHostNotice,
 } from '../../shared/scheduled-task-host.js';
 import {
@@ -483,6 +484,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     readonly DesktopScheduledTaskCalendarBlockDto[]
   >(() => scheduledTasksPageCache.calendarByKey.get(initialCalKey) ?? []);
   const [tasksRefreshing, setTasksRefreshing] = useState<boolean>(false);
+  const [hasFreshHosts, setHasFreshHosts] = useState<boolean>(false);
   const [calendarRefreshing, setCalendarRefreshing] = useState<boolean>(false);
   const [hasCalendarReady, setHasCalendarReady] = useState<boolean>(() =>
     scheduledTasksPageCache.calendarByKey.has(initialCalKey),
@@ -491,6 +493,11 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const drawerTimer = useRef<number | undefined>(undefined);
   const tasksRequestId = useRef(0);
   const calendarRequestId = useRef(0);
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
+  const tasksRefreshingRef = useRef(false);
+  const localRecoveryInFlightRef = useRef(false);
+  const pendingLocalRecoveryRef = useRef(false);
   const timeline = useRef<HTMLDivElement>(null);
 
   const [selectedTaskRef, setSelectedTaskRef] = useState<SelectedScheduledTaskRef | null>(null);
@@ -529,6 +536,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       const request = ++tasksRequestId.current;
       const force = options?.force === true;
       let fullApplied = false;
+      tasksRefreshingRef.current = true;
       setTasksRefreshing(true);
 
       // On cold open, paint local tasks immediately (~10ms) while all remote hosts finish in parallel.
@@ -539,6 +547,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           .then((localRes) => {
             if (request !== tasksRequestId.current || fullApplied) return;
             setHosts((prev) => mergeScheduledTaskHosts(prev, localRes.hosts, false));
+            setHasFreshHosts(true);
             setTasks((prev) =>
               mergeHostScopedScheduledItems(
                 prev,
@@ -559,9 +568,12 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         );
         if (request !== tasksRequestId.current) return;
         fullApplied = true;
-        scheduledTasksPageCache.hosts = tasksRes.hosts;
+        if (!shouldAutoRecoverLocalScheduledHost(tasksRes.hosts)) {
+          scheduledTasksPageCache.hosts = tasksRes.hosts;
+        }
         scheduledTasksPageCache.tasks = tasksRes.tasks;
         setHosts(tasksRes.hosts);
+        setHasFreshHosts(true);
         setTasks(tasksRes.tasks);
         setHostFilter((current) => {
           if (
@@ -577,7 +589,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         if (request === tasksRequestId.current)
           onToast(formatUserVisibleError(err, '读取定时任务失败'), 'danger');
       } finally {
-        if (request === tasksRequestId.current) setTasksRefreshing(false);
+        if (request === tasksRequestId.current) {
+          tasksRefreshingRef.current = false;
+          setTasksRefreshing(false);
+        }
       }
     },
     [onTaskCountChange, onToast],
@@ -669,9 +684,12 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         const scopeKeys = [targetHostKey, ...tasksRes.hosts.flatMap((h) => [h.hostKey, h.hostId])];
         setHosts((prev) => {
           const next = mergeScheduledTaskHosts(prev, tasksRes.hosts, false);
-          scheduledTasksPageCache.hosts = next;
+          if (!shouldAutoRecoverLocalScheduledHost(next)) {
+            scheduledTasksPageCache.hosts = next;
+          }
           return next;
         });
+        setHasFreshHosts(true);
         setTasks((prev) => {
           const next = mergeHostScopedScheduledItems(prev, tasksRes.tasks, scopeKeys, false);
           scheduledTasksPageCache.tasks = next;
@@ -713,6 +731,36 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   useEffect(() => {
     void loadTasks({ progressiveLocal: true });
   }, [loadTasks]);
+
+  useEffect(() => {
+    const triggerLocalRecovery = () => {
+      if (localRecoveryInFlightRef.current) return;
+      if (tasksRefreshingRef.current) {
+        pendingLocalRecoveryRef.current = true;
+        return;
+      }
+      if (!shouldAutoRecoverLocalScheduledHost(hostsRef.current)) return;
+      localRecoveryInFlightRef.current = true;
+      void refreshSingleHost('local', { includeCalendar: mode !== 'list' }).finally(() => {
+        localRecoveryInFlightRef.current = false;
+      });
+    };
+    const unsubscribe = window.hostDesktop.onStateChanged(() => {
+      triggerLocalRecovery();
+    });
+    return unsubscribe;
+  }, [mode, refreshSingleHost]);
+
+  useEffect(() => {
+    if (tasksRefreshing || !pendingLocalRecoveryRef.current) return;
+    pendingLocalRecoveryRef.current = false;
+    if (localRecoveryInFlightRef.current) return;
+    if (!shouldAutoRecoverLocalScheduledHost(hostsRef.current)) return;
+    localRecoveryInFlightRef.current = true;
+    void refreshSingleHost('local', { includeCalendar: mode !== 'list' }).finally(() => {
+      localRecoveryInFlightRef.current = false;
+    });
+  }, [mode, refreshSingleHost, tasksRefreshing]);
 
   useEffect(() => {
     if (mode === 'list') return;
@@ -1699,7 +1747,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     );
   };
 
-  const hostsWithNotice = hosts.filter(shouldShowScheduledTaskHostNotice);
+  const hostsWithNotice = hasFreshHosts ? hosts.filter(shouldShowScheduledTaskHostNotice) : [];
   const visibleSlotPeerBlocks = useMemo(() => {
     const liveTaskKeys = new Set(tasksByKey.keys());
     return reconcileSlotPeerBlocks(

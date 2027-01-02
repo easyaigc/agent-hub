@@ -872,11 +872,10 @@ export class VaultService {
 
     const target = this.lastFrontmostContext;
     if (!target || target.pid <= 0) {
-      hideWindowFirst();
       return {
         ok: false,
         errorCode: 'NO_TARGET_WINDOW',
-        message: '未识别到有效的前景应用窗口，请手动复制使用',
+        message: '未识别到目标应用窗口，请点「复制密码」或切到目标应用后重试',
       };
     }
 

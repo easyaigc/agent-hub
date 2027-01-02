@@ -19,6 +19,16 @@ export interface VaultAppBinding {
   windowTitleContains?: string | undefined;
 }
 
+export interface InstalledLocalAppOption {
+  platform: 'darwin' | 'win32';
+  /** macOS bundle identifier (e.g. com.premiumsoft.NavicatPremium) or Windows exe name (e.g. Navicat.exe) */
+  appIdentifier: string;
+  /** User-facing app name shown in selector (e.g. Navicat Premium, WeChat) */
+  displayName: string;
+  /** Optional local filesystem path to .app / .exe */
+  appPath?: string | undefined;
+}
+
 export interface VaultPasswordHistoryEntry {
   password: string;
   changedAt: string;
@@ -205,3 +215,55 @@ export const DEFAULT_PASSPHRASE_OPTIONS: PassphraseOptions = {
   capitalize: true,
   includeNumber: true,
 };
+
+/** Formats an Electron accelerator string into a concise, platform-native shortcut label. */
+export function formatQuickFillShortcutLabel(
+  accelerator: string | null | undefined,
+  platform: string = 'darwin',
+): string {
+  const raw = (accelerator || '').trim();
+  if (!raw) {
+    return platform === 'darwin' ? '⌘⇧\\' : 'Ctrl+Shift+\\';
+  }
+  const parts = raw
+    .split('+')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (platform === 'darwin') {
+    const mapMac = (token: string): string => {
+      switch (token.toLowerCase()) {
+        case 'commandorcontrol':
+        case 'cmdorctrl':
+        case 'command':
+        case 'cmd':
+        case 'super':
+        case 'meta':
+          return '⌘';
+        case 'shift':
+          return '⇧';
+        case 'alt':
+        case 'option':
+          return '⌥';
+        case 'control':
+        case 'ctrl':
+          return '⌃';
+        default:
+          return token.length === 1 ? token.toUpperCase() : token;
+      }
+    };
+    return parts.map(mapMac).join('');
+  }
+  return parts
+    .map((token) => {
+      switch (token.toLowerCase()) {
+        case 'commandorcontrol':
+        case 'cmdorctrl':
+          return 'Ctrl';
+        case 'option':
+          return 'Alt';
+        default:
+          return token;
+      }
+    })
+    .join('+');
+}

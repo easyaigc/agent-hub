@@ -8,6 +8,7 @@ const quickFillApi: QuickFillApi = {
   unlockWithBiometric: () => ipcRenderer.invoke(QUICK_FILL_IPC_CHANNELS.unlockWithBiometric),
   execute: (input) => ipcRenderer.invoke(QUICK_FILL_IPC_CHANNELS.execute, input),
   dismiss: () => ipcRenderer.invoke(QUICK_FILL_IPC_CHANNELS.dismiss),
+  openMainWindow: () => ipcRenderer.invoke(QUICK_FILL_IPC_CHANNELS.openMainWindow),
   onContextUpdated: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, ctx: Parameters<typeof listener>[0]) =>
       listener(ctx);

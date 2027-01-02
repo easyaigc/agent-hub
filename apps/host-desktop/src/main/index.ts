@@ -54,6 +54,7 @@ import type {
   VaultSettings,
 } from './vault-core/index.js';
 import { extractClipboardFilesForTransfer } from './clipboard-files.js';
+import { inspectPickedLocalAppPath, listInstalledLocalApps } from './local-apps.js';
 import { QuickFillWindowController } from './quick-fill-window.js';
 import { PRODUCTION_TRUST_ANCHORS } from './release-trust-config.js';
 import {
@@ -65,6 +66,7 @@ import { RescueWindows } from './rescue-window.js';
 import { HostDesktopServiceController } from './service-controller.js';
 import { handleWindowsSquirrelEvents } from './squirrel-events.js';
 import { DesktopManagerStore } from './store.js';
+import { buildTrayIconPngBuffer } from './tray-icon.js';
 import { VaultService } from './vault-service.js';
 import { detectWindowsProcessElevated } from './windows-elevation.js';
 
@@ -259,7 +261,11 @@ async function runPrereleasePackagedE2e(
   app.quit();
 }
 
-/** Crisp tray icon: template SVG on macOS; brand icon (or fallback SVG) on Windows. */
+/**
+ * Crisp tray icon: real Retina PNG template image on macOS (18×18 @1x + 36×36 @2x);
+ * brand icon (or real PNG fallback) on Windows.
+ * Note: Electron nativeImage cannot decode SVG data URLs, so PNG buffers are required.
+ */
 function createTrayIcon(): Electron.NativeImage {
   if (process.platform === 'win32') {
     const iconPath = resolveWindowIconPath();
@@ -267,17 +273,38 @@ function createTrayIcon(): Electron.NativeImage {
       const img = nativeImage.createFromPath(iconPath);
       if (!img.isEmpty()) return img;
     }
+    const winImg = nativeImage.createEmpty();
+    winImg.addRepresentation({
+      scaleFactor: 1,
+      width: 18,
+      height: 18,
+      buffer: buildTrayIconPngBuffer(18, [0, 113, 227]),
+    });
+    winImg.addRepresentation({
+      scaleFactor: 2,
+      width: 36,
+      height: 36,
+      buffer: buildTrayIconPngBuffer(36, [0, 113, 227]),
+    });
+    return winImg;
   }
-  const stroke = process.platform === 'darwin' ? 'black' : '#0071e3';
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
-    <rect x="2" y="2.5" width="14" height="10" rx="2.2" fill="none" stroke="${stroke}" stroke-width="1.6"/>
-    <circle cx="6.2" cy="7.5" r="1.4" fill="${stroke}"/>
-    <path d="M9.5 7.5h3.5M6 15.5h6" stroke="${stroke}" stroke-width="1.6" stroke-linecap="round"/>
-  </svg>`;
-  const img = nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`,
-  );
-  if (process.platform === 'darwin') img.setTemplateImage(true);
+
+  const img = nativeImage.createEmpty();
+  img.addRepresentation({
+    scaleFactor: 1,
+    width: 18,
+    height: 18,
+    buffer: buildTrayIconPngBuffer(18, [0, 0, 0]),
+  });
+  img.addRepresentation({
+    scaleFactor: 2,
+    width: 36,
+    height: 36,
+    buffer: buildTrayIconPngBuffer(36, [0, 0, 0]),
+  });
+  if (process.platform === 'darwin') {
+    img.setTemplateImage(true);
+  }
   return img;
 }
 
@@ -881,6 +908,38 @@ function registerSecureIpc(
     await quickFill.trigger();
     return { triggered: true };
   });
+  handle(IPC_CHANNELS.vaultListInstalledApps, (options?: { forceRefresh?: boolean }) =>
+    listInstalledLocalApps({ forceRefresh: Boolean(options?.forceRefresh) }),
+  );
+  handle(IPC_CHANNELS.vaultPickLocalApp, async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { canceled: true };
+    }
+    const isMac = process.platform === 'darwin';
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: isMac ? '选择要关联的本地应用程序' : '选择要关联的本地程序 (.exe)',
+      ...(isMac && existsSync('/Applications') ? { defaultPath: '/Applications' } : {}),
+      filters: isMac
+        ? [{ name: 'macOS 应用程序', extensions: ['app'] }]
+        : [{ name: 'Windows 应用程序', extensions: ['exe', 'lnk'] }],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true };
+    }
+    const appInfo = await inspectPickedLocalAppPath(res.filePaths[0], {
+      readShortcutLink: (shortcutPath) => shell.readShortcutLink(shortcutPath),
+    });
+    if (!appInfo) {
+      return {
+        canceled: false,
+        errorMessage: isMac
+          ? '未能读取该应用的 Bundle ID，请选择有效的 .app 应用程序'
+          : '请选择有效的 .exe 程序或快捷方式',
+      };
+    }
+    return { canceled: false, app: appInfo };
+  });
 }
 
 function configureWindowsTitlebarMenu(controller: HostDesktopServiceController): void {
@@ -936,6 +995,15 @@ function configureWindowsTitlebarMenu(controller: HostDesktopServiceController):
 }
 
 let trayInstallation: LocalInstallationDto | undefined;
+let activeQuickFillController: QuickFillWindowController | null = null;
+let activeVaultService: VaultService | null = null;
+
+function focusToolInMainWindow(toolId: DesktopToolIdDto): void {
+  showMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+    mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, toolId);
+  }
+}
 
 async function updateTrayMenu(
   controller: HostDesktopServiceController,
@@ -946,6 +1014,8 @@ async function updateTrayMenu(
   const inst = trayInstallation;
   if (!inst) return;
   const updateState = updateOnly ?? (await controller.getUpdateState());
+  const vaultSnap = activeVaultService?.getSnapshot();
+  const quickFillShortcut = vaultSnap?.settings.quickFillShortcut;
   const statusLabel = inst.running
     ? `本机 Host：监听中（端口 ${inst.httpPort}）`
     : inst.installed
@@ -974,16 +1044,40 @@ async function updateTrayMenu(
       },
     },
     {
+      label: '密码箱快速回填',
+      ...(quickFillShortcut ? { accelerator: quickFillShortcut } : {}),
+      click: () => {
+        if (activeQuickFillController) {
+          void activeQuickFillController.trigger();
+        } else {
+          focusToolInMainWindow('password-vault');
+        }
+      },
+    },
+    {
       label: '快速工具',
       submenu: [
         {
-          label: '文件互传',
+          label: vaultSnap?.initialized
+            ? vaultSnap.locked
+              ? '密码箱（已锁定）'
+              : '密码箱（已解锁）'
+            : '密码箱',
+          click: () => focusToolInMainWindow('password-vault'),
+        },
+        {
+          label: '强密码生成器',
           click: () => {
             showMainWindow();
             if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
-              mainWindow.webContents.send(IPC_CHANNELS.onOpenToolFocus, 'file-transfer');
+              mainWindow.webContents.send(IPC_CHANNELS.onOpenVaultGenerator);
             }
           },
+        },
+        { type: 'separator' },
+        {
+          label: '文件互传',
+          click: () => focusToolInMainWindow('file-transfer'),
         },
       ],
     },
@@ -2111,7 +2205,11 @@ if (!squirrelEvent.handled) {
           mainWindow.setContentProtection(Boolean(enabled));
         },
       });
-      quickFill = new QuickFillWindowController(vaultService);
+      quickFill = new QuickFillWindowController(vaultService, {
+        onOpenMainWindow: () => focusToolInMainWindow('password-vault'),
+      });
+      activeVaultService = vaultService;
+      activeQuickFillController = quickFill;
       quickFill.registerIpc();
       void vaultService.start().catch(() => {});
       if (!acceptanceCaptureDir && !prereleaseE2eConfig) {

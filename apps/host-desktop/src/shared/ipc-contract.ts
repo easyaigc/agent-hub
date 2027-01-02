@@ -28,6 +28,7 @@ import type {
 import type {
   FrontmostAppContext,
   ImportFormat,
+  InstalledLocalAppOption,
   PassphraseOptions,
   PasswordStrengthResult,
   RandomPasswordOptions,
@@ -171,6 +172,8 @@ export const IPC_CHANNELS = {
   vaultCreatePairingCode: 'hostDesktop:vaultCreatePairingCode',
   vaultRevokeBrowserClient: 'hostDesktop:vaultRevokeBrowserClient',
   vaultTriggerQuickFill: 'hostDesktop:vaultTriggerQuickFill',
+  vaultListInstalledApps: 'hostDesktop:vaultListInstalledApps',
+  vaultPickLocalApp: 'hostDesktop:vaultPickLocalApp',
   onVaultStateChanged: 'hostDesktop:onVaultStateChanged',
   onOpenVaultGenerator: 'hostDesktop:onOpenVaultGenerator',
   onAgentInstallStateChanged: 'hostDesktop:onAgentInstallStateChanged',
@@ -956,12 +959,19 @@ export interface QuickFillExecuteResultDto {
   message: string;
 }
 
+export interface VaultPickLocalAppResultDto {
+  canceled: boolean;
+  app?: InstalledLocalAppOption | undefined;
+  errorMessage?: string | undefined;
+}
+
 export const QUICK_FILL_IPC_CHANNELS = {
   getContext: 'hostDesktopQuickFill:getContext',
   unlockWithPassword: 'hostDesktopQuickFill:unlockWithPassword',
   unlockWithBiometric: 'hostDesktopQuickFill:unlockWithBiometric',
   execute: 'hostDesktopQuickFill:execute',
   dismiss: 'hostDesktopQuickFill:dismiss',
+  openMainWindow: 'hostDesktopQuickFill:openMainWindow',
   onContextUpdated: 'hostDesktopQuickFill:onContextUpdated',
 } as const;
 
@@ -971,6 +981,7 @@ export interface QuickFillApi {
   unlockWithBiometric: () => Promise<QuickFillContextDto>;
   execute: (input: QuickFillExecuteInputDto) => Promise<QuickFillExecuteResultDto>;
   dismiss: () => Promise<void>;
+  openMainWindow: () => Promise<void>;
   onContextUpdated: (listener: (ctx: QuickFillContextDto) => void) => () => void;
 }
 
@@ -1372,6 +1383,10 @@ export interface HostDesktopApi {
   }>;
   vaultRevokeBrowserClient: (clientId: string) => Promise<VaultSnapshotDto>;
   vaultTriggerQuickFill: () => Promise<{ triggered: boolean }>;
+  vaultListInstalledApps: (options?: {
+    forceRefresh?: boolean;
+  }) => Promise<readonly InstalledLocalAppOption[]>;
+  vaultPickLocalApp: () => Promise<VaultPickLocalAppResultDto>;
   onVaultStateChanged: (listener: (snapshot: VaultSnapshotDto) => void) => () => void;
   onOpenVaultGenerator: (listener: () => void) => () => void;
   onAgentInstallStateChanged: (listener: (state: AgentInstallStateDto) => void) => () => void;

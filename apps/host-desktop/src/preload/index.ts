@@ -209,6 +209,9 @@ const api: HostDesktopApi = {
   vaultRevokeBrowserClient: (clientId) =>
     ipcRenderer.invoke(IPC_CHANNELS.vaultRevokeBrowserClient, clientId),
   vaultTriggerQuickFill: () => ipcRenderer.invoke(IPC_CHANNELS.vaultTriggerQuickFill),
+  vaultListInstalledApps: (options) =>
+    ipcRenderer.invoke(IPC_CHANNELS.vaultListInstalledApps, options),
+  vaultPickLocalApp: () => ipcRenderer.invoke(IPC_CHANNELS.vaultPickLocalApp),
   onVaultStateChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: Parameters<typeof listener>[0]) =>
       listener(snapshot);

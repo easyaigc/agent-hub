@@ -9,7 +9,7 @@ import {
   hkdfSync,
   randomBytes,
 } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -27,6 +27,13 @@ const redactionUrl = pathToFileURL(
 const nmServerUrl = pathToFileURL(
   join(repoRoot, 'apps/host-desktop/dist/main/vault-nm-server.js'),
 ).href;
+const trayIconUrl = pathToFileURL(join(repoRoot, 'apps/host-desktop/dist/main/tray-icon.js')).href;
+const localAppsUrl = pathToFileURL(
+  join(repoRoot, 'apps/host-desktop/dist/main/local-apps.js'),
+).href;
+const vaultTypesUrl = pathToFileURL(
+  join(repoRoot, 'apps/host-desktop/dist/shared/vault-types.js'),
+).href;
 
 const vaultCore = await import(vaultCoreUrl);
 const toolboxRegistry = await import(toolboxRegistryUrl);
@@ -37,6 +44,14 @@ const {
   CHROMIUM_STORE_EXTENSION_ID,
   VaultNativeMessagingServer,
 } = await import(nmServerUrl);
+const { buildTrayIconPngBuffer } = await import(trayIconUrl);
+const {
+  inspectPickedLocalAppPath,
+  isSelectableWindowsExeName,
+  listInstalledLocalApps,
+  parseMacInfoPlistXml,
+} = await import(localAppsUrl);
+const { formatQuickFillShortcutLabel } = await import(vaultTypesUrl);
 
 function encodeNativeFrame(obj) {
   const payload = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -503,5 +518,78 @@ describe('Password Vault Core & Security Invariants', () => {
       }
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('generates valid 1x and 2x PNG tray icons that decode cleanly', () => {
+    const png1x = buildTrayIconPngBuffer(18, [0, 0, 0]);
+    const png2x = buildTrayIconPngBuffer(36, [0, 0, 0]);
+    const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+    assert.ok(png1x.subarray(0, 8).equals(PNG_SIG), '1x tray icon must have PNG header');
+    assert.ok(png2x.subarray(0, 8).equals(PNG_SIG), '2x tray icon must have PNG header');
+    assert.equal(png1x.readUInt32BE(16), 18);
+    assert.equal(png1x.readUInt32BE(20), 18);
+    assert.equal(png2x.readUInt32BE(16), 36);
+    assert.equal(png2x.readUInt32BE(20), 36);
+  });
+
+  it('parses macOS Info.plist and inspects picked local desktop applications', async () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+      <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>com.example.DemoApp</string>
+        <key>CFBundleDisplayName</key><string>Demo &amp; Co</string>
+      </dict></plist>`;
+    const parsed = parseMacInfoPlistXml(xml);
+    assert.equal(parsed.bundleId, 'com.example.DemoApp');
+    assert.equal(parsed.displayName, 'Demo & Co');
+
+    assert.equal(isSelectableWindowsExeName('Navicat.exe'), true);
+    assert.equal(isSelectableWindowsExeName('unins000.exe'), false);
+    assert.equal(isSelectableWindowsExeName('Update.exe'), false);
+    assert.equal(isSelectableWindowsExeName('readme.txt'), false);
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ah-local-app-test-'));
+    try {
+      const fakeApp = join(tmpDir, 'My Studio.app');
+      mkdirSync(join(fakeApp, 'Contents'), { recursive: true });
+      writeFileSync(join(fakeApp, 'Contents', 'Info.plist'), xml, 'utf8');
+
+      const macPicked = await inspectPickedLocalAppPath(fakeApp, { platform: 'darwin' });
+      assert.deepEqual(macPicked, {
+        platform: 'darwin',
+        appIdentifier: 'com.example.DemoApp',
+        displayName: 'My Studio',
+        appPath: fakeApp,
+      });
+
+      const winPicked = await inspectPickedLocalAppPath('C:\\Tools\\Shortcut.lnk', {
+        platform: 'win32',
+        readShortcutLink: () => ({ target: 'C:\\Program Files\\Navicat\\Navicat.exe' }),
+      });
+      assert.equal(winPicked?.platform, 'win32');
+      assert.equal(winPicked?.appIdentifier, 'Navicat.exe');
+      assert.equal(winPicked?.displayName, 'Navicat');
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    if (process.platform === 'darwin') {
+      const installed = await listInstalledLocalApps({ forceRefresh: true });
+      assert.ok(installed.length > 0, 'Should discover installed macOS applications');
+      assert.ok(
+        installed.every((a) => a.appIdentifier.length > 0 && a.displayName.length > 0),
+        'Every discovered app must include displayName and appIdentifier',
+      );
+    }
+  });
+
+  it('formats Quick Fill shortcut labels concisely for macOS and Windows', () => {
+    assert.equal(formatQuickFillShortcutLabel('CommandOrControl+Shift+\\', 'darwin'), '⌘⇧\\');
+    assert.equal(formatQuickFillShortcutLabel('CommandOrControl+Alt+K', 'darwin'), '⌘⌥K');
+    assert.equal(
+      formatQuickFillShortcutLabel('CommandOrControl+Shift+\\', 'win32'),
+      'Ctrl+Shift+\\',
+    );
+    assert.equal(formatQuickFillShortcutLabel('', 'darwin'), '⌘⇧\\');
   });
 });

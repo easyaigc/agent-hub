@@ -31,6 +31,43 @@
   box-sizing: border-box;
 }
 
+/* Global sleek thin scrollbars: hidden at rest, revealed cleanly on hover or active scroll */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+  transition: background-color 160ms ease;
+}
+
+.is-scrollbar-visible::-webkit-scrollbar-thumb,
+.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: rgba(0, 0, 0, 0.22);
+}
+
+.is-scrollbar-visible::-webkit-scrollbar-thumb:hover,
+.is-scrolling::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(0, 0, 0, 0.38);
+}
+
+.is-scrollbar-visible::-webkit-scrollbar-thumb:active,
+.is-scrolling::-webkit-scrollbar-thumb:active {
+  background-color: rgba(0, 0, 0, 0.46);
+}
+
 html,
 body,
 #root {
@@ -179,7 +216,6 @@ body,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .sidebar-nav {
@@ -622,8 +658,16 @@ body,
 
 .content-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 12px var(--content-gutter) 28px;
+}
+
+.content-scroll.content-scroll-fill {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 12px var(--content-gutter) 14px;
 }
 
 .page-intro {
@@ -1274,6 +1318,43 @@ body,
 .rescue-screen,
 .rescue-screen * {
   box-sizing: border-box;
+}
+
+/* Global sleek thin scrollbars: hidden at rest, revealed cleanly on hover or active scroll */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+  transition: background-color 160ms ease;
+}
+
+.is-scrollbar-visible::-webkit-scrollbar-thumb,
+.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: rgba(0, 0, 0, 0.22);
+}
+
+.is-scrollbar-visible::-webkit-scrollbar-thumb:hover,
+.is-scrolling::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(0, 0, 0, 0.38);
+}
+
+.is-scrollbar-visible::-webkit-scrollbar-thumb:active,
+.is-scrolling::-webkit-scrollbar-thumb:active {
+  background-color: rgba(0, 0, 0, 0.46);
 }
 .rescue-screen:not(.rescue-standalone)::before {
   content: '';
@@ -2961,7 +3042,6 @@ body,
   padding: 0 10px 8px;
   max-height: 152px;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .sched-highfreq-group {
@@ -5443,9 +5523,19 @@ details[open] > .sched-disclosure svg:last-child,
 
 /* ==================== PASSWORD VAULT WORKSPACE ==================== */
 .vault-page {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.vault-clip-floating {
+  position: fixed;
+  right: 24px;
+  bottom: 50px;
+  z-index: 29;
 }
 
 .vault-clip-pill {
@@ -5453,13 +5543,16 @@ details[open] > .sched-disclosure svg:last-child,
   color: #ffffff !important;
   border-color: #1d1d1f !important;
   font-variant-numeric: tabular-nums;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
 }
 
 .vault-auth-card {
+  flex: 1;
+  min-height: 0;
+  margin-bottom: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 360px;
   padding: 28px 20px;
 }
 
@@ -5535,23 +5628,28 @@ details[open] > .sched-disclosure svg:last-child,
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-/* Responsive 3-column workspace keeping narrow 2-line list crisp even at 880x560 min window */
+/* Responsive 3-column workspace stretching cleanly to the bottom at every window size */
 .vault-workspace {
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: 112px 218px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 10px;
-  min-height: 440px;
-  align-items: start;
+  align-items: stretch;
 }
 
 @media (max-width: 960px) {
   .vault-workspace {
     grid-template-columns: 206px minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
   }
   .vault-cat-rail {
     grid-column: 1 / -1;
     flex-direction: row !important;
     overflow-x: auto;
+    overflow-y: hidden;
+    height: auto;
   }
 }
 
@@ -5560,6 +5658,8 @@ details[open] > .sched-disclosure svg:last-child,
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   padding: 6px;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -5606,7 +5706,7 @@ details[open] > .sched-disclosure svg:last-child,
   font-weight: 600;
 }
 
-/* Narrow High-Density 2-Line List Pane */
+/* Narrow High-Density 2-Line List Pane — stretches all the way to the bottom */
 .vault-list-pane {
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
@@ -5615,8 +5715,9 @@ details[open] > .sched-disclosure svg:last-child,
   display: flex;
   flex-direction: column;
   gap: 6px;
-  min-height: 440px;
-  max-height: 560px;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 .vault-search-input {
@@ -5638,6 +5739,7 @@ details[open] > .sched-disclosure svg:last-child,
 
 .vault-entry-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -5762,13 +5864,15 @@ details[open] > .sched-disclosure svg:last-child,
   color: var(--text-muted);
 }
 
-/* Detail Pane */
+/* Detail Pane — stretches cleanly to the bottom with independent body scroll */
 .vault-detail-pane {
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   padding: 14px;
-  min-height: 440px;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -5818,6 +5922,10 @@ details[open] > .sched-disclosure svg:last-child,
 }
 
 .vault-detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -6062,16 +6170,54 @@ details[open] > .sched-disclosure svg:last-child,
   user-select: none;
   font-size: 12px;
   font-weight: 500;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  list-style: none;
 }
 
-.vault-more-hint {
+.vault-more-summary::-webkit-details-marker {
+  display: none;
+}
+
+.vault-more-summary:hover {
+  background: rgba(0, 0, 0, 0.025);
+}
+
+.vault-more-title {
+  font-weight: 550;
+  color: var(--accent-hover);
+  white-space: nowrap;
+}
+
+.vault-more-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font-size: 11px;
   font-weight: 400;
   color: var(--text-muted);
+}
+
+.vault-more-meta-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vault-more-chevron {
+  display: inline-block;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-muted);
+  transition: transform 140ms ease;
+}
+
+.vault-more-chevron.is-open {
+  transform: rotate(180deg);
 }
 
 .vault-more-body {
@@ -6080,6 +6226,122 @@ details[open] > .sched-disclosure svg:last-child,
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* Local App Picker inside Create/Edit Modal */
+.vault-app-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  position: relative;
+}
+
+.vault-app-selected {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(0, 113, 227, 0.28);
+  background: #eef6ff;
+}
+
+.vault-app-selected-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.vault-app-selected-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vault-app-selected-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vault-app-picker-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vault-app-picker-bar .vault-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.vault-app-dropdown {
+  max-height: 176px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.1);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vault-app-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vault-app-option:hover,
+.vault-app-option.is-active {
+  background: #eef6ff;
+}
+
+.vault-app-option-name {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vault-app-option-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 55%;
+}
+
+.vault-app-dropdown-empty {
+  padding: 10px 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  text-align: center;
 }
 
 .vault-gen-preview {

@@ -1283,7 +1283,7 @@ export function App() {
           ) : (
             <div
               ref={contentScrollRef}
-              className="content-scroll"
+              className={`content-scroll${tab === 'toolbox' && activeTool === 'password-vault' ? ' content-scroll-fill' : ''}`}
               onScroll={(event) => {
                 const scrolled = event.currentTarget.scrollTop > 2;
                 setContentScrolled((prev) => (prev === scrolled ? prev : scrolled));

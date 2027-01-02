@@ -1,6 +1,7 @@
 import { BrowserWindow, globalShortcut, ipcMain, screen } from 'electron';
 import { resolve } from 'node:path';
 import { QUICK_FILL_IPC_CHANNELS, type QuickFillExecuteInputDto } from '../shared/ipc-contract.js';
+import { formatQuickFillShortcutLabel } from '../shared/vault-types.js';
 import type { VaultService } from './vault-service.js';
 
 /**
@@ -8,12 +9,21 @@ import type { VaultService } from './vault-service.js';
  * Uses its own minimal preload (`preload/quick-fill.cjs`) and dedicated IPC guard
  * strictly bound to `quickFillWindow.webContents.mainFrame` — NEVER shares mainWindow IPC!
  */
+export interface QuickFillWindowOptions {
+  onOpenMainWindow?: () => void;
+}
+
 export class QuickFillWindowController {
   private win: BrowserWindow | null = null;
+  private loadReady: Promise<void> | null = null;
+  private lastShownAt = 0;
   private registeredShortcut: string | null = null;
   private ipcRegistered = false;
 
-  constructor(private readonly vaultService: VaultService) {}
+  constructor(
+    private readonly vaultService: VaultService,
+    private readonly options: QuickFillWindowOptions = {},
+  ) {}
 
   registerIpc(): void {
     if (this.ipcRegistered) return;
@@ -49,6 +59,24 @@ export class QuickFillWindowController {
     });
 
     handleQf(QUICK_FILL_IPC_CHANNELS.execute, async (input: QuickFillExecuteInputDto) => {
+      const ctx = this.vaultService.getQuickFillContext();
+      const target = ctx.frontmost;
+      const isSelfTarget =
+        Boolean(target) &&
+        (target!.pid === process.pid ||
+          target!.appIdentifier === 'com.bcai.agenthub.hostmanager' ||
+          target!.appName === 'Agent Hub Host Manager');
+      if (input.mode !== 'copy-password' && isSelfTarget) {
+        const shortcut = formatQuickFillShortcutLabel(
+          this.registeredShortcut ?? this.vaultService.getSnapshot().settings.quickFillShortcut,
+          process.platform,
+        );
+        return {
+          ok: false,
+          errorCode: 'SELF_TARGET',
+          message: `切到目标应用后按 ${shortcut} 回填，或点「复制密码」`,
+        };
+      }
       return await this.vaultService.executeQuickFill(input, () => {
         this.hide();
       });
@@ -56,6 +84,11 @@ export class QuickFillWindowController {
 
     handleQf(QUICK_FILL_IPC_CHANNELS.dismiss, async () => {
       this.hide();
+    });
+
+    handleQf(QUICK_FILL_IPC_CHANNELS.openMainWindow, async () => {
+      this.hide();
+      this.options.onOpenMainWindow?.();
     });
   }
 
@@ -130,12 +163,25 @@ export class QuickFillWindowController {
     win.webContents.on('will-attach-webview', (event) => event.preventDefault());
 
     win.on('blur', () => {
+      if (Date.now() - this.lastShownAt < 400) {
+        return;
+      }
       if (win.isVisible()) {
         win.hide();
       }
     });
 
+    win.on('closed', () => {
+      if (this.win === win) {
+        this.win = null;
+        this.loadReady = null;
+      }
+    });
+
     const html = buildQuickFillHtml();
+    this.loadReady = new Promise<void>((resolveLoad) => {
+      win.webContents.once('did-finish-load', () => resolveLoad());
+    });
     void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
     this.win = win;
     return win;
@@ -153,11 +199,13 @@ export class QuickFillWindowController {
     const y = Math.round(display.workArea.y + Math.min(130, display.workArea.height * 0.16));
     win.setPosition(x, y, false);
 
-    if (win.webContents.isLoading()) {
-      await new Promise<void>((r) => win.webContents.once('did-finish-load', () => r()));
+    if (this.loadReady) {
+      await this.loadReady;
     }
+    this.lastShownAt = Date.now();
     win.webContents.send(QUICK_FILL_IPC_CHANNELS.onContextUpdated, ctx);
     win.show();
+    win.moveTop();
     win.focus();
   }
 
@@ -185,6 +233,13 @@ function buildQuickFillHtml(): string {
 <title>密码箱快速回填</title>
 <style>
   * { box-sizing: border-box; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-corner { background: transparent; }
+  *::-webkit-scrollbar-thumb { background-color: transparent; border-radius: 999px; border: 1px solid transparent; background-clip: content-box; transition: background-color 160ms ease; }
+  .is-scrollbar-visible::-webkit-scrollbar-thumb, .is-scrolling::-webkit-scrollbar-thumb { background-color: rgba(0, 0, 0, 0.22); }
+  .is-scrollbar-visible::-webkit-scrollbar-thumb:hover, .is-scrolling::-webkit-scrollbar-thumb:hover { background-color: rgba(0, 0, 0, 0.38); }
+  .is-scrollbar-visible::-webkit-scrollbar-thumb:active, .is-scrolling::-webkit-scrollbar-thumb:active { background-color: rgba(0, 0, 0, 0.46); }
   html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', sans-serif; background: #fff; color: #1d1d1f; font-size: 13px; overflow: hidden; user-select: none; }
   .shell { display: flex; flex-direction: column; height: 100vh; border: 1px solid rgba(0,0,0,0.12); }
   .top { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid rgba(0,0,0,0.08); }
@@ -200,10 +255,13 @@ function buildQuickFillHtml(): string {
   .btn-sm { font-size: 11px; padding: 3px 7px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.14); background: #fff; color: #1d1d1f; cursor: pointer; }
   .btn-sm:hover { border-color: #0071e3; color: #0062c4; }
   .btn-primary { background: #0071e3; color: #fff; border-color: #0071e3; }
+  .btn-primary:hover { background: #0062c4; border-color: #0062c4; color: #fff; }
   .lock-box { padding: 28px 20px; text-align: center; }
   .lock-input { width: 100%; max-width: 260px; padding: 7px 10px; border-radius: 8px; border: 1px solid rgba(0,0,0,0.18); margin: 10px 0; font-size: 13px; }
   .err { color: #b42318; font-size: 12px; margin-top: 6px; }
-  .foot { padding: 7px 12px; background: #f5f5f7; border-top: 1px solid rgba(0,0,0,0.08); font-size: 11.5px; color: #6e6e73; display: flex; justify-content: space-between; align-items: center; }
+  .foot { padding: 7px 12px; background: #f5f5f7; border-top: 1px solid rgba(0,0,0,0.08); font-size: 11.5px; color: #6e6e73; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .foot-status { min-width: 0; flex: 1; line-height: 1.35; white-space: normal; word-break: break-word; }
+  .foot-actions { display: flex; gap: 6px; flex: none; }
 </style>
 </head>
 <body>
@@ -214,8 +272,11 @@ function buildQuickFillHtml(): string {
   </div>
   <div id="body" class="list"></div>
   <div class="foot">
-    <span id="status-text">↑↓ 选择 · ↵ 回填 · Esc 关闭</span>
-    <button id="btn-close" type="button" class="btn-sm">关闭</button>
+    <span id="status-text" class="foot-status">↑↓ 选择 · ↵ 回填 · Esc 关闭</span>
+    <div class="foot-actions">
+      <button id="btn-main" type="button" class="btn-sm">打开主窗口</button>
+      <button id="btn-close" type="button" class="btn-sm">关闭</button>
+    </div>
   </div>
 </div>
 <script>
@@ -310,7 +371,37 @@ async function runFill(itemId, mode) {
   }
 }
 
+// Explicit hover & scroll scrollbar visibility controller (prevents Chromium paint stale state)
+(function bindQuickFillScrollbars() {
+  const listEl = document.getElementById('body');
+  if (!listEl) return;
+  let scrollTimer = null;
+  let hovered = false;
+  const setHovered = (next) => {
+    if (hovered === next) return;
+    hovered = next;
+    listEl.classList.toggle('is-scrollbar-visible', hovered);
+  };
+  document.addEventListener('mousemove', (ev) => {
+    const inside = ev.target instanceof Node && listEl.contains(ev.target) && listEl.scrollHeight > listEl.clientHeight + 1;
+    setHovered(inside);
+  }, { capture: true, passive: true });
+  listEl.addEventListener('mouseleave', () => setHovered(false), { passive: true });
+  document.addEventListener('pointerleave', () => setHovered(false), { passive: true });
+  document.documentElement.addEventListener('mouseleave', () => setHovered(false), { passive: true });
+  window.addEventListener('blur', () => setHovered(false), { passive: true });
+  listEl.addEventListener('scroll', () => {
+    listEl.classList.add('is-scrolling');
+    if (scrollTimer !== null) window.clearTimeout(scrollTimer);
+    scrollTimer = window.setTimeout(() => {
+      listEl.classList.remove('is-scrolling');
+      scrollTimer = null;
+    }, 700);
+  }, { passive: true });
+})();
+
 document.getElementById('q').addEventListener('input', () => { selectedIdx = 0; render(); });
+document.getElementById('btn-main').onclick = () => void window.hostDesktopQuickFill.openMainWindow();
 document.getElementById('btn-close').onclick = () => void window.hostDesktopQuickFill.dismiss();
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { void window.hostDesktopQuickFill.dismiss(); return; }
@@ -324,6 +415,14 @@ window.hostDesktopQuickFill.onContextUpdated((next) => {
   ctx = next;
   selectedIdx = 0;
   document.getElementById('q').value = '';
+  const statusEl = document.getElementById('status-text');
+  const isSelf =
+    next.frontmost &&
+    (next.frontmost.appIdentifier === 'com.bcai.agenthub.hostmanager' ||
+      next.frontmost.appName === 'Agent Hub Host Manager');
+  statusEl.textContent = isSelf
+    ? '切到目标应用后按快捷键回填，或直接点「复制密码」'
+    : '↑↓ 选择 · ↵ 回填 · Esc 关闭';
   render();
   if (!next.locked) setTimeout(() => document.getElementById('q').focus(), 20);
 });

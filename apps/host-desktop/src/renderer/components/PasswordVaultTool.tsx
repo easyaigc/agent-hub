@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  InstalledLocalAppOption,
   PasswordStrengthResult,
   TotpCodeResult,
   VaultItemCategory,
@@ -38,6 +39,7 @@ interface ItemFormState {
   category: VaultItemCategory;
   categoryTouched: boolean;
   appIdentifier: string;
+  appDisplayName: string;
   windowTitleContains: string;
   totpSecret: string;
   autoTypeSequence: string;
@@ -53,6 +55,7 @@ function createEmptyForm(): ItemFormState {
     category: 'web',
     categoryTouched: false,
     appIdentifier: '',
+    appDisplayName: '',
     windowTitleContains: '',
     totpSecret: '',
     autoTypeSequence: DEFAULT_AUTO_TYPE,
@@ -92,6 +95,10 @@ export function PasswordVaultTool({
   const [formSaving, setFormSaving] = useState(false);
   const [formStrength, setFormStrength] = useState<PasswordStrengthResult | null>(null);
   const [inlineRuleError, setInlineRuleError] = useState<string | null>(null);
+  const [installedApps, setInstalledApps] = useState<readonly InstalledLocalAppOption[]>([]);
+  const [loadingInstalledApps, setLoadingInstalledApps] = useState(false);
+  const [appQuery, setAppQuery] = useState('');
+  const [appDropdownOpen, setAppDropdownOpen] = useState(false);
 
   // Inline password rule state (directly under password input in create/edit form)
   const [inlineLen, setInlineLen] = useState(20);
@@ -204,6 +211,70 @@ export function PasswordVaultTool({
       cancelled = true;
     };
   }, [itemForm.password, itemModalOpen]);
+
+  // Load installed local desktop applications when Create/Edit modal opens
+  useEffect(() => {
+    if (!itemModalOpen) {
+      setAppDropdownOpen(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingInstalledApps(true);
+    void window.hostDesktop
+      .vaultListInstalledApps()
+      .then((apps) => {
+        if (!cancelled) setInstalledApps(apps);
+      })
+      .catch(() => {
+        if (!cancelled) setInstalledApps([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingInstalledApps(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [itemModalOpen]);
+
+  const filteredLocalApps = useMemo(() => {
+    const q = appQuery.trim().toLowerCase();
+    if (!q) return installedApps.slice(0, 60);
+    return installedApps
+      .filter(
+        (a) => a.displayName.toLowerCase().includes(q) || a.appIdentifier.toLowerCase().includes(q),
+      )
+      .slice(0, 60);
+  }, [appQuery, installedApps]);
+
+  const handleSelectLocalApp = useCallback((appOption: InstalledLocalAppOption) => {
+    setItemForm((prev) => ({
+      ...prev,
+      appIdentifier: appOption.appIdentifier,
+      appDisplayName: appOption.displayName,
+      category: prev.categoryTouched ? prev.category : prev.url.trim() ? prev.category : 'app',
+    }));
+    setAppQuery(appOption.displayName);
+    setAppDropdownOpen(false);
+  }, []);
+
+  const handlePickLocalAppDialog = useCallback(async () => {
+    try {
+      const res = await window.hostDesktop.vaultPickLocalApp();
+      if (res.canceled) return;
+      if (res.app) {
+        handleSelectLocalApp(res.app);
+        setInstalledApps((prev) =>
+          prev.some((a) => a.appIdentifier.toLowerCase() === res.app!.appIdentifier.toLowerCase())
+            ? prev
+            : [res.app!, ...prev],
+        );
+      } else if (res.errorMessage) {
+        onToast(res.errorMessage, 'danger');
+      }
+    } catch (err) {
+      onToast(formatUserVisibleError(err, '选择本地应用失败'), 'danger');
+    }
+  }, [handleSelectLocalApp, onToast]);
 
   // Standalone generator refresh
   const refreshStandaloneGenerator = useCallback(async () => {
@@ -446,9 +517,15 @@ export function PasswordVaultTool({
   };
 
   const openCreateModal = () => {
-    setItemForm(createEmptyForm());
+    const isAppFilter = filter === 'app';
+    setItemForm({
+      ...createEmptyForm(),
+      ...(isAppFilter ? { category: 'app', categoryTouched: true } : {}),
+    });
     setFormShowPassword(false);
-    setFormMoreExpanded(false); // ALWAYS collapsed by default
+    setFormMoreExpanded(isAppFilter);
+    setAppQuery('');
+    setAppDropdownOpen(false);
     setInlineRuleError(null);
     setItemModalOpen(true);
   };
@@ -456,6 +533,17 @@ export function PasswordVaultTool({
   const openEditModal = async (item: VaultItemSummary) => {
     try {
       const sec = await window.hostDesktop.vaultRevealSecret(item.id);
+      const firstApp = item.apps[0];
+      const nextAppId = firstApp?.appIdentifier ?? '';
+      const nextAppName = firstApp?.displayName || nextAppId;
+      const hasMoreValues = Boolean(
+        item.category !== 'web' ||
+        nextAppId ||
+        firstApp?.windowTitleContains ||
+        sec.totpSecret ||
+        sec.notes ||
+        (item.autoTypeSequence && item.autoTypeSequence !== DEFAULT_AUTO_TYPE),
+      );
       setItemForm({
         id: item.id,
         title: item.title,
@@ -464,14 +552,17 @@ export function PasswordVaultTool({
         url: item.urls[0]?.url ?? '',
         category: item.category,
         categoryTouched: true, // Preserve existing category even when collapsed!
-        appIdentifier: item.apps[0]?.appIdentifier ?? '',
-        windowTitleContains: item.apps[0]?.windowTitleContains ?? '',
+        appIdentifier: nextAppId,
+        appDisplayName: nextAppName,
+        windowTitleContains: firstApp?.windowTitleContains ?? '',
         totpSecret: sec.totpSecret ?? '',
         autoTypeSequence: item.autoTypeSequence || DEFAULT_AUTO_TYPE,
         notes: sec.notes,
       });
+      setAppQuery(nextAppName);
+      setAppDropdownOpen(false);
       setFormShowPassword(false); // Masked by default on edit too
-      setFormMoreExpanded(false); // ALWAYS collapsed by default per dual-review P1-8
+      setFormMoreExpanded(hasMoreValues);
       setInlineRuleError(null);
       setItemModalOpen(true);
     } catch (err) {
@@ -525,7 +616,7 @@ export function PasswordVaultTool({
               {
                 platform: window.hostDesktop.platform === 'win32' ? 'win32' : 'darwin',
                 appIdentifier: cleanApp,
-                displayName: cleanApp,
+                displayName: itemForm.appDisplayName.trim() || cleanApp,
                 windowTitleContains: itemForm.windowTitleContains.trim() || undefined,
               },
             ]
@@ -636,17 +727,6 @@ export function PasswordVaultTool({
               onClick={onTogglePin}
             >
               {pinned ? '已固定到首页' : '固定到首页'}
-            </button>
-          )}
-          {clipboardRemaining > 0 && (
-            <button
-              type="button"
-              className="btn btn-sm vault-clip-pill"
-              data-testid="vault-clipboard-pill"
-              title="点击立即清空剪贴板"
-              onClick={() => void window.hostDesktop.vaultClearClipboardNow()}
-            >
-              剪贴板 {clipboardRemaining}s · 清空
             </button>
           )}
           <button
@@ -1052,11 +1132,15 @@ export function PasswordVaultTool({
                         <span>本地应用：</span>
                         <code>
                           {selectedItem.apps
-                            .map((a) =>
-                              a.windowTitleContains
-                                ? `${a.appIdentifier} (${a.windowTitleContains})`
-                                : a.appIdentifier,
-                            )
+                            .map((a) => {
+                              const base =
+                                a.displayName && a.displayName !== a.appIdentifier
+                                  ? `${a.displayName} (${a.appIdentifier})`
+                                  : a.appIdentifier;
+                              return a.windowTitleContains
+                                ? `${base} [${a.windowTitleContains}]`
+                                : base;
+                            })
                             .join(', ')}
                         </code>
                       </div>
@@ -1243,7 +1327,7 @@ export function PasswordVaultTool({
                 />
               </label>
 
-              {/* Collapsible Default / Advanced Options (ALWAYS collapsed by default!) */}
+              {/* Expandable More Options (clean "展开更多选项" / "收起更多选项" trigger) */}
               <details
                 className="vault-more-details"
                 data-testid="vault-form-more-details"
@@ -1251,8 +1335,20 @@ export function PasswordVaultTool({
                 onToggle={(e) => setFormMoreExpanded(e.currentTarget.open)}
               >
                 <summary className="vault-more-summary">
-                  <span>更多选项（分类 / 本地应用 / 2FA / 回填序列 / 备注）</span>
-                  <span className="vault-more-hint">{formMoreExpanded ? '收起' : '默认折叠'}</span>
+                  <span className="vault-more-title">
+                    {formMoreExpanded ? '收起更多选项' : '展开更多选项'}
+                  </span>
+                  <span className="vault-more-meta">
+                    <span className="vault-more-meta-text">
+                      分类 · 本地应用 · 2FA · 回填序列 · 备注
+                    </span>
+                    <span
+                      className={`vault-more-chevron${formMoreExpanded ? ' is-open' : ''}`}
+                      aria-hidden="true"
+                    >
+                      ▾
+                    </span>
+                  </span>
                 </summary>
                 <div className="vault-more-body">
                   <label className="vault-form-field">
@@ -1274,19 +1370,122 @@ export function PasswordVaultTool({
                       <option value="secret">安全笔记 / API 密钥</option>
                     </select>
                   </label>
-                  <label className="vault-form-field">
-                    <span>关联本地 App（Bundle ID 或 Windows .exe）</span>
-                    <input
-                      type="text"
-                      className="vault-input is-mono"
-                      data-testid="vault-form-app"
-                      placeholder="如 com.premiumsoft.NavicatPremium 或 Navicat.exe"
-                      value={itemForm.appIdentifier}
-                      onChange={(e) =>
-                        setItemForm((p) => ({ ...p, appIdentifier: e.target.value }))
-                      }
-                    />
-                  </label>
+                  <div className="vault-form-field">
+                    <span>关联本地 App</span>
+                    <div className="vault-app-picker" data-testid="vault-local-app-picker">
+                      {itemForm.appIdentifier && (
+                        <div className="vault-app-selected">
+                          <div className="vault-app-selected-info">
+                            <span className="vault-app-selected-name">
+                              {itemForm.appDisplayName || itemForm.appIdentifier}
+                            </span>
+                            {itemForm.appDisplayName &&
+                              itemForm.appDisplayName !== itemForm.appIdentifier && (
+                                <span className="vault-app-selected-id">
+                                  {itemForm.appIdentifier}
+                                </span>
+                              )}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              setItemForm((p) => ({
+                                ...p,
+                                appIdentifier: '',
+                                appDisplayName: '',
+                              }));
+                              setAppQuery('');
+                            }}
+                          >
+                            清除
+                          </button>
+                        </div>
+                      )}
+                      <div className="vault-app-picker-bar">
+                        <input
+                          type="text"
+                          className="vault-input"
+                          data-testid="vault-form-app"
+                          placeholder={
+                            loadingInstalledApps
+                              ? '正在扫描本机已安装应用…'
+                              : '搜索选择本机已安装 App，或手动输入标识'
+                          }
+                          value={appQuery}
+                          onFocus={() => setAppDropdownOpen(true)}
+                          onBlur={() => setAppDropdownOpen(false)}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAppQuery(val);
+                            setAppDropdownOpen(true);
+                            const exact = installedApps.find(
+                              (a) =>
+                                a.displayName.toLowerCase() === val.trim().toLowerCase() ||
+                                a.appIdentifier.toLowerCase() === val.trim().toLowerCase(),
+                            );
+                            if (exact) {
+                              setItemForm((p) => ({
+                                ...p,
+                                appIdentifier: exact.appIdentifier,
+                                appDisplayName: exact.displayName,
+                              }));
+                            } else {
+                              setItemForm((p) => ({
+                                ...p,
+                                appIdentifier: val.trim(),
+                                appDisplayName: val.trim(),
+                              }));
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          data-testid="vault-pick-local-app-btn"
+                          onClick={() => void handlePickLocalAppDialog()}
+                        >
+                          选择应用…
+                        </button>
+                      </div>
+                      {appDropdownOpen && (
+                        <div className="vault-app-dropdown" data-testid="vault-local-app-dropdown">
+                          {filteredLocalApps.length === 0 ? (
+                            <div className="vault-app-dropdown-empty">
+                              {loadingInstalledApps
+                                ? '正在读取本机应用列表…'
+                                : '未找到匹配应用，可点右侧「选择应用…」从系统选取'}
+                            </div>
+                          ) : (
+                            filteredLocalApps.map((appOption) => (
+                              <button
+                                key={appOption.appIdentifier}
+                                type="button"
+                                className={`vault-app-option${
+                                  itemForm.appIdentifier.toLowerCase() ===
+                                  appOption.appIdentifier.toLowerCase()
+                                    ? ' is-active'
+                                    : ''
+                                }`}
+                                onMouseDown={(ev) => {
+                                  // Prevent input blur before selection completes
+                                  ev.preventDefault();
+                                  handleSelectLocalApp(appOption);
+                                }}
+                              >
+                                <span className="vault-app-option-name">
+                                  {appOption.displayName}
+                                </span>
+                                <span className="vault-app-option-id">
+                                  {appOption.appIdentifier}
+                                </span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
                   <label className="vault-form-field">
                     <span>窗口标题匹配词（可选）</span>
                     <input
@@ -1516,6 +1715,21 @@ export function PasswordVaultTool({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Fixed floating clipboard countdown pill (zero layout shift across all toolbar widths) */}
+      {clipboardRemaining > 0 && (
+        <div className="vault-clip-floating">
+          <button
+            type="button"
+            className="btn btn-sm vault-clip-pill"
+            data-testid="vault-clipboard-pill"
+            title="点击立即清空剪贴板"
+            onClick={() => void window.hostDesktop.vaultClearClipboardNow()}
+          >
+            剪贴板 {clipboardRemaining}s · 清空
+          </button>
         </div>
       )}
 

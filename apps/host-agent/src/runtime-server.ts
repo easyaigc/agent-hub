@@ -1431,21 +1431,26 @@ export async function startRuntimeServer() {
         if (localEw) {
           localAgents.push('easywork');
           try {
-            const ewWs = await fetchEasyWorkWorkspace(registry, localEw.id, {
-              archived: 'active',
-              threadsOnly: true,
-              limit: 80,
-            });
-            for (const t of ewWs.threads) {
-              localConversations.push({
-                agent: 'easywork',
-                id: t.id,
-                title: t.title || t.id,
-                projectId: t.projectId ?? null,
-                ...(t.projectName ? { projectName: t.projectName } : {}),
-                state: t.state || 'unknown',
-                ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
-              });
+            const ewWs = await Promise.race([
+              fetchEasyWorkWorkspace(registry, localEw.id, {
+                archived: 'active',
+                threadsOnly: true,
+                limit: 80,
+              }),
+              new Promise<null>((resolveTimeout) => setTimeout(() => resolveTimeout(null), 1_500)),
+            ]);
+            if (ewWs) {
+              for (const t of ewWs.threads) {
+                localConversations.push({
+                  agent: 'easywork',
+                  id: t.id,
+                  title: t.title || t.id,
+                  projectId: t.projectId ?? null,
+                  ...(t.projectName ? { projectName: t.projectName } : {}),
+                  state: t.state || 'unknown',
+                  ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
+                });
+              }
             }
           } catch {
             /* Local EasyWork temporarily unavailable */

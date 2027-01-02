@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AttentionSnapshotResult,
   CreateEventSubscriptionInput,
@@ -10,12 +10,63 @@ import type {
 } from '@codex-manage/protocol';
 import type { DesktopEventSubscriptionsSnapshotDto } from '../../shared/ipc-contract.js';
 import { formatUserVisibleError } from '../../shared/redaction.js';
-import { EventRuleEditor } from './EventRuleEditor.js';
+import { AppDialog } from './AppDialog.js';
+import { EventRuleEditor, type EventRulePreset } from './EventRuleEditor.js';
 
 interface EventSubscriptionsPageProps {
   onToast: (text: string, tone?: 'success' | 'danger' | 'neutral') => void;
   onRuleCountChange?: (count: number) => void;
 }
+
+const BUILTIN_EVENT_PRESETS: readonly (EventRulePreset & {
+  scopeLabel: string;
+  actionPrefix: string;
+  targetSlotLabel: string;
+  actionSuffix?: string;
+})[] = [
+  {
+    id: 'preset-local-attention',
+    name: '本机待办同步到指定对话',
+    description: '本机出现审批、提问或待确认计划时，立即交由指定的目标对话处理。',
+    eventTypes: ['approval', 'question', 'plan'],
+    sourceHostMode: 'self',
+    sourceAgents: [],
+    sessionMode: 'existing',
+    deliveryMode: 'steer',
+    scopeLabel: '本机',
+    actionPrefix: '交由',
+    targetSlotLabel: '指定目标对话',
+    actionSuffix: '处理',
+  },
+  {
+    id: 'preset-all-paired-attention',
+    name: '跨机全设备待办集中处理',
+    description: '本机及全部已配对设备出现审批、提问或待确认计划时，统一交由指定的目标对话处理。',
+    eventTypes: ['approval', 'question', 'plan'],
+    sourceHostMode: 'all_paired',
+    sourceAgents: [],
+    sessionMode: 'existing',
+    deliveryMode: 'steer',
+    requiresLocalOwner: true,
+    scopeLabel: '本机 + 全部已配对设备',
+    actionPrefix: '统一交由',
+    targetSlotLabel: '指定目标对话',
+    actionSuffix: '处理',
+  },
+  {
+    id: 'preset-failure-new-session',
+    name: '任务异常自动新建对话排查',
+    description: '本机任务异常失败或提交结果未知时，自动新建独立对话跟进排查。',
+    eventTypes: ['failed', 'uncertain'],
+    sourceHostMode: 'self',
+    sourceAgents: [],
+    sessionMode: 'new',
+    scopeLabel: '本机',
+    actionPrefix: '自动',
+    targetSlotLabel: '新建独立对话',
+    actionSuffix: '排查',
+  },
+];
 
 const EVENT_TYPE_LABELS: Record<string, string> = {
   approval: '审批',
@@ -26,6 +77,17 @@ const EVENT_TYPE_LABELS: Record<string, string> = {
   completed: '完成',
   paused: '暂停',
   interrupted: '中断',
+};
+
+const EVENT_TYPE_TONE: Record<string, string> = {
+  approval: 'amber',
+  question: 'blue',
+  plan: 'indigo',
+  failed: 'rose',
+  uncertain: 'orange',
+  completed: 'green',
+  paused: 'neutral',
+  interrupted: 'neutral',
 };
 
 const SOURCE_STATE_LABELS: Record<string, [string, 'success' | 'warn' | 'danger' | 'neutral']> = {
@@ -66,6 +128,10 @@ export function EventSubscriptionsPage({
   const [saving, setSaving] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<EventSubscriptionRule | null>(null);
+  const [presetDraft, setPresetDraft] = useState<EventRulePreset | null>(null);
+  const [showUnusedPresets, setShowUnusedPresets] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'paused' | 'presets'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [deliveriesModal, setDeliveriesModal] = useState<{
     ruleName: string;
     records: readonly EventDeliveryRecord[];
@@ -109,22 +175,18 @@ export function EventSubscriptionsPage({
         setLoadedHostKey(hostKey);
         setSnapshot(snap);
         onRuleCountChange?.(snap.result?.rules.filter((r) => r.enabled).length ?? 0);
+        // Unblock page rendering immediately once rule list returns (~200ms).
+        // Fetch routing targets in the background without delaying presets or rule list!
+        setLoading(false);
         if (snap.result) {
-          const [tgtsRes, attnRes] = await Promise.allSettled([
-            window.hostDesktop.listEventRoutingTargets({ hostKey }),
-            window.hostDesktop.getAttentionSnapshot({
-              hostKey,
-              includeRemote: hostKey === 'local',
-            }),
-          ]);
-          if (seq !== loadSeqRef.current) return;
-          setTargets(tgtsRes.status === 'fulfilled' ? tgtsRes.value : null);
-          if (attnRes.status === 'fulfilled') {
-            setAttention(attnRes.value);
-            setAttentionError(null);
-          } else {
-            setAttentionError(formatUserVisibleError(attnRes.reason, '读取活跃待办快照失败'));
-          }
+          void window.hostDesktop
+            .listEventRoutingTargets({ hostKey })
+            .then((tgts) => {
+              if (seq === loadSeqRef.current) setTargets(tgts);
+            })
+            .catch(() => {
+              /* Fallback to snapshot.hosts inside editor */
+            });
         } else {
           setTargets(null);
           setAttention(null);
@@ -132,11 +194,8 @@ export function EventSubscriptionsPage({
         }
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
+        setLoading(false);
         onToast(formatUserVisibleError(err, '读取事件订阅规则失败'), 'danger');
-      } finally {
-        if (seq === loadSeqRef.current) {
-          setLoading(false);
-        }
       }
     },
     [selectedHostKey, onRuleCountChange, onToast],
@@ -150,6 +209,7 @@ export function EventSubscriptionsPage({
     setAttentionError(null);
     setEditorOpen(false);
     setEditingRule(null);
+    setPresetDraft(null);
     setTestModal(null);
     setDeliveriesModal(null);
     void loadData(selectedHostKey);
@@ -183,6 +243,7 @@ export function EventSubscriptionsPage({
       if (seq !== loadSeqRef.current) return;
       setEditorOpen(false);
       setEditingRule(null);
+      setPresetDraft(null);
       onToast('事件订阅规则已创建', 'success');
       await loadData(hostKey);
     } finally {
@@ -203,6 +264,7 @@ export function EventSubscriptionsPage({
       if (seq !== loadSeqRef.current) return;
       setEditorOpen(false);
       setEditingRule(null);
+      setPresetDraft(null);
       onToast('事件订阅规则已更新', 'success');
       await loadData(hostKey);
     } finally {
@@ -326,13 +388,20 @@ export function EventSubscriptionsPage({
     }
   };
 
-  const hostNameById = new Map<string, string>();
-  for (const h of targets?.hosts ?? []) {
-    hostNameById.set(h.hostId, h.isLocal ? `${h.name}（本机）` : h.name);
-  }
+  const hostNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const h of snapshot?.hosts ?? []) {
+      if (h.hostId) map.set(h.hostId, h.isLocal ? `${h.hostName}（本机）` : h.hostName);
+    }
+    for (const h of targets?.hosts ?? []) {
+      map.set(h.hostId, h.isLocal ? `${h.name}（本机）` : h.name);
+    }
+    return map;
+  }, [snapshot?.hosts, targets?.hosts]);
+
   const formatHosts = (hosts: EventSubscriptionRule['match']['hosts']) => {
-    if (hosts === 'self') return '仅当前托管机';
-    if (hosts === 'all_paired') return '当前机 + 全部已配对设备';
+    if (hosts === 'self') return '仅本机';
+    if (hosts === 'all_paired') return '全设备（跨机）';
     return hosts
       .map((id) => (id === 'self' ? '本机' : (hostNameById.get(id) ?? id.slice(0, 8))))
       .join('、');
@@ -342,49 +411,103 @@ export function EventSubscriptionsPage({
   const sources = snapshot?.result?.sources ?? [];
   const activeCount = attention?.items.length ?? snapshot?.result?.activeAttentionCount ?? 0;
 
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const filteredRules = useMemo(() => {
+    if (statusFilter === 'presets') return [];
+    return rules.filter((rule) => {
+      if (statusFilter === 'enabled' && !rule.enabled) return false;
+      if (statusFilter === 'paused' && rule.enabled) return false;
+      if (!normalizedQuery) return true;
+      const eventLabels = rule.match.eventTypes.map((t) => EVENT_TYPE_LABELS[t] ?? t).join(' ');
+      const targetText = `${rule.handler.agent} ${rule.handler.threadTitleHint ?? ''} ${rule.handler.threadId}`;
+      const hay =
+        `${rule.name} ${rule.description ?? ''} ${eventLabels} ${targetText}`.toLowerCase();
+      return hay.includes(normalizedQuery);
+    });
+  }, [rules, statusFilter, normalizedQuery]);
+
+  const availablePresets = useMemo(() => {
+    if (statusFilter === 'enabled' || statusFilter === 'paused') return [];
+    const existingNames = new Set(rules.map((r) => r.name.trim()));
+    return BUILTIN_EVENT_PRESETS.filter((p) => {
+      if (p.requiresLocalOwner && activeHostKey !== 'local') return false;
+      if (existingNames.has(p.name.trim())) return false;
+      if (!normalizedQuery) return true;
+      const eventLabels = p.eventTypes.map((t) => EVENT_TYPE_LABELS[t] ?? t).join(' ');
+      const hay = `${p.name} ${p.description} ${eventLabels}`.toLowerCase();
+      return hay.includes(normalizedQuery);
+    });
+  }, [rules, activeHostKey, statusFilter, normalizedQuery]);
+
+  const showPresetsExpanded =
+    statusFilter === 'presets' ||
+    Boolean(normalizedQuery) ||
+    rules.length === 0 ||
+    showUnusedPresets;
+
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
-      <div
-        className="card"
-        style={{
-          padding: 14,
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: 10,
-          alignItems: 'center',
-          justifyContent: 'space-between',
-        }}
-      >
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <span className="pref-desc" style={{ margin: 0 }}>
-              规则托管主机
-            </span>
-            <select
-              className="input"
-              style={{ width: 'auto', minWidth: 200 }}
-              value={selectedHostKey}
-              onChange={(e) => setSelectedHostKey(e.target.value)}
-            >
-              {(snapshot?.hosts ?? []).map((h) => (
-                <option key={h.hostKey} value={h.hostKey}>
-                  {h.hostName}
-                  {h.isLocal ? '（本机）' : ''}
-                  {!h.reachable ? ' · 未连接' : !h.supported ? ' · 版本较旧' : ''}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setShowAttentionBoard((v) => !v)}
+    <div style={{ display: 'grid', gap: 12 }}>
+      <div className="event-toolbar">
+        <div className="event-toolbar-left">
+          <select
+            className="input event-toolbar-filter"
+            aria-label="筛选规则状态"
+            value={statusFilter}
+            onChange={(e) =>
+              setStatusFilter(e.target.value as 'all' | 'enabled' | 'paused' | 'presets')
+            }
           >
-            实时待办状态板（{activeCount}）
-          </button>
+            <option value="all">全部规则（{rules.length}）</option>
+            <option value="enabled">运行中（{rules.filter((r) => r.enabled).length}）</option>
+            <option value="paused">已暂停（{rules.filter((r) => !r.enabled).length}）</option>
+            <option value="presets">预设模板（未启动）</option>
+          </select>
+
+          <div className="event-toolbar-search">
+            <span className="event-conv-search-icon" aria-hidden="true">
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              >
+                <circle cx="7" cy="7" r="4.8" />
+                <path d="m10.8 10.8 3 3" />
+              </svg>
+            </span>
+            <input
+              type="text"
+              className="input event-toolbar-search-input"
+              aria-label="搜索事件订阅规则"
+              placeholder="搜索规则名称、事件或对话…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="event-conv-clear"
+                aria-label="清空搜索"
+                onClick={() => setSearchQuery('')}
+              >
+                ×
+              </button>
+            )}
+          </div>
         </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div className="event-toolbar-right">
+          <button
+            type="button"
+            className={`btn btn-sm${showAttentionBoard ? ' is-active' : ''}`}
+            onClick={() => setShowAttentionBoard((v) => !v)}
+          >
+            待办（{activeCount}）
+          </button>
           <button
             type="button"
             className="btn btn-sm"
@@ -396,41 +519,69 @@ export function EventSubscriptionsPage({
           <button
             type="button"
             className="btn btn-sm btn-primary"
-            disabled={!snapshot?.result}
+            disabled={Boolean(snapshot?.error)}
             onClick={() => {
               setEditingRule(null);
+              setPresetDraft(null);
               setEditorOpen(true);
             }}
           >
-            + 新建事件规则
+            + 新建规则
           </button>
         </div>
       </div>
 
       {snapshot?.error && (
-        <div className="card" style={{ padding: 14 }}>
+        <div className="card" style={{ padding: 12 }}>
           <span className="pill pill-danger">{snapshot.error}</span>
         </div>
       )}
 
-      {sources.length > 0 && (
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <span className="pref-desc" style={{ margin: 0 }}>
-            事件源状态：
-          </span>
-          {sources.map((src) => {
-            const [label, tone] = SOURCE_STATE_LABELS[src.state] ?? [src.state, 'neutral'];
-            return (
-              <span
-                key={src.hostId}
-                className={`pill pill-${tone}`}
-                title={src.lastError ?? undefined}
-              >
-                {src.hostName}
-                {src.isLocal ? '（本机）' : ''} · {label} · 待办 {src.activeAttentionCount}
+      {(sources.length > 0 || (snapshot?.hosts?.length ?? 0) > 1) && (
+        <div className="event-status-strip">
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            {sources.length > 0 && (
+              <>
+                <span className="pref-desc" style={{ margin: 0 }}>
+                  事件源：
+                </span>
+                {sources.map((src) => {
+                  const [label, tone] = SOURCE_STATE_LABELS[src.state] ?? [src.state, 'neutral'];
+                  return (
+                    <span
+                      key={src.hostId}
+                      className={`pill pill-${tone}`}
+                      title={src.lastError ?? undefined}
+                    >
+                      {src.hostName}
+                      {src.isLocal ? '（本机）' : ''} · {label} · 待办 {src.activeAttentionCount}
+                    </span>
+                  );
+                })}
+              </>
+            )}
+          </div>
+          {(snapshot?.hosts?.length ?? 0) > 1 && (
+            <label className="event-host-mini">
+              <span className="pref-desc" style={{ margin: 0 }}>
+                托管机
               </span>
-            );
-          })}
+              <select
+                className="input event-host-mini-select"
+                aria-label="切换规则托管机"
+                value={selectedHostKey}
+                onChange={(e) => setSelectedHostKey(e.target.value)}
+              >
+                {(snapshot?.hosts ?? []).map((h) => (
+                  <option key={h.hostKey} value={h.hostKey}>
+                    {h.hostName}
+                    {h.isLocal ? '（本机）' : ''}
+                    {!h.reachable ? ' · 未连接' : !h.supported ? ' · 旧版' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
       )}
 
@@ -514,147 +665,243 @@ export function EventSubscriptionsPage({
         </div>
       )}
 
-      {!loading && snapshot?.result && rules.length === 0 && (
-        <div className="card" style={{ padding: 24, textAlign: 'center' }}>
-          <div className="pref-label" style={{ marginBottom: 6 }}>
-            尚未配置事件订阅规则
-          </div>
-          <div className="pref-desc" style={{ marginBottom: 14 }}>
-            配置后，当本机或已配对电脑上的对话爆发审批、提问或待确认计划时，Host
-            将第一时间自动同步并 Steer 唤醒指定的总控对话。
-          </div>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => {
-              setEditingRule(null);
-              setEditorOpen(true);
-            }}
-          >
-            + 创建第一条事件订阅规则
-          </button>
+      {filteredRules.length > 0 && (
+        <div style={{ display: 'grid', gap: 10 }}>
+          {filteredRules.map((rule) => {
+            const last = rule.lastDelivery;
+            const lastBadge = last
+              ? (DELIVERY_STATUS_LABELS[last.status] ?? [last.status, 'neutral'])
+              : null;
+            const targetHostLabel =
+              rule.handler.hostId === 'self'
+                ? '本机'
+                : (hostNameById.get(rule.handler.hostId) ?? rule.handler.hostId.slice(0, 8));
+            const isNewSession = rule.handler.sessionMode === 'new';
+            return (
+              <div
+                key={rule.id}
+                className="card"
+                style={{ padding: '12px 14px', display: 'grid', gap: 6 }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong>{rule.name}</strong>
+                    <span className={`pill ${rule.enabled ? 'pill-success' : 'pill-neutral'}`}>
+                      {rule.enabled ? '运行中' : '已暂停'}
+                    </span>
+                    <span className="pill pill-neutral">
+                      {isNewSession
+                        ? '新建对话'
+                        : rule.handler.deliveryMode === 'steer'
+                          ? 'Steer'
+                          : rule.handler.deliveryMode}
+                    </span>
+                    {lastBadge && (
+                      <span
+                        className={`pill pill-${lastBadge[1]}`}
+                        title={last?.errorMessage ?? undefined}
+                      >
+                        最近：{lastBadge[0]}
+                      </span>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleToggle(rule)}
+                    >
+                      {rule.enabled ? '暂停' : '启用'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleDryRunTest(rule)}
+                    >
+                      试运行
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleShowDeliveries(rule)}
+                    >
+                      日志
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setPresetDraft(null);
+                        setEditingRule(rule);
+                        setEditorOpen(true);
+                      }}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleDelete(rule)}
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+
+                {rule.description && (
+                  <div className="pref-desc" style={{ margin: 0 }}>
+                    {rule.description}
+                  </div>
+                )}
+
+                <div className="event-rule-flow">
+                  <span className="event-flow-text">当</span>
+                  <span className="event-tag event-tag--scope">
+                    {formatHosts(rule.match.hosts)}
+                    {rule.match.agents.length > 0 ? ` · ${rule.match.agents.join('/')}` : ''}
+                  </span>
+                  <span className="event-flow-text">出现</span>
+                  {rule.match.eventTypes.map((t) => (
+                    <span
+                      key={t}
+                      className={`event-tag event-tag--${EVENT_TYPE_TONE[t] ?? 'neutral'}`}
+                    >
+                      {EVENT_TYPE_LABELS[t] ?? t}
+                    </span>
+                  ))}
+                  <span className="event-flow-arrow" aria-hidden="true">
+                    →
+                  </span>
+                  <span className="event-flow-text">{isNewSession ? '自动' : '交由'}</span>
+                  <span className="event-tag event-tag--target">
+                    {targetHostLabel} · {rule.handler.agent} ·{' '}
+                    {isNewSession
+                      ? rule.handler.threadTitleHint
+                        ? `新建对话（${rule.handler.threadTitleHint}）`
+                        : '每次新建对话'
+                      : rule.handler.threadTitleHint || rule.handler.threadId.slice(0, 12)}
+                  </span>
+                  <span className="event-flow-text">处理</span>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 
-      <div style={{ display: 'grid', gap: 12 }}>
-        {rules.map((rule) => {
-          const last = rule.lastDelivery;
-          const lastBadge = last
-            ? (DELIVERY_STATUS_LABELS[last.status] ?? [last.status, 'neutral'])
-            : null;
-          const targetHostLabel =
-            rule.handler.hostId === 'self'
-              ? '当前托管机'
-              : (hostNameById.get(rule.handler.hostId) ?? rule.handler.hostId.slice(0, 8));
-          return (
-            <div key={rule.id} className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 10,
-                  flexWrap: 'wrap',
-                }}
+      {!snapshot?.error && availablePresets.length > 0 && (
+        <div className="event-presets-panel">
+          <div className="event-presets-head">
+            <div className="event-presets-title-group">
+              <span className="event-presets-heading">
+                {rules.length === 0 ? '预设规则' : '更多预设规则'}
+              </span>
+              <span className="event-presets-sub">未启动 · 关联对话即可快速启用</span>
+            </div>
+            {rules.length > 0 && statusFilter !== 'presets' && !normalizedQuery && (
+              <button
+                type="button"
+                className="event-link-toggle"
+                onClick={() => setShowUnusedPresets((v) => !v)}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <strong>{rule.name}</strong>
-                  <span className={`pill ${rule.enabled ? 'pill-success' : 'pill-neutral'}`}>
-                    {rule.enabled ? '运行中' : '已暂停'}
-                  </span>
-                  <span className="pill pill-neutral">
-                    模式：
-                    {rule.handler.deliveryMode === 'steer'
-                      ? 'Steer 立即介入'
-                      : rule.handler.deliveryMode}
-                  </span>
-                  {lastBadge && (
-                    <span
-                      className={`pill pill-${lastBadge[1]}`}
-                      title={last?.errorMessage ?? undefined}
-                    >
-                      最近：{lastBadge[0]}
-                    </span>
-                  )}
-                </div>
+                {showPresetsExpanded ? '收起' : `展开（${availablePresets.length}）`}
+              </button>
+            )}
+          </div>
 
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {showPresetsExpanded && (
+            <div className="event-preset-group" role="list" aria-label="预设事件订阅规则">
+              {availablePresets.map((preset) => (
+                <div key={preset.id} className="event-preset-row" role="listitem">
+                  <div className="event-preset-main">
+                    <div className="event-preset-line1">
+                      <span className="event-preset-dot" aria-hidden="true" />
+                      <span className="event-preset-name">{preset.name}</span>
+                      <span className="event-preset-status">未启动</span>
+                    </div>
+                    <div className="event-preset-flow">
+                      <span className="event-flow-text">当</span>
+                      <span className="event-tag event-tag--scope">{preset.scopeLabel}</span>
+                      <span className="event-flow-text">出现</span>
+                      {preset.eventTypes.map((t) => (
+                        <span
+                          key={t}
+                          className={`event-tag event-tag--${EVENT_TYPE_TONE[t] ?? 'neutral'}`}
+                        >
+                          {EVENT_TYPE_LABELS[t] ?? t}
+                        </span>
+                      ))}
+                      <span className="event-flow-arrow" aria-hidden="true">
+                        →
+                      </span>
+                      <span className="event-flow-text">{preset.actionPrefix}</span>
+                      <span
+                        className={`event-tag ${
+                          preset.sessionMode === 'new'
+                            ? 'event-tag--target'
+                            : 'event-tag--placeholder'
+                        }`}
+                      >
+                        {preset.targetSlotLabel}
+                      </span>
+                      {preset.actionSuffix && (
+                        <span className="event-flow-text">{preset.actionSuffix}</span>
+                      )}
+                    </div>
+                  </div>
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    onClick={() => void handleToggle(rule)}
-                  >
-                    {rule.enabled ? '暂停' : '启用'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void handleDryRunTest(rule)}
-                  >
-                    试运行
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void handleShowDeliveries(rule)}
-                  >
-                    投递日志
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
+                    className="btn btn-sm event-preset-action"
+                    disabled={Boolean(snapshot?.error)}
                     onClick={() => {
-                      setEditingRule(rule);
+                      setEditingRule(null);
+                      setPresetDraft(preset);
                       setEditorOpen(true);
                     }}
                   >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void handleDelete(rule)}
-                  >
-                    删除
+                    {preset.sessionMode === 'new' ? '配置启用' : '关联对话'}
                   </button>
                 </div>
-              </div>
-
-              {rule.description && <div className="pref-desc">{rule.description}</div>}
-
-              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13 }}>
-                <div>
-                  <span className="pref-desc">订阅事件：</span>
-                  {rule.match.eventTypes.map((t) => EVENT_TYPE_LABELS[t] ?? t).join('、')}
-                </div>
-                <div>
-                  <span className="pref-desc">来源设备：</span>
-                  {formatHosts(rule.match.hosts)}
-                </div>
-                <div>
-                  <span className="pref-desc">来源客户端：</span>
-                  {rule.match.agents.length === 0 ? '全部' : rule.match.agents.join('、')}
-                </div>
-                <div>
-                  <span className="pref-desc">处理目标：</span>
-                  {targetHostLabel} · {rule.handler.agent} ·{' '}
-                  {rule.handler.threadTitleHint || rule.handler.threadId.slice(0, 12)}
-                </div>
-              </div>
+              ))}
             </div>
-          );
-        })}
-      </div>
+          )}
+        </div>
+      )}
+
+      {!loading &&
+        !snapshot?.error &&
+        filteredRules.length === 0 &&
+        availablePresets.length === 0 && (
+          <div className="card" style={{ padding: 20, textAlign: 'center' }}>
+            <div className="pref-desc" style={{ margin: 0 }}>
+              {normalizedQuery
+                ? `未找到匹配「${searchQuery.trim()}」的规则或预设`
+                : '当前筛选条件下暂无规则'}
+            </div>
+          </div>
+        )}
 
       {editorOpen && (
         <EventRuleEditor
-          ownerHostKey={selectedHostKey}
+          ownerHostKey={activeHostKey}
           targets={targets}
+          fallbackHosts={snapshot?.hosts}
           editingRule={editingRule}
+          presetDraft={presetDraft}
           saving={saving}
           onCancel={() => {
             setEditorOpen(false);
             setEditingRule(null);
+            setPresetDraft(null);
           }}
           onSubmitCreate={handleCreate}
           onSubmitUpdate={handleUpdate}
@@ -662,131 +909,76 @@ export function EventSubscriptionsPage({
       )}
 
       {deliveriesModal && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="投递日志">
-          <div
-            className="modal-card"
-            style={{ maxWidth: 680, width: '92vw', maxHeight: '80vh', overflowY: 'auto' }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                marginBottom: 12,
-              }}
-            >
-              <h3 style={{ margin: 0 }}>投递日志 · {deliveriesModal.ruleName}</h3>
-              <button type="button" className="btn btn-sm" onClick={() => setDeliveriesModal(null)}>
-                关闭
-              </button>
-            </div>
-            {deliveriesModal.records.length === 0 ? (
-              <div className="pref-desc">暂无投递记录。</div>
-            ) : (
-              <div style={{ display: 'grid', gap: 8 }}>
-                {deliveriesModal.records.map((rec) => {
-                  const [label, tone] = DELIVERY_STATUS_LABELS[rec.status] ?? [
-                    rec.status,
-                    'neutral',
-                  ];
-                  return (
+        <AppDialog
+          title={`投递日志 · ${deliveriesModal.ruleName}`}
+          subtitle={`最近 ${deliveriesModal.records.length} 条投递与拦截记录`}
+          size="lg"
+          onClose={() => setDeliveriesModal(null)}
+          testId="event-deliveries-dialog"
+          footerActions={
+            <button type="button" className="btn" onClick={() => setDeliveriesModal(null)}>
+              关闭
+            </button>
+          }
+        >
+          {deliveriesModal.records.length === 0 ? (
+            <div className="pref-desc">暂无投递记录。</div>
+          ) : (
+            <div className="event-deliveries-list">
+              {deliveriesModal.records.map((rec) => {
+                const [label, tone] = DELIVERY_STATUS_LABELS[rec.status] ?? [rec.status, 'neutral'];
+                return (
+                  <div key={rec.deliveryId} className="event-delivery-item">
                     <div
-                      key={rec.deliveryId}
-                      style={{
-                        padding: 10,
-                        borderRadius: 8,
-                        border: '1px solid var(--border-subtle, rgba(128,128,128,0.2))',
-                      }}
+                      style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
                     >
-                      <div
-                        style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
-                      >
-                        <span className={`pill pill-${tone}`}>{label}</span>
-                        <span className="pref-desc" style={{ margin: 0 }}>
-                          {new Date(rec.occurredAt).toLocaleString()}
+                      <span className={`pill pill-${tone}`}>{label}</span>
+                      <span className="pref-desc" style={{ margin: 0 }}>
+                        {new Date(rec.occurredAt).toLocaleString()}
+                      </span>
+                      {rec.attemptedMode && (
+                        <span className="pill pill-neutral">执行: {rec.attemptedMode}</span>
+                      )}
+                      {rec.targetThreadId && rec.targetThreadId !== '(new)' && (
+                        <span className="pill pill-neutral" title={rec.targetThreadId}>
+                          会话: {rec.targetThreadId.slice(0, 10)}
                         </span>
-                        {rec.attemptedMode && (
-                          <span className="pill pill-neutral">执行: {rec.attemptedMode}</span>
-                        )}
-                        {rec.fallbackReason && (
-                          <span className="pill pill-warn">{rec.fallbackReason}</span>
-                        )}
-                      </div>
-                      <div style={{ fontSize: 13, marginTop: 4 }}>{rec.eventSummary}</div>
-                      {rec.errorMessage && (
-                        <div className="pref-desc" style={{ marginTop: 2 }}>
-                          {rec.errorMessage}
-                        </div>
+                      )}
+                      {rec.fallbackReason && (
+                        <span className="pill pill-warn">{rec.fallbackReason}</span>
                       )}
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
+                    <div style={{ fontSize: 13, marginTop: 4 }}>{rec.eventSummary}</div>
+                    {rec.errorMessage && (
+                      <div className="pref-desc" style={{ marginTop: 2 }}>
+                        {rec.errorMessage}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </AppDialog>
       )}
 
       {testModal && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="规则试运行">
-          <div
-            className="modal-card"
-            style={{ maxWidth: 680, width: '92vw', maxHeight: '85vh', overflowY: 'auto' }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                marginBottom: 12,
-              }}
-            >
-              <h3 style={{ margin: 0 }}>试运行 · {testModal.rule.name}</h3>
-              <button type="button" className="btn btn-sm" onClick={() => setTestModal(null)}>
-                关闭
-              </button>
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
-              <span
-                className={`pill ${testModal.result.targetReachable ? 'pill-success' : 'pill-danger'}`}
+        <AppDialog
+          title={`试运行 · ${testModal.rule.name}`}
+          subtitle="预览消息内容并检测目标可达性；点击右下角按钮可实际试发一条测试消息"
+          size="lg"
+          busy={testModal.sendingReal}
+          error={testModal.result.errorMessage ?? null}
+          onClose={() => setTestModal(null)}
+          testId="event-test-dialog"
+          footerActions={
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={testModal.sendingReal}
+                onClick={() => setTestModal(null)}
               >
-                {testModal.result.targetReachable ? '目标可达' : '目标不可达'}
-              </span>
-              {testModal.result.targetState && (
-                <span className="pill pill-neutral">状态: {testModal.result.targetState}</span>
-              )}
-              {testModal.result.resolvedMode && (
-                <span className="pill pill-neutral">
-                  预计投递模式: {testModal.result.resolvedMode}
-                </span>
-              )}
-              <span className="pill pill-neutral">
-                当前匹配活跃待办: {testModal.result.activeMatchingCount}
-              </span>
-            </div>
-            {testModal.result.errorMessage && (
-              <div
-                className="pill pill-danger"
-                style={{ display: 'block', marginBottom: 10, padding: '6px 10px' }}
-              >
-                {testModal.result.errorMessage}
-              </div>
-            )}
-            <pre
-              style={{
-                whiteSpace: 'pre-wrap',
-                fontSize: 12,
-                padding: 10,
-                borderRadius: 8,
-                background: 'rgba(128,128,128,0.1)',
-                maxHeight: 300,
-                overflowY: 'auto',
-              }}
-            >
-              {testModal.result.renderedPreview}
-            </pre>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
-              <button type="button" className="btn" onClick={() => setTestModal(null)}>
                 关闭
               </button>
               <button
@@ -799,7 +991,9 @@ export function EventSubscriptionsPage({
                   ? '发送中…'
                   : testModal.result.delivery?.status === 'outcome_unknown'
                     ? '核对原试发回执（不重发）'
-                    : '向目标发送一条 [测试事件]'}
+                    : testModal.rule.handler.sessionMode === 'new'
+                      ? '新建一个测试对话试发'
+                      : '向目标发送一条 [测试事件]'}
               </button>
               {testModal.result.delivery?.status === 'outcome_unknown' && (
                 <button
@@ -811,9 +1005,32 @@ export function EventSubscriptionsPage({
                   使用新操作 ID 另发一次
                 </button>
               )}
-            </div>
+            </>
+          }
+        >
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+            <span
+              className={`pill ${testModal.result.targetReachable ? 'pill-success' : 'pill-danger'}`}
+            >
+              {testModal.result.targetReachable ? '目标可达' : '目标不可达'}
+            </span>
+            {testModal.result.targetState && (
+              <span className="pill pill-neutral">状态: {testModal.result.targetState}</span>
+            )}
+            {testModal.result.resolvedMode && (
+              <span className="pill pill-neutral">
+                预计投递模式:{' '}
+                {testModal.rule.handler.sessionMode === 'new'
+                  ? '新建对话'
+                  : testModal.result.resolvedMode}
+              </span>
+            )}
+            <span className="pill pill-neutral">
+              当前匹配活跃待办: {testModal.result.activeMatchingCount}
+            </span>
           </div>
-        </div>
+          <pre className="event-preview-pre">{testModal.result.renderedPreview}</pre>
+        </AppDialog>
       )}
     </div>
   );

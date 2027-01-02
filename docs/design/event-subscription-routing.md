@@ -36,7 +36,7 @@
 
 ### 1.2 核心安全与可靠性不变量
 
-1. **Host 绝不代点审批，绝不自动反归档或新建目标会话**。
+1. **Host 绝不代点审批，绝不自动反归档既有目标会话**；仅当规则显式配置 `handler.sessionMode = 'new'` 时按触发批次创建独立处理会话，`sessionMode = 'existing'` 严禁擅自新建回退会话。
 2. **授权零越界**：受限 `authenticatedDevice` 不能借用托管机凭证订阅/投递第三机或操作 EasyWork；规则绑定 `ownerBinding`，授权撤销/过期即停发。
 3. **写操作严格非重放**：发前原子持久化 `claim`；任何 `outcome_unknown` / 超时 / 5xx 绝不自动重试或跨路由重发；仅对明确未受理的轮次竞态允许最多 1 次新 `operationId` 补偿并关联原 ID。
 4. **向后兼容**：新增独立能力 `attention-stream:v1`、`event-subscriptions:v1`；旧版 Host 缺失能力时优雅标记 `unsupported_legacy_host`，不破坏任何既有功能。
@@ -54,7 +54,7 @@
   - 可扩展命名空间类型：`${namespace}.${name}`（如 `schedule.failed`、`custom.deploy_gate`），读端前向兼容透传。
 - **规则模型 `EventSubscriptionRule`**：
   - `match`: `eventTypes`（创建省略时默认 `['approval', 'question', 'plan']`，显式空数组拒绝）、`phases`（默认 `['opened', 'occurred']`）、`hosts`（`'self' | 'all_paired' | string[]`）、`agents`、`projectIds`、`excludeThreadIds`、`excludeTitlePatterns`、`allowChainingFromHandlers?: boolean`（默认 `false`）。
-  - `handler`: 可判别联合（一期 `kind: 'conversation'`），含 `hostId`（`'self'` 或精确 `hostId`）、`agent`、`threadId`、`threadTitleHint`、`projectIdHint`、`deliveryMode`（默认 `'steer'`）、`onSteerUnavailable`（默认 `'queue'`）、`promptTemplate`（≤ 2 KiB）、`includeActiveSnapshot`（默认 `true`）。
+  - `handler`: 可判别联合（一期 `kind: 'conversation'`），支持 `sessionMode: 'existing' | 'new'`（默认 `'existing'` 指定已有对话，`'new'` 按批次自动新建对话），含 `hostId`（`'self'` 或精确 `hostId`）、`agent`、`threadId`（`existing` 必填）、`threadTitleHint`、`projectIdHint`、`deliveryMode`（默认 `'steer'`）、`onSteerUnavailable`（默认 `'queue'`）、`promptTemplate`（≤ 2 KiB）、`includeActiveSnapshot`（默认 `true`）。
   - `delivery`: `debounceMs`（默认 `1500`）、`cooldownMs`（默认 `0`）、`maxBatchSize`（默认 `10`）、`maxDispatchesPer5Min`（默认 `20`）。
   - `ownerBinding?`: `{ publicKeySha256: string; grantId?: string; expiresAt?: string | null }`（由受限设备创建时绑定，本机所有者创建为 `null`）。
 - **确定性事件键与投递去重键**：

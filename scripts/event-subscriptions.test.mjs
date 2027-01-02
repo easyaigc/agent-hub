@@ -9,6 +9,7 @@ import {
   classifyRelayRoute,
   DEFAULT_SUBSCRIBED_EVENT_TYPES,
   EVENT_SUBSCRIPTIONS_CAPABILITY,
+  EventSubscriptionValidationError,
   parseCreateEventSubscriptionInput,
   parseUpdateEventSubscriptionInput,
   relayRouteRequestBodyPolicy,
@@ -1681,6 +1682,145 @@ test('R2 regressions: P0-01 empty cold restart preserves instanceId, P1-03 concu
 
     eng3.close();
     hub3.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('EventSubscriptionEngine & Dispatcher: handler sessionMode="new" creates fresh conversation per batch and validates mode switches', async () => {
+  // 1. Protocol parsing: sessionMode='new' allows omitting threadId; 'existing' requires it.
+  const parsedNew = parseCreateEventSubscriptionInput({
+    name: '失败自动新建对话处理',
+    match: { eventTypes: ['failed', 'uncertain'] },
+    handler: {
+      sessionMode: 'new',
+      agent: 'codex',
+      threadTitleHint: '故障排查',
+    },
+  });
+  assert.equal(parsedNew.handler.sessionMode, 'new');
+  assert.equal(parsedNew.handler.threadId, '');
+  assert.equal(parsedNew.handler.threadTitleHint, '故障排查');
+
+  assert.throws(
+    () =>
+      parseCreateEventSubscriptionInput({
+        name: '缺少目标会话',
+        handler: { sessionMode: 'existing', agent: 'codex' },
+      }),
+    EventSubscriptionValidationError,
+  );
+
+  // 2. End-to-end EventActionDispatcher + EventSubscriptionEngine with sessionMode='new'
+  const dir = mkdtempSync(join(tmpdir(), 'agent-hub-events-new-conv-'));
+  try {
+    const createdCalls = [];
+    const submittedCalls = [];
+    const fakeCodexSession = {
+      ready: true,
+      hostId: 'host-new-1',
+      async createThread(projectId, opId) {
+        const id = `thr-created-${createdCalls.length + 1}`;
+        createdCalls.push({ projectId, opId, id });
+        return { threadId: id };
+      },
+      async submit(req) {
+        submittedCalls.push(req);
+        return { state: 'running', turnId: 'turn-new-1' };
+      },
+    };
+    const dispatcher = new EventActionDispatcher({
+      selfHostId: 'host-new-1',
+      codexSession: fakeCodexSession,
+    });
+    const hub = new AttentionEventHub({
+      directory: dir,
+      hostId: 'host-new-1',
+      hostName: 'NewConvMac',
+    });
+    const fakeRemoteSub = {
+      setSubscriptions() {},
+      listStatuses() {
+        return [];
+      },
+      listRemoteActiveItems() {
+        return [];
+      },
+      close() {},
+    };
+    const engine = new EventSubscriptionEngine({
+      directory: join(dir, 'engine'),
+      hostId: 'host-new-1',
+      hostName: 'NewConvMac',
+      attentionHub: hub,
+      remoteSubscriber: fakeRemoteSub,
+      dispatcher,
+    });
+
+    const rule = engine.createRule({
+      name: '任务失败自动新建对话',
+      enabled: true,
+      match: { eventTypes: ['failed'], hosts: 'self', agents: [] },
+      handler: {
+        kind: 'conversation',
+        sessionMode: 'new',
+        hostId: 'self',
+        agent: 'codex',
+        deliveryMode: 'steer',
+        onSteerUnavailable: 'queue',
+        includeActiveSnapshot: false,
+      },
+      delivery: { debounceMs: 0 },
+    });
+    assert.equal(rule.handler.sessionMode, 'new');
+    assert.equal(rule.handler.threadId, '');
+
+    // Switching from 'new' to 'existing' without threadId must fail with 400
+    assert.throws(
+      () =>
+        engine.updateRule(rule.id, {
+          handler: { sessionMode: 'existing' },
+        }),
+      (err) => err?.status === 400 || err?.code === 'INVALID_EVENT_SUBSCRIPTION_INPUT',
+    );
+
+    // Dry-run probe works without a threadId
+    const dryRun = await engine.testRule(rule.id, { dryRun: true });
+    assert.equal(dryRun.targetReachable, true);
+    assert.equal(dryRun.resolvedMode, 'next-turn');
+
+    // Triggering a failed event creates a new Codex conversation and records its createdThreadId
+    hub.emitOneShot({
+      type: 'failed',
+      source: {
+        hostId: 'host-new-1',
+        hostName: 'NewConvMac',
+        agent: 'codex',
+        projectId: 'proj-a',
+        threadId: 'thr-source-failed',
+        threadTitle: '崩溃构建任务',
+        turnId: 'turn-err-1',
+      },
+      payload: {
+        title: '构建失败',
+        summary: '退出码 1',
+      },
+    });
+    await delay(80);
+
+    assert.equal(createdCalls.length, 1);
+    assert.equal(submittedCalls.length, 1);
+    assert.equal(submittedCalls[0].threadId, 'thr-created-1');
+    assert.equal(submittedCalls[0].mode, 'next-turn');
+    assert.match(submittedCalls[0].text, /origin=agent-hub-event-engine/);
+
+    const deliveries = engine.listDeliveries({ ruleId: rule.id });
+    assert.equal(deliveries.deliveries.length, 1);
+    assert.equal(deliveries.deliveries[0].status, 'delivered');
+    assert.equal(deliveries.deliveries[0].targetThreadId, 'thr-created-1');
+
+    engine.close();
+    hub.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

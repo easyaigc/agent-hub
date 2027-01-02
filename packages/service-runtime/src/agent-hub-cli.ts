@@ -392,8 +392,8 @@ const USAGE = [
   '  agent-hub events list [--peer <peer>]',
   '  agent-hub events get --id <ruleId> [--peer <peer>]',
   '  agent-hub events targets [--peer <peer>]',
-  '  agent-hub events create [--peer <peer>] --name <str> --target-agent codex|antigravity|easywork --target-thread <id> [--target-host self|<hostId>] [--events approval,question,plan,...] [--phases opened,occurred,...] [--source-hosts self|all|<hostId,...>] [--source-agents codex,antigravity,easywork] [--delivery-mode steer|queue|next-turn] [--on-steer-unavailable queue|next-turn|fail] [--debounce-ms <n>] [--cooldown-ms <n>] [--exclude-threads <id,...>] [--exclude-titles <pat,...>] [--template <str>] [--no-snapshot] [--disabled] [--operation-id <uuid>]',
-  '  agent-hub events update --id <ruleId> [--peer <peer>] [--name <str>] [--events ...] [--source-hosts ...] [--source-agents ...] [--target-host ...] [--target-agent ...] [--target-thread ...] [--delivery-mode steer|queue|next-turn] [--on-steer-unavailable queue|next-turn|fail] [--debounce-ms <n>] [--disabled]',
+  '  agent-hub events create [--peer <peer>] --name <str> --target-agent codex|antigravity|easywork [--session-mode existing|new] [--target-thread <id>] [--target-host self|<hostId>] [--events approval,question,plan,...] [--phases opened,occurred,...] [--source-hosts self|all|<hostId,...>] [--source-agents codex,antigravity,easywork] [--delivery-mode steer|queue|next-turn] [--on-steer-unavailable queue|next-turn|fail] [--debounce-ms <n>] [--cooldown-ms <n>] [--exclude-threads <id,...>] [--exclude-titles <pat,...>] [--template <str>] [--no-snapshot] [--disabled] [--operation-id <uuid>]',
+  '  agent-hub events update --id <ruleId> [--peer <peer>] [--name <str>] [--events ...] [--source-hosts ...] [--source-agents ...] [--session-mode existing|new] [--target-host ...] [--target-agent ...] [--target-thread ...] [--delivery-mode steer|queue|next-turn] [--on-steer-unavailable queue|next-turn|fail] [--debounce-ms <n>] [--disabled]',
   '  agent-hub events enable --id <ruleId> [--peer <peer>]',
   '  agent-hub events disable --id <ruleId> [--peer <peer>]',
   '  agent-hub events delete --id <ruleId> [--peer <peer>]',
@@ -2226,12 +2226,27 @@ export async function runAgentHubCli(
             },
           );
         }
+        const rawSessionMode = values['session-mode']?.trim();
+        const handlerSessionMode: 'existing' | 'new' =
+          rawSessionMode === 'new' ? 'new' : 'existing';
+        if (
+          rawSessionMode !== undefined &&
+          rawSessionMode !== 'existing' &&
+          rawSessionMode !== 'new'
+        ) {
+          throw Object.assign(new Error('--session-mode must be existing or new'), {
+            code: 'INVALID_SESSION_MODE',
+          });
+        }
         const targetThread =
           values['target-thread'] ?? values['thread-id'] ?? values['conversation-id'];
-        if (!targetThread?.trim()) {
-          throw Object.assign(new Error('--target-thread <id> is required'), {
-            code: 'TARGET_THREAD_REQUIRED',
-          });
+        if (handlerSessionMode !== 'new' && !targetThread?.trim()) {
+          throw Object.assign(
+            new Error('--target-thread <id> is required (or pass --session-mode new)'),
+            {
+              code: 'TARGET_THREAD_REQUIRED',
+            },
+          );
         }
         const eventsList = splitCsv(values.events);
         const phasesList = splitCsv(values.phases);
@@ -2254,9 +2269,10 @@ export async function runAgentHubCli(
           },
           handler: {
             kind: 'conversation',
+            ...(handlerSessionMode === 'new' ? { sessionMode: 'new' as const } : {}),
             hostId: values['target-host']?.trim() || 'self',
             agent: targetAgent,
-            threadId: targetThread.trim(),
+            ...(handlerSessionMode === 'new' ? {} : { threadId: targetThread!.trim() }),
             deliveryMode: (values['delivery-mode'] as EventDeliveryMode | undefined) ?? 'steer',
             onSteerUnavailable:
               (values['on-steer-unavailable'] as SteerUnavailablePolicy | undefined) ?? 'queue',
@@ -2320,12 +2336,16 @@ export async function runAgentHubCli(
           ...(values['target-host'] ||
           values['target-agent'] ||
           values['target-thread'] ||
+          values['session-mode'] ||
           values['delivery-mode'] ||
           values['on-steer-unavailable'] ||
           values.template !== undefined ||
           values['no-snapshot']
             ? {
                 handler: {
+                  ...(values['session-mode']
+                    ? { sessionMode: values['session-mode'].trim() as 'existing' | 'new' }
+                    : {}),
                   ...(values['target-host'] ? { hostId: values['target-host'].trim() } : {}),
                   ...(values['target-agent']
                     ? { agent: values['target-agent'] as HubEventAgent }

@@ -55,6 +55,9 @@ export const DEFAULT_SUBSCRIBED_PHASES: readonly HubEventPhase[] = ['opened', 'o
 export const eventDeliveryModes = ['steer', 'queue', 'next-turn'] as const;
 export type EventDeliveryMode = (typeof eventDeliveryModes)[number];
 
+export const eventHandlerSessionModes = ['existing', 'new'] as const;
+export type EventHandlerSessionMode = (typeof eventHandlerSessionModes)[number];
+
 export const steerUnavailablePolicies = ['queue', 'next-turn', 'fail'] as const;
 export type SteerUnavailablePolicy = (typeof steerUnavailablePolicies)[number];
 
@@ -168,9 +171,12 @@ export interface EventMatchSpec {
 
 export interface ConversationEventHandlerSpec {
   kind: 'conversation';
+  /** 'existing' (default): target a specific threadId; 'new': create a new conversation per batch. */
+  sessionMode?: EventHandlerSessionMode;
   /** 'self' or exact target hostId (cross-host supervisor supported). */
   hostId: string;
   agent: HubEventAgent;
+  /** Required when sessionMode is 'existing' (or omitted); empty string when sessionMode is 'new'. */
   threadId: string;
   threadTitleHint?: string;
   projectIdHint?: string | null;
@@ -347,9 +353,10 @@ export interface CreateEventSubscriptionInput {
   };
   handler: {
     kind?: 'conversation';
+    sessionMode?: EventHandlerSessionMode;
     hostId?: string;
     agent: HubEventAgent;
-    threadId: string;
+    threadId?: string;
     threadTitleHint?: string;
     projectIdHint?: string | null;
     deliveryMode?: EventDeliveryMode;
@@ -398,6 +405,7 @@ const VALID_BUILTIN_TYPES = new Set<string>(builtInHubEventTypes);
 const VALID_STATEFUL_TYPES = new Set<string>(statefulHubEventTypes);
 const VALID_PHASES = new Set<string>(hubEventPhases);
 const VALID_DELIVERY_MODES = new Set<string>(eventDeliveryModes);
+const VALID_HANDLER_SESSION_MODES = new Set<string>(eventHandlerSessionModes);
 const VALID_STEER_POLICIES = new Set<string>(steerUnavailablePolicies);
 const NAMESPACED_EVENT_TYPE_RE = /^[a-z][a-z0-9_]{1,24}\.[a-z][a-z0-9_.-]{1,40}$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -669,6 +677,7 @@ function parseHandlerSpec(raw: unknown): ConversationEventHandlerSpec {
     raw,
     [
       'kind',
+      'sessionMode',
       'hostId',
       'agent',
       'threadId',
@@ -685,13 +694,19 @@ function parseHandlerSpec(raw: unknown): ConversationEventHandlerSpec {
   if (kind !== 'conversation') {
     throw new Error(`当前版本仅支持 handler.kind = "conversation"，收到: ${String(kind)}`);
   }
+  const rawSessionMode = obj.sessionMode ?? 'existing';
+  if (typeof rawSessionMode !== 'string' || !VALID_HANDLER_SESSION_MODES.has(rawSessionMode)) {
+    throw new Error('handler.sessionMode 必须为 existing 或 new');
+  }
+  const sessionMode = rawSessionMode as EventHandlerSessionMode;
   const hostId =
     obj.hostId === undefined ? 'self' : assertCleanIdentifier(obj.hostId, 'handler.hostId', 128);
   const agent = obj.agent;
   if (typeof agent !== 'string' || !VALID_AGENTS.has(agent)) {
     throw new Error('handler.agent 必须为 codex、antigravity 或 easywork');
   }
-  const threadId = assertCleanIdentifier(obj.threadId, 'handler.threadId', 256);
+  const threadId =
+    sessionMode === 'new' ? '' : assertCleanIdentifier(obj.threadId, 'handler.threadId', 256);
   const deliveryMode = (obj.deliveryMode ?? 'steer') as EventDeliveryMode;
   if (!VALID_DELIVERY_MODES.has(deliveryMode)) {
     throw new Error('handler.deliveryMode 必须为 steer、queue 或 next-turn');
@@ -737,6 +752,7 @@ function parseHandlerSpec(raw: unknown): ConversationEventHandlerSpec {
 
   return {
     kind: 'conversation',
+    ...(sessionMode === 'new' ? { sessionMode: 'new' as const } : {}),
     hostId,
     agent: agent as HubEventAgent,
     threadId,
@@ -934,6 +950,7 @@ function parseUpdateEventSubscriptionInputInner(raw: unknown): NormalizedEventSu
       obj.handler,
       [
         'kind',
+        'sessionMode',
         'hostId',
         'agent',
         'threadId',
@@ -950,6 +967,12 @@ function parseUpdateEventSubscriptionInputInner(raw: unknown): NormalizedEventSu
     if (h.kind !== undefined && h.kind !== 'conversation') {
       throw new Error(`当前版本仅支持 handler.kind = "conversation"`);
     }
+    if (h.sessionMode !== undefined) {
+      if (typeof h.sessionMode !== 'string' || !VALID_HANDLER_SESSION_MODES.has(h.sessionMode)) {
+        throw new Error('handler.sessionMode 必须为 existing 或 new');
+      }
+      patchHandler.sessionMode = h.sessionMode as EventHandlerSessionMode;
+    }
     if (h.hostId !== undefined) {
       patchHandler.hostId = assertCleanIdentifier(h.hostId, 'handler.hostId', 128);
     }
@@ -960,7 +983,13 @@ function parseUpdateEventSubscriptionInputInner(raw: unknown): NormalizedEventSu
       patchHandler.agent = h.agent as HubEventAgent;
     }
     if (h.threadId !== undefined) {
-      patchHandler.threadId = assertCleanIdentifier(h.threadId, 'handler.threadId', 256);
+      if (patchHandler.sessionMode === 'new' && (h.threadId === '' || h.threadId === null)) {
+        patchHandler.threadId = '';
+      } else {
+        patchHandler.threadId = assertCleanIdentifier(h.threadId, 'handler.threadId', 256);
+      }
+    } else if (patchHandler.sessionMode === 'new') {
+      patchHandler.threadId = '';
     }
     if (h.threadTitleHint !== undefined) {
       patchHandler.threadTitleHint =

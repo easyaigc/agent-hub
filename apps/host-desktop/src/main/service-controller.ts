@@ -5897,18 +5897,49 @@ export class HostDesktopServiceController {
     });
   }
 
+  private readonly eventRoutingTargetsCache = new Map<
+    string,
+    { fetchedAtMs: number; value: EventRoutingTargetsResult }
+  >();
+  private readonly eventRoutingTargetsInFlight = new Map<
+    string,
+    Promise<EventRoutingTargetsResult>
+  >();
+
   async listEventRoutingTargets(options?: {
     hostKey?: string;
+    force?: boolean;
   }): Promise<EventRoutingTargetsResult> {
-    const snap = await this.inspectRawAsync();
     const hostKey = options?.hostKey || 'local';
-    if (hostKey === 'local' || hostKey === snap.hostId) {
-      const { client, target } = await this.resolveLocalAdminTarget();
-      return await client.listEventRoutingTargets(target);
+    const cached = this.eventRoutingTargetsCache.get(hostKey);
+    if (!options?.force && cached && Date.now() - cached.fetchedAtMs < 15_000) {
+      return cached.value;
     }
-    const reg = this.resolveUnifiedRegistry();
-    const peer = reg.resolvePeer(hostKey, { agentId: 'codex' });
-    return await fetchPeerEventRoutingTargets(reg, peer.id);
+    const inFlight = this.eventRoutingTargetsInFlight.get(hostKey);
+    if (inFlight) return await inFlight;
+
+    const promise = (async (): Promise<EventRoutingTargetsResult> => {
+      const snap = await this.inspectRawAsync();
+      let result: EventRoutingTargetsResult;
+      if (hostKey === 'local' || hostKey === snap.hostId) {
+        const { client, target } = await this.resolveLocalAdminTarget();
+        result = await client.listEventRoutingTargets(target);
+      } else {
+        const reg = this.resolveUnifiedRegistry();
+        const peer = reg.resolvePeer(hostKey, { agentId: 'codex' });
+        result = await fetchPeerEventRoutingTargets(reg, peer.id);
+      }
+      this.eventRoutingTargetsCache.set(hostKey, { fetchedAtMs: Date.now(), value: result });
+      return result;
+    })();
+    this.eventRoutingTargetsInFlight.set(hostKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.eventRoutingTargetsInFlight.get(hostKey) === promise) {
+        this.eventRoutingTargetsInFlight.delete(hostKey);
+      }
+    }
   }
 
   async listEventTargetConversations(

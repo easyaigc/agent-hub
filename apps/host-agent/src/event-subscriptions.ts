@@ -1293,6 +1293,15 @@ export class EventSubscriptionEngine {
       ...existing.handler,
       ...(patch.handler ?? {}),
     };
+    if (nextHandler.sessionMode === 'new') {
+      nextHandler.threadId = '';
+    } else if (!nextHandler.threadId?.trim()) {
+      throw new RuntimeError(
+        400,
+        '指定目标对话模式下 handler.threadId 不能为空',
+        'INVALID_EVENT_SUBSCRIPTION_INPUT',
+      );
+    }
     if (patch.handler?.promptTemplate === '') {
       delete nextHandler.promptTemplate;
     }
@@ -1531,6 +1540,7 @@ export class EventSubscriptionEngine {
         ruleId,
         ruleUpdatedAt: rule.updatedAt,
         targetHostId,
+        sessionMode: rule.handler.sessionMode ?? 'existing',
         targetAgent: rule.handler.agent,
         targetThreadId: rule.handler.threadId,
         deliveryMode: rule.handler.deliveryMode,
@@ -1652,6 +1662,7 @@ export class EventSubscriptionEngine {
         handler: rule.handler,
         operationId: opId,
         text: rendered.text,
+        ruleName: rule.name,
         precomputedProbe: probe,
         onBeforeCompensation: (info) => {
           claim.compensationOperationId = info.compensationOperationId;
@@ -1674,7 +1685,10 @@ export class EventSubscriptionEngine {
         ...(dispatchRes.fallbackReason ? { fallbackReason: dispatchRes.fallbackReason } : {}),
         targetHostId,
         targetAgent: rule.handler.agent,
-        targetThreadId: rule.handler.threadId,
+        targetThreadId:
+          dispatchRes.createdThreadId ||
+          rule.handler.threadId ||
+          (rule.handler.sessionMode === 'new' ? '(new)' : ''),
         eventKeys: [sampleEvent.eventKey],
         eventSummary: '[测试事件] 试运行投递',
         ...(dispatchRes.errorCode ? { errorCode: dispatchRes.errorCode } : {}),
@@ -1703,6 +1717,9 @@ export class EventSubscriptionEngine {
             ? 'outcome_unknown'
             : 'failed';
       claim.result = out;
+      if (dispatchRes.createdThreadId) {
+        claim.targetThreadId = dispatchRes.createdThreadId;
+      }
       claim.updatedAt = finishedAt;
       try {
         this.persistClaims();
@@ -1833,6 +1850,7 @@ export class EventSubscriptionEngine {
     const coords = new Set<string>();
     for (const rule of this.rules.values()) {
       if (!rule.enabled) continue;
+      if (rule.handler.sessionMode === 'new' || !rule.handler.threadId) continue;
       const targetHostId = this.options.dispatcher.resolveTargetHostId(rule.handler.hostId);
       coords.add(JSON.stringify([targetHostId, rule.handler.agent, rule.handler.threadId]));
     }
@@ -1858,6 +1876,8 @@ export class EventSubscriptionEngine {
     // Layer 1 anti-loop: absolute self-loop block (cannot be disabled)
     const targetHostId = this.options.dispatcher.resolveTargetHostId(rule.handler.hostId);
     if (
+      rule.handler.sessionMode !== 'new' &&
+      rule.handler.threadId &&
       event.source.hostId === targetHostId &&
       event.source.agent === rule.handler.agent &&
       event.source.threadId === rule.handler.threadId
@@ -2205,7 +2225,8 @@ export class EventSubscriptionEngine {
         textSha256,
         targetHostId,
         targetAgent: rule.handler.agent,
-        targetThreadId: rule.handler.threadId,
+        targetThreadId:
+          rule.handler.threadId || (rule.handler.sessionMode === 'new' ? '(new)' : ''),
         eventKeys: includedEventKeys,
         dedupeKeys: includedDedupeKeys,
         phase: 'sending',
@@ -2265,6 +2286,7 @@ export class EventSubscriptionEngine {
         handler: rule.handler,
         operationId,
         text: rendered.text,
+        ruleName: rule.name,
         precomputedProbe: preProbe,
         onBeforeCompensation: (info) => {
           // Astra P1-02 & P1-13: Verify rule still enabled/unchanged and atomically persist
@@ -2329,6 +2351,9 @@ export class EventSubscriptionEngine {
           for (const dk of includedDedupeKeys) prot.delete(dk);
         }
       }
+      if (dispatchRes.createdThreadId) {
+        claim.targetThreadId = dispatchRes.createdThreadId;
+      }
       claim.updatedAt = finishedAt;
       try {
         this.persistClaims();
@@ -2351,7 +2376,10 @@ export class EventSubscriptionEngine {
         ...(dispatchRes.fallbackReason ? { fallbackReason: dispatchRes.fallbackReason } : {}),
         targetHostId,
         targetAgent: rule.handler.agent,
-        targetThreadId: rule.handler.threadId,
+        targetThreadId:
+          dispatchRes.createdThreadId ||
+          rule.handler.threadId ||
+          (rule.handler.sessionMode === 'new' ? '(new)' : ''),
         eventKeys: includedEventKeys,
         eventSummary: this.summarizeEvents(includedEvents),
         ...(dispatchRes.errorCode ? { errorCode: dispatchRes.errorCode } : {}),

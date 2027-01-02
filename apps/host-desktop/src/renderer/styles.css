@@ -1,6 +1,6 @@
 :root {
   --bg-window: #f5f5f7;
-  --bg-sidebar: #ececef;
+  --bg-sidebar: #fafafa;
   --bg-surface: #ffffff;
   --bg-subtle: #f8f8fa;
   --bg-hover: rgba(0, 0, 0, 0.045);
@@ -108,7 +108,7 @@ body,
   flex-direction: column;
   padding: 0 9px 9px;
   user-select: none;
-  background: #fafafa;
+  background: var(--bg-sidebar);
   color: #202124;
 }
 
@@ -375,7 +375,7 @@ body,
   position: absolute;
   right: -2px;
   bottom: 0;
-  box-shadow: 0 0 0 2px #fafafa;
+  box-shadow: 0 0 0 2px var(--bg-sidebar);
 }
 
 .sidebar-host-icon .dot-success {
@@ -2870,56 +2870,121 @@ body,
   background: #f2f2f7;
 }
 
-.sched-highfreq-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
-  border-bottom: 1px solid var(--border-subtle, #e5e5ea);
-  background: #fbfbfd;
-  flex-shrink: 0;
-  min-height: 34px;
-}
-
-.sched-highfreq-label {
-  font-size: 11px;
-  color: var(--text-secondary, #6e6e73);
-  width: 42px;
-  text-align: right;
+.sched-highfreq-panel {
+  border-bottom: 1px solid #e5e5ea;
+  background: #f6f6fd;
   flex-shrink: 0;
 }
 
-.sched-highfreq-items {
+.sched-highfreq-summary {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  flex: 1;
-}
-
-.sched-highfreq-empty {
+  gap: 5px;
+  padding: 7px 14px;
   font-size: 11px;
-  color: #9e9ea6;
+  font-weight: 500;
+  color: var(--text-secondary, #515154);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
 }
 
-.sched-highfreq-pill {
+.sched-highfreq-summary::-webkit-details-marker {
+  display: none;
+}
+
+.sched-highfreq-summary svg {
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted, #6e6e73);
+  flex-shrink: 0;
+}
+
+.sched-highfreq-summary::after {
+  content: '›';
+  margin-left: auto;
+  font-size: 13px;
+  line-height: 1;
+  color: #8e8e93;
+  transition: transform 0.14s ease;
+}
+
+.sched-highfreq-panel[open] > .sched-highfreq-summary::after {
+  transform: rotate(90deg);
+}
+
+.sched-highfreq-count {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #6e6e73;
+  background: rgba(0, 0, 0, 0.055);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sched-highfreq-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 10px 8px;
+  max-height: 136px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.sched-highfreq-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary, #1d1d1f);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.sched-highfreq-row:hover {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+.sched-highfreq-row.active {
+  background: rgba(0, 113, 227, 0.1);
+}
+
+.sched-highfreq-row.is-paused {
+  opacity: 0.55;
+}
+
+.sched-highfreq-icon {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 8px;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-left: 3px solid #5856d6;
-  border-radius: 4px;
-  font-size: 11px;
-  cursor: pointer;
-  color: var(--text-primary, #1d1d1f);
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
 }
-.sched-highfreq-pill.is-paused {
-  opacity: 0.6;
-  border-style: dashed;
+
+.sched-highfreq-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
 }
-.sched-highfreq-pill.active {
-  outline: 1.5px solid var(--accent, #0071e3);
+
+.sched-highfreq-freq {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-muted, #6e6e73);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Timeline Grid */
@@ -3035,11 +3100,11 @@ body,
 .sched-draft-block {
   position: absolute;
   pointer-events: auto;
-  border-radius: 8px;
+  border-radius: 3px;
   border: 1px solid rgba(0, 0, 0, 0.09);
-  border-left: 3.5px solid #5856d6;
+  border-left: 2px solid #5856d6;
   background: #f5f6fb;
-  padding: 3px 7px;
+  padding: 2px 7px;
   text-align: left;
   overflow: hidden;
   cursor: pointer;
@@ -3062,23 +3127,21 @@ body,
 }
 .sched-day-main .sched-event-card {
   justify-content: center;
-  gap: 4px;
-  padding: 2px 11px;
-}
-.sched-day-main .sched-card-title {
-  font-size: 13px;
+  gap: 2px;
+  padding: 1px 8px;
 }
 .sched-day-main .sched-card-frequency {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
+  font-size: 10.5px;
   white-space: nowrap;
   max-width: 45%;
   overflow: hidden;
 }
 .sched-card-frequency svg {
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
   flex-shrink: 0;
 }
 .sched-day-main
@@ -3100,7 +3163,7 @@ body,
   right: 14px;
   background: #e8f2fe;
   border: 1px dashed rgba(0, 113, 227, 0.75);
-  border-left: 3.5px solid #0071e3;
+  border-left: 2px solid #0071e3;
   z-index: 9;
   pointer-events: none;
   user-select: none;
@@ -3127,7 +3190,7 @@ body,
   position: absolute;
   left: 0;
   right: 0;
-  height: 7px;
+  height: 5px;
   cursor: ns-resize;
   z-index: 4;
   display: flex;
@@ -3171,18 +3234,18 @@ body.sched-dragging-move * {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  line-height: 1.25;
+  line-height: 1.2;
 }
 .sched-card-time {
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 10.5px;
+  font-weight: 400;
   color: #4b5563;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 .sched-card-title {
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 400;
   color: #1d1d1f;
   white-space: nowrap;
   overflow: hidden;
@@ -3192,8 +3255,15 @@ body.sched-dragging-move * {
 }
 .sched-card-agent-mini {
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 500;
   flex-shrink: 0;
+}
+.sched-card-agent-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
 }
 .sched-card-line2,
 .sched-card-line3 {
@@ -3418,8 +3488,8 @@ body.sched-dragging-move * {
   gap: 4px;
   padding: 2px 5px;
   border: none;
-  border-left: 3px solid #5856d6;
-  border-radius: 3px;
+  border-left: 2px solid #5856d6;
+  border-radius: 2px;
   background: #f2f4fa;
   font-size: 11px;
   text-align: left;
@@ -4236,10 +4306,6 @@ details[open] > .sched-disclosure svg:last-child,
 }
 
 /* Settings. Keep the reading column and controls aligned within the scroll surface. */
-.settings-area,
-.settings-area .main-header {
-  background: #fafafa;
-}
 .settings-area .main-surface {
   background: white;
 }

@@ -305,7 +305,7 @@ function createMainWindow(): BrowserWindow {
     minHeight: 560,
     title: 'Agent Hub Host Manager',
     ...(iconPath ? { icon: iconPath } : {}),
-    backgroundColor: '#ececef',
+    backgroundColor: '#fafafa',
     ...(process.platform === 'darwin'
       ? {
           titleBarStyle: 'hiddenInset' as const,
@@ -318,7 +318,7 @@ function createMainWindow(): BrowserWindow {
           titleBarStyle: 'hidden' as const,
           titleBarOverlay: {
             height: WINDOWS_TITLEBAR_HEIGHT,
-            color: '#ececef',
+            color: '#fafafa',
             symbolColor: '#1d1d1f',
           },
         }

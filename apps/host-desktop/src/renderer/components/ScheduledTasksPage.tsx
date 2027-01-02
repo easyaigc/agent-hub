@@ -40,6 +40,7 @@ import {
   yPxToRawMinutes,
   type TimelineDragMode,
 } from '../../shared/scheduled-task-timeline.js';
+import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
 import { ScheduledTaskEditor, type TaskEditorTarget } from './ScheduledTaskEditor.js';
 import { AGENT_META, ScheduleIcon } from './ScheduledTaskVisuals.js';
 import { scheduleLabel } from '../../shared/scheduled-task-frequency.js';
@@ -105,9 +106,15 @@ interface ActiveTimelineDrag {
 
 const DAY_HOUR_HEIGHT = 84;
 const WEEK_HOUR_HEIGHT = 54;
-const MIN_CARD_PX = 26;
+const MIN_CARD_PX = 20;
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+function renderAgentBrandIcon(agent: ScheduledTaskAgent, size = 13) {
+  if (agent === 'codex') return <CodexIcon size={size} />;
+  if (agent === 'easywork') return <EasyWorkIcon size={size} />;
+  return <AntigravityIcon size={size} />;
+}
 function startOfDayLocal(date: Date): Date {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
 }
@@ -508,10 +515,6 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
       return true;
     });
   }, [agentFilters, calendarBlocks, normalizedQuery, showPaused]);
-
-  const filteredHighFreq = useMemo(() => {
-    return filteredTasks.filter((entry) => entry.task.schedule.kind === 'interval');
-  }, [filteredTasks]);
 
   const attentionCount = useMemo(
     () => tasks.filter((t) => isAttentionStatus(t.task.lastRun?.status)).length,
@@ -1069,6 +1072,9 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                 {repeat ? summary.replace(/ \d\d:\d\d$/, '') : '仅一次'}
               </span>
             )}
+            <span className="sched-card-agent-icon" title={meta.label}>
+              {renderAgentBrandIcon(block.agent, 13)}
+            </span>
           </div>
           {h >= 48 && (
             <div className="sched-card-line2">
@@ -1085,9 +1091,15 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           <span className="sched-card-time">{startStr}</span>
           <span className="sched-card-title">{block.taskName}</span>
           {isActiveStatus(block.status) && <span className="sched-live-dot" />}
-          <span className="sched-card-agent-mini" style={{ color: meta.color }}>
-            {override ? durStr : meta.short}
-          </span>
+          {override ? (
+            <span className="sched-card-agent-mini" style={{ color: meta.color }}>
+              {durStr}
+            </span>
+          ) : (
+            <span className="sched-card-agent-icon" title={meta.label}>
+              {renderAgentBrandIcon(block.agent, 13)}
+            </span>
+          )}
         </div>
       );
     }
@@ -1096,8 +1108,8 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         <>
           <div className="sched-card-line1">
             <span className="sched-card-title">{block.taskName}</span>
-            <span className="sched-card-agent-mini" style={{ color: meta.color }}>
-              {meta.short}
+            <span className="sched-card-agent-icon" title={meta.label}>
+              {renderAgentBrandIcon(block.agent, 14)}
             </span>
           </div>
           <div className="sched-card-line2">
@@ -1219,6 +1231,42 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
               })}
             </div>
           </div>
+        )}
+
+        {!isDrawer && filteredTasks.length > 0 && (
+          <details className="sched-highfreq-panel" open>
+            <summary className="sched-highfreq-summary">
+              <ScheduleIcon name="clock" />
+              <span>定时任务</span>
+              <span className="sched-highfreq-count">{filteredTasks.length}</span>
+            </summary>
+            <div className="sched-highfreq-list">
+              {filteredTasks.map((entry) => {
+                const active =
+                  selectedTaskRef?.scheduleId === entry.task.id &&
+                  selectedTaskRef.hostKey === entry.hostKey;
+                return (
+                  <button
+                    key={`${entry.hostKey}-${entry.task.id}`}
+                    type="button"
+                    className={`sched-highfreq-row${active ? ' active' : ''}${entry.task.enabled ? '' : ' is-paused'}`}
+                    title={`${entry.task.name} · ${entry.task.schedule.humanSummary}`}
+                    onClick={() => openTaskInspector(entry.hostKey, entry.task.id)}
+                    onDoubleClick={() => editTask(entry.hostKey, entry.task.id)}
+                  >
+                    <span
+                      className="sched-highfreq-icon"
+                      title={AGENT_META[entry.task.agent].label}
+                    >
+                      {renderAgentBrandIcon(entry.task.agent, 14)}
+                    </span>
+                    <span className="sched-highfreq-name">{entry.task.name}</span>
+                    <span className="sched-highfreq-freq">{entry.task.schedule.humanSummary}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </details>
         )}
 
         <div
@@ -1685,38 +1733,6 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                   >
                     ›
                   </button>
-                </div>
-              </div>
-
-              <div className="sched-highfreq-strip">
-                <span className="sched-highfreq-label">高频</span>
-                <div className="sched-highfreq-items">
-                  {filteredHighFreq.length === 0 ? (
-                    <span className="sched-highfreq-empty">无间隔高频任务</span>
-                  ) : (
-                    filteredHighFreq.map((hf) => {
-                      const meta = AGENT_META[hf.task.agent];
-                      const active =
-                        selectedTaskRef?.scheduleId === hf.task.id &&
-                        selectedTaskRef.hostKey === hf.hostKey;
-                      return (
-                        <button
-                          key={`${hf.hostKey}-${hf.task.id}`}
-                          type="button"
-                          className={`sched-highfreq-pill${active ? ' active' : ''}${hf.task.enabled ? '' : ' is-paused'}`}
-                          style={{
-                            borderLeftColor: meta.color,
-                            backgroundColor: meta.softBg,
-                          }}
-                          onClick={() => openTaskInspector(hf.hostKey, hf.task.id)}
-                          onDoubleClick={() => editTask(hf.hostKey, hf.task.id)}
-                        >
-                          <strong>{hf.task.name}</strong>
-                          <span>{hf.task.schedule.humanSummary}</span>
-                        </button>
-                      );
-                    })
-                  )}
                 </div>
               </div>
 

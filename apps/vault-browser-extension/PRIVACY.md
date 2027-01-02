@@ -1,7 +1,7 @@
 # Privacy Policy — Agent Hub 密码箱自动回填 (Agent Hub Password Vault Autofill)
 
 > **Effective Date / 生效日期**: 2027-01-02  
-> **Applies To / 适用范围**: Chrome / Edge / Chromium browser extension **Agent Hub 密码箱自动回填** (*Agent Hub Password Vault Autofill*)
+> **Applies To / 适用范围**: Chrome / Edge / Chromium browser extension **Agent Hub 密码箱自动回填** (_Agent Hub Password Vault Autofill_)
 
 ---
 

@@ -326,10 +326,10 @@ describe('Password Vault Core & Security Invariants', () => {
     // Native Messaging Chromium allowlist covers both Chrome Web Store release ID and local dev ID
     assert.equal(CHROMIUM_STORE_EXTENSION_ID, 'ncdepjagiakoakailnjebncjbnllaola');
     assert.equal(CHROMIUM_EXTENSION_ID, 'cglipaoenkclilegbcgbjfehmeknfjia');
-    assert.deepEqual([...CHROMIUM_ALLOWED_EXTENSION_IDS], [
-      'ncdepjagiakoakailnjebncjbnllaola',
-      'cglipaoenkclilegbcgbjfehmeknfjia',
-    ]);
+    assert.deepEqual(
+      [...CHROMIUM_ALLOWED_EXTENSION_IDS],
+      ['ncdepjagiakoakailnjebncjbnllaola', 'cglipaoenkclilegbcgbjfehmeknfjia'],
+    );
   });
 
   it('completes real end-to-end X25519 Native Messaging pairing, fill, replay-block & revoke through compiled proxy', async () => {

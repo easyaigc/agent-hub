@@ -28112,6 +28112,15 @@
         "scripts/package-host-connect.mjs": "2b15b22ddd25b7e95240b9a0f95c6a6b3078830f9610ef1e77f41f1a0309b483",
         "scripts/package-host-connect.test.mjs": "949dbd6f31adf37a2dee062b51f5d394c39fb539b751fc1cd39003cb58089fce"
       }
+    },
+    {
+      "id": "desktop-schedule-list-20270102",
+      "baseCommit": "2e3573d9271e279a7ffc6a3e9fff4896e1d595e2",
+      "features": ["F79"],
+      "summary": "桌面定时任务列表使用共享协议中的周期描述函数展示常用 Cron 表达式。本次未修改 iOS 或 Android 界面和验收状态。",
+      "files": {
+        "packages/protocol/src/scheduled-tasks.ts": "69f37af476275c049fb1bac7b35894620b6ff154b043f9bb7026f436448a5861"
+      }
     }
   ]
 }

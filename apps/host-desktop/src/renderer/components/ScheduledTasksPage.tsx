@@ -49,7 +49,23 @@ import {
 import { AntigravityIcon, CodexIcon, EasyWorkIcon } from './BrandIcons.js';
 import { ScheduledTaskEditor, type TaskEditorTarget } from './ScheduledTaskEditor.js';
 import { AGENT_META, ScheduleIcon } from './ScheduledTaskVisuals.js';
-import { scheduleLabel } from '../../shared/scheduled-task-frequency.js';
+import { formatScheduleSummaryText, scheduleLabel } from '../../shared/scheduled-task-frequency.js';
+import {
+  applyRangeSelection,
+  completionModeDetailLabel,
+  completionModeHint,
+  completionModeLabel,
+  cycleColumnSort,
+  DEFAULT_SCHEDULED_TASK_SORT,
+  parseSortValue,
+  SCHEDULED_TASK_SORT_PRESETS,
+  scheduledTaskSelectionKey,
+  sortScheduledTasks,
+  sortStateToValue,
+  summarizeBatchSelection,
+  type ScheduledTaskSortState,
+  type SortableColumnKey,
+} from '../../shared/scheduled-task-list.js';
 
 type CalendarMode = 'day' | 'week' | 'month' | 'list';
 type ListStatusFilter = 'all' | 'enabled' | 'active' | 'paused' | 'attention';
@@ -386,6 +402,13 @@ function buildCliSnippet(entry: DesktopScheduledTaskDto): string {
   return `agent-hub schedule run${peerFlag} --id ${entry.task.id}`;
 }
 
+function showConfirmDialog(dialog: HTMLDialogElement | null) {
+  if (!dialog) return;
+  dialog.showModal();
+  dialog.querySelector<HTMLButtonElement>('[data-confirm-cancel]')?.focus();
+  return () => dialog.close();
+}
+
 export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTasksPageProps) {
   const [mode, setMode] = useState<CalendarMode>('day');
   const [selectedDate, setSelectedDate] = useState<Date>(() => startOfDayLocal(new Date()));
@@ -399,6 +422,14 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
   const [showPaused, setShowPaused] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [listStatusFilter, setListStatusFilter] = useState<ListStatusFilter>('all');
+  const [listSort, setListSort] = useState<ScheduledTaskSortState>(DEFAULT_SCHEDULED_TASK_SORT);
+  const [selectedTaskKeys, setSelectedTaskKeys] = useState<Set<string>>(() => new Set());
+  const lastSelectedKeyRef = useRef<string | null>(null);
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const [batchBusy, setBatchBusy] = useState<'enable' | 'pause' | 'delete' | null>(null);
+  const [confirmBatchDeleteEntries, setConfirmBatchDeleteEntries] = useState<
+    readonly DesktopScheduledTaskDto[] | null
+  >(null);
 
   const initialCalKey = `day:${localDayKey(selectedDate)}`;
   const [hosts, setHosts] = useState<readonly ScheduledTaskHostSummaryDto[]>(
@@ -779,14 +810,38 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           return true;
       }
     });
-    if (!showHostContext) return filtered;
-    return groupScheduledTasksByHost(filtered).flatMap((group) => group.items);
-  }, [filteredTasks, listStatusFilter, showHostContext]);
+    return sortScheduledTasks(filtered, listSort);
+  }, [filteredTasks, listSort, listStatusFilter]);
 
   const groupedRightPanelTasks = useMemo(
-    () => groupScheduledTasksByHost(filteredTasks),
+    () => groupScheduledTasksByHost(sortScheduledTasks(filteredTasks, DEFAULT_SCHEDULED_TASK_SORT)),
     [filteredTasks],
   );
+
+  const batchSelection = useMemo(
+    () => summarizeBatchSelection(listFilteredTasks, selectedTaskKeys),
+    [listFilteredTasks, selectedTaskKeys],
+  );
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = batchSelection.someVisibleSelected;
+    }
+  }, [batchSelection.someVisibleSelected]);
+
+  useEffect(() => {
+    const visibleKeys = new Set(listFilteredTasks.map(scheduledTaskSelectionKey));
+    setSelectedTaskKeys((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const key of prev) {
+        if (visibleKeys.has(key)) next.add(key);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [listFilteredTasks]);
 
   const defaultCreateHostKey = useMemo(() => {
     if (hostFilter !== 'all') return hostFilter;
@@ -1196,6 +1251,124 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     }
   };
 
+  const handleToggleSelectAll = (checked: boolean) => {
+    if (checked) {
+      setSelectedTaskKeys(new Set(listFilteredTasks.map(scheduledTaskSelectionKey)));
+    } else {
+      setSelectedTaskKeys(new Set());
+      lastSelectedKeyRef.current = null;
+    }
+  };
+
+  const handleToggleRowSelect = (
+    entry: DesktopScheduledTaskDto,
+    checked: boolean,
+    shiftKey: boolean,
+  ) => {
+    const key = scheduledTaskSelectionKey(entry);
+    setSelectedTaskKeys((prev) => {
+      if (shiftKey && lastSelectedKeyRef.current) {
+        return applyRangeSelection(
+          listFilteredTasks,
+          prev,
+          lastSelectedKeyRef.current,
+          key,
+          checked,
+        );
+      }
+      const next = new Set(prev);
+      if (checked) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+    lastSelectedKeyRef.current = key;
+  };
+
+  const handleClearSelection = () => {
+    setSelectedTaskKeys(new Set());
+    lastSelectedKeyRef.current = null;
+  };
+
+  const handleBatchSetEnabled = async (enabled: boolean) => {
+    const targets = enabled ? batchSelection.canEnableEntries : batchSelection.canPauseEntries;
+    if (targets.length === 0 || batchBusy) return;
+    setBatchBusy(enabled ? 'enable' : 'pause');
+    try {
+      const results = await Promise.allSettled(
+        targets.map((entry) =>
+          window.hostDesktop.setScheduledTaskEnabled({
+            hostKey: entry.hostKey,
+            scheduleId: entry.task.id,
+            enabled,
+          }),
+        ),
+      );
+      const succeeded = results.filter((r) => r.status === 'fulfilled').length;
+      const failed = results.length - succeeded;
+      const verb = enabled ? '启用' : '停用';
+      if (failed === 0) {
+        onToast(`已批量${verb} ${succeeded} 个定时任务`, 'success');
+      } else if (succeeded === 0) {
+        const firstRejected = results.find(
+          (r): r is PromiseRejectedResult => r.status === 'rejected',
+        );
+        onToast(formatUserVisibleError(firstRejected?.reason, `批量${verb}失败`), 'danger');
+      } else {
+        onToast(`已${verb} ${succeeded} 个定时任务，${failed} 个失败`, 'danger');
+      }
+      handleClearSelection();
+      await refreshData();
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleConfirmBatchDelete = async () => {
+    const targets = confirmBatchDeleteEntries;
+    if (!targets || targets.length === 0 || batchBusy) return;
+    setBatchBusy('delete');
+    try {
+      const results = await Promise.allSettled(
+        targets.map((entry) =>
+          window.hostDesktop.deleteScheduledTask({
+            hostKey: entry.hostKey,
+            scheduleId: entry.task.id,
+          }),
+        ),
+      );
+      const deletedKeys = new Set<string>();
+      targets.forEach((entry, idx) => {
+        if (results[idx]?.status === 'fulfilled') {
+          deletedKeys.add(scheduledTaskSelectionKey(entry));
+        }
+      });
+      if (
+        selectedTaskRef &&
+        deletedKeys.has(`${selectedTaskRef.hostKey}:${selectedTaskRef.scheduleId}`)
+      ) {
+        setSelectedTaskRef(null);
+        setDrawerOpen(false);
+      }
+      const succeeded = deletedKeys.size;
+      const failed = results.length - succeeded;
+      if (failed === 0) {
+        onToast(`已批量删除 ${succeeded} 个定时任务`, 'success');
+      } else if (succeeded === 0) {
+        const firstRejected = results.find(
+          (r): r is PromiseRejectedResult => r.status === 'rejected',
+        );
+        onToast(formatUserVisibleError(firstRejected?.reason, '批量删除失败'), 'danger');
+      } else {
+        onToast(`已删除 ${succeeded} 个定时任务，${failed} 个失败`, 'danger');
+      }
+      setConfirmBatchDeleteEntries(null);
+      handleClearSelection();
+      await refreshData();
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
   const handleManualReport = async (
     entry: DesktopScheduledTaskDto,
     run: ScheduledTaskRunRecord,
@@ -1326,7 +1499,9 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
     if (mode === 'day' && block.kind === 'upcoming' && block.status === 'scheduled') {
       const task = tasksByKey.get(card.entry.hostKey + ':' + block.scheduleId)?.task;
       const repeat = task && task.schedule.kind !== 'once';
-      const summary = task ? scheduleLabel(task.schedule) : block.scheduleSummary;
+      const summary = task
+        ? scheduleLabel(task.schedule)
+        : formatScheduleSummaryText(block.scheduleSummary);
       return (
         <>
           <div className="sched-card-line1">
@@ -1416,7 +1591,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
             <span>·</span>
             <span>{isLocal ? '本机' : hostName}</span>
             <span>·</span>
-            <span>{block.completionMode === 'explicit' ? '显式收口' : '混合收口'}</span>
+            <span>{completionModeLabel(block.completionMode)}</span>
           </div>
         </>
       );
@@ -1440,10 +1615,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           <span>·</span>
           <span>{isLocal ? '本机' : hostName}</span>
           <span>·</span>
-          <span>{block.completionMode === 'explicit' ? '显式收口' : '混合收口'}</span>
+          <span>{completionModeLabel(block.completionMode)}</span>
         </div>
         <div className="sched-card-line4">
-          {block.errorMessage || block.summary || block.scheduleSummary}
+          {block.errorMessage || block.summary || formatScheduleSummaryText(block.scheduleSummary)}
         </div>
       </>
     );
@@ -1540,7 +1715,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             key={`${entry.hostKey}-${entry.task.id}`}
                             type="button"
                             className={`sched-highfreq-row${active ? ' active' : ''}${entry.task.enabled ? '' : ' is-paused'}`}
-                            title={`${entry.task.name} · ${entry.isLocal ? '本机' : entry.hostName} · ${entry.task.schedule.humanSummary}`}
+                            title={`${entry.task.name} · ${entry.isLocal ? '本机' : entry.hostName} · ${scheduleLabel(entry.task.schedule)}`}
                             onClick={() => openTaskInspector(entry.hostKey, entry.task.id)}
                             onDoubleClick={() => editTask(entry.hostKey, entry.task.id)}
                           >
@@ -1552,14 +1727,14 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             </span>
                             <span className="sched-highfreq-name">{entry.task.name}</span>
                             <span className="sched-highfreq-freq">
-                              {entry.task.schedule.humanSummary}
+                              {scheduleLabel(entry.task.schedule)}
                             </span>
                           </button>
                         );
                       })}
                     </div>
                   ))
-                : filteredTasks.map((entry) => {
+                : sortScheduledTasks(filteredTasks, DEFAULT_SCHEDULED_TASK_SORT).map((entry) => {
                     const active =
                       selectedTaskRef?.scheduleId === entry.task.id &&
                       selectedTaskRef.hostKey === entry.hostKey;
@@ -1568,7 +1743,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                         key={`${entry.hostKey}-${entry.task.id}`}
                         type="button"
                         className={`sched-highfreq-row${active ? ' active' : ''}${entry.task.enabled ? '' : ' is-paused'}`}
-                        title={`${entry.task.name} · ${entry.task.schedule.humanSummary}`}
+                        title={`${entry.task.name} · ${scheduleLabel(entry.task.schedule)}`}
                         onClick={() => openTaskInspector(entry.hostKey, entry.task.id)}
                         onDoubleClick={() => editTask(entry.hostKey, entry.task.id)}
                       >
@@ -1580,7 +1755,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                         </span>
                         <span className="sched-highfreq-name">{entry.task.name}</span>
                         <span className="sched-highfreq-freq">
-                          {entry.task.schedule.humanSummary}
+                          {scheduleLabel(entry.task.schedule)}
                         </span>
                       </button>
                     );
@@ -1773,8 +1948,10 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                       <dd>{task.threadId}</dd>
                     </>
                   )}
-                  <dt>任务收口模式</dt>
-                  <dd>{task.completionMode === 'explicit' ? '显式回执' : '混合自动'}</dd>
+                  <dt>完成判定</dt>
+                  <dd title={completionModeHint(task.completionMode)}>
+                    {completionModeDetailLabel(task.completionMode)}
+                  </dd>
                   <dt>模型</dt>
                   <dd>{task.model || '跟随终端默认'}</dd>
                   <dt>推理强度</dt>
@@ -1859,7 +2036,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                       </div>
                       <div className="sched-run-meta">
                         <span>{run.triggerSource === 'manual' ? '手动触发' : '定时触发'}</span>
-                        <span>· {run.completionMode === 'explicit' ? '显式收口' : '混合收口'}</span>
+                        <span>· {completionModeLabel(run.completionMode)}</span>
                         {run.reportedByAgent && <span>· Agent 已回报</span>}
                       </div>
                       {(run.summary || run.errorMessage) && (
@@ -2638,30 +2815,116 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
         {mode === 'list' && (
           <div className="sched-list-wrap">
             <div className="sched-list-filters">
-              {(
-                [
-                  ['all', `全部 (${filteredTasks.length})`],
-                  ['enabled', `已启用 (${filteredTasks.filter((t) => t.task.enabled).length})`],
+              <div className="sched-list-filter-pills" role="group" aria-label="按状态筛选">
+                {(
                   [
-                    'active',
-                    `执行中 (${filteredTasks.filter((t) => isActiveStatus(t.task.lastRun?.status)).length})`,
-                  ],
-                  ['paused', `已暂停 (${filteredTasks.filter((t) => !t.task.enabled).length})`],
-                  [
-                    'attention',
-                    `异常与待确认 (${filteredTasks.filter((t) => isAttentionStatus(t.task.lastRun?.status)).length})`,
-                  ],
-                ] as const
-              ).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`sched-filter-pill${listStatusFilter === k ? ' active' : ''}`}
-                  onClick={() => setListStatusFilter(k)}
-                >
-                  {label}
-                </button>
-              ))}
+                    ['all', `全部 (${filteredTasks.length})`],
+                    ['enabled', `已启用 (${filteredTasks.filter((t) => t.task.enabled).length})`],
+                    [
+                      'active',
+                      `执行中 (${filteredTasks.filter((t) => isActiveStatus(t.task.lastRun?.status)).length})`,
+                    ],
+                    ['paused', `已暂停 (${filteredTasks.filter((t) => !t.task.enabled).length})`],
+                    [
+                      'attention',
+                      `异常与待确认 (${filteredTasks.filter((t) => isAttentionStatus(t.task.lastRun?.status)).length})`,
+                    ],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`sched-filter-pill${listStatusFilter === k ? ' active' : ''}`}
+                    onClick={() => setListStatusFilter(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="sched-list-manage-bar">
+                {batchSelection.selectedCount > 0 && (
+                  <span className="sched-batch-count" aria-live="polite">
+                    已选 {batchSelection.selectedCount} 项
+                    <button
+                      type="button"
+                      className="sched-batch-clear"
+                      disabled={batchBusy !== null}
+                      onClick={handleClearSelection}
+                    >
+                      取消
+                    </button>
+                  </span>
+                )}
+                <div className="sched-batch-actions" role="group" aria-label="批量管理">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={batchBusy !== null || batchSelection.canEnableEntries.length === 0}
+                    title={
+                      batchSelection.canEnableEntries.length > 0
+                        ? `启用已选中的 ${batchSelection.canEnableEntries.length} 个已暂停任务`
+                        : '请先勾选已暂停的任务'
+                    }
+                    onClick={() => void handleBatchSetEnabled(true)}
+                  >
+                    {batchBusy === 'enable'
+                      ? '启用中…'
+                      : batchSelection.canEnableEntries.length > 0
+                        ? `批量启用 (${batchSelection.canEnableEntries.length})`
+                        : '批量启用'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={batchBusy !== null || batchSelection.canPauseEntries.length === 0}
+                    title={
+                      batchSelection.canPauseEntries.length > 0
+                        ? `停用已选中的 ${batchSelection.canPauseEntries.length} 个已启用任务`
+                        : '请先勾选已启用的任务'
+                    }
+                    onClick={() => void handleBatchSetEnabled(false)}
+                  >
+                    {batchBusy === 'pause'
+                      ? '停用中…'
+                      : batchSelection.canPauseEntries.length > 0
+                        ? `批量停用 (${batchSelection.canPauseEntries.length})`
+                        : '批量停用'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    disabled={batchBusy !== null || batchSelection.selectedCount === 0}
+                    title={
+                      batchSelection.selectedCount > 0
+                        ? `删除已选中的 ${batchSelection.selectedCount} 个任务`
+                        : '请先勾选要删除的任务'
+                    }
+                    onClick={() => setConfirmBatchDeleteEntries(batchSelection.visibleSelected)}
+                  >
+                    {batchBusy === 'delete'
+                      ? '删除中…'
+                      : batchSelection.selectedCount > 0
+                        ? `批量删除 (${batchSelection.selectedCount})`
+                        : '批量删除'}
+                  </button>
+                </div>
+                <span className="sched-list-bar-divider" aria-hidden="true" />
+                <label className="sched-sort-control">
+                  <span>排序</span>
+                  <select
+                    aria-label="排序方式"
+                    value={sortStateToValue(listSort)}
+                    onChange={(e) => setListSort(parseSortValue(e.target.value))}
+                  >
+                    {SCHEDULED_TASK_SORT_PRESETS.map((preset) => (
+                      <option key={preset.value} value={preset.value}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
             </div>
 
             {listFilteredTasks.length === 0 ? (
@@ -2682,20 +2945,78 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
             ) : (
               <div className="sched-list-table-wrap">
                 <table className="sched-list-table">
+                  <colgroup>
+                    <col className="sched-col-select" />
+                    <col className="sched-col-toggle" />
+                    <col />
+                    <col className="sched-col-frequency" />
+                    <col className="sched-col-duration" />
+                    <col className="sched-col-next" />
+                    <col />
+                    <col className="sched-col-actions" />
+                  </colgroup>
                   <thead>
                     <tr>
-                      <th style={{ width: 52 }}>启停</th>
-                      <th>任务名称 / 目标</th>
-                      <th>触发周期</th>
-                      <th>实测耗时</th>
-                      <th>下次触发</th>
-                      <th>最近状态与摘要</th>
-                      <th style={{ width: 150, textAlign: 'right' }}>操作</th>
+                      <th className="sched-th-select">
+                        <input
+                          ref={selectAllRef}
+                          type="checkbox"
+                          checked={batchSelection.allVisibleSelected}
+                          aria-label="全选当前列表任务"
+                          title={
+                            batchSelection.allVisibleSelected
+                              ? '取消全选'
+                              : '全选当前列表任务（按住 Shift 可连续多选）'
+                          }
+                          onChange={(e) => handleToggleSelectAll(e.target.checked)}
+                        />
+                      </th>
+                      {(
+                        [
+                          ['enabled', '启停', 'sched-th-center'],
+                          ['name', '任务名称 / 目标', ''],
+                          ['schedule', '触发周期', ''],
+                          ['duration', '实测耗时', ''],
+                          ['nextRun', '下次触发', ''],
+                          ['status', '最近状态与摘要', ''],
+                        ] as readonly [SortableColumnKey, string, string][]
+                      ).map(([colKey, colLabel, thClass]) => {
+                        const isActive =
+                          listSort.key === colKey ||
+                          (colKey === 'enabled' && listSort.key === 'default');
+                        const activeDir =
+                          listSort.key === 'default' && colKey === 'enabled'
+                            ? 'asc'
+                            : listSort.direction;
+                        const ariaSort: 'ascending' | 'descending' | 'none' = isActive
+                          ? activeDir === 'asc'
+                            ? 'ascending'
+                            : 'descending'
+                          : 'none';
+                        return (
+                          <th key={colKey} aria-sort={ariaSort} className={thClass || undefined}>
+                            <button
+                              type="button"
+                              className={`sched-sort-th-btn${isActive ? ' is-active' : ''}`}
+                              title={`按「${colLabel}」排序`}
+                              onClick={() => setListSort((prev) => cycleColumnSort(prev, colKey))}
+                            >
+                              <span>{colLabel}</span>
+                              <span className="sched-sort-indicator" aria-hidden="true">
+                                {isActive ? (activeDir === 'asc' ? '↑' : '↓') : '⇅'}
+                              </span>
+                            </button>
+                          </th>
+                        );
+                      })}
+                      <th>操作</th>
                     </tr>
                   </thead>
                   <tbody>
                     {listFilteredTasks.map((entry) => {
                       const { task } = entry;
+                      const selectionKey = scheduledTaskSelectionKey(entry);
+                      const isSelected = selectedTaskKeys.has(selectionKey);
                       const meta = AGENT_META[task.agent];
                       const st = task.lastRun?.status
                         ? statusLabelAndTone(task.lastRun.status)
@@ -2705,23 +3026,41 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                       return (
                         <tr
                           key={`${entry.hostKey}-${task.id}`}
-                          className={task.enabled ? '' : 'is-paused'}
+                          className={`${task.enabled ? '' : 'is-paused'}${isSelected ? ' is-selected' : ''}`.trim()}
                           onClick={() => openTaskInspector(entry.hostKey, task.id)}
                           onDoubleClick={(e) => {
                             if (
                               !(e.target as HTMLElement).closest(
-                                'button,input,td:first-child,td:last-child',
+                                'button,input,td:nth-child(1),td:nth-child(2),td:last-child',
                               )
-                            )
+                            ) {
                               editTask(entry.hostKey, task.id);
+                            }
                           }}
                         >
-                          <td onClick={(e) => e.stopPropagation()}>
+                          <td className="sched-td-select" onClick={(e) => e.stopPropagation()}>
                             <input
                               type="checkbox"
-                              checked={task.enabled}
-                              aria-label={`切换 ${task.name}`}
-                              onChange={(e) => void handleToggleEnabled(entry, e.target.checked)}
+                              checked={isSelected}
+                              aria-label={`选择 ${task.name}`}
+                              onChange={(e) =>
+                                handleToggleRowSelect(
+                                  entry,
+                                  e.target.checked,
+                                  Boolean((e.nativeEvent as MouseEvent).shiftKey),
+                                )
+                              }
+                            />
+                          </td>
+                          <td className="sched-td-toggle" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={task.enabled}
+                              aria-label={`${task.enabled ? '停用' : '启用'} ${task.name}`}
+                              title={task.enabled ? '已启用，点击暂停' : '已暂停，点击启用'}
+                              className={`switch sched-switch${task.enabled ? ' checked' : ''}`}
+                              onClick={() => void handleToggleEnabled(entry, !task.enabled)}
                             />
                           </td>
                           <td>
@@ -2737,10 +3076,17 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
                             </div>
                             <div className="sched-list-prompt">{task.prompt}</div>
                           </td>
-                          <td>
-                            <div>{scheduleLabel(task.schedule)}</div>
-                            <div className="sched-list-sub">
-                              {task.completionMode === 'explicit' ? '显式收口' : '混合收口'}
+                          <td
+                            title={task.schedule.cron ? `Cron: ${task.schedule.cron}` : undefined}
+                          >
+                            <div className="sched-list-ellipsis">
+                              {scheduleLabel(task.schedule)}
+                            </div>
+                            <div
+                              className="sched-list-sub sched-list-ellipsis"
+                              title={completionModeHint(task.completionMode)}
+                            >
+                              {completionModeLabel(task.completionMode)}
                             </div>
                           </td>
                           <td>
@@ -2786,6 +3132,69 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
           </div>
         )}
       </div>
+
+      {confirmBatchDeleteEntries && confirmBatchDeleteEntries.length > 0 && (
+        <dialog
+          className="sched-confirm-dialog"
+          ref={showConfirmDialog}
+          aria-labelledby="sched-batch-delete-title"
+          onCancel={(event) => {
+            event.preventDefault();
+            if (!batchBusy) setConfirmBatchDeleteEntries(null);
+          }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !batchBusy) {
+              setConfirmBatchDeleteEntries(null);
+            }
+          }}
+        >
+          <div className="sched-confirm-head">
+            <h3 id="sched-batch-delete-title">确认批量删除定时任务</h3>
+          </div>
+          <div className="sched-confirm-body">
+            <p>
+              确定要删除选中的 <strong>{confirmBatchDeleteEntries.length}</strong> 个定时任务吗？
+              删除后将立即停止后续调度，且无法恢复。
+            </p>
+            <ul className="sched-confirm-list">
+              {confirmBatchDeleteEntries.slice(0, 5).map((entry) => (
+                <li key={scheduledTaskSelectionKey(entry)}>
+                  <span className="sched-list-ellipsis">{entry.task.name}</span>
+                  <span className="sched-confirm-host">
+                    {entry.isLocal ? '本机' : entry.hostName}
+                  </span>
+                </li>
+              ))}
+              {confirmBatchDeleteEntries.length > 5 && (
+                <li className="sched-confirm-more">
+                  等共 {confirmBatchDeleteEntries.length} 个定时任务
+                </li>
+              )}
+            </ul>
+          </div>
+          <div className="sched-confirm-actions">
+            <button
+              type="button"
+              className="btn"
+              data-confirm-cancel=""
+              disabled={batchBusy === 'delete'}
+              onClick={() => setConfirmBatchDeleteEntries(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger sched-confirm-danger"
+              disabled={batchBusy === 'delete'}
+              onClick={() => void handleConfirmBatchDelete()}
+            >
+              {batchBusy === 'delete'
+                ? '删除中…'
+                : `确认删除 (${confirmBatchDeleteEntries.length})`}
+            </button>
+          </div>
+        </dialog>
+      )}
 
       {mode !== 'day' && drawerOpen && (
         <div
@@ -2851,7 +3260,7 @@ export function ScheduledTasksPage({ onToast, onTaskCountChange }: ScheduledTask
               <div className="sched-popover-desc">
                 {hoveredCard.entry.block.errorMessage ||
                   hoveredCard.entry.block.summary ||
-                  hoveredCard.entry.block.scheduleSummary}
+                  formatScheduleSummaryText(hoveredCard.entry.block.scheduleSummary)}
               </div>
             )}
           </div>

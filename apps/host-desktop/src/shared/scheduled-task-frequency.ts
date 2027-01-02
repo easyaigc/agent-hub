@@ -1,5 +1,6 @@
 import {
   computeNextScheduledRunAt,
+  describeCronExpression,
   normalizeScheduleSpec,
   type CreateScheduledTaskInput,
   type ScheduledTaskScheduleSpec,
@@ -98,12 +99,20 @@ export function scheduleChanged(initial: FrequencyDraft, current: FrequencyDraft
   }
 }
 
-export function scheduleLabel(spec: ScheduledTaskScheduleSpec) {
-  if (spec.kind !== 'cron') return spec.humanSummary;
-  const draft = frequencyDraft(new Date(), spec);
-  if (draft.frequency === 'weekly')
-    return '每周' + draft.weekdays.map((n) => DAY_NAMES[n]).join('、') + ' ' + draft.time;
+export function scheduleLabel(spec: ScheduledTaskScheduleSpec): string {
+  if (spec.kind === 'cron' && spec.cron) {
+    return describeCronExpression(spec.cron);
+  }
+  if (spec.humanSummary.startsWith('Cron (') && spec.cron) {
+    return describeCronExpression(spec.cron);
+  }
   return spec.humanSummary;
+}
+
+export function formatScheduleSummaryText(summary: string): string {
+  const match = /^Cron \((.+)\)$/.exec(summary.trim());
+  if (!match) return summary;
+  return describeCronExpression(match[1]!);
 }
 
 export function previewSchedule(draft: FrequencyDraft, now: Date, anchor?: string) {

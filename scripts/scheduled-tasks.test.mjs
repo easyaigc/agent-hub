@@ -9,6 +9,7 @@ import {
   SCHEDULED_TASK_DEFAULT_SLOT_MINUTES,
   SCHEDULED_TASKS_CAPABILITY,
   computeNextScheduledRunAt,
+  describeCronExpression,
   normalizeScheduleSpec,
   parseCreateScheduledTaskInput,
   parseIntervalStringToMinutes,
@@ -27,12 +28,26 @@ import {
   updateDatetimeLocalTime,
 } from '../apps/host-desktop/dist/shared/scheduled-task-timeline.js';
 import {
+  formatScheduleSummaryText,
   frequencyDraft,
   previewSchedule,
   scheduleChanged,
   scheduleFromDraft,
   scheduleLabel,
 } from '../apps/host-desktop/dist/shared/scheduled-task-frequency.js';
+import {
+  DEFAULT_SCHEDULED_TASK_SORT,
+  applyRangeSelection,
+  completionModeDetailLabel,
+  completionModeHint,
+  completionModeLabel,
+  cycleColumnSort,
+  parseSortValue,
+  scheduledTaskSelectionKey,
+  sortScheduledTasks,
+  sortStateToValue,
+  summarizeBatchSelection,
+} from '../apps/host-desktop/dist/shared/scheduled-task-list.js';
 import {
   DEFAULT_SCHEDULED_TASK_HOST_FILTER,
   groupScheduledTasksByHost,
@@ -973,4 +988,175 @@ test('service-controller bounds hanging remote peers, skips known-offline peers 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('cron expressions render into user-friendly Chinese descriptions', () => {
+  assert.equal(describeCronExpression('0 9 1 * *'), '每月 1 日 09:00');
+  assert.equal(describeCronExpression('0 9 1,15 * *'), '每月 1、15 日 09:00');
+  assert.equal(describeCronExpression('0 9 1 1 *'), '每年 1 月 1 日 09:00');
+  assert.equal(describeCronExpression('0 9 1 */3 *'), '每 3 个月 1 日 09:00');
+  assert.equal(describeCronExpression('0 5 * * *'), '每天 05:00');
+  assert.equal(describeCronExpression('30 9 * * 1-5'), '工作日 09:30');
+  assert.equal(describeCronExpression('0 10 * * 0,6'), '周末 10:00');
+  assert.equal(describeCronExpression('30 9 * * 1,3,0'), '每周一、三、日 09:30');
+  assert.equal(describeCronExpression('0 */6 * * *'), '每 6 小时');
+  assert.equal(describeCronExpression('15 */2 * * *'), '每 2 小时（:15）');
+  assert.equal(describeCronExpression('*/15 * * * *'), '每 15 分钟');
+  assert.equal(describeCronExpression('*/15 8-18 * * 1-5'), '工作日 08:00–18:59 每 15 分钟');
+  assert.equal(describeCronExpression('0 8,20 * * *'), '每天 08:00、20:00');
+  assert.equal(describeCronExpression('0 9-17/2 * * 1-5'), '工作日 09:00–17:00 每 2 小时');
+  // Complex dom + dow OR semantics remain explicit Cron fallback
+  assert.equal(describeCronExpression('0 9 15 * 1'), 'Cron (0 9 15 * 1)');
+
+  // Persisted legacy tasks with humanSummary='Cron (...)' are also humanized on display
+  assert.equal(
+    scheduleLabel({
+      kind: 'cron',
+      cron: '0 9 1 * *',
+      timezone: 'Asia/Shanghai',
+      humanSummary: 'Cron (0 9 1 * *)',
+    }),
+    '每月 1 日 09:00',
+  );
+  assert.equal(formatScheduleSummaryText('Cron (0 9 1 * *)'), '每月 1 日 09:00');
+  assert.equal(formatScheduleSummaryText('每天 05:00'), '每天 05:00');
+});
+
+test('desktop list sorting defaults to enabled-first, supports all columns, friendly mode copy and batch selection', () => {
+  const makeEntry = (id, overrides = {}) => ({
+    hostKey: 'local',
+    hostId: 'host-local',
+    hostName: '本机',
+    isLocal: true,
+    task: {
+      id,
+      name: overrides.name ?? id,
+      agent: 'codex',
+      enabled: overrides.enabled ?? true,
+      schedule:
+        overrides.schedule ??
+        normalizeScheduleSpec({ kind: 'daily', timeHHMM: '09:00', timezone: 'Asia/Shanghai' }),
+      prompt: 'test',
+      sessionMode: 'new-archive',
+      completionMode: overrides.completionMode ?? 'auto',
+      idleWarnMinutes: 15,
+      timeoutMinutes: 60,
+      onMissed: 'skip',
+      onBusy: 'queue',
+      createdAt: overrides.createdAt ?? '2027-01-01T00:00:00.000Z',
+      updatedAt: overrides.createdAt ?? '2027-01-01T00:00:00.000Z',
+      nextRunAt: overrides.nextRunAt ?? null,
+      averageDurationMs: overrides.averageDurationMs ?? null,
+      lastRun: overrides.lastRun ?? null,
+    },
+  });
+
+  const entries = [
+    makeEntry('paused-new', {
+      name: 'EasyAI 每日生产发布',
+      enabled: false,
+      createdAt: '2027-01-02T05:00:00.000Z',
+      schedule: normalizeScheduleSpec({ kind: 'daily', timeHHMM: '03:00' }),
+    }),
+    makeEntry('enabled-monthly', {
+      name: '腾讯云 COS CDN 证书自动续签',
+      enabled: true,
+      createdAt: '2027-01-01T01:00:00.000Z',
+      nextRunAt: '2027-02-01T01:00:00.000Z',
+      averageDurationMs: 180_000,
+      schedule: normalizeScheduleSpec({ kind: 'cron', cron: '0 9 1 * *' }),
+      lastRun: { status: 'succeeded', startedAt: '2027-01-01T01:00:00.000Z', durationMs: 180_000 },
+    }),
+    makeEntry('enabled-daily', {
+      name: '每日检查并发布 Agent Hub iOS 更新',
+      enabled: true,
+      createdAt: '2027-01-01T02:00:00.000Z',
+      nextRunAt: '2027-01-02T18:00:00.000Z',
+      averageDurationMs: 600_000,
+      schedule: normalizeScheduleSpec({ kind: 'daily', timeHHMM: '02:00' }),
+      lastRun: { status: 'failed', startedAt: '2027-01-02T01:00:00.000Z', durationMs: 600_000 },
+    }),
+    makeEntry('paused-interval', {
+      name: 'EasyAI 每6小时分钟巡检',
+      enabled: false,
+      createdAt: '2027-01-01T03:00:00.000Z',
+      schedule: normalizeScheduleSpec({ kind: 'interval', intervalMinutes: 360 }),
+    }),
+  ];
+
+  // Default sort: enabled first (soonest nextRunAt first), then paused (newest createdAt first)
+  assert.deepEqual(
+    sortScheduledTasks(entries, DEFAULT_SCHEDULED_TASK_SORT).map((e) => e.task.id),
+    ['enabled-daily', 'enabled-monthly', 'paused-new', 'paused-interval'],
+  );
+
+  // Clicking 'enabled' column from default flips straight to paused-first, then resets to default
+  const pausedFirst = cycleColumnSort(DEFAULT_SCHEDULED_TASK_SORT, 'enabled');
+  assert.deepEqual(pausedFirst, { key: 'enabled', direction: 'desc' });
+  assert.deepEqual(
+    sortScheduledTasks(entries, pausedFirst)
+      .map((e) => e.task.id)
+      .slice(0, 2),
+    ['paused-new', 'paused-interval'],
+  );
+  assert.deepEqual(cycleColumnSort(pausedFirst, 'enabled'), DEFAULT_SCHEDULED_TASK_SORT);
+
+  // Next run asc/desc always keeps paused/null tasks at the end
+  assert.deepEqual(
+    sortScheduledTasks(entries, { key: 'nextRun', direction: 'desc' }).map((e) => e.task.id),
+    ['enabled-monthly', 'enabled-daily', 'paused-new', 'paused-interval'],
+  );
+
+  // Duration desc/asc always keeps tasks without measured duration at the end
+  assert.deepEqual(
+    sortScheduledTasks(entries, { key: 'duration', direction: 'desc' })
+      .map((e) => e.task.id)
+      .slice(0, 2),
+    ['enabled-daily', 'enabled-monthly'],
+  );
+  assert.deepEqual(
+    sortScheduledTasks(entries, { key: 'duration', direction: 'asc' })
+      .map((e) => e.task.id)
+      .slice(0, 2),
+    ['enabled-monthly', 'enabled-daily'],
+  );
+
+  // Schedule cadence asc: 6h interval -> daily -> monthly
+  assert.equal(
+    sortScheduledTasks(entries, { key: 'schedule', direction: 'asc' })[0].task.id,
+    'paused-interval',
+  );
+  assert.equal(
+    sortScheduledTasks(entries, { key: 'schedule', direction: 'desc' })[0].task.id,
+    'enabled-monthly',
+  );
+
+  // Status priority asc: failed -> succeeded -> paused
+  assert.equal(
+    sortScheduledTasks(entries, { key: 'status', direction: 'asc' })[0].task.id,
+    'enabled-daily',
+  );
+
+  // Sort dropdown value round-trip
+  assert.equal(sortStateToValue(DEFAULT_SCHEDULED_TASK_SORT), 'default:asc');
+  assert.deepEqual(parseSortValue('duration:desc'), { key: 'duration', direction: 'desc' });
+
+  // Plain-language completion mode labels (no opaque jargon)
+  assert.equal(completionModeLabel('auto'), '自动结束');
+  assert.equal(completionModeLabel('explicit'), '需主动汇报');
+  assert.doesNotMatch(completionModeDetailLabel('auto'), /混合收口|显式收口/);
+  assert.doesNotMatch(completionModeHint('explicit'), /混合收口|显式收口/);
+
+  // Batch selection summary & Shift+Click range selection
+  const sorted = sortScheduledTasks(entries, DEFAULT_SCHEDULED_TASK_SORT);
+  const k0 = scheduledTaskSelectionKey(sorted[0]);
+  const k2 = scheduledTaskSelectionKey(sorted[2]);
+  const ranged = applyRangeSelection(sorted, new Set([k0]), k0, k2, true);
+  assert.equal(ranged.size, 3);
+  const summary = summarizeBatchSelection(sorted, ranged);
+  assert.equal(summary.selectedCount, 3);
+  assert.equal(summary.canPauseEntries.length, 2);
+  assert.equal(summary.canEnableEntries.length, 1);
+  assert.equal(summary.allVisibleSelected, false);
+  assert.equal(summary.someVisibleSelected, true);
 });

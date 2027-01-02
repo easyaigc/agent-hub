@@ -552,9 +552,9 @@ export function ScheduledTaskEditor({
                   </div>
 
                   <div className="sched-field">
-                    <label>任务收口模式</label>
+                    <label>完成判定方式</label>
                     <select
-                      aria-label="任务收口模式"
+                      aria-label="完成判定方式"
                       value={form.completionMode}
                       onChange={(e) =>
                         setForm((prev) => ({
@@ -563,8 +563,8 @@ export function ScheduledTaskEditor({
                         }))
                       }
                     >
-                      <option value="auto">混合自动（推荐）</option>
-                      <option value="explicit">显式回执（长/跨机任务）</option>
+                      <option value="auto">自动结束（推荐，执行完自动结单）</option>
+                      <option value="explicit">需主动汇报（适合多轮/跨机长任务）</option>
                     </select>
                   </div>
                 </div>

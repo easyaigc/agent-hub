@@ -483,16 +483,243 @@ export function normalizeScheduleSpec(
   throw new Error(`不支持的触发计划类型: ${String(inferredKind)}`);
 }
 
+const CRON_WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0] as const;
+const CRON_DAY_CHAR = ['日', '一', '二', '三', '四', '五', '六'] as const;
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function parsePlainInt(raw: string, min: number, max: number): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= min && n <= max ? n : null;
+}
+
+function parseCronStep(raw: string, max: number): number | null {
+  const m = /^\*\/(\d+)$/.exec(raw);
+  if (!m) return null;
+  const step = Number(m[1]);
+  return Number.isInteger(step) && step >= 1 && step <= max ? step : null;
+}
+
+function parseSimpleIntList(raw: string, min: number, max: number): number[] | null {
+  if (!raw.includes(',')) return null;
+  const values = new Set<number>();
+  for (const part of raw.split(',')) {
+    const n = parsePlainInt(part, min, max);
+    if (n === null) return null;
+    values.add(n);
+  }
+  return values.size > 0 ? [...values].sort((a, b) => a - b) : null;
+}
+
+function parseCronRange(
+  raw: string,
+  min: number,
+  max: number,
+): { start: number; end: number; step: number } | null {
+  const m = /^(\d+)-(\d+)(?:\/(\d+))?$/.exec(raw);
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  const step = m[3] ? Number(m[3]) : 1;
+  if (
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    !Number.isInteger(step) ||
+    start < min ||
+    end > max ||
+    start >= end ||
+    step < 1
+  ) {
+    return null;
+  }
+  return { start, end, step };
+}
+
+function describeCronDow(dowPart: string): string | null {
+  if (dowPart === '1-5') return '工作日';
+  const single = parsePlainInt(dowPart, 0, 7);
+  if (single !== null) {
+    return `每周${CRON_DAY_CHAR[single % 7]}`;
+  }
+  const range = parseCronRange(dowPart, 0, 7);
+  if (range && range.step === 1) {
+    if (range.start === 6 && range.end === 7) return '周末';
+    if (range.start === 0 && range.end >= 6) return '每天';
+    return `每周${CRON_DAY_CHAR[range.start % 7]}至周${CRON_DAY_CHAR[range.end % 7]}`;
+  }
+  const list = parseSimpleIntList(dowPart, 0, 7);
+  if (list) {
+    const normalized = new Set(list.map((d) => d % 7));
+    if (normalized.size === 7) return '每天';
+    if (normalized.size === 5 && [1, 2, 3, 4, 5].every((d) => normalized.has(d))) {
+      return '工作日';
+    }
+    if (normalized.size === 2 && normalized.has(0) && normalized.has(6)) {
+      return '周末';
+    }
+    const ordered = CRON_WEEKDAY_ORDER.filter((d) => normalized.has(d));
+    return `每周${ordered.map((d) => CRON_DAY_CHAR[d]).join('、')}`;
+  }
+  return null;
+}
+
+function describeCronDatePrefix(
+  domPart: string,
+  monPart: string,
+  dowPart: string,
+): { kind: 'everyday' | 'custom'; text: string } | null {
+  if (domPart === '*' && monPart === '*' && dowPart === '*') {
+    return { kind: 'everyday', text: '每天' };
+  }
+  if (domPart === '*' && monPart === '*' && dowPart !== '*') {
+    const dowLabel = describeCronDow(dowPart);
+    if (!dowLabel) return null;
+    return { kind: dowLabel === '每天' ? 'everyday' : 'custom', text: dowLabel };
+  }
+  if (domPart !== '*' && monPart === '*' && dowPart === '*') {
+    const domSingle = parsePlainInt(domPart, 1, 31);
+    if (domSingle !== null) return { kind: 'custom', text: `每月 ${domSingle} 日` };
+    const domList = parseSimpleIntList(domPart, 1, 31);
+    if (domList && domList.length <= 6) {
+      return { kind: 'custom', text: `每月 ${domList.join('、')} 日` };
+    }
+    const domStep = parseCronStep(domPart, 31);
+    if (domStep !== null) {
+      return domStep === 1
+        ? { kind: 'everyday', text: '每天' }
+        : { kind: 'custom', text: `每 ${domStep} 天` };
+    }
+    const domRange = parseCronRange(domPart, 1, 31);
+    if (domRange && domRange.step === 1) {
+      return { kind: 'custom', text: `每月 ${domRange.start}–${domRange.end} 日` };
+    }
+    return null;
+  }
+  if (monPart !== '*' && dowPart === '*') {
+    let monLabel: string | null = null;
+    const monSingle = parsePlainInt(monPart, 1, 12);
+    if (monSingle !== null) {
+      monLabel = `每年 ${monSingle} 月`;
+    } else {
+      const monList = parseSimpleIntList(monPart, 1, 12);
+      if (monList && monList.length <= 6) {
+        monLabel = `每年 ${monList.join('、')} 月`;
+      } else {
+        const monStep = parseCronStep(monPart, 12);
+        if (monStep !== null) {
+          monLabel = monStep === 1 ? '每月' : `每 ${monStep} 个月`;
+        } else {
+          const monRange = parseCronRange(monPart, 1, 12);
+          if (monRange && monRange.step === 1) {
+            monLabel = `每年 ${monRange.start}–${monRange.end} 月`;
+          }
+        }
+      }
+    }
+    if (!monLabel) return null;
+
+    if (domPart === '*') {
+      return { kind: 'custom', text: `${monLabel}每天` };
+    }
+    const domSingle = parsePlainInt(domPart, 1, 31);
+    if (domSingle !== null) {
+      return { kind: 'custom', text: `${monLabel} ${domSingle} 日` };
+    }
+    const domList = parseSimpleIntList(domPart, 1, 31);
+    if (domList && domList.length <= 4) {
+      return { kind: 'custom', text: `${monLabel} ${domList.join('、')} 日` };
+    }
+    const domRange = parseCronRange(domPart, 1, 31);
+    if (domRange && domRange.step === 1) {
+      return { kind: 'custom', text: `${monLabel} ${domRange.start}–${domRange.end} 日` };
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Convert standard 5-field Cron expressions into concise, user-friendly Chinese descriptions.
+ * Falls back to `Cron (<expr>)` only for genuinely complex/ambiguous patterns.
+ */
+export function describeCronExpression(cron: string): string {
+  const normalized = cron.trim().replace(/\s+/g, ' ');
+  const parts = normalized.split(' ');
+  if (parts.length !== 5) return `Cron (${normalized})`;
+  const [minPart, hourPart, domPart, monPart, dowPart] = parts as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  const datePrefix = describeCronDatePrefix(domPart, monPart, dowPart);
+  if (!datePrefix) return `Cron (${normalized})`;
+
+  if (minPart === '*' && hourPart === '*') {
+    return datePrefix.kind === 'everyday' ? '每分钟' : `${datePrefix.text} 每分钟`;
+  }
+
+  const minStep = parseCronStep(minPart, 59);
+  if (minStep !== null) {
+    const stepText = minStep === 1 ? '每分钟' : `每 ${minStep} 分钟`;
+    if (hourPart === '*') {
+      return datePrefix.kind === 'everyday' ? stepText : `${datePrefix.text} ${stepText}`;
+    }
+    const hourSingle = parsePlainInt(hourPart, 0, 23);
+    if (hourSingle !== null) {
+      return `${datePrefix.text} ${pad2(hourSingle)} 点${stepText}`;
+    }
+    const hourRange = parseCronRange(hourPart, 0, 23);
+    if (hourRange && hourRange.step === 1) {
+      return `${datePrefix.text} ${pad2(hourRange.start)}:00–${pad2(hourRange.end)}:59 ${stepText}`;
+    }
+    return `Cron (${normalized})`;
+  }
+
+  const minSingle = parsePlainInt(minPart, 0, 59);
+  if (minSingle !== null) {
+    const hourSingle = parsePlainInt(hourPart, 0, 23);
+    if (hourSingle !== null) {
+      return `${datePrefix.text} ${pad2(hourSingle)}:${pad2(minSingle)}`;
+    }
+    const hourList = parseSimpleIntList(hourPart, 0, 23);
+    if (hourList && hourList.length <= 4) {
+      const times = hourList.map((h) => `${pad2(h)}:${pad2(minSingle)}`).join('、');
+      return `${datePrefix.text} ${times}`;
+    }
+    if (hourPart === '*') {
+      const hourly = minSingle === 0 ? '每小时整点' : `每小时第 ${minSingle} 分`;
+      return datePrefix.kind === 'everyday' ? hourly : `${datePrefix.text} ${hourly}`;
+    }
+    const hourStep = parseCronStep(hourPart, 23);
+    if (hourStep !== null) {
+      const stepText =
+        hourStep === 1
+          ? minSingle === 0
+            ? '每小时整点'
+            : `每小时第 ${minSingle} 分`
+          : minSingle === 0
+            ? `每 ${hourStep} 小时`
+            : `每 ${hourStep} 小时（:${pad2(minSingle)}）`;
+      return datePrefix.kind === 'everyday' ? stepText : `${datePrefix.text} ${stepText}`;
+    }
+    const hourRange = parseCronRange(hourPart, 0, 23);
+    if (hourRange) {
+      const span = `${pad2(hourRange.start)}:${pad2(minSingle)}–${pad2(hourRange.end)}:${pad2(minSingle)}`;
+      const cadence = hourRange.step === 1 ? '每小时' : `每 ${hourRange.step} 小时`;
+      return `${datePrefix.text} ${span} ${cadence}`;
+    }
+  }
+
+  return `Cron (${normalized})`;
+}
+
 function describeCronBrief(cron: string): string {
-  const parts = cron.split(' ');
-  const [m, h, dom, mon, dow] = parts;
-  if (m && h && dom === '*' && mon === '*' && dow === '*' && /^\d+$/.test(m) && /^\d+$/.test(h)) {
-    return `每天 ${h.padStart(2, '0')}:${m.padStart(2, '0')}`;
-  }
-  if (m && h && dom === '*' && mon === '*' && dow === '1-5' && /^\d+$/.test(m) && /^\d+$/.test(h)) {
-    return `工作日 ${h.padStart(2, '0')}:${m.padStart(2, '0')}`;
-  }
-  return `Cron (${cron})`;
+  return describeCronExpression(cron);
 }
 
 /**
